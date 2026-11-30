@@ -148,15 +148,18 @@ impl Host for Live {
         };
     }
 
-    fn call_alias_member_compute(&mut self, ctx: usize, member: usize) {
+    fn call_alias_member_compute(
+        &mut self,
+        ctx: usize,
+        flag: u32,
+        member: usize,
+        range: Range,
+        usage: u32,
+    ) {
         STATS[S_COMPUTE_ALIAS].fetch_add(1, Relaxed);
-        let full = m::FULL.to_bytes();
+        let bytes = range.to_bytes();
         title::<extern "win64" fn(usize, u32, usize, *const u8, u32)>(0x546_4120)(
-            ctx,
-            0,
-            member,
-            full.as_ptr(),
-            0x11C,
+            ctx, flag, member, bytes.as_ptr(), usage,
         );
     }
 }
@@ -389,7 +392,14 @@ impl Host for Overlay {
     fn call_virtual_emit(&mut self, _: usize, _: usize, _: usize, _: u32, _: u32, _: Range) {
         self.skipped = R_VIRTUAL;
     }
-    fn call_alias_member_compute(&mut self, _: usize, _: usize) {
+    fn call_alias_member_compute(
+        &mut self,
+        _: usize,
+        _: u32,
+        _: usize,
+        _: Range,
+        _: u32,
+    ) {
         self.skipped = R_ALIAS;
     }
 }
@@ -535,8 +545,11 @@ fn plan(ctx: usize, tex: usize) -> Result<Plan, usize> {
                     return Err(R_ID);
                 }
                 let mrec = rd::<usize>(table + (mid - 1) * 8);
-                let mnsub = usize::from(rd::<u16>(mrec.max(0x10000) + 0x80));
-                if !ok(mrec) || mnsub == 0 || mnsub > 2048 {
+                if !ok(mrec) {
+                    return Err(R_POINTER);
+                }
+                let mnsub = usize::from(rd::<u16>(mrec + 0x80));
+                if mnsub == 0 || mnsub > 2048 {
                     return Err(R_FIELDS);
                 }
                 add_record(&mut p, mrec, idx, slot, epoch, mnsub, slotted)?;
@@ -1417,6 +1430,35 @@ mod tests {
         let member = 0xD40_0000 + 0x2000;
         assert_eq!(rd::<u32>(b + member + 0x84 + 3 * 3 * 8) & 0xFFFF, 0x1C);
         assert!(rd::<u32>(CTX + b + m::LIST_GFX + m::L_TEX_COUNT) >= 2);
+    }
+
+    #[test]
+    fn alias_member_record_pointers_are_checked_before_reading_subresource_count() {
+        let _g = ARENA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut arena = Arena::new();
+        let b = arena.base();
+        BASE.store(b, Relaxed);
+        let texs = arena_world(
+            &mut arena,
+            m::EMIT_GFX_THUNK,
+            0,
+            &[(1, 1, 0x1C, 7), (1, 1, 5, 7)],
+        );
+        let group = 0xE00_0000;
+        arena.p64(0xD00_0000 + 0x30, (b + group) as u64);
+        arena.p64(group, 2);
+        arena.p32(group + 0x14, 1);
+        arena.p64(group + 0x18, texs[1] as u64);
+        let ctx = CTX + b;
+        assert!(plan(ctx, texs[0]).is_ok(), "a valid member record is accepted");
+
+        for bad_record in [0, 0x8000_0000_0000] {
+            arena.p64(TABLE + 8, bad_record);
+            assert!(
+                matches!(plan(ctx, texs[0]), Err(R_POINTER)),
+                "invalid member record {bad_record:#x} must be rejected before it is read"
+            );
+        }
     }
 
     // The root emits one barrier. Two members are first uses (no barriers), so

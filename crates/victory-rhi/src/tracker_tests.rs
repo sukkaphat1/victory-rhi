@@ -18,6 +18,7 @@ pub struct Fake {
     pub overflow_counts: Vec<(u32, u32, u32)>,
     pub overflow_last_buffer_resource: Vec<u64>,
     pub write_order: Vec<usize>,
+    pub alias_compute: Vec<(usize, u32, usize, Range, u32)>,
 }
 
 impl Fake {
@@ -124,7 +125,15 @@ impl Host for Fake {
             .push(format!("virtual {f:#x} {old:#x} {new:#x}"));
         self.virtual_ranges.push(r);
     }
-    fn call_alias_member_compute(&mut self, _ctx: usize, member: usize) {
+    fn call_alias_member_compute(
+        &mut self,
+        ctx: usize,
+        flag: u32,
+        member: usize,
+        range: Range,
+        usage: u32,
+    ) {
+        self.alias_compute.push((ctx, flag, member, range, usage));
         self.effects.push(format!("alias_c {member:#x}"));
     }
 }
@@ -695,6 +704,70 @@ fn barrier_order_alias_member_finishes_before_root_flush_and_transition() {
     assert_eq!(f.r32(l + L_TEX_BARRIERS + 64 + 0x38), 1);
     assert_eq!(column(&f, root_rec, 1), vec![(5, 7)]);
     assert_eq!(column(&f, member_rec, 1), vec![(0x1000_001C, 7)]);
+}
+
+#[test]
+fn compute_alias_callback_keeps_its_exact_arguments_and_runs_before_root_flush() {
+    let mut f = world(EMIT_COMPUTE_THUNK);
+    f.overflow_clears = true;
+    let (root, _) = texture(&mut f, 0, 1, 1, 0x1C, 7);
+    let (member, _) = texture(&mut f, 1, 1, 1, 5, 7);
+    let group = 0x6000_0000;
+    f.put64(root + 0x30, group as u64);
+    f.put64(group, 2);
+    f.put32(group + 0x14, 1);
+    f.put64(group + 0x18, member as u64);
+
+    let list = CTX + LIST_COMPUTE;
+    f.put32(list + L_GROUP_COUNT, 1);
+    f.put32(list + L_GROUPS, 1);
+    f.put32(list + L_GROUPS + 4, MAX_BARRIERS);
+    f.put64(list + L_GROUPS + 8, (list + L_TEX_BARRIERS + 64) as u64);
+    f.put32(list + L_TEX_COUNT, MAX_BARRIERS);
+
+    emit_texture(&mut f, COMPUTE, list, root, 0x1C, 5, FULL);
+
+    assert_eq!(f.alias_compute, vec![(CTX, 0, member, FULL, 0x11C)]);
+    assert_eq!(
+        f.effects,
+        vec![format!("alias_c {member:#x}"), format!("overflow {:#x}", COMPUTE.list_off)],
+        "the alias member transition finishes before the root's full-array flush"
+    );
+    assert_eq!(f.r32(list + L_TEX_COUNT), 1, "the root barrier follows the flush");
+    assert_eq!(
+        f.r64(list + L_GROUPS + 8),
+        (list + L_TEX_BARRIERS + 64) as u64
+    );
+}
+
+#[test]
+fn compute_alias_callback_is_skipped_for_member_roots_and_disabled_contexts() {
+    for disable in [false, true] {
+        let mut f = world(EMIT_COMPUTE_THUNK);
+        let (root, _) = texture(&mut f, 0, 1, 1, 0x1C, 7);
+        let (member, _) = texture(&mut f, 1, 1, 1, 5, 7);
+        let group = 0x6000_0000;
+        f.put64(root + 0x30, group as u64);
+        f.put64(group, 2);
+        f.put32(group + 0x14, 1);
+        f.put64(group + 0x18, member as u64);
+        if disable {
+            f.put(CTX + CTX_ENABLE, &[0]);
+        } else {
+            f.put(root + 0x10, &[0x84]);
+        }
+
+        emit_texture(
+            &mut f,
+            COMPUTE,
+            CTX + LIST_COMPUTE,
+            root,
+            0x1C,
+            5,
+            FULL,
+        );
+        assert!(f.alias_compute.is_empty(), "disable={disable}");
+    }
 }
 
 #[test]

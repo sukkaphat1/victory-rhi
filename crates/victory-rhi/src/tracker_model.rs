@@ -184,8 +184,16 @@ pub trait Host {
         new: u32,
         range: Range,
     );
-    /// The compute lists' alias member transition `0x5464120(ctx, 0, member, &FULL, 0x11c)`.
-    fn call_alias_member_compute(&mut self, ctx: usize, member: usize);
+    /// The compute lists' alias member transition `0x5464120(ctx, flag, member, &range, usage)`.
+    /// The caller supplies the exact arguments; the live host keeps the title's function for this callback.
+    fn call_alias_member_compute(
+        &mut self,
+        ctx: usize,
+        flag: u32,
+        member: usize,
+        range: Range,
+        usage: u32,
+    );
 }
 
 // ---- small helpers ----
@@ -900,7 +908,7 @@ fn alias_members<H: Host>(h: &mut H, fl: Flavor, ctx: usize, tex: usize) {
         if fl == GFX {
             front(h, ctx, 0, member, FULL, 0x11C);
         } else {
-            h.call_alias_member_compute(ctx, member);
+            h.call_alias_member_compute(ctx, 0, member, FULL, 0x11C);
         }
     }
 }
