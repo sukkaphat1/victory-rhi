@@ -1050,7 +1050,29 @@ pub(crate) fn native_title_shared(device: &ID3D12Device, desc: &D3D12_RESOURCE_D
     Some((buffer, data.cast()))
 }
 
-/// Common allocation and native final-release path for both heap classes.
+fn native_footprint_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_BUFFER_FOOTPRINT").is_some_and(|v| v == "1"))
+}
+
+/// Standard, non-tight-aligned D3D12 buffers have 64 KiB allocation
+/// alignment and their allocation size is Width rounded up to that alignment.
+/// https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-getresourceallocationinfo
+/// Do not extrapolate this rule to textures, unusual flags or explicit
+/// alignment. Keep the driver's query for anything outside the exact
+/// native buffer descriptors that our own callers construct.
+fn native_allocation_info(desc: &D3D12_RESOURCE_DESC, on: bool, query: impl FnOnce() -> D3D12_RESOURCE_ALLOCATION_INFO) -> D3D12_RESOURCE_ALLOCATION_INFO {
+    if on
+        && (desc.Flags == D3D12_RESOURCE_FLAG_NONE || desc.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        && local_eligible(&D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..*desc }, true, true, false)
+    {
+        let alignment = u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+        return D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: desc.Width.next_multiple_of(alignment), Alignment: alignment };
+    }
+    query()
+}
+
+/// Common allocation and native final-release path for all heap classes.
 /// Fresh, disjoint physical ranges never alias earlier resources in a heap.
 fn native_placed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, kind: NativeKind) -> Option<ID3D12Resource> {
     // Do not hold the pool lock across the driver query. The actual take
@@ -1059,8 +1081,10 @@ fn native_placed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, kind: Native
         kind.count(SKIPPED, 1);
         return None;
     }
-    kind.count(QUERIES, 1);
-    let info = unsafe { device.GetResourceAllocationInfo(0, &[*desc]) };
+    let info = native_allocation_info(desc, native_footprint_on(), || {
+        kind.count(QUERIES, 1);
+        unsafe { device.GetResourceAllocationInfo(0, &[*desc]) }
+    });
     if info.SizeInBytes == u64::MAX || info.SizeInBytes < desc.Width {
         return None;
     }
@@ -1194,6 +1218,61 @@ mod native_title_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standard_native_buffer_footprint_eliminates_driver_query() {
+        let calls = std::cell::Cell::new(0);
+        for flags in [D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS] {
+            for (width, size) in [(1, 65536), (65535, 65536), (65536, 65536), (65537, 131072), (BLOCK / 2, BLOCK / 2)] {
+                let desc = D3D12_RESOURCE_DESC { Flags: flags, ..local_desc(width) };
+                let query = || {
+                    calls.set(calls.get() + 1);
+                    D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: size, Alignment: 65536 }
+                };
+                let info = native_allocation_info(&desc, true, query);
+                assert_eq!((info.SizeInBytes, info.Alignment), (size, 65536));
+                assert_eq!(calls.get(), 0, "standard buffers must not ask the driver");
+            }
+        }
+        let d = local_desc(65537);
+        for (desc, on) in [
+            (d, false),
+            (D3D12_RESOURCE_DESC { Alignment: 4096, ..d }, true),
+            (D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, ..d }, true),
+            (D3D12_RESOURCE_DESC { Width: 0, ..d }, true),
+            (D3D12_RESOURCE_DESC { Width: BLOCK / 2 + 1, ..d }, true),
+            (D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..d }, true),
+            (D3D12_RESOURCE_DESC { Height: 2, ..d }, true),
+        ] {
+            let info = native_allocation_info(&desc, on, || {
+                calls.set(calls.get() + 1);
+                D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: 987654, Alignment: 4096 }
+            });
+            assert_eq!((info.SizeInBytes, info.Alignment), (987654, 4096));
+        }
+        assert_eq!(calls.get(), 7);
+    }
+
+    #[test]
+    #[ignore = "physical allocation-info comparison and scratch readback; run alone on GPU"]
+    fn native_buffer_footprint_matches_driver_and_scratch_skips_queries() {
+        let expected = std::env::var_os("VICTORY_EXPECT_NATIVE_FOOTPRINT").is_some_and(|v| v == "1");
+        let host = crate::host::host().expect("native device");
+        for flags in [D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS] {
+            for width in [1, 256, 65535, 65536, 65537, 4 << 20, BLOCK / 2] {
+                let desc = D3D12_RESOURCE_DESC { Flags: flags, ..local_desc(width) };
+                let info = unsafe { host.device.GetResourceAllocationInfo(0, &[desc]) };
+                assert_eq!((info.SizeInBytes, info.Alignment), (width.next_multiple_of(65536), 65536));
+            }
+        }
+        let before = NativeKind::Local.snapshot();
+        native_local_indirect_growth_copy_and_lifetime();
+        let after = NativeKind::Local.snapshot();
+        assert_eq!(after[PLACED] - before[PLACED], 2, "both scratch allocations must be native");
+        assert_eq!(after[QUERIES] - before[QUERIES], if expected { 0 } else { 2 });
+        assert_eq!(after[MAP_WAITS] - before[MAP_WAITS], 2, "residency protection is unchanged");
+        eprintln!("two scratch placements, {} allocation-info queries, two mapping waits", after[QUERIES] - before[QUERIES]);
+    }
 
     #[test]
     fn native_window_backing_has_its_own_bounded_writeback_pool() {
