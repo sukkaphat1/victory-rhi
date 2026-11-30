@@ -927,9 +927,10 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
 /// A successful write returns the exact physical identities it wrote.
 /// Keep those alive through notification, even if the title has freed the
 /// page numbers while their mapped aliases remain live.
+#[cfg(test)]
 pub(crate) fn write_physical_target(pages: &[usize], offset: usize, data: &[u8]) -> Option<WriteTarget> {
     let target = WriteTarget::new(pages, offset, data.len())?;
-    target.write(data, prepare_stream_runs(), Window::for_slice, notify_written)?;
+    target.write_bytes(data)?;
     Some(target)
 }
 
@@ -948,6 +949,7 @@ fn prepare_stream_runs() -> usize {
 /// Page numbers are names, not lifetime owners: freeing them does not
 /// unmap existing aliases. The sections stay alive through the write and
 /// its notification, with no lock held over decoding or GPU notifications.
+#[derive(Clone)]
 pub(crate) struct WriteTarget {
     runs: Vec<(Slice, usize)>,
     within: usize,
@@ -955,8 +957,44 @@ pub(crate) struct WriteTarget {
 }
 
 impl WriteTarget {
-    fn new(pages: &[usize], offset: usize, len: usize) -> Option<Self> {
+    pub(crate) fn new(pages: &[usize], offset: usize, len: usize) -> Option<Self> {
         Some(Self { runs: runs(pages, offset, len)?, within: offset % PAGE, len })
+    }
+
+    /// Decode may produce fewer bytes than the destination's capacity.
+    /// Keep the original physical identities, limiting the write and its
+    /// notice to the actual output rather than looking up page IDs again.
+    pub(crate) fn prefix(&self, len: usize) -> Option<Self> {
+        if len > self.len {
+            return None;
+        }
+        let mut left = if len == 0 { 0 } else { self.within.checked_add(len)?.div_ceil(PAGE) };
+        let mut runs = Vec::new();
+        for (slice, n) in &self.runs {
+            if left == 0 {
+                break;
+            }
+            let take = left.min(*n);
+            runs.push((slice.clone(), take));
+            left -= take;
+        }
+        (left == 0).then_some(Self { runs, within: self.within, len })
+    }
+
+    pub(crate) fn write_bytes(&self, data: &[u8]) -> Option<()> {
+        self.write(data, prepare_stream_runs(), Window::for_slice, notify_written)
+    }
+
+    pub(crate) fn window(&self) -> Option<PageWindow> {
+        let [(slice, n)] = self.runs.as_slice() else {
+            return None;
+        };
+        Some(PageWindow {
+            view: Window::for_slice(slice, *n)?,
+            within: self.within,
+            len: self.len,
+            target: self.clone(),
+        })
     }
 
     fn shown_prefix(&self, len: usize) -> Vec<(usize, usize)> {
@@ -1065,18 +1103,9 @@ impl PageWindow {
 /// `None` otherwise (pages of several allocations, out of order, or
 /// unknown, or a host failure), which `write_physical_target` then handles or
 /// reports.
+#[cfg(test)]
 pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
-    let target = WriteTarget::new(pages, offset, len)?;
-    let [(slice, n)] = target.runs.as_slice() else {
-        return None;
-    };
-    let view = Window::for_slice(slice, *n)?;
-    Some(PageWindow {
-        view,
-        within: offset % PAGE,
-        len,
-        target,
-    })
+    WriteTarget::new(pages, offset, len)?.window()
 }
 
 /// The title addresses that show bytes `[offset, offset + len)` of `pages`

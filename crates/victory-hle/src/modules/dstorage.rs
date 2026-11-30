@@ -1671,15 +1671,29 @@ fn into_pages(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    // Resolve physical ownership before decoding or attempting a writable
+    // view. The title may free page numbers while the request is active;
+    // mapped aliases and the request's section references remain valid.
+    let mut target = super::xmem::WriteTarget::new(pages, offset, len);
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
-    if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
+    if let Some(mut window) = target.as_ref().and_then(super::xmem::WriteTarget::window) {
         let filled = fill(window.bytes()).map(drop);
         window.notify();
         return filled;
     }
     let mut data = vec![0; len];
     let n = fill(&mut data)?;
+    if n > len {
+        return Err(E_INVALIDARG);
+    }
+    if n == 0 {
+        return Ok(());
+    }
+    // A short decode has no claim to the untouched suffix. If resolution
+    // failed initially, preserve the original late-page retry behavior;
+    // after the first successful resolution never re-resolve this write.
+    target = target.as_ref().and_then(|t| t.prefix(n));
     // A page the title has just made, or a view the host refuses for a moment (commit
     // or address space short while a load maps many at once), can come right a little
     // later: tried again before the request fails (`VICTORY_DSTORAGE_RETRIES`, default 12,
@@ -1688,15 +1702,21 @@ fn into_pages(
     let retries = *RETRIES.get_or_init(|| {
         std::env::var("VICTORY_DSTORAGE_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
     });
-    let mut written = super::xmem::write_physical_target(pages, offset, &data[..n]);
+    let mut write = || {
+        if target.is_none() {
+            target = super::xmem::WriteTarget::new(pages, offset, n);
+        }
+        target.as_ref().is_some_and(|target| target.write_bytes(&data[..n]).is_some())
+    };
+    let mut written = write();
     let mut tries = 0;
-    while written.is_none() && tries < retries {
+    while !written && tries < retries {
         std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
         tries += 1;
-        written = super::xmem::write_physical_target(pages, offset, &data[..n]);
+        written = write();
     }
-    if let Some(written) = written {
-        written.notify();
+    if written {
+        target.as_ref().expect("a successful write retains its physical target").notify();
         if tries > 0 {
             tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
         }
@@ -2516,6 +2536,49 @@ mod tests {
         }
         assert_eq!(xmem::XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(xmem::XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn streaming_scatter_holds_sections_during_decode_after_page_free() {
+        use crate::modules::xmem;
+        let mut pages = [0usize; 2];
+        let mut n = pages.len();
+        assert_eq!(xmem::XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let reserve = || {
+            let p = xmem::XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, 0x2000 | 0x2040_0000, 0, 4);
+            assert!(!p.is_null());
+            p
+        };
+        let (a, b) = (reserve(), reserve());
+        assert_eq!(xmem::XMemMapPhysicalPages(a, 2, pages.as_ptr()), a);
+        assert_eq!(xmem::XMemMapPhysicalPages(b, 2, pages.as_ptr()), b);
+        let reversed = [pages[1], pages[0]];
+        let result = into_pages(&reversed, PAGE - 4, 12, |out| {
+            // The request has started decoding; free the names, leaving
+            // both mapped aliases live. Only a physical identity captured
+            // before decoding can still write these pages.
+            assert_eq!(xmem::XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+            assert!(!xmem::pages_known(&reversed, PAGE - 4, 12));
+            out[..7].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7]);
+            Ok(7)
+        });
+        let check = |at: *mut c_void| unsafe {
+            let bytes = std::slice::from_raw_parts(at.cast::<u8>(), 2 * PAGE);
+            assert_eq!(&bytes[..4], &[5, 6, 7, 0]);
+            assert_eq!(&bytes[2 * PAGE - 4..], &[1, 2, 3, 4]);
+        };
+        // Clean up even on the old failure path.
+        if result.is_ok() {
+            check(a);
+            check(b);
+        }
+        for at in [a, b] {
+            assert_eq!(xmem::XMemMapPhysicalPages(at, 2, std::ptr::null()), at);
+            unsafe {
+                windows_sys::Win32::System::Memory::VirtualFree(at, 0, 0x8000);
+            }
+        }
+        assert_eq!(result, Ok(()));
     }
 
     #[test]
