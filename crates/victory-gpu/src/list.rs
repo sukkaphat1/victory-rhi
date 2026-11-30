@@ -278,10 +278,15 @@ pub(crate) struct Detached {
     host: crate::host::HostList,
     _uploads: Vec<Upload>,
     _state: crate::draw::State,
+    thin_resources: Option<thin::SubmissionResources>,
 }
 
 #[cfg(windows)]
 impl Detached {
+    pub(crate) fn keep_thin_resources(&mut self, resources: thin::SubmissionResources) {
+        self.thin_resources = Some(resources);
+    }
+
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
@@ -357,10 +362,11 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+    for (i, Detached { host, _uploads, _state, thin_resources }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
+        drop(thin_resources);
         if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
             continue;
         }
@@ -513,6 +519,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                         host: part.host,
                         _uploads: Vec::new(),
                         _state: Default::default(),
+                        thin_resources: None,
                     },
                 )
             })
@@ -523,6 +530,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                 host,
                 _uploads: uploads,
                 _state: state,
+                thin_resources: None,
             },
         ));
         let mut last = None;
@@ -587,6 +595,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
                 host,
                 _uploads: uploads,
                 _state: state,
+                thin_resources: None,
             },
         ));
     }

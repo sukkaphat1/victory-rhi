@@ -28,7 +28,7 @@
 //! not run any further.
 
 use super::*;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -103,10 +103,29 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        // These argument positions are resource objects, not GPU addresses.
+        let positions: &[usize] = match op {
+            n if n == Plain::COPY_BUFFER as u64 || n == Plain::RESOLVE as u64 => &[0, 2],
+            n if n == Plain::COPY_RESOURCE as u64 || n == Plain::COPY_RESOURCE_X as u64 => &[0, 1],
+            n if n == Plain::RESOLVE_QUERIES as u64 => &[4],
+            n if n == Plain::EXECUTE_INDIRECT as u64 => &[2, 4],
+            _ => &[],
+        };
+        if !positions.is_empty() {
+            self.keep_resources(positions.iter().map(|&i| args[i] as This));
+        }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.words.len() >= CHUNK {
             self.hand_over();
+        }
+    }
+
+    /// Take references before handing a packet to the translator. Only
+    /// accepted packets acquire references.
+    fn keep_resources(&self, resources: impl IntoIterator<Item = This>) {
+        if !self.closed && let Some(recording) = &self.recording {
+            recording.resources.keep(resources);
         }
     }
 
@@ -183,11 +202,46 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// yet, and the list of ours it goes to.
 pub(crate) struct Recording {
     kind: u32,
+    resources: Arc<ResourceRefs>,
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+}
+
+/// One reference to each explicitly named resource in a recording. The
+/// producer and translator share the recording; the detached submission
+/// shares this set independently of the reusable back-list wrapper.
+#[derive(Default)]
+pub(crate) struct ResourceRefs(Mutex<HashSet<usize>>);
+
+impl ResourceRefs {
+    fn keep(&self, resources: impl IntoIterator<Item = This>) {
+        let mut owned = held(&self.0);
+        for resource in resources {
+            // The typed list methods receive live resource objects or null.
+            if !resource.is_null() && owned.insert(resource as usize) {
+                object::add_ref(resource);
+            }
+        }
+    }
+}
+
+impl Drop for ResourceRefs {
+    fn drop(&mut self) {
+        for resource in self.0.get_mut().unwrap_or_else(|e| e.into_inner()).drain() {
+            crate::resource::resource_release(resource as This);
+        }
+    }
+}
+
+pub(crate) type SubmissionResources = Arc<[Arc<ResourceRefs>]>;
+
+/// A submission may be cut into several jobs. Each detached part shares
+/// these owners until its existing completion/recycling path releases it.
+pub(crate) fn submission_resources(recordings: &[Arc<Recording>]) -> SubmissionResources {
+    recordings.iter().map(|r| r.resources.clone()).collect()
 }
 
 #[derive(Default)]
@@ -207,6 +261,7 @@ impl Recording {
     fn new(kind: u32) -> Self {
         Recording {
             kind,
+            resources: Arc::new(ResourceRefs::default()),
             inner: Mutex::default(),
             done: AtomicBool::new(false),
             moved: Condvar::new(),
@@ -603,7 +658,15 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
 }
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     if !barriers.is_null() {
-        front(this).put_with(BARRIER, &[u64::from(count)], &[bytes_of(barriers, count as usize)]);
+        let f = front(this);
+        // SAFETY: the same valid barrier array copied below. Only alias
+        // barriers interpret the second word as a resource pointer.
+        let items = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        f.keep_resources(items.iter().flat_map(|b| [
+            if b.kind <= 2 { b.first } else { std::ptr::null() },
+            if b.kind == 1 { b.second as This } else { std::ptr::null() },
+        ]));
+        f.put_with(BARRIER, &[u64::from(count)], &[bytes_of(barriers, count as usize)]);
     }
     0
 }
@@ -718,7 +781,10 @@ extern "system" fn copy_texture_region(
         return;
     }
     let boxed = !source_box.is_null();
-    front(this).put_with(
+    let f = front(this);
+    // SAFETY: both locations were checked non-null and are copied below.
+    f.keep_resources(unsafe { [(*dst).resource, (*src).resource] });
+    f.put_with(
         COPY_TEXTURE,
         &[u64::from(x) | u64::from(y) << 32, u64::from(z) | u64::from(boxed) << 32],
         &[bytes_of(dst, 1), bytes_of(src, 1), bytes_of(source_box, usize::from(boxed))],
@@ -1250,5 +1316,109 @@ mod tests {
         stream.fill(0);
         assert_eq!(keys(&recorded), expected, "state replay must survive stream reuse");
         assert_eq!(keys(&direct), expected, "direct and recorded snapshots agree");
+    }
+
+    fn cpu_front_list() -> List {
+        List {
+            object: Object::new(&super::super::THIN_FUNCTIONS),
+            kind: 0,
+            put: [0; 5],
+            reserved: [0; 64],
+            graphics_root_headers: [0; 128],
+            compute_root_headers: [0; 128],
+            pipeline_shadow: [0; 8],
+            newer: [0; 256],
+            uploads: Default::default(),
+            host: None,
+            state: Default::default(),
+            earlier: Vec::new(),
+            gate: Vec::new(),
+            thin: Front::default(),
+        }
+    }
+
+    #[test]
+    fn thin_resource_ownership_copy_deduplicates_and_reset_releases() {
+        let mut list = cpu_front_list();
+        list.thin.begin(0, std::ptr::null());
+        let this = (&mut list as *mut List).cast::<Object>().cast_const();
+        let a = crate::resource::test_buffer(64);
+        let b = crate::resource::test_buffer(64);
+        copy_buffer_region(this, a, 0, b, 0, 16);
+        copy_resource(this, b, a);
+        copy_resource_x(this, a, a, 0);
+        // Keep the caller's reference until the test knows retention worked.
+        let count = object::add_ref(a);
+        object::release(a);
+        assert_eq!(count, 3, "exactly one recording reference per resource");
+        assert_eq!(object::add_ref(b), 3);
+        object::release(b);
+        list.thin.begin(0, std::ptr::null());
+        assert_eq!(object::add_ref(a), 2, "reset releases abandoned ownership");
+        assert_eq!(object::add_ref(b), 2);
+        object::release(a);
+        object::release(b);
+        let release = |r| crate::object::slot::<extern "system" fn(This) -> u32>(r, 0x10)(r);
+        assert_eq!(release(a), 0);
+        assert_eq!(release(b), 0);
+    }
+
+    #[test]
+    fn thin_resource_ownership_query_translation_after_caller_release() {
+        let mut list = cpu_front_list();
+        list.thin.begin(0, std::ptr::null());
+        let this = (&mut list as *mut List).cast::<Object>().cast_const();
+        let buffer = crate::resource::test_buffer(64);
+        let release = |r| crate::object::slot::<extern "system" fn(This) -> u32>(r, 0x10)(r);
+        resolve_queries(this, std::ptr::null(), 1, 0, 1, buffer, 8);
+        resolve_queries(this, std::ptr::null(), 0, 0, 1, buffer, 16);
+        // On the old recorder this frees the buffer; fail before replay.
+        assert_eq!(release(buffer), 1, "queued commands keep the actual buffer alive");
+        let stream = std::mem::take(&mut list.thin.words);
+        assert_eq!(translate(this, &stream[2..], || false), (2, false));
+        let (data, len) = crate::resource::buffer_bytes(buffer).unwrap();
+        assert_eq!(len, 64);
+        // SAFETY: the recording still holds the buffer, offsets fit.
+        assert_eq!(unsafe { data.add(8).cast::<u64>().read_unaligned() }, 1);
+        assert_eq!(unsafe { data.add(16).cast::<u64>().read_unaligned() }, 1 << 20);
+        // Dropping the front now releases the last reference.
+    }
+
+    #[test]
+    fn thin_resource_ownership_submission_parts_outlive_front_and_recording() {
+        let mut list = cpu_front_list();
+        list.thin.begin(0, std::ptr::null());
+        let this = (&mut list as *mut List).cast::<Object>().cast_const();
+        let a = crate::resource::test_buffer(64);
+        let b = crate::resource::test_buffer(64);
+        let release = |r| crate::object::slot::<extern "system" fn(This) -> u32>(r, 0x10)(r);
+        // Copy locations and legacy alias barriers must retain both resource
+        // objects, not the temporary arrays containing the pointers.
+        let dst = CopyLocation { resource: a, kind: 0, footprint: unsafe { std::mem::zeroed() } };
+        let src = CopyLocation { resource: b, ..dst };
+        copy_texture_region(this, &dst, 0, 0, 0, &src, std::ptr::null());
+        let barriers = [Barrier { kind: 1, flags: 0, first: b, second: a as u64, last: 0 }];
+        barrier(this, 1, barriers.as_ptr());
+        let recording = list.thin.recording.clone().unwrap();
+        // Simulate the queue's ownership handoff without creating a host
+        // list or scheduling a translating thread.
+        list.thin.submitted = true;
+        let first = submission_resources(&[recording.clone()]);
+        let last = first.clone();
+        list.thin.begin(0, std::ptr::null());
+        drop(recording);
+        assert_eq!(release(a), 1);
+        assert_eq!(release(b), 1);
+        drop(first);
+        assert_eq!(object::add_ref(a), 2, "last part retains both resources");
+        assert_eq!(release(a), 1);
+        assert_eq!(object::add_ref(b), 2);
+        assert_eq!(release(b), 1);
+        // Keep one caller ref so the final refcount can be checked safely.
+        object::add_ref(a);
+        object::add_ref(b);
+        drop(last);
+        assert_eq!(release(a), 0);
+        assert_eq!(release(b), 0);
     }
 }

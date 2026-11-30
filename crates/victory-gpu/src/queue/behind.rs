@@ -498,7 +498,17 @@ impl Work for Job {
             return vec![self];
         };
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
-        let jobs = jobs_of(queue as This, &lists);
+        let mut jobs = jobs_of(queue as This, &lists);
+        // The front may reset as soon as the recording is submitted. Keep
+        // resource owners in each detached part, not in the reusable wrapper.
+        let resources = crate::list::thin::submission_resources(&recordings);
+        for job in &mut jobs {
+            if let Job::Run(_, lists, _) = job {
+                for list in lists {
+                    list.keep_thin_resources(resources.clone());
+                }
+            }
+        }
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
         QUEUED.fetch_add(runs, Relaxed);
