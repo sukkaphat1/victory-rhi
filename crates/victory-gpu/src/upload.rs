@@ -13,6 +13,7 @@
 //! address for good, so the same addresses must stay the same copy.
 //! `VICTORY_UPLOAD_LOW=0`: from the process heap, as before.
 
+use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
 /// What blocks are cut on: a page of the directory of memory by address.
@@ -24,6 +25,17 @@ struct Arena {
     at: usize,
     /// Per block whether it is handed out.
     taken: Vec<bool>,
+    /// First block of each live request and its actual byte length.
+    requests: BTreeMap<usize, usize>,
+}
+
+impl Arena {
+    fn extent(&self, address: usize) -> Option<(usize, usize)> {
+        let offset = address.checked_sub(self.at)?;
+        let (&first, &len) = self.requests.range(..=offset / BLOCK).next_back()?;
+        let start = first * BLOCK;
+        (offset - start < len).then_some((self.at + start, len))
+    }
 }
 
 static ARENAS: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
@@ -102,12 +114,13 @@ impl Upload {
                 let at = reserve(blocks * BLOCK)?;
                 crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
                 tracing::info!(at = format_args!("{at:#x}"), bytes = blocks * BLOCK, "memory for lists' uploads, where shaders reach it by address");
-                arenas.push(Arena { at, taken: vec![false; blocks] });
+                arenas.push(Arena { at, taken: vec![false; blocks], requests: BTreeMap::new() });
                 (arenas.len() - 1, 0)
             }
         };
         let arena = &mut arenas[a];
         arena.taken[first..first + n].fill(true);
+        arena.requests.insert(first, len);
         let at = arena.at + first * BLOCK;
         // SAFETY: the blocks are the arena's and nobody else's now.
         unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
@@ -128,24 +141,57 @@ impl Drop for Upload {
         let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(arena) = arenas.iter_mut().find(|a| (a.at..a.at + a.taken.len() * BLOCK).contains(&at)) {
             let first = (at - arena.at) / BLOCK;
+            arena.requests.remove(&first);
             arena.taken[first..first + len.max(1).div_ceil(BLOCK)].fill(false);
         }
     }
 }
 
-/// The block handed out that holds `address`: its start and bytes (whole
-/// [`BLOCK`]s).
+/// The live request holding `address`: its start and requested bytes. Do not
+/// include the padding of its last block or the next owner's allocation.
 pub(crate) fn block(address: usize) -> Option<(usize, usize)> {
     let arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
     let arena = arenas.iter().find(|a| (a.at..a.at + a.taken.len() * BLOCK).contains(&address))?;
-    let first = (address - arena.at) / BLOCK;
-    let n = arena.taken[first..].iter().take_while(|t| **t).count();
-    (n > 0).then_some((arena.at + first * BLOCK, n * BLOCK))
+    arena.extent(address)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_extent_is_limited_to_its_own_requested_bytes() {
+        let mut a = Upload::new(BLOCK + 19).unwrap();
+        let mut b = Upload::new(37).unwrap();
+        let (a_at, b_at) = (a.start() as usize, b.start() as usize);
+        assert_eq!(block(a_at), Some((a_at, BLOCK + 19)));
+        assert_eq!(block(a_at + BLOCK + 18), Some((a_at, BLOCK + 19)));
+        assert_eq!(block(a_at + BLOCK + 19), None);
+        assert_eq!(block(b_at), Some((b_at, 37)));
+        assert_eq!(block(b_at + 37), None);
+        drop(a);
+        assert_eq!(block(b_at), Some((b_at, 37)));
+    }
+
+    #[test]
+    fn adjacent_requests_do_not_share_extent_and_freed_requests_disappear() {
+        let mut arena = Arena {
+            at: 0x10000,
+            taken: vec![true, true, true, false],
+            requests: BTreeMap::from([(0, BLOCK + 8), (2, 24)]),
+        };
+        let at = arena.at;
+        assert_eq!(arena.extent(at + BLOCK), Some((at, BLOCK + 8)));
+        assert_eq!(arena.extent(at + BLOCK + 8), None);
+        assert_eq!(arena.extent(at + 2 * BLOCK), Some((at + 2 * BLOCK, 24)));
+        assert_eq!(arena.extent(at + 2 * BLOCK + 24), None);
+        assert_eq!(arena.extent(at + 3 * BLOCK), None);
+        assert_eq!(arena.extent(at - 1), None);
+        arena.requests.remove(&0);
+        arena.taken[..2].fill(false);
+        assert_eq!(arena.extent(at), None);
+        assert_eq!(arena.extent(at + 2 * BLOCK), Some((at + 2 * BLOCK, 24)));
+    }
 
     #[test]
     fn blocks_lie_below_40_bits_and_are_used_again_zeroed() {

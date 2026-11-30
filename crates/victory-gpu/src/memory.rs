@@ -710,8 +710,9 @@ impl Memory {
         let Some((from, len)) = crate::upload::block(address as usize) else {
             return;
         };
-        // SAFETY: the block is handed out and stays mapped; the title wrote
-        // it before it recorded the dispatch.
+        // SAFETY: the request is handed out and stays mapped; the title
+        // wrote it before it recorded the dispatch. The extent excludes
+        // block padding and other live requests.
         let words = unsafe { std::slice::from_raw_parts(from as *const u64, len / 8) };
         let mut seen = std::collections::HashSet::new();
         for &word in words {
