@@ -8,11 +8,25 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 const CAPACITY: u64 = 16 << 20;
 const ALIGN: u64 = 256;
+const OVERFLOW_BYTES: u64 = 4 << 20;
+const OVERFLOW_LIMIT: usize = 4;
+// Cumulative actual allocations, not just requested switches.
+static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+pub(super) fn report() {
+    if enabled() {
+        let [primary, overflow, blocks, dedicated, failed] =
+            COUNTS.each_ref().map(|n| n.load(Ordering::Relaxed));
+        tracing::info!(primary, overflow, blocks, dedicated, failed,
+            "host constant ring reservation counts since start");
+    }
+}
 
 struct Ring<T> {
     backing: T,
@@ -23,6 +37,7 @@ struct Ring<T> {
 #[derive(Default)]
 struct State {
     cursor: u64,
+    occupied: u64,
     // Start and exclusive end of every live reservation.
     live: BTreeMap<u64, u64>,
 }
@@ -66,6 +81,9 @@ impl<T> Ring<T> {
             return None;
         }
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if bytes > self.capacity - s.occupied {
+            return None;
+        }
         // Search to the end first, then wrap. Searching the whole ring on
         // wrap also finds a hole that straddles the old cursor.
         let at = s
@@ -73,6 +91,7 @@ impl<T> Ring<T> {
             .or_else(|| s.gap(0, self.capacity, bytes, align))?;
         let end = at.checked_add(bytes)?;
         s.live.insert(at, end);
+        s.occupied += bytes;
         s.cursor = if end == self.capacity { 0 } else { end };
         Some(Lease {
             ring: self.clone(),
@@ -92,14 +111,12 @@ struct Lease<T> {
 
 impl<T> Drop for Lease<T> {
     fn drop(&mut self) {
-        let removed = self
-            .ring
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .live
-            .remove(&self.at);
+        let mut state = self.ring.state.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = state.live.remove(&self.at);
         debug_assert_eq!(removed, Some(self.at + self.bytes));
+        if removed.is_some() {
+            state.occupied -= self.bytes;
+        }
     }
 }
 
@@ -149,8 +166,40 @@ pub(super) fn take_constant(len: u64) -> Option<Reservation> {
     if !enabled() || !(1..=65536).contains(&len) {
         return None;
     }
-    take(len).or_else(|| {
-        let bytes = len.checked_next_multiple_of(ALIGN)?;
+    let bytes = len.checked_next_multiple_of(ALIGN)?;
+    if let Some(range) = take(len) {
+        COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        return Some(range);
+    }
+    // Use bounded additional segments of the SAME range allocator before
+    // allocating a dedicated resource for every small constant. A live
+    // descriptor/list lease prevents reuse even after its list resets.
+    static OVERFLOW: Mutex<Vec<Arc<Ring<Mapped>>>> = Mutex::new(Vec::new());
+    {
+        let mut blocks = OVERFLOW.lock().unwrap_or_else(|e| e.into_inner());
+        for block in blocks.iter() {
+            if let Some(range) = block.take(bytes, ALIGN) {
+                COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                return Some(Reservation(range));
+            }
+        }
+        if blocks.len() < OVERFLOW_LIMIT
+            && let Some(block) = mapped_ring(OVERFLOW_BYTES, "host constant ring overflow")
+            && let Some(range) = block.take(bytes, ALIGN)
+        {
+            blocks.push(block);
+            COUNTS[1].fetch_add(1, Ordering::Relaxed);
+            COUNTS[2].fetch_add(1, Ordering::Relaxed);
+            return Some(Reservation(range));
+        }
+    }
+    let result = mapped_ring(bytes, "constant upload pressure fallback")
+        .and_then(|block| block.take(bytes, ALIGN)).map(Reservation);
+    COUNTS[if result.is_some() { 3 } else { 4 }].fetch_add(1, Ordering::Relaxed);
+    result
+}
+
+fn mapped_ring(bytes: u64, label: &'static str) -> Option<Arc<Ring<Mapped>>> {
         let (buffer, data) = super::host()?.upload_buffer(bytes)?;
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let cpu = data as usize;
@@ -160,10 +209,8 @@ pub(super) fn take_constant(len: u64) -> Option<Reservation> {
         {
             return None;
         }
-        super::name(&buffer, || "constant upload pressure fallback".into());
-        Ring::new(Mapped { _buffer: buffer, cpu, gpu }, bytes)
-            .take(bytes, ALIGN).map(Reservation)
-    })
+        super::name(&buffer, || label.into());
+        Some(Ring::new(Mapped { _buffer: buffer, cpu, gpu }, bytes))
 }
 
 /// Copyable texture footprints require 512-byte offsets; ordinary
@@ -426,6 +473,7 @@ mod tests {
         let first = heap.dynamic(2).unwrap();
         let values = [[11u32, 22, 33, 44], [55, 66, 77, 88]];
         let mut allocations = Vec::new();
+        let mut buffers = Vec::new();
         for (i, value) in values.iter().enumerate() {
             let (buffer, gpu, data, owner) = recording.scratch_held(480).unwrap();
             let owner = owner.expect("pressure fallback must retain its range");
@@ -437,8 +485,10 @@ mod tests {
                 std::ptr::copy_nonoverlapping(value.as_ptr(), data.cast::<u32>(), 4);
             }
             allocations.push(Arc::downgrade(&owner));
+            buffers.push(buffer.clone());
             heap.constant_at_with_upload(first + i as u32, &buffer, gpu, 480, Some(owner));
         }
+        assert_eq!(buffers[0], buffers[1], "small overflow reservations should share one native allocation");
         recording.close();
         host.execute_sync_internal(&recording);
         recording.reset();
@@ -506,6 +556,7 @@ mod tests {
     fn alignment_cannot_skip_a_live_successor() {
         let state = State {
             cursor: 0,
+            occupied: 768,
             live: BTreeMap::from([(0, 256), (256, 768)]),
         };
         assert_eq!(state.gap(0, 2048, 512, 512), Some(1024));
