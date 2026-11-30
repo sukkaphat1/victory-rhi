@@ -401,9 +401,9 @@ the ExecuteIndirect signatures `0x75E75D8` / `0x75E75E0`; frame begin and end.
 - Indirect draws and dispatches (`0x248D000`, `0x248D350`, `0x248CA90`, `0x248CBE0`, `0x4E33E10`, `0x555E800`,
   `0x248D1B0`, `0x248D500`) are never inline: ExecuteIndirect (`0x1E8`) with `(signature, 1, [argument + 0x20],
   offset)`.
-- **A layer bug to fix before the inline path is opened:** `list.rs` puts the root header tables at `0x140`/`0x340`;
-  the title's start at `0x144`/`0x344` (the flag bytes are `0x140`..`0x143`), and the pipeline copy ends at `0x564`,
-  not `0x560`. Harmless while the layer gives the put pointer no room.
+- `list.rs` reserves the four flag bytes at `0x140`..`0x143`, then the root header tables at `0x144`/`0x344` and
+  the pipeline shadow at `0x544`..`0x563`, with compile-time offset checks. These fields remain unused by the layer;
+  the put pointer still has no room until the packet path is ready.
 
 ### 8.2 Command-list slots the title calls
 

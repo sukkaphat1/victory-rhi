@@ -105,6 +105,8 @@ struct List {
     /// all zero, so every inline check fails.
     put: [u64; 5],
     reserved: [u32; 64],
+    /// Four inline-state flag bytes at 0x140..0x144, before either root header table.
+    inline_flags: [u8; 4],
     /// State the inline code keeps for building packets; unused by us.
     graphics_root_headers: [u32; 128],
     compute_root_headers: [u32; 128],
@@ -144,7 +146,10 @@ struct Part {
     host: crate::host::HostList,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
-const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
+const _: () = assert!(offset_of!(List, inline_flags) == 0x140);
+const _: () = assert!(offset_of!(List, graphics_root_headers) == 0x144);
+const _: () = assert!(offset_of!(List, compute_root_headers) == 0x344);
+const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x564);
 
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
@@ -685,6 +690,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         kind,
         put: [0; 5],
         reserved: [0; 64],
+        inline_flags: [0; 4],
         graphics_root_headers: [0; 128],
         compute_root_headers: [0; 128],
         pipeline_shadow: [0; 8],
@@ -2536,6 +2542,16 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn inline_state_fields_match_the_documented_offsets() {
+        assert_eq!(offset_of!(List, inline_flags), 0x140);
+        assert_eq!(offset_of!(List, graphics_root_headers), 0x144);
+        assert_eq!(offset_of!(List, compute_root_headers), 0x344);
+        assert_eq!(offset_of!(List, pipeline_shadow), 0x544);
+        assert_eq!(offset_of!(List, pipeline_shadow) + 32, 0x564);
+        assert!(offset_of!(List, uploads) >= 0x564);
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {
