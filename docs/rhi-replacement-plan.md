@@ -183,6 +183,14 @@ creation `0xCC2960`, `0x14A6940` (they pop through the replaced free lists), the
 `0x4D9EFC0`, `0x4EEC8D0` (their only callers are the two flushes; the description's three counts of packed dwords
 name the records, `((packed >> 16) & 0x3FF) * 32` into the ring block; they copy with ymm and call no device).
 
+An optional replacement of the raw table copy's out-of-line branch is available with
+`VICTORY_LAYER_DESCRIPTORS=1` and `VICTORY_LAYER_RAW_COPY=1` (default off). It follows the batch2 shadow model:
+one device copy of kind 0, using the packed slot and either the view's handle or the null raw descriptor.
+The installed wrapper keeps the original trampoline for check mode, inline copies, unexpected increments and
+missing device or handles. Notification remains after either path. The original caller's live-pointer contract
+still applies. The diagnostic summary counts successful bypasses separately as `raw_copy_replaced`; the site
+still counts as a wrapped site because it can fall back.
+
 Not replaced in this step: ring allocation (`0x2484AA0`, `0x4D9F3E0` and the rest of rhi-map 11.2), the init and
 shutdown blocks (`0x2478440`, `0x248B570`), heap object creation. Writers outside the list are not notified:
 `0x4D9F200`, `0x4D9F510`, `0x4EECB40`, `0x4EECCB0` (ring copy plus a view, which go through device methods and are

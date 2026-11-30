@@ -60,7 +60,7 @@ fn gp(off: usize) -> usize {
 const INCREMENT: usize = 0x75E_7000; // u32: bytes per CBV/SRV/UAV descriptor (the layer answers 32)
 const NULL_SRV_TABLE: usize = 0x75E_7540; // pointers to the null SRVs, by view dimension
 const NULL_UAV_TABLE: usize = 0x75E_7570; // pointers to the null UAVs
-const NULL_RAW: usize = 0x75E_7598; // the null descriptor of the raw table copy
+pub(super) const NULL_RAW: usize = 0x75E_7598; // the null descriptor of the raw table copy
 const HEAP_DELTA: usize = 0x75E_73B0; // GPU minus CPU address of the CBV/SRV/UAV heap
 const DEVICE: usize = 0x875_9D00; // the runtime device object; byte `+0x18` is the flag the layer sets
 const RING_CPU_BASE: usize = 0x75D_F1B8; // the ring's CPU base the title subtracts

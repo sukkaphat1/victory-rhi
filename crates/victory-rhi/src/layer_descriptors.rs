@@ -30,6 +30,8 @@ const DSV_LIST: [usize; 3] = [0x75E_7528, 0x75E_7530, 0x75E_7538];
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static CHECKING: AtomicBool = AtomicBool::new(false);
+static REPLACE_RAW_COPY: AtomicBool = AtomicBool::new(false);
+static RAW_COPY_REPLACED: AtomicU64 = AtomicU64::new(0);
 /// Counts actual replacement entries, not the installer or scratch models.
 /// Empty pops are a subset of pop calls, and flush includes internal calls.
 static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
@@ -63,12 +65,13 @@ pub(super) fn summary() -> Option<String> {
             format!("{}:{}", w.site.site.name, counts[w.slot])
         }).collect::<Vec<_>>().join(",");
         format!(
-            "layer 1 descriptors coverage (cumulative): mode={} replacement_sites={} wrapped_sites={}; main_pop={} rtv_pop={} dsv_pop={} empty_pop={} main_push={} rtv_push={} dsv_push={} flush_including_internal={} srv={} placed_srv={} uav={} sampler={}; wrapped_original_calls={} wrapped_used=[{}]; write_watch_check={}",
+            "layer 1 descriptors coverage (cumulative): mode={} replacement_sites={} wrapped_sites={}; main_pop={} rtv_pop={} dsv_pop={} empty_pop={} main_push={} rtv_push={} dsv_push={} flush_including_internal={} srv={} placed_srv={} uav={} sampler={}; wrapped_original_calls={} wrapped_used=[{}]; raw_copy_replacement_enabled={} raw_copy_replaced={}; write_watch_check={}",
             if CHECKING.load(Relaxed) { "check" } else { "1" },
             replaces().len(), wraps.len(),
             get(MAIN_POP), get(RTV_POP), get(DSV_POP), get(EMPTY_POP),
             get(MAIN_PUSH), get(RTV_PUSH), get(DSV_PUSH), get(FLUSH),
             get(SRV), get(PLACED_SRV), get(UAV), get(SAMPLER), wrapped, used,
+            REPLACE_RAW_COPY.load(Relaxed), RAW_COPY_REPLACED.load(Relaxed),
             CHECKING.load(Relaxed)
         )
     })
@@ -305,8 +308,56 @@ extern "win64" fn w_table_uav(ctx: usize, packed_ptr: usize, view: usize) {
 }
 extern "win64" fn w_table_raw(heap: usize, packed: u32, view: usize) {
     let dest = table_dest(packed, heap);
-    orig!(W_TABLE_RAW, extern "win64" fn(usize, u32, usize))(heap, packed, view);
+    if REPLACE_RAW_COPY.load(Relaxed) && !CHECKING.load(Relaxed) && try_raw_copy(heap, packed, view) {
+        RAW_COPY_REPLACED.fetch_add(1, Relaxed);
+    } else {
+        orig!(W_TABLE_RAW, extern "win64" fn(usize, u32, usize))(heap, packed, view);
+    }
     notify::written_at(4, dest, 32);
+}
+
+/// The out-of-line branch of batch2's shadow-checked TABLE_COPY_RAW:
+/// one CBV/SRV/UAV descriptor through the existing device copy method.
+/// Only the established 32-byte layout is accepted; leave the inline byte
+/// copy and unexpected device/handle configurations to the trampoline.
+fn try_raw_copy(heap: usize, packed: u32, view: usize) -> bool {
+    if heap == 0 || r32(gp(INCREMENT)) != 32 {
+        return false;
+    }
+    let (index, _) = batch2::table_slot(packed);
+    let Some(dest) = heap.checked_add(index as usize * 32) else { return false };
+    if dest.checked_add(32).is_none() {
+        return false;
+    }
+    let device = r64(gp(DEVICE));
+    if device == 0 || r8(device + 0x18) == 0 {
+        return false;
+    }
+    let table = r64(device);
+    if table == 0 {
+        return false;
+    }
+    let copy = r64(table + 0xC0);
+    if copy == 0 {
+        return false;
+    }
+    let source = if view != 0 {
+        r64(view + 0x38)
+    } else {
+        r64(gp(batch2::NULL_RAW))
+    };
+    if source == 0 || source.checked_add(32).is_none() {
+        return false;
+    }
+    // SAFETY: the supported caller passes a live view/table or the null
+    // source, and the device's CopyDescriptorsSimple slot is the same call
+    // made by the original out-of-line branch (batch2::model_copy).
+    unsafe {
+        std::mem::transmute::<usize, extern "win64" fn(usize, u32, u64, u64, u32)>(copy)(
+            device, 1, dest as u64, source as u64, 0,
+        );
+    }
+    true
 }
 extern "win64" fn w_null_desc(obj: usize, edx: u32, r8d: u32) {
     // With `[obj + 8]` zero it copies a null descriptor to the view's handle; otherwise it is the texture chooser.
@@ -578,6 +629,10 @@ pub(super) fn install(base: usize, size: usize) {
     }
     notify::enable(mode == Mode::Check);
     CHECKING.store(mode == Mode::Check, Relaxed);
+    REPLACE_RAW_COPY.store(
+        mode == Mode::On && std::env::var_os("VICTORY_LAYER_RAW_COPY").is_some_and(|v| v == "1"),
+        Relaxed,
+    );
     INSTALLED.store(true, Relaxed);
     eprintln!(
         "VIctory: VICTORY_LAYER_DESCRIPTORS={}: {} functions replaced and {} wrapped; {}",
@@ -595,6 +650,85 @@ fn site_of_site(s: &Site) -> Site {
 #[cfg(test)]
 mod tests {
     use super::*;
+    static LIVE_FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static RAW_ORIGINAL: AtomicU64 = AtomicU64::new(0);
+    static RAW_DEVICE: AtomicU64 = AtomicU64::new(0);
+
+    extern "win64" fn original_raw(_: usize, _: u32, _: usize) {
+        RAW_ORIGINAL.fetch_add(1, Relaxed);
+    }
+
+    extern "win64" fn copy_device(_: usize, count: u32, dst: u64, src: u64, kind: u32) {
+        assert_eq!((count, kind), (1, 0));
+        RAW_DEVICE.fetch_add(1, Relaxed);
+        unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, 32) };
+    }
+
+    fn raw_copy_fixture(run: impl FnOnce(&mut [u8], &mut [usize; 4], usize, usize, &mut [u8; 128])) {
+        let _lock = LIVE_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut globals = vec![0u8; DEVICE - INCREMENT + 8];
+        let mut vtable = [0usize; 25];
+        vtable[24] = copy_device as *const () as usize;
+        let mut device = [vtable.as_ptr() as usize, 0, 0, 1];
+        let source = [0xA5u8; 32];
+        let null = [0x3Cu8; 32];
+        let mut view = [0usize; 8];
+        view[7] = source.as_ptr() as usize;
+        let mut dest = [0x77u8; 128];
+        globals[..4].copy_from_slice(&32u32.to_le_bytes());
+        globals[0x598..0x5A0].copy_from_slice(&(null.as_ptr() as usize).to_le_bytes());
+        globals[DEVICE-INCREMENT..].copy_from_slice(&(device.as_ptr() as usize).to_le_bytes());
+        let base = BASE.swap(globals.as_ptr() as usize - INCREMENT, Relaxed);
+        let orig = ORIG[W_TABLE_RAW].swap(original_raw as *const () as usize, Relaxed);
+        let enabled = REPLACE_RAW_COPY.swap(true, Relaxed);
+        let check = CHECKING.swap(false, Relaxed);
+        let calls = WRAPPED_CALLS[W_TABLE_RAW].load(Relaxed);
+        RAW_ORIGINAL.store(0, Relaxed);
+        RAW_DEVICE.store(0, Relaxed);
+        run(&mut globals, &mut device, view.as_ptr() as usize, dest.as_mut_ptr() as usize, &mut dest);
+        WRAPPED_CALLS[W_TABLE_RAW].store(calls, Relaxed);
+        CHECKING.store(check, Relaxed);
+        REPLACE_RAW_COPY.store(enabled, Relaxed);
+        ORIG[W_TABLE_RAW].store(orig, Relaxed);
+        BASE.store(base, Relaxed);
+    }
+
+    #[test]
+    fn raw_copy10_hook_replaces_view_and_null_copy() {
+        raw_copy_fixture(|_, _, view, heap, dest| {
+            w_table_raw(heap, 2 << 16 | 0xFFFF, view);
+            w_table_raw(heap, 1 << 16, 0);
+            assert_eq!(RAW_ORIGINAL.load(Relaxed), 0);
+            assert_eq!(RAW_DEVICE.load(Relaxed), 2);
+            assert_eq!(dest[..32], [0x77; 32]);
+            assert_eq!(dest[32..64], [0x3C; 32]);
+            assert_eq!(dest[64..96], [0xA5; 32]);
+            assert_eq!(dest[96..], [0x77; 32]);
+        });
+    }
+
+    #[test]
+    fn raw_copy10_hook_falls_back_when_contract_is_uncertain() {
+        raw_copy_fixture(|globals, device, view, heap, dest| {
+            REPLACE_RAW_COPY.store(false, Relaxed);
+            w_table_raw(heap, 0, view);
+            REPLACE_RAW_COPY.store(true, Relaxed);
+            CHECKING.store(true, Relaxed);
+            w_table_raw(heap, 0, view);
+            CHECKING.store(false, Relaxed);
+            device[3] = 0;
+            w_table_raw(heap, 0, view);
+            device[3] = 1;
+            globals[..4].copy_from_slice(&16u32.to_le_bytes());
+            w_table_raw(heap, 0, view);
+            globals[..4].copy_from_slice(&32u32.to_le_bytes());
+            globals[0x598..0x5A0].fill(0);
+            w_table_raw(heap, 0, 0);
+            assert_eq!(RAW_ORIGINAL.load(Relaxed), 5);
+            assert_eq!(RAW_DEVICE.load(Relaxed), 0);
+            assert_eq!(*dest, [0x77; 128]);
+        });
+    }
 
     /// A fake heap: `n` slots of 32 bytes, the heap object (stride at +0x30), and the three globals.
     struct Fake {
@@ -651,6 +785,7 @@ mod tests {
     #[cfg(feature = "diagnostics")]
     #[test]
     fn coverage09_actual_rtv_pop_and_push_are_reported() {
+        let _lock = LIVE_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
         let f = Fake::new(1);
         let mut globals = [*f.object_ptr, *f.base_ptr, 0];
         let old = BASE.swap(globals.as_mut_ptr() as usize - RTV_LIST[0], Relaxed);
