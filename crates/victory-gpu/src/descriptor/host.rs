@@ -3449,12 +3449,44 @@ impl HostHeap {
             return;
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
+        let end = at.saturating_add(n).min(self.dynamic) as usize;
+        let mut released = Vec::new();
         if let Some(slots) = guard.1.get_mut(at as usize..end) {
+            // Dynamic table ownership ends here (completed or abandoned
+            // recording). The slot's old ring range must not occupy upload
+            // memory until the allocator eventually cycles back to it.
+            // Keep the allocation lock until the old descriptors are gone.
+            if let Some(ranges) = self.upload_ranges.get() {
+                let keys: Vec<_> = ranges.lock().unwrap_or_else(|e| e.into_inner())
+                    .range(first..self.count + end as u32)
+                    .map(|(&index, _)| index).collect();
+                for index in keys {
+                    if !slots[(index - first) as usize] {
+                        continue;
+                    }
+                    let mut kept = self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner());
+                    let range = ranges.lock().unwrap_or_else(|e| e.into_inner()).remove(&index);
+                    if let Some(range) = range {
+                        // A freed dynamic slot has no valid consumer. Clear
+                        // both views before making it available to a writer.
+                        null_view(self.at(index));
+                        self.put(index);
+                        self.clear_twin(index);
+                        self.write_stride(index, 0);
+                        released.push((kept.take(), range));
+                    }
+                }
+            }
             let given = slots.iter().filter(|taken| **taken).count() as u32;
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
             slots.fill(false);
+        }
+        drop(guard);
+        // Retire outside the allocator lock; keep the host's conservative
+        // completion boundary in addition to the list's own range reference.
+        if !released.is_empty() {
+            crate::host::retire(released);
         }
     }
 

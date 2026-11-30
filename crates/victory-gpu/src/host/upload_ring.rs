@@ -240,11 +240,129 @@ mod tests {
         list.reset();
         assert!(ring.state.lock().unwrap().live.contains_key(&at2));
         heap.release(heap.id(), index, 1);
-        assert!(ring.state.lock().unwrap().live.contains_key(&at2));
+        assert!(!ring.state.lock().unwrap().live.contains_key(&at2));
         heap.make_null(index);
         assert!(ring.state.lock().unwrap().live.is_empty());
         assert!(ring.take(CAPACITY, ALIGN).is_some());
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    /// Exercise the actual dynamic CBV with a shader rather than copying
+    /// the backing buffer directly. Two separately owned ranges share the
+    /// native buffer; releasing one slot cannot affect the other.
+    #[test]
+    #[ignore = "requires D3D12; ring and slot holds on, bury lag zero"]
+    fn dynamic_constant_slots_shader_read_and_release() {
+        use crate::descriptor::host::HostHeap;
+        use windows::Win32::Graphics::Direct3D::{Fxc::D3DCompile, ID3DBlob};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::s;
+        const SOURCE: &str = "#define RS \"DescriptorTable(CBV(b0)),UAV(u0)\"\ncbuffer C : register(b0) { uint4 value; };\nRWByteAddressBuffer output : register(u0);\n[RootSignature(RS)]\n[numthreads(1,1,1)] void main() { output.Store4(0,value); }";
+        let host = super::super::host().expect("D3D12 required");
+        let heap = HostHeap::new(false, 4).unwrap();
+        let list = host.new_list().unwrap();
+        let first = heap.dynamic(2).unwrap();
+        let mut owned = Vec::new();
+        for (index, value) in [
+            (first, [1u32, 23, 456, 7890]),
+            (first + 1, [42, 99, 0xfeed, 0x12345678]),
+        ] {
+            let (buffer, gpu, data, owner) = list.scratch_held(256).unwrap();
+            let owner = owner.expect("shared constant path");
+            unsafe {
+                data.write_bytes(0, 256);
+                std::ptr::copy_nonoverlapping(value.as_ptr(), data.cast::<u32>(), 4);
+            }
+            owned.push((owner.0.ring.clone(), owner.0.at, buffer.clone(), value));
+            heap.constant_at_with_upload(index, &buffer, gpu, 256, Some(owner));
+        }
+        assert_eq!(owned[0].2, owned[1].2);
+        assert_ne!(owned[0].1, owned[1].1);
+        let mut code: Option<ID3DBlob> = None;
+        let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            D3DCompile(
+                SOURCE.as_ptr().cast(),
+                SOURCE.len(),
+                s!("ring-test"),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                None,
+            )
+            .unwrap();
+            let code = code.unwrap();
+            let bytes = std::slice::from_raw_parts(
+                code.GetBufferPointer().cast::<u8>(),
+                code.GetBufferSize(),
+            );
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, bytes).unwrap();
+            let pso = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: bytes.as_ptr().cast(),
+                        BytecodeLength: bytes.len(),
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+            (root, pso)
+        };
+        let read = host.read_back_buffer(32).unwrap();
+        let words = [host.uav_buffer(256).unwrap(), host.uav_buffer(256).unwrap()];
+        unsafe {
+            list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            for (i, buffer) in words.iter().enumerate() {
+                list.list.ResourceBarrier(&[super::super::transition(
+                    buffer,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+                list.list
+                    .SetComputeRootDescriptorTable(0, heap.gpu_handle(first + i as u32));
+                list.list
+                    .SetComputeRootUnorderedAccessView(1, buffer.GetGPUVirtualAddress());
+                list.list.Dispatch(1, 1, 1);
+                list.list.ResourceBarrier(&[super::super::transition(
+                    buffer,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.list
+                    .CopyBufferRegion(&read, i as u64 * 16, buffer, 0, 16);
+            }
+        }
+        list.close();
+        host.execute_sync_internal(&list);
+        unsafe {
+            let mut mapped = std::ptr::null_mut();
+            read.Map(0, None, Some(&mut mapped)).unwrap();
+            let output = std::slice::from_raw_parts(mapped.cast::<u32>(), 8);
+            assert_eq!(&output[..4], &owned[0].3);
+            assert_eq!(&output[4..], &owned[1].3);
+            read.Unmap(0, None);
+        }
+        let ring = &owned[0].0;
+        heap.release(heap.id().wrapping_add(1), first, 2);
+        assert_eq!(ring.state.lock().unwrap().live.len(), 2);
+        heap.release(heap.id(), first, 1);
+        // List still holds both allocations until reset.
+        assert_eq!(ring.state.lock().unwrap().live.len(), 2);
+        list.reset();
+        assert!(!ring.state.lock().unwrap().live.contains_key(&owned[0].1));
+        assert!(ring.state.lock().unwrap().live.contains_key(&owned[1].1));
+        heap.release(heap.id(), first + 1, 1);
+        assert!(ring.state.lock().unwrap().live.is_empty());
+        assert!(ring.take(CAPACITY, ALIGN).is_some());
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        eprintln!("8 shader output words matched; both ranges reclaimed");
     }
 
     #[test]
