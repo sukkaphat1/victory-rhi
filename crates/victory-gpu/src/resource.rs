@@ -3991,6 +3991,7 @@ mod tests {
     fn buffer_data_reaches_the_host_texture() {
         use windows::Win32::Graphics::Direct3D12::*;
         let Some(host) = crate::host::host() else {
+            assert!(std::env::var_os("VICTORY_COMPARE_RECORDING").is_none(), "physical adapter required");
             return; // no host GPU here
         };
         let null = std::ptr::null();
@@ -4063,6 +4064,10 @@ mod tests {
             crate::list::create_list(null, 0, 0, allocator, null, &list_iid, &mut list),
             S_OK
         );
+        if std::env::var_os("VICTORY_COMPARE_RECORDING").is_some() {
+            let wanted = std::env::var_os("VICTORY_THIN").is_some_and(|v| v == "1");
+            assert_eq!(crate::list::thin::on(), wanted, "requested recording mode not active");
+        }
 
         #[repr(C)]
         struct Location {
@@ -4093,6 +4098,10 @@ mod tests {
         slot::<Copy>(list, 0x80)(list, &to, 0, 0, 0, &from, null.cast());
         slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list);
         slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
+        if std::env::var_os("VICTORY_COMPARE_RECORDING").is_some() {
+            crate::queue::before_sync();
+            crate::host::settle_now(0);
+        }
 
         // Read the host texture back into a readback buffer.
         let readback_heap = D3D12_HEAP_PROPERTIES {
@@ -4131,7 +4140,9 @@ mod tests {
         let back = host.new_list().unwrap();
         let (_, before) = host_transition(image, 0x800).unwrap();
         // The upload list holds the texture until it is reset.
-        assert!(std::sync::Arc::strong_count(&host_copy(image).unwrap()) > 2);
+        if std::env::var_os("VICTORY_COMPARE_RECORDING").is_none() {
+            assert!(std::sync::Arc::strong_count(&host_copy(image).unwrap()) > 2);
+        }
         use windows::core::Interface;
         let out_to = Location {
             resource: readback.as_raw().cast_const().cast(),
@@ -4179,6 +4190,10 @@ mod tests {
         for row in 0..4 {
             let at = row * 256;
             assert_eq!(read[at..at + 16], bytes[at..at + 16], "row {row}");
+        }
+        if std::env::var_os("VICTORY_COMPARE_RECORDING").is_some() {
+            assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+            eprintln!("actual thin={} : 64 authored texel bytes matched", crate::list::thin::on());
         }
     }
 
