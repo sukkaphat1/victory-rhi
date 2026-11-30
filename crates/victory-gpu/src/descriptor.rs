@@ -2042,6 +2042,49 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn range_notification_covers_adjacent_placed_heaps() {
+        const CHILD: &str = "VICTORY_TEST_DESCRIPTOR_RANGE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "descriptor::tests::range_notification_covers_adjacent_placed_heaps", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        notify::enable(false);
+        let mut memory = vec![0u64; 20];
+        let start = memory.as_mut_ptr() as usize + 16;
+        let desc = HeapDesc { kind: SAMPLERS, count: 4, flags: SHADER_VISIBLE, nodes: 1 };
+        let mut a = std::ptr::null();
+        let mut b = std::ptr::null();
+        assert_eq!(create(desc, Placement { address: start as u64, size: 64 }, &mut a), S_OK);
+        assert_eq!(create(desc, Placement { address: (start + 64) as u64, size: 64 }, &mut b), S_OK);
+        let notes_a = heap(a).notes.unwrap();
+        let notes_b = heap(b).notes.unwrap();
+        let source = [0x5au8; 32];
+        let copy = |at: usize, len: usize| {
+            // SAFETY: both ranges are within the authored buffers.
+            unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), at as *mut u8, len) };
+            notify::written_at(0, at, len);
+            let records = (notes_a.hook.take(), notes_b.hook.take());
+            // Same page-range construction as the production sync.
+            let ranges = (notify::page_ranges(&records.0, start, 16, 4096),
+                notify::page_ranges(&records.1, start + 64, 16, 4096));
+            (records, ranges)
+        };
+        let across = copy(start + 56, 32);
+        let entering = copy(start - 8, 16);
+        notes_b.hook.split(1);
+        let split = copy(start + 56, 32);
+        release(a);
+        release(b);
+        assert_eq!(across, ((vec![3], vec![0, 1]), (vec![(start + 48, start + 64)], vec![(start + 64, start + 96)])));
+        assert_eq!(entering.0, (vec![0], vec![]));
+        assert_eq!(split.0, (vec![3], vec![0]), "ring remains excluded");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn descriptor_registry_full_keeps_write_watch() {
         // The mode and registry are process-wide. Run this fixture in a separate
         // test process so it cannot change the settings of parallel unit tests.

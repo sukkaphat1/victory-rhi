@@ -61,7 +61,7 @@ impl NotifyMap {
         if first >= limit {
             return false;
         }
-        let last = ((off + len.max(1) - 1) / self.step).min(limit - 1);
+        let last = (off.saturating_add(len.max(1) - 1) / self.step).min(limit - 1);
         for i in first..=last {
             self.bits[i >> 6].fetch_or(1 << (i & 63), Release);
         }
@@ -244,22 +244,38 @@ pub(crate) fn written(addr: usize, len: usize) {
 /// As [`written`], from the hooked writer `site` (an index of [`SITES`]).
 pub fn written_at(site: usize, addr: usize, len: usize) {
     COUNTS[N_CALLS].fetch_add(1, Relaxed);
-    match find(addr) {
-        Some(n) => {
-            n.hook.set(addr, len);
+    // A single writer range can intersect several placed heaps, or begin
+    // outside one. Clip to each registered heap before marking its map.
+    // Load the immutable bounds and map together, just as find() does.
+    // Inclusive ends avoid wrapping at the top of the address space.
+    let last = addr.saturating_add(len.max(1) - 1);
+    let mut covered = false;
+    for r in &REGIONS {
+        let p = r.load(Acquire);
+        // SAFETY: published maps are leaked, never freed.
+        let Some(n) = (unsafe { p.as_ref() }) else { continue };
+        let start = n.hook.start;
+        let end = start.saturating_add(n.hook.count.max(1).saturating_mul(n.hook.step) - 1);
+        let first = addr.max(start);
+        let past = last.min(end);
+        if first <= past {
+            covered = true;
+            // The map still applies its split limit (ring slots are not
+            // notified). A range touching only the ring is not "outside".
+            n.hook.set(first, (past - first).saturating_add(1));
         }
-        None => {
-            COUNTS[N_OUTSIDE].fetch_add(1, Relaxed);
-            OUTSIDE_BY_SITE[site.min(13)].fetch_add(1, Relaxed);
-            // (check) where the first few are, one per 1 MiB
-            if checking() && OUTSIDE_LOGGED.load(Relaxed) < 16 {
-                static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                if !seen.contains(&(addr >> 20)) {
-                    seen.push(addr >> 20);
-                    OUTSIDE_LOGGED.fetch_add(1, Relaxed);
-                    eprintln!("VIctory: layer 1 check: notification outside the watched heaps: site {}, address {addr:#x}, {len} bytes", SITES[site.min(13)]);
-                }
+    }
+    if !covered {
+        COUNTS[N_OUTSIDE].fetch_add(1, Relaxed);
+        OUTSIDE_BY_SITE[site.min(13)].fetch_add(1, Relaxed);
+        // (check) where the first few are, one per 1 MiB
+        if checking() && OUTSIDE_LOGGED.load(Relaxed) < 16 {
+            static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if !seen.contains(&(addr >> 20)) {
+                seen.push(addr >> 20);
+                OUTSIDE_LOGGED.fetch_add(1, Relaxed);
+                eprintln!("VIctory: layer 1 check: notification outside the watched heaps: site {}, address {addr:#x}, {len} bytes", SITES[site.min(13)]);
             }
         }
     }
@@ -466,6 +482,13 @@ mod tests {
         assert!(!m.set(32 * 600, 32), "ring part not told");
         assert!(m.set(32 * 499, 64), "straddling the split keeps the descriptor record");
         assert_eq!(m.take(), vec![499]);
+    }
+
+    #[test]
+    fn range_notification_length_does_not_overflow() {
+        let m = NotifyMap::new(0x1000, 32, 4);
+        assert!(m.set(0x1020, usize::MAX));
+        assert_eq!(m.take(), vec![1, 2, 3]);
     }
 
     #[test]
