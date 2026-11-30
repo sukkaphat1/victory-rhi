@@ -84,6 +84,51 @@ original before it is trusted. Nothing is rewritten in one go; at every step the
 - **Needs (from the third pass):** every place that uses the ring's base or its CPU-to-GPU delta, so all move
   together; the ring's size and how it is reset per frame.
 
+The title's per-list fast cursor operations have an opt-in replacement in batch 2:
+`VICTORY_HOOK_RING_BUMP_DOWN=1` (`0x4D9D9A0`),
+`VICTORY_HOOK_RING_BUMP_DOWN16=1` (`0x4E3CC00`), and the pure offset conversion
+`VICTORY_HOOK_RING_OFFSET=1` (`0x4DA8E10`). Existing `check` switches still run
+the original and compare; all three replacements are off by default. Each
+cursor call uses the currently published CPU base and ring extent; the title's
+original outer allocator still handles block exhaustion, pressure, node
+references, reset, retirement and fence completion. The cursor and room are
+updated together only for supported ring-relative inputs; unrecognized inputs
+use the original trampoline. This is a partial replacement of the title's
+allocator, not a relocation of the underlying ring.
+
+The remaining relocation contracts in map §11.2 must be resolved together:
+
+- The mapping at `0x1E86440` and sizing at `0x5C5FF00` share one reservation
+  across A, B, C and the trailing regions. The mapped allocation interface,
+  resource `[0x75DF108]`, trailing regions `[0x75DF148]`/`[0x75DF150]` and
+  their lifetime must remain consistent; `port.rs` documents that a view
+  covering the resource is written by skinning passes. A read-only upload
+  resource cannot replace that entire view.
+- The CPU and GPU bases `[0x75DF140]`, `[0x75DF1B8]`, `[0x75DF138]` and
+  `[0x75E73B0]` must move as one contract, including `[0x75DF0E8]`,
+  `[0x75DF120]` and the copies at context offsets `0x126B8`/`0x126D0`.
+  A GPU address from a PC upload resource is not proof that the title's
+  low 32-bit inline root arguments remain valid.
+- The outer allocator `0x4D9F450`, constant writers `0x4D9F200`/`0x4D9F510`
+  and `0x4EECB40`/`0x4EECCB0`, structured-data writer `0x517A290`, and
+  ring-address indirect draws `0x248D1B0`/`0x248D500`/`0x555E800`/`0x248CBE0`
+  must agree with the allocation and address translation. Texture-copy
+  staging `0x4F4210` also uses the ring.
+  The table allocators `0x2484AA0`/`0x248CA60` and fillers
+  `0x4D9EFC0`/`0x4EEC8D0` need separately addressable descriptor
+  records: the current descriptor heap watches or scans the original
+  contiguous ring tail, and table addresses use the shared delta.
+- Map §12.4 identifies the pressure-word pointer setter `0x4E8A410`,
+  but not the producer of bit 25 for the `0x37A50` handshake or the class
+  semaphore release. The `0x4E88FA0` pool check is also untraced. Reset, all owners,
+  reference transitions (including the side effect of `0x2472E80`),
+  command-list serial chains from `0x188430` and queue fence-token
+  lifetimes need an established replacement contract before recycling or
+  destroying native ring memory independently.
+
+Until those contracts have source-backed implementations, no new mapping,
+GPU base publication or fence policy is enabled by these cursor hooks.
+
 ## Step 3: buffer and texture creation
 
 - **Buffers `0x6DC20`:** ours sees size and usage before the title's allocator; GPU-only buffers (no CPU writes

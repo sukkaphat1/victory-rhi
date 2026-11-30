@@ -213,6 +213,9 @@ fn log_summary() {
     if let Some(line) = batch2::summary() {
         tracing::info!("shadow (batch 2), since the start: {line}");
     }
+    if let Some(line) = batch2::ring_summary() {
+        tracing::info!("title ring cursor replacements, since the start: {line}");
+    }
     if let Some(line) = batch3::summary() {
         tracing::info!("shadow (batch 3), since the start: {line}");
     }

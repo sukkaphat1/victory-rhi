@@ -2,7 +2,7 @@
 //! helpers of the renderer backend around the state tracker, the constant ring, the descriptor tables, the context's
 //! address and table setters and the fence test (rhi-map 6, 7 and 8), each with our model of what it does.
 //!
-//! The title's function always runs (through its trampoline). Pure ones are compared by result; those that write
+//! In check mode the title's function always runs (through its trampoline). Pure ones are compared by result; those that write
 //! memory by the snapshot method of `snap.rs`: the regions the function writes are copied before the call, ours
 //! computes what they must hold afterwards in a scratch copy, and the two are compared. The table copies and the
 //! null-descriptor copy go through the device when the layer sets the device flag (`[device + 0x18]`), as it does, and
@@ -10,7 +10,8 @@
 //! which are compared as a snapshot.
 //!
 //! What every model shares: it reads only the title's memory the original reads, never writes it, pops no free list,
-//! bumps no ring, takes no lock and advances no counter. Every model was written from the disassembly of the retail
+//! bumps no ring, takes no lock and advances no counter. The opt-in ring replacements below instead apply the
+//! documented cursor update directly. Every model was written from the disassembly of the retail
 //! build; each doc comment says what the function takes and returns, what it writes, and why running both is safe.
 //! The ring bumps and the fence test change shared state in the original; ours only computes what the new value must
 //! be (from the "before" bytes of the snapshot) and compares it with what the original left.
@@ -24,14 +25,14 @@
 //! `RANGE_SELECT`, the two ring bumps, `STATS_RING_SLOT` and `TRACK_RECORD_SIZE` agreed with an interpreter running the
 //! title's instructions on 3,100 random inputs; the two usage maps were produced by running the title's jump table.
 
-use super::Site;
+use super::{Mode, Site};
 use super::batch::remap;
 use victory_gpu::calllog::{self, Call};
 use super::shadow::{self, FLUSH_VISIBLE, Shadow, base};
 use super::snap::{self, Expect, get_u32, get_u64, put_u32, put_u64};
 use super::tramp::{Jump, ShadowSite};
 use std::cell::Cell;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 // ---- reading the title's memory (inputs, and the globals the original reads too) ----
 
@@ -597,10 +598,49 @@ fn all() -> [(&'static Shadow, usize); 27] {
     ]
 }
 
-/// Installs the wrappers whose switch is `check` (or `VICTORY_HOOK_SHADOW_ALL=1`). Called once, before the title runs.
+// The two title cursor functions and pure offset function also support
+// replacement mode. Keep actual replacement calls separate from shadow comparisons.
+struct RingReplacement {
+    installed: AtomicBool,
+    handled: AtomicU64,
+    fallback: AtomicU64,
+}
+
+impl RingReplacement {
+    const fn new() -> Self {
+        Self { installed: AtomicBool::new(false), handled: AtomicU64::new(0), fallback: AtomicU64::new(0) }
+    }
+}
+
+static RING_REPLACEMENTS: [RingReplacement; 3] = [const { RingReplacement::new() }; 3];
+
+fn ring_replacement(s: &Shadow) -> Option<(usize, usize)> {
+    match s.name {
+        "RING_OFFSET" => Some((0, ring_offset_replace as *const () as usize)),
+        "RING_BUMP_DOWN" => Some((1, bump_replace as *const () as usize)),
+        "RING_BUMP_DOWN16" => Some((2, bump16_replace as *const () as usize)),
+        _ => None,
+    }
+}
+
+/// Installs checked shadows or explicitly enabled ring replacements before title code runs.
 pub(super) fn install(base: usize, size: usize) {
     shadow::BASE.store(base, Relaxed);
     for (s, wrapper) in all() {
+        if Mode::of(s.name) == Mode::On {
+            if let Some((index, target)) = ring_replacement(s) {
+                let global_end = if index == 0 { RING_CURSOR_BASE + 8 } else { RING_TOTAL + 8 };
+                if global_end > size {
+                    eprintln!("VIctory: {} replacement skipped: ring globals outside image", s.name);
+                    continue;
+                }
+                if shadow::install_replacement(base, size, s, target).is_ok() {
+                    RING_REPLACEMENTS[index].installed.store(true, Relaxed);
+                    eprintln!("VIctory: VICTORY_HOOK_{}=1", s.name);
+                }
+            }
+            continue;
+        }
         if !shadow::wanted(s.name) {
             continue;
         }
@@ -615,9 +655,21 @@ pub(super) fn install(base: usize, size: usize) {
 pub(super) fn summary() -> Option<String> {
     let parts: Vec<String> = all()
         .iter()
-        .filter(|(s, _)| s.stats.installed.load(Relaxed))
+        .filter(|(s, _)| s.stats.installed.load(Relaxed) &&
+            !ring_replacement(s).is_some_and(|(i, _)| RING_REPLACEMENTS[i].installed.load(Relaxed)))
         .map(|(s, _)| s.stats.line())
         .collect();
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+#[cfg(feature = "diagnostics")]
+pub(super) fn ring_summary() -> Option<String> {
+    let parts: Vec<_> = all().iter().filter_map(|(s, _)| {
+        let (i, _) = ring_replacement(s)?;
+        let r = &RING_REPLACEMENTS[i];
+        r.installed.load(Relaxed).then(|| format!("{} {} handled, {} original fallback",
+            s.name, r.handled.load(Relaxed), r.fallback.load(Relaxed)))
+    }).collect();
     (!parts.is_empty()).then(|| parts.join("; "))
 }
 
@@ -936,9 +988,20 @@ extern "win64" fn ring_offset_w(p: usize) -> usize {
         &RING_OFFSET.stats,
         &[],
         || orig(p),
-        |_, _| Expect::Ret(p.wrapping_sub(r64(gp(RING_CURSOR_BASE)))),
+        |_, _| Expect::Ret(ring_offset(p, r64(gp(RING_CURSOR_BASE)))),
         args!(p),
     )
+}
+
+extern "win64" fn ring_offset_replace(p: usize) -> usize {
+    RING_REPLACEMENTS[0].handled.fetch_add(1, Relaxed);
+    // This pure function is an unsigned subtraction in the original,
+    // including pointers outside the ring. Read the current base on every call.
+    ring_offset(p, r64(gp(RING_CURSOR_BASE)))
+}
+
+fn ring_offset(pointer: usize, base: usize) -> usize {
+    pointer.wrapping_sub(base)
 }
 
 extern "win64" fn stats_slot_w(index: u32) -> usize {
@@ -1383,6 +1446,73 @@ extern "win64" fn addr_da40_w(ctx: usize, ptr: usize, size: u32) {
 
 // ---- the ring bumps ----
 
+/// Apply the title's fast-path cursor update to a live list, using the
+/// currently published ring base. `None` means the caller must use the
+/// original. `Some(0)` is the title's normal exhaustion result: the outer
+/// allocator still owns the slow path, block references and fencing.
+///
+/// The original fast functions access these two list fields themselves.
+/// The title's per-context serialization remains responsible for them.
+fn apply_fast_bump(ctx: usize, base: usize, total: usize, size: u32, align: u32) -> Option<usize> {
+    if ctx == 0 || base == 0 || total == 0 || total > i32::MAX as usize
+        || size == 0 || size > i32::MAX as u32 || !align.is_power_of_two() || align > i32::MAX as u32 {
+        return None;
+    }
+    let end = base.checked_add(total)?;
+    let cursor_at = ctx.checked_add(0x90)?;
+    let room_at = ctx.checked_add(0x98)?;
+    let cursor = r64(cursor_at);
+    let room = r32(room_at);
+    if cursor < base || cursor > end || room as usize > cursor - base {
+        return None;
+    }
+    let offset = cursor - base;
+    let Some(next) = offset.checked_sub(size as usize) else {
+        return Some(0);
+    };
+    let next = next & !(align as usize - 1);
+    let used = offset - next;
+    if used > room as usize {
+        return Some(0);
+    }
+    let new_cursor = base + next;
+    // SAFETY: the same two per-context fields the documented original
+    // mutates, only after all bounds/alignment/pressure checks passed.
+    unsafe {
+        (cursor_at as *mut usize).write_unaligned(new_cursor);
+        (room_at as *mut u32).write_unaligned(room - used as u32);
+    }
+    Some(new_cursor)
+}
+
+fn replacement_bump(index: usize, ctx: usize, size: u32, align: u32, orig: impl FnOnce() -> usize) -> usize {
+    replacement_bump_with_bounds(&RING_REPLACEMENTS[index], ctx,
+        r64(gp(RING_CPU_BASE)), r64(gp(RING_TOTAL)), size, align, orig)
+}
+
+fn replacement_bump_with_bounds(r: &RingReplacement, ctx: usize, base: usize, total: usize,
+    size: u32, align: u32, orig: impl FnOnce() -> usize) -> usize {
+    if let Some(result) = apply_fast_bump(ctx, base, total, size, align) {
+        r.handled.fetch_add(1, Relaxed);
+        result
+    } else {
+        r.fallback.fetch_add(1, Relaxed);
+        orig()
+    }
+}
+
+extern "win64" fn bump_replace(ctx: usize, size: u32, align: u32) -> usize {
+    // SAFETY: the byte-checked trampoline has this original ABI.
+    let orig: extern "win64" fn(usize, u32, u32) -> usize = unsafe { std::mem::transmute(RING_BUMP_DOWN.original()) };
+    replacement_bump(1, ctx, size, align, || orig(ctx, size, align))
+}
+
+extern "win64" fn bump16_replace(ctx: usize, size: u32) -> usize {
+    // SAFETY: the byte-checked trampoline has this original ABI.
+    let orig: extern "win64" fn(usize, u32) -> usize = unsafe { std::mem::transmute(RING_BUMP_DOWN16.original()) };
+    replacement_bump(2, ctx, size, 16, || orig(ctx, size))
+}
+
 fn bump(s: &Shadow, orig: impl FnOnce() -> usize, ctx: usize, size: u32, mask: u64) -> usize {
     snap::shadow_snap(
         &s.stats,
@@ -1581,6 +1711,116 @@ mod tests {
             bump_down(base + 0x1000, 0x30, base, 0x30, !0xF).map(|x| x.1),
             Some(0)
         );
+    }
+
+    #[test]
+    fn title_ring_cursor_replacement_handles_rebased_addresses_and_pressure() {
+        // A fabricated list object, with the original ABI fields surrounded
+        // by sentinels. Neither the title nor a graphics device is needed.
+        let base = 0x2_0001_0000usize;
+        let mut list = [0xA5u8; 0xA0];
+        list[0x90..0x98].copy_from_slice(&(base + 0x1035).to_le_bytes());
+        list[0x98..0x9C].copy_from_slice(&0x135u32.to_le_bytes());
+        let before = list;
+        let ctx = list.as_mut_ptr() as usize;
+        assert_eq!(apply_fast_bump(ctx, base, 0x4000, 0x23, 64), Some(base + 0x1000));
+        assert_eq!(r64(ctx + 0x90), base + 0x1000);
+        assert_eq!(r32(ctx + 0x98), 0x100);
+        assert_eq!(&list[..0x90], &before[..0x90]);
+        assert_eq!(&list[0x9C..], &before[0x9C..]);
+
+        let before = list;
+        // The slow allocator observes zero and retains responsibility for
+        // handing out the next block, references and fence-based recycling.
+        assert_eq!(apply_fast_bump(ctx, base, 0x4000, 0x101, 16), Some(0));
+        assert_eq!(list, before);
+        assert_eq!(apply_fast_bump(ctx, base, 0x4000, 0x100, 16), Some(base + 0xF00));
+        assert_eq!(r32(ctx + 0x98), 0);
+        let before = list;
+        assert_eq!(apply_fast_bump(ctx, base, 0x4000, 1, 16), Some(0));
+        assert_eq!(list, before);
+    }
+
+    #[test]
+    fn title_ring_cursor_replacement_declines_unknown_state_without_writes() {
+        let base = 0x2_0001_0000usize;
+        let mut list = [0xA5u8; 0xA0];
+        list[0x90..0x98].copy_from_slice(&(base + 0x100).to_le_bytes());
+        list[0x98..0x9C].copy_from_slice(&0x200u32.to_le_bytes());
+        let ctx = list.as_mut_ptr() as usize;
+        let before = list;
+        assert_eq!(apply_fast_bump(ctx, base, 0x4000, 16, 16), None);
+        assert_eq!(list, before, "room cannot extend before the ring");
+        list[0x98..0x9C].copy_from_slice(&0x100u32.to_le_bytes());
+        let before = list;
+        for (ring, total, size, align) in [
+            (base, 0, 16, 16),
+            (base, 0x80, 16, 16),
+            (0, 0x4000, 16, 16),
+            (usize::MAX - 16, 0x4000, 16, 16),
+            (base, 0x4000, 0, 16),
+            (base, 0x4000, 16, 0),
+            (base, 0x4000, 16, 3),
+            (base, 0x4000, u32::MAX, 16),
+            (base, 0x4000, 16, 0x8000_0000),
+        ] {
+            assert_eq!(apply_fast_bump(ctx, ring, total, size, align), None);
+            assert_eq!(list, before);
+        }
+    }
+
+    #[test]
+    fn title_ring_cursor_replacement_calls_original_only_for_unknown_inputs() {
+        let stats = RingReplacement::new();
+        let base = 0x3_0010_0000usize;
+        let mut list = [0u8; 0xA0];
+        list[0x90..0x98].copy_from_slice(&(base + 0x100).to_le_bytes());
+        list[0x98..0x9C].copy_from_slice(&0x20u32.to_le_bytes());
+        let ctx = list.as_mut_ptr() as usize;
+        assert_eq!(replacement_bump_with_bounds(&stats, ctx, base, 0x4000, 16, 16,
+            || panic!("the original must not run on the supported path")), base + 0xF0);
+        assert_eq!(replacement_bump_with_bounds(&stats, ctx, base, 0x4000, 32, 16,
+            || panic!("the outer allocator handles exhaustion")), 0);
+        let before = list;
+        assert_eq!(replacement_bump_with_bounds(&stats, ctx, base, 0x4000, 16, 3, || 0x1234), 0x1234);
+        assert_eq!(list, before);
+        assert_eq!(stats.handled.load(Relaxed), 2);
+        assert_eq!(stats.fallback.load(Relaxed), 1);
+        assert_eq!(ring_offset(base + 0x1234, base), 0x1234);
+        assert_eq!(ring_offset(base - 1, base), usize::MAX);
+    }
+
+    #[test]
+    fn title_ring_cursor_replacement_matches_documented_model_across_rebases() {
+        let mut list = [0u8; 0xA0];
+        let ctx = list.as_mut_ptr() as usize;
+        for base in [0x3431_0000usize, 0x4_FFFF_0000, 0x100_0000_0000] {
+            for offset in [0x100usize, 0x1000, 0x10035, 0x40000] {
+                let cursor = base + offset;
+                for room in [0, 1, 0x40, 0x100] {
+                    for size in [1, 15, 16, 17, 0x100, 0x101] {
+                        for align in [1u32, 16, 64, 256] {
+                            list[0x90..0x98].copy_from_slice(&cursor.to_le_bytes());
+                            list[0x98..0x9C].copy_from_slice(&(room as u32).to_le_bytes());
+                            let before = list;
+                            let expected = bump_down(cursor as u64, room, base as u64, size, !u64::from(align - 1));
+                            let got = apply_fast_bump(ctx, base, 0x40000, size, align);
+                            match expected {
+                                Some((new, left)) => {
+                                    assert_eq!(got, Some(new as usize));
+                                    assert_eq!(r64(ctx + 0x90), new as usize);
+                                    assert_eq!(r32(ctx + 0x98), left);
+                                }
+                                None => {
+                                    assert_eq!(got, Some(0));
+                                    assert_eq!(list, before);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

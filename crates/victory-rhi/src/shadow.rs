@@ -142,6 +142,15 @@ unsafe extern "system" {
 /// Installs the wrapper over the title's function (after the byte check and the movable check): makes the stub,
 /// then writes the jump. Returns why not on failure; the function is then untouched.
 pub fn install(base: usize, size: usize, s: &'static Shadow, wrapper: usize) -> Result<(), String> {
+    install_wrapper(base, size, s, wrapper, false)
+}
+
+/// Install a guarded replacement with an original trampoline for unsupported calls.
+pub(super) fn install_replacement(base: usize, size: usize, s: &'static Shadow, wrapper: usize) -> Result<(), String> {
+    install_wrapper(base, size, s, wrapper, true)
+}
+
+fn install_wrapper(base: usize, size: usize, s: &'static Shadow, wrapper: usize, replacement: bool) -> Result<(), String> {
     let site = &s.site.site;
     let result = (|| {
         let end = site.rva.checked_add(site.expected.len()).filter(|&e| e <= size);
@@ -183,10 +192,15 @@ pub fn install(base: usize, size: usize, s: &'static Shadow, wrapper: usize) -> 
     match &result {
         Ok(()) => {
             s.stats.installed.store(true, Relaxed);
-            calllog::ANY.store(true, Relaxed);
-            eprintln!("VIctory: shadow {} installed at {:#x} (the title's function runs, ours is compared)", site.name, site.rva);
+            if replacement {
+                eprintln!("VIctory: guarded replacement {} installed at {:#x}", site.name, site.rva);
+            } else {
+                calllog::ANY.store(true, Relaxed);
+                eprintln!("VIctory: shadow {} installed at {:#x} (the title's function runs, ours is compared)", site.name, site.rva);
+            }
         }
-        Err(why) => eprintln!("VIctory: shadow not installed, the title's code is left alone: {why}"),
+        Err(why) => eprintln!("VIctory: {} not installed, the title's code is left alone: {why}",
+            if replacement { "replacement" } else { "shadow" }),
     }
     result
 }
