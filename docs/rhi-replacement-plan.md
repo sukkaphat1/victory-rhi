@@ -96,6 +96,23 @@ updated together only for supported ring-relative inputs; unrecognized inputs
 use the original trampoline. This is a partial replacement of the title's
 allocator, not a relocation of the underlying ring.
 
+The existing batch-2 context setters and address conversions also accept
+opt-in replacement mode: `VICTORY_HOOK_ROOT_TABLE_A=1`,
+`VICTORY_HOOK_ROOT_TABLE_B=1`, `VICTORY_HOOK_ADDR_SET_DAC0=1`,
+`VICTORY_HOOK_ADDR_SET_DA40=1`, `VICTORY_HOOK_GPU_TO_CPU=1`, and
+`VICTORY_HOOK_GPU_TO_CPU_TWICE=1`. Each site retains its existing checked
+trampoline. The two root-table setters preserve the four documented slots,
+the title's heap delta and all unrelated dirty bits. The two address setters
+preserve the exact context address, size, invalidation and dirty fields,
+using the current published remap interval. The inverse conversions
+preserve the original half-open interval and the double conversion for null
+objects. Unknown slots, virtual-object calls, overflowing or invalid remap
+intervals and ranges crossing the remap boundary use the original before
+any replacement write. These calls retain the original allocation, descriptor
+ownership and context serialization contracts. No GPU address is invented,
+and no descriptor table is relocated. All six remain default-off; check
+mode still compares the original, with replacement counts reported separately.
+
 The remaining relocation contracts in map §11.2 must be resolved together:
 
 - The mapping at `0x1E86440` and sizing at `0x5C5FF00` share one reservation
