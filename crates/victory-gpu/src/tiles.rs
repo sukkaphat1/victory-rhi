@@ -42,7 +42,9 @@
 //!   the title lets go of, or that turns out to be the next texture's,
 //!   keeps its tiles; it is hidden by the views and written with zeros at
 //!   the next upload. Its tiles go back only when both the host wrapper
-//!   and the native resource's lifetime notice are gone.
+//!   and the native resource's lifetime notice are gone. With
+//!   VICTORY_POOL_FENCED_RECLAIM=1, they also await the existing pool's
+//!   conservative completed-submission boundary.
 //!
 //! Only for a texture the title places in memory and fills, two-dimensional,
 //! one layer, more than one level, of [`floor`] bytes or more, whose memory
@@ -123,24 +125,24 @@ pub(crate) fn floor() -> u64 {
     *BYTES.get_or_init(|| parse_floor(std::env::var("VICTORY_LEVELS_MIN_KB").ok().as_deref()))
 }
 
-/// The bytes of the tiles given to textures now: the card's memory they
-/// hold (`resource.rs` `room` counts it with the other host copies).
+/// The bytes of tiles allocated or awaiting safe return: the card's
+/// memory they hold (`resource.rs` `room` counts it with the other copies).
 pub(crate) fn given_total() -> u64 {
     STATS[2].load(Ordering::Relaxed)
 }
 
 /// One heap of the pool and its free runs of tiles (first tile, tiles), in
 /// order, no two touching.
-struct Heap {
-    heap: ID3D12Heap,
+struct Heap<B> {
+    heap: B,
     free: Vec<(u32, u32)>,
 }
 
 // SAFETY: a heap of the device, named only in queue and device calls, which
 // any thread may make; its free runs are plain numbers behind `POOL`'s lock.
-unsafe impl Send for Heap {}
+unsafe impl Send for Heap<ID3D12Heap> {}
 
-impl Heap {
+impl<B> Heap<B> {
     fn free_tiles(&self) -> u32 {
         self.free.iter().map(|run| run.1).sum()
     }
@@ -148,7 +150,88 @@ impl Heap {
 
 /// The pool's heaps by place; a place is empty after its heap went back to
 /// the card (a texture names its heaps by place).
-static POOL: Mutex<Vec<Option<Heap>>> = Mutex::new(Vec::new());
+struct TilePool<B> {
+    heaps: Vec<Option<Heap<B>>>,
+    pending: Vec<PendingRuns>,
+}
+
+struct PendingRuns {
+    index: usize,
+    runs: Vec<(u32, u32)>,
+    after: u64,
+}
+
+impl<B> TilePool<B> {
+    const fn new() -> Self {
+        Self { heaps: Vec::new(), pending: Vec::new() }
+    }
+
+    // Return (bytes reclaimed, empty heaps released).
+    fn return_runs(&mut self, index: usize, runs: Vec<(u32, u32)>, after: u64, finished: u64) -> (u64, u64) {
+        if after > finished {
+            self.pending.push(PendingRuns { index, runs, after });
+            return (0, 0);
+        }
+        let bytes = runs.iter().map(|r| u64::from(r.1) * TILE).sum();
+        (bytes, u64::from(self.free_now(index, &runs)))
+    }
+
+    fn reclaim(&mut self, finished: u64) -> (u64, u64) {
+        let mut reclaimed = (0, 0);
+        // Returns from different threads need not have ordered boundaries.
+        let mut at = 0;
+        while at < self.pending.len() {
+            if self.pending[at].after > finished {
+                at += 1;
+                continue;
+            }
+            let ready = self.pending.swap_remove(at);
+            let (bytes, heaps) = self.return_runs(ready.index, ready.runs, ready.after, finished);
+            reclaimed.0 += bytes;
+            reclaimed.1 += heaps;
+        }
+        reclaimed
+    }
+
+    fn free_now(&mut self, index: usize, runs: &[(u32, u32)]) -> bool {
+        let Some(Some(h)) = self.heaps.get_mut(index) else {
+            return false;
+        };
+        h.free.extend_from_slice(runs);
+        h.free.sort_unstable();
+        let mut joined: Vec<(u32, u32)> = Vec::with_capacity(h.free.len());
+        for &(from, tiles) in &h.free {
+            match joined.last_mut() {
+                Some(last) if last.0 + last.1 == from => last.1 += tiles,
+                _ => joined.push((from, tiles)),
+            }
+        }
+        h.free = joined;
+        let all_free = h.free_tiles() == HEAP_TILES;
+        if all_free && self.heaps.iter().flatten().count() > 1 {
+            self.heaps[index] = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+static POOL: Mutex<TilePool<ID3D12Heap>> = Mutex::new(TilePool::new());
+
+fn account_return((bytes, heaps): (u64, u64)) {
+    STATS[2].fetch_sub(bytes, Ordering::Relaxed);
+    STATS[3].fetch_sub(heaps * u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
+    STATS[8].fetch_add(heaps, Ordering::Relaxed);
+}
+
+/// Called by the shared pool on completion and budget ticks. A busy
+/// allocator reaps eligible runs itself before looking for a free range.
+pub(crate) fn completed(finished: u64) {
+    if let Ok(mut pool) = POOL.try_lock() {
+        account_return(pool.reclaim(finished));
+    }
+}
 
 /// `count` tiles of one heap, in as many runs as it takes, the lowest free
 /// tiles first (single free tiles are used up before a long run is cut):
@@ -158,7 +241,9 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
     if count == 0 || count > HEAP_TILES {
         return None;
     }
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    account_return(held.reclaim(crate::host::submissions().1));
+    let pool = &mut held.heaps;
     let found = pool.iter().position(|h| h.as_ref().is_some_and(|h| h.free_tiles() >= count));
     let index = match found {
         Some(index) => index,
@@ -212,29 +297,11 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
     Some((h.heap.clone(), index, runs))
 }
 
-/// Gives the runs `runs` of the pool's heap at `index` back; runs that
-/// touch become one. A heap with every tile free goes back to the card,
-/// unless it is the pool's only one. (Called when the texture that held
-/// the tiles is dropped: nothing on the card reads through its mappings
-/// any more, as for any host texture that is dropped.)
+/// Returns unmapped scratch runs used by the physical allocator fixture.
+#[cfg(test)]
 fn give_back(index: usize, runs: &[(u32, u32)]) {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(Some(h)) = pool.get_mut(index) else {
-        return;
-    };
-    h.free.extend_from_slice(runs);
-    h.free.sort_unstable();
-    let mut joined: Vec<(u32, u32)> = Vec::with_capacity(h.free.len());
-    for &(from, tiles) in &h.free {
-        match joined.last_mut() {
-            Some(last) if last.0 + last.1 == from => last.1 += tiles,
-            _ => joined.push((from, tiles)),
-        }
-    }
-    h.free = joined;
-    let all_free = h.free_tiles() == HEAP_TILES;
-    if all_free && pool.iter().flatten().count() > 1 {
-        pool[index] = None;
+    if pool.free_now(index, runs) {
         STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
         STATS[8].fetch_add(1, Ordering::Relaxed);
     }
@@ -647,18 +714,23 @@ impl Tiled {
 impl Drop for Tiled {
     fn drop(&mut self) {
         let given = self.given.get_mut().unwrap_or_else(|e| e.into_inner());
-        let mut bytes = 0;
         let mut by_heap: std::collections::BTreeMap<usize, Vec<(u32, u32)>> = std::collections::BTreeMap::new();
         for &(index, start, tiles) in &given.runs {
             by_heap.entry(index).or_default().push((start, tiles));
-            bytes += u64::from(tiles) * TILE;
         }
-        for (index, runs) in by_heap {
-            give_back(index, &runs);
+        if !by_heap.is_empty() {
+            // Same opt-in boundary as staging and placed texture returns.
+            // Sample before locking the pool, and check completion under
+            // its lock so a racing completion cannot strand a ready return.
+            let after = crate::pool::return_after();
+            let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let finished = crate::host::submissions().1;
+            for (index, runs) in by_heap {
+                account_return(pool.return_runs(index, runs, after, finished));
+            }
         }
         STATS[0].fetch_sub(1, Ordering::Relaxed);
         STATS[1].fetch_sub(self.full, Ordering::Relaxed);
-        STATS[2].fetch_sub(bytes, Ordering::Relaxed);
     }
 }
 
@@ -1318,6 +1390,50 @@ void look() {
         assert!(all(&read[0], 0), "level 0 has no tiles and reads {:?}", read[0]);
     }
 
+    /// Run alone on the prime's device under its GPU lock. The rig waits
+    /// after each upload/readback, so this exercises native reference
+    /// lifetime independently of submission-watermark simulation.
+    #[test]
+    #[ignore = "on the card: run by exact name alone"]
+    fn native_clone_keeps_mapped_tiles_until_final_release() {
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED: no supported adapter or required debug layer");
+            return;
+        };
+        rig.step = "native clone lifetime";
+        let desc = Rig::desc(DXGI_FORMAT_BC7_UNORM, SIDE, LEVELS, true);
+        let layout = rig.footprints(&desc);
+        let (first, first_tiles) = rig.reserved(&desc);
+        let level = first_tiles.standard.len() as u32 - 1;
+        rig.give(&first_tiles, &first, 1 << level);
+        let upload = rig.filled(&layout, |_| 0xa5);
+        assert!(all(&rig.round_trip(&first, &layout, Some(&upload))[level as usize], 0xa5));
+        let runs = first_tiles.given.lock().unwrap().runs.clone();
+        let owner = Arc::downgrade(&first_tiles);
+        let native = first.clone();
+        drop(first_tiles);
+        drop(first);
+        assert!(owner.upgrade().is_some(), "native clone retains tile owner");
+        let (second, second_tiles) = rig.reserved(&desc);
+        rig.give(&second_tiles, &second, 1 << level);
+        let other = second_tiles.given.lock().unwrap().runs.clone();
+        assert!(!runs.iter().any(|&(h, a, n)| other.iter().any(|&(j, b, m)| h == j && a < b + m && b < a + n)),
+            "live native mappings must not overlap a new allocation");
+        let upload = rig.filled(&layout, |_| 0x3c);
+        assert!(all(&rig.round_trip(&second, &layout, Some(&upload))[level as usize], 0x3c));
+        assert!(all(&rig.round_trip(&native, &layout, None)[level as usize], 0xa5),
+            "native clone retains original bytes after another allocation");
+        drop(native);
+        assert!(owner.upgrade().is_none(), "last native reference releases tile owner");
+        let (third, third_tiles) = rig.reserved(&desc);
+        rig.give(&third_tiles, &third, 1 << level);
+        assert_eq!(third_tiles.given.lock().unwrap().runs, runs, "finished runs reusable after native release");
+        let upload = rig.filled(&layout, |_| 0x7e);
+        assert!(all(&rig.round_trip(&third, &layout, Some(&upload))[level as usize], 0x7e));
+        rig.check("native clone lifetime complete");
+        eprintln!("native clone lifetime passed {}", if rig.card { "ON THE CARD" } else { "on software adapter" });
+    }
+
     /// (iv) A level whose tiles come from several runs of the heap (single
     /// free tiles between taken ones) reads as written in every tile.
     fn a_level_on_several_ranges(rig: &mut Rig) {
@@ -1591,6 +1707,33 @@ void look() {
     fn native_ownership_refuses_missing_attachment() {
         assert!(retain_tiled(ownership_fixture(), |_| false).is_none(),
             "cannot publish a tiled resource without its native lifetime attachment");
+    }
+
+    #[test]
+    fn tile_reclaim_waits_for_completion_and_keeps_heap() {
+        let mut pool = TilePool::new();
+        pool.heaps.push(Some(Heap { heap: 1u8, free: vec![(4, HEAP_TILES - 4)] }));
+        pool.heaps.push(Some(Heap { heap: 2u8, free: vec![(0, HEAP_TILES)] }));
+        assert_eq!(pool.return_runs(0, vec![(0, 4)], 9, 3), (0, 0));
+        assert_eq!(pool.heaps[0].as_ref().unwrap().free_tiles(), HEAP_TILES - 4);
+        assert_eq!(pool.reclaim(8), (0, 0));
+        assert!(pool.heaps[0].is_some());
+        assert_eq!(pool.reclaim(9), (4 * TILE, 1));
+        assert!(pool.heaps[0].is_none());
+        assert_eq!(pool.reclaim(10), (0, 0), "return exactly once");
+    }
+
+    #[test]
+    fn tile_reclaim_out_of_order_and_default_return() {
+        let mut pool = TilePool::new();
+        pool.heaps.push(Some(Heap { heap: 1u8, free: vec![(6, HEAP_TILES - 6)] }));
+        assert_eq!(pool.return_runs(0, vec![(0, 2)], 10, 0), (0, 0));
+        assert_eq!(pool.return_runs(0, vec![(2, 2)], 5, 0), (0, 0));
+        assert_eq!(pool.return_runs(0, vec![(4, 2)], 0, 0), (2 * TILE, 0));
+        assert_eq!(pool.reclaim(5), (2 * TILE, 0));
+        assert_eq!(pool.heaps[0].as_ref().unwrap().free, vec![(2, HEAP_TILES - 2)]);
+        assert_eq!(pool.reclaim(10), (2 * TILE, 0));
+        assert_eq!(pool.heaps[0].as_ref().unwrap().free, vec![(0, HEAP_TILES)]);
     }
 
     #[test]

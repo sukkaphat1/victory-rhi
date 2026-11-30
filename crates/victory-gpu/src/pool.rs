@@ -64,6 +64,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         };
         pool.reclaim(tick, staging_limit, true);
     }
+    if fence_reclaim() {
+        crate::tiles::completed(crate::host::submissions().1);
+    }
 }
 
 /// A completion can make a resting piece reusable even while the allocator
@@ -81,6 +84,7 @@ pub(crate) fn completed(finished: u64) {
     if let Ok(mut pool) = STAGING.try_lock() {
         pool.completed_at(now, finished);
     }
+    crate::tiles::completed(finished);
 }
 
 /// Empty blocks of staging buffers kept: [`STAGING_KEPT`] (8 blocks, 512 MB of the PC's memory),
@@ -116,7 +120,7 @@ fn fence_reclaim() -> bool {
 /// Same conservative submission boundary used by host retirement: include
 /// work queued by the title that has not started on the host yet. The
 /// normal reference/recording ownership rules still have to be met first.
-fn return_after() -> u64 {
+pub(crate) fn return_after() -> u64 {
     if !fence_reclaim() {
         return 0;
     }
