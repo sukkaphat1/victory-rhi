@@ -109,7 +109,7 @@ struct Mapped {
     gpu: u64,
 }
 
-pub(super) struct Reservation(Lease<Mapped>);
+pub(crate) struct Reservation(Lease<Mapped>);
 
 impl Reservation {
     pub(super) fn addresses(&self) -> (u64, *mut u8) {
@@ -183,6 +183,69 @@ pub(super) fn take_aligned(len: u64, align: u64) -> Option<Reservation> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_range_survives_until_last_owner() {
+        let ring = Ring::new((), 1024);
+        let recording = Arc::new(ring.take(1024, 256).unwrap());
+        let slot = recording.clone();
+        drop(recording);
+        assert!(ring.take(1, 256).is_none());
+        drop(slot);
+        assert!(ring.take(1024, 256).is_some());
+    }
+
+    #[test]
+    #[ignore = "requires D3D12; VICTORY_HOST_UPLOAD_RING=1 and VICTORY_BURY_LAG=0"]
+    fn descriptor_slot_retains_ring_range_after_recording_reset() {
+        use crate::descriptor::host::HostHeap;
+        let host = super::super::host().expect("D3D12 required");
+        let heap = HostHeap::new(false, 4).expect("descriptor heap");
+        let index = heap.dynamic(1).expect("dynamic slot");
+        let list = host.new_list().unwrap();
+        let (buffer, gpu, data, owner) = list.scratch_held(256).unwrap();
+        let owner = owner.expect("ring must be enabled");
+        let ring = owner.0.ring.clone();
+        let at = owner.0.at;
+        unsafe { data.write_bytes(0x69, 256) };
+        heap.constant_at_with_upload(index, &buffer, gpu, 256, Some(owner));
+        // Close and complete an actual GPU copy before resetting the list.
+        let read = host.read_back_buffer(256).unwrap();
+        unsafe { list.list.CopyBufferRegion(&read, 0, &buffer, at, 256) };
+        list.close();
+        host.execute_sync_internal(&list);
+        unsafe {
+            let mut mapped = std::ptr::null_mut();
+            read.Map(0, None, Some(&mut mapped)).unwrap();
+            assert!(
+                std::slice::from_raw_parts(mapped.cast::<u8>(), 256)
+                    .iter()
+                    .all(|&b| b == 0x69)
+            );
+            read.Unmap(0, None);
+        }
+        list.reset();
+        assert!(ring.state.lock().unwrap().live.contains_key(&at));
+        // The same native buffer, different range. COM identity alone
+        // must not preserve the old reservation or lose the new one.
+        let (b2, g2, _, owner2) = list.scratch_held(256).unwrap();
+        let owner2 = owner2.unwrap();
+        let at2 = owner2.0.at;
+        assert_eq!(buffer, b2);
+        assert_ne!(at, at2);
+        heap.constant_at_with_upload(index, &b2, g2, 256, Some(owner2));
+        assert!(!ring.state.lock().unwrap().live.contains_key(&at));
+        list.close();
+        host.execute_sync_internal(&list);
+        list.reset();
+        assert!(ring.state.lock().unwrap().live.contains_key(&at2));
+        heap.release(heap.id(), index, 1);
+        assert!(ring.state.lock().unwrap().live.contains_key(&at2));
+        heap.make_null(index);
+        assert!(ring.state.lock().unwrap().live.is_empty());
+        assert!(ring.take(CAPACITY, ALIGN).is_some());
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
 
     #[test]
     fn constants_and_texture_footprints_share_aligned_nonoverlapping_ranges() {

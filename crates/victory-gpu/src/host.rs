@@ -2108,7 +2108,7 @@ struct Scratch {
     used: u64,
     /// Reservations in the opt-in host upload ring, held until this list
     /// is reset after completion or discarded.
-    ring: Vec<upload_ring::Reservation>,
+    ring: Vec<std::sync::Arc<UploadReservation>>,
 }
 
 // SAFETY: the chunk pointers are persistent mappings of upload buffers.
@@ -4009,6 +4009,7 @@ pub(crate) mod indirects;
 mod panel;
 mod place;
 mod upload_ring;
+pub(crate) use upload_ring::Reservation as UploadReservation;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -7495,7 +7496,7 @@ impl HostList {
             && let Some(reservation) = upload_ring::take_aligned(size, 512)
         {
             let region = reservation.region();
-            self.scratch.lock().unwrap_or_else(|e| e.into_inner()).ring.push(reservation);
+            self.scratch.lock().unwrap_or_else(|e| e.into_inner()).ring.push(std::sync::Arc::new(reservation));
             return Some(region);
         }
         self.upload(host, size).map(|(buffer, data)| (buffer, 0, data))
@@ -7506,7 +7507,7 @@ impl HostList {
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
         if let Some(reservation) = upload_ring::take(len) {
             let addresses = reservation.addresses();
-            self.scratch.lock().unwrap_or_else(|e| e.into_inner()).ring.push(reservation);
+            self.scratch.lock().unwrap_or_else(|e| e.into_inner()).ring.push(std::sync::Arc::new(reservation));
             return Some(addresses);
         }
         let (buffer, at, data) = self.scratch_at(len)?;
@@ -7516,11 +7517,25 @@ impl HostList {
 
     /// [`HostList::scratch`] and the buffer it lies in, for a descriptor
     /// slot to hold: the slot outlives the list's use of it.
-    pub(crate) fn scratch_held(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+    pub(crate) fn scratch_held(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8, Option<std::sync::Arc<UploadReservation>>)> {
+        // A descriptor must retain the range, not just a COM reference
+        // to the whole ring. Preserve the old path for writable card
+        // fills, oversized constants and the explicit slot-holds opt-out.
+        if (1..=65536).contains(&len)
+            && card_steps::stage() <= 1
+            && std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0")
+            && let Some(reservation) = upload_ring::take(len)
+        {
+            let (buffer, _, data) = reservation.region();
+            let gpu = reservation.addresses().0;
+            let reservation = std::sync::Arc::new(reservation);
+            self.scratch.lock().unwrap_or_else(|e| e.into_inner()).ring.push(reservation.clone());
+            return Some((buffer, gpu, data, Some(reservation)));
+        }
         let (buffer, at, data) = self.scratch_at(len)?;
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() } + at;
-        Some((buffer, gpu, data))
+        Some((buffer, gpu, data, None))
     }
 
     /// [`HostList::scratch`]: the buffer, the offset in it and the CPU

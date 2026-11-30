@@ -173,6 +173,9 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Only opt-in ring-backed constant slots have a range owner. Keep it
+    /// even after the recording resets: the old slot may still be read.
+    upload_ranges: std::sync::OnceLock<Mutex<std::collections::BTreeMap<u32, std::sync::Arc<crate::host::UploadReservation>>>>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -1957,6 +1960,17 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
 
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        if let Some(ranges) = self.upload_ranges.get_mut() {
+            let ranges = ranges.get_mut().unwrap_or_else(|e| e.into_inner());
+            if !ranges.is_empty() {
+                crate::host::retire(std::mem::take(ranges));
+            }
+        }
+    }
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -2068,6 +2082,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            upload_ranges: Default::default(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -3562,22 +3577,46 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        self.keep_with_upload(index, resource, None);
+    }
+
+    fn keep_with_upload(&self, index: u32, resource: Option<ID3D12Resource>, upload: Option<std::sync::Arc<crate::host::UploadReservation>>) {
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
         let old = {
             use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            // Two different suballocations may have the same resource.
+            // Update range ownership even when the COM pointer is unchanged.
+            let ranges = if upload.is_some() {
+                Some(self.upload_ranges.get_or_init(Default::default))
+            } else {
+                self.upload_ranges.get()
+            };
+            let old_range = ranges.and_then(|ranges| {
+                let mut ranges = ranges.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(upload) = upload {
+                    ranges.insert(index, upload)
+                } else {
+                    ranges.remove(&index)
+                }
+            });
             // The same again: nothing to retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
-                return;
-            }
-            std::mem::replace(&mut *slot, resource)
+            let old_resource = if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+                None
+            } else {
+                std::mem::replace(&mut *slot, resource)
+            };
+            (old_resource, old_range)
         };
         // A running submission may still read the old resource through
         // this slot.
-        if let Some(old) = old {
+        if let Some(old) = old.0 {
             crate::host::retire_resource(old);
+        }
+        if let Some(old) = old.1 {
+            crate::host::retire(old);
         }
     }
 
@@ -3718,6 +3757,10 @@ impl HostHeap {
     /// lost the device to a page fault in the memory of three freed ones.
     /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
+        self.constant_at_with_upload(index, buffer, gpu, size, None);
+    }
+
+    pub(crate) fn constant_at_with_upload(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32, upload: Option<std::sync::Arc<crate::host::UploadReservation>>) {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let Some(host) = host() else { return };
@@ -3756,7 +3799,7 @@ impl HostHeap {
         self.write_stride(index, 0);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
-        self.keep(index, holds.then(|| buffer.clone()));
+        self.keep_with_upload(index, holds.then(|| buffer.clone()), upload);
     }
 
     /// Where a descriptor for slot `index` is made, then [`HostHeap::put`]:
