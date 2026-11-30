@@ -100,6 +100,17 @@ impl Range {
             w2: u16::from_le_bytes([b[4], b[5]]),
         }
     }
+
+    /// Narrow to one mip and slice, retaining the original plane selection.
+    /// The plane bits participate in the usage compatibility test even when
+    /// only one mip/slice is being tracked.
+    fn one(self, slice: u32, mip: u32) -> Range {
+        Range {
+            w0: (((slice << 5) | (mip & 0xF)) as u16) | (self.w0 & 0x10),
+            w1: 0x21 | (self.w1 & 0x10),
+            w2: self.w2 & 0xF000,
+        }
+    }
 }
 
 /// A range as the loops of the title walk it (`w1 < 0x20` means no slice: nothing to do).
@@ -968,7 +979,6 @@ pub fn track<H: Host>(
     // some subresources: one range of one subresource each
     let Some(rc) = Rect::of(r) else { return false };
     let base = idx.wrapping_mul(nsub);
-    let w2 = r.w2 & 0xF000;
     rc.each(|s, m, i| {
         let e = entry(h, rec, base, i);
         let old = h.r32(e);
@@ -989,11 +999,7 @@ pub fn track<H: Host>(
             }
         };
         if do_emit {
-            let one = Range {
-                w0: ((s << 5) | (m & 0xF)) as u16,
-                w1: 0x21,
-                w2,
-            };
+            let one = r.one(s, m);
             emit_transition(h, ctx, tex, old, new, one);
             h.w32(e, new);
             changed = true;
@@ -1070,14 +1076,9 @@ pub fn front<H: Host>(h: &mut H, ctx: usize, flag: u8, tex: usize, range: Range,
         return;
     }
     // some known, some not: the unknown ones first (one subresource each), then every one through the tracker
-    let w2 = packed.w2 & 0xF000;
     rc.each(|s, m, i| {
         if h.r32(entry(h, rec, base, i) + 4) != epoch {
-            let one = Range {
-                w0: (((s << 5) | (m & 0xF)) as u16) | (packed.w0 & 0x10),
-                w1: 0x21 | (packed.w1 & 0x10),
-                w2,
-            };
+            let one = packed.one(s, m);
             first_use(h, ctx, flag, tex, one, u2);
             let r = range_select(h, tex, one);
             fill(h, rec, base, r, state, epoch);
@@ -1085,11 +1086,7 @@ pub fn front<H: Host>(h: &mut H, ctx: usize, flag: u8, tex: usize, range: Range,
     });
     rc.each(|s, m, i| {
         if h.r32(entry(h, rec, base, i) + 4) == epoch {
-            let one = Range {
-                w0: ((s << 5) | (m & 0xF)) as u16,
-                w1: 0x21,
-                w2,
-            };
+            let one = packed.one(s, m);
             track(h, ctx, flag, tex, one, usage, 0);
         }
     });

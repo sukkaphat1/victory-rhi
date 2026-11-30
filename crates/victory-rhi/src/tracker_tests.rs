@@ -8,6 +8,7 @@ use std::collections::HashMap;
 /// the effects it asked the title for.
 #[derive(Default)]
 pub struct Fake {
+    pub virtual_ranges: Vec<Range>,
     pub mem: HashMap<usize, u8>,
     pub wrote: HashMap<usize, u8>,
     pub effects: Vec<String>,
@@ -117,10 +118,11 @@ impl Host for Fake {
         _tex: usize,
         old: u32,
         new: u32,
-        _r: Range,
+        r: Range,
     ) {
         self.effects
             .push(format!("virtual {f:#x} {old:#x} {new:#x}"));
+        self.virtual_ranges.push(r);
     }
     fn call_alias_member_compute(&mut self, _ctx: usize, member: usize) {
         self.effects.push(format!("alias_c {member:#x}"));
@@ -419,6 +421,99 @@ fn a_range_of_subresources_moves_each_known_one() {
     let col = column(&f, rec, 6);
     let moved: Vec<usize> = (0..6).filter(|&i| col[i].0 == 6).collect();
     assert_eq!(moved, vec![4, 5], "slice 1, mips 1 and 2");
+}
+
+// The public model's plane-dependent usage rules must not change just
+// because another subresource in the same range has an old epoch.
+#[test]
+fn plane_selection_mixed_second_plane_does_not_add_transition() {
+    for (thunk, list) in [(EMIT_GFX_THUNK, LIST_GFX), (EMIT_COMPUTE_THUNK, LIST_COMPUTE)] {
+        let r = Range { w0: 0x10, w1: 0x22, w2: 0x2001 };
+        for usage in [3, 4] {
+            assert!(!need_barrier(2, 0x15, usage, 2, identity));
+            assert!(need_barrier(2, 0x15, usage, 1, identity));
+            let mut known = world(thunk);
+            let (tex, rec) = texture(&mut known, 0, 2, 1, 0x15, 7);
+            known.put(tex + 0xE, &[0x40]);
+            known.put(tex + 0x3F, &[0x14]);
+            front(&mut known, CTX, 0, tex, r, usage as u16);
+            assert_eq!(column(&known, rec, 2), vec![(0x15, 7); 2]);
+            assert_eq!(known.r32(CTX + list + L_TEX_COUNT), 0);
+
+            let mut mixed = world(thunk);
+            let (tex, rec) = texture(&mut mixed, 0, 2, 1, 0x15, 7);
+            mixed.put(tex + 0xE, &[0x40]);
+            mixed.put(tex + 0x3F, &[0x14]);
+            mixed.put32(rec + 0x84 + 7 * 8 + 4, 6);
+            front(&mut mixed, CTX, 0, tex, r, usage as u16);
+            assert_eq!(column(&mixed, rec, 2), vec![(0x15, 7), (1, 7)]);
+            assert_eq!(mixed.r32(CTX + list + L_TEX_COUNT), 0);
+            let a = mixed.r64(rec + 8) as usize;
+            assert_ne!(a, 0);
+            assert_eq!((mixed.r32(a + 0x10) >> 10) & 0x3FF, 1);
+            assert_eq!(mixed.r64(rec + 0x30), 0, "no last-state node needed");
+        }
+    }
+}
+
+#[test]
+fn plane_selection_mixed_both_planes_does_not_lose_transition() {
+    for (thunk, list) in [(EMIT_GFX_THUNK, LIST_GFX), (EMIT_COMPUTE_THUNK, LIST_COMPUTE)] {
+        let r = Range { w0: 0, w1: 0x32, w2: 0x2001 };
+        for usage in [3, 4] {
+            assert!(need_barrier(2, 0x14, usage, 3, identity));
+            assert!(!need_barrier(2, 0x14, usage, 1, identity));
+            let mut mixed = world(thunk);
+            let (tex, rec) = texture(&mut mixed, 0, 2, 1, 0x14, 7);
+            mixed.put(tex + 0xE, &[0x40]);
+            mixed.put(tex + 0x3F, &[0x14]);
+            mixed.put32(rec + 0x84 + 7 * 8 + 4, 6);
+            front(&mut mixed, CTX, 0, tex, r, usage as u16);
+            assert_eq!(column(&mixed, rec, 2), vec![(1, 7), (1, 7)]);
+            let l = CTX + list;
+            assert_eq!(mixed.r32(l + L_TEX_COUNT), 2, "one transition split over two planes");
+            for (i, plane) in [(1, 0), (2, 1)] {
+                let at = l + L_TEX_BARRIERS + i * 64;
+                assert_eq!(mixed.r32(at + 0x20), 0, "only the previously known mip");
+                assert_eq!(mixed.r32(at + 0x30), plane);
+            }
+            let b = mixed.r64(rec + 0x30) as usize;
+            assert_ne!(b, 0);
+            assert_eq!(mixed.r32(b + 0x10) & 0x3FFFF, 1, "only known mip gets a chain B update");
+        }
+    }
+}
+
+#[test]
+fn plane_selection_first_plane_control() {
+    let mut f = world(EMIT_GFX_THUNK);
+    let (tex, rec) = texture(&mut f, 0, 2, 1, 0x14, 7);
+    f.put(tex + 0xE, &[0x40]);
+    f.put(tex + 0x3F, &[0x14]);
+    f.put32(rec + 0x84 + 7 * 8 + 4, 6);
+    front(&mut f, CTX, 0, tex, Range { w0: 0, w1: 0x22, w2: 0x2001 }, 3);
+    assert_eq!(column(&f, rec, 2), vec![(0x14, 7), (1, 7)]);
+    assert_eq!(f.r32(CTX + LIST_GFX + L_TEX_COUNT), 0);
+}
+
+#[test]
+fn plane_selection_virtual_emit_receives_each_original_mask() {
+    for (w0, w1) in [(0, 0x22), (0x10, 0x22), (0, 0x32)] {
+        let mut f = world(0xDEAD00);
+        let (tex, rec) = texture(&mut f, 0, 3, 2, 5, 7);
+        f.put(tex + 0xE, &[0x40]);
+        f.put(tex + 0x3F, &[0x14]);
+        let r = Range { w0: 0x21 | w0, w1, w2: 0x3002 };
+        assert!(track(&mut f, CTX, 0, tex, r, 6, 1));
+        assert!(f.virtual_ranges.is_empty());
+        assert!(f.wrote.is_empty(), "probe is read-only");
+        assert!(track(&mut f, CTX, 0, tex, r, 6, 0));
+        assert_eq!(f.virtual_ranges, vec![
+            Range { w0: 0x21 | w0, w1: 0x21 | (w1 & 0x10), w2: 0x3000 },
+            Range { w0: 0x22 | w0, w1: 0x21 | (w1 & 0x10), w2: 0x3000 },
+        ]);
+        assert_eq!(column(&f, rec, 6), vec![(5, 7), (5, 7), (5, 7), (5, 7), (6, 7), (6, 7)]);
+    }
 }
 
 #[test]
