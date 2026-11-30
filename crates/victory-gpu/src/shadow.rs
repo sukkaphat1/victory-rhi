@@ -5109,27 +5109,40 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
         .map(|(k, e)| (k.0, e.end - k.0))
 }
 
+fn windows_overlapping<T>(map: &BTreeMap<(u64, u64), T>, at: u64, end: u64) -> impl Iterator<Item = (&(u64, u64), &T)> {
+    // A sized ask can span arbitrarily many cells. No fixed lookback can
+    // establish that a window beginning earlier does not overlap.
+    map.range(..(end, 0)).filter(move |(key, _)| at < end && key.1 != 0 && key.0.saturating_add(key.1) > at)
+}
+
+fn buffers_overlapping(map: &mut BTreeMap<(u64, usize), Entry>, at: u64, end: u64) -> impl Iterator<Item = (&(u64, usize), &mut Entry)> {
+    map.range_mut(..(end, 0)).filter(move |(key, entry)| at < end && entry.end > key.0 && entry.end > at)
+}
+
 /// Title memory `[at, at + len)` is about to show something else or be
 /// given up: what is in place there (`crate::inplace`) is taken out of the
 /// tables, so that the next ask makes a copy or opens the memory anew, and
 /// goes when no list and no slot holds it any more. Returns how many.
 pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let end = at.saturating_add(len);
+    if at == end {
+        return 0;
+    }
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<(u64, u64)> = map
-            .range((at.saturating_sub(WINDOW), 0)..(end, 0))
-            .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
+        let keys: Vec<(u64, u64)> = windows_overlapping(&map, at, end)
+            .filter(|(_, shadow)| shadow.place.is_some())
             .map(|(key, _)| *key)
             .collect();
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
     }
     {
-        // As `lookup` finds a buffer: among the 256 that start below.
+        // Unlike a lookup, invalidation must visit every overlapping entry:
+        // an older large buffer may lie behind any number of smaller ones.
         let mut map = buffers();
-        for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
-            if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
+        for (_, entry) in buffers_overlapping(&mut map, at, end) {
+            if entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
                 gone.extend(entry.shadow.take());
             }
         }
@@ -5930,4 +5943,41 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+#[cfg(test)]
+mod remap_tests {
+    use super::*;
+
+    #[test]
+    fn remapping_finds_windows_that_span_more_than_one_cell() {
+        let at = 3 * WINDOW;
+        let end = at + 64;
+        let map = BTreeMap::from([
+            ((0, 4 * WINDOW), ()),
+            ((WINDOW, 2 * WINDOW), ()), // ends exactly at at
+            ((at - 32, 64), ()),
+            ((at, 0), ()), // empty
+            ((at, 64), ()),
+            ((end, 64), ()), // begins exactly at end
+        ]);
+        let found: Vec<_> = windows_overlapping(&map, at, end).map(|(key, _)| *key).collect();
+        assert_eq!(found, vec![(0, 4 * WINDOW), (at - 32, 64), (at, 64)]);
+        assert_eq!(windows_overlapping(&map, at, at).count(), 0);
+    }
+
+    #[test]
+    fn remapping_finds_buffers_behind_more_than_256_other_entries() {
+        let mut map = BTreeMap::from([((0, 0), Entry { end: 1000, shadow: None })]);
+        for start in 1..=300u64 {
+            map.insert((start, 0), Entry { end: start + 1, shadow: None });
+        }
+        map.insert((399, 0), Entry { end: 400, shadow: None });
+        map.insert((400, 0), Entry { end: 401, shadow: None });
+        map.insert((400, 1), Entry { end: 400, shadow: None });
+        map.insert((401, 0), Entry { end: 402, shadow: None });
+        let mut found: Vec<_> = buffers_overlapping(&mut map, 400, 401).map(|(key, _)| *key).collect();
+        found.sort_unstable();
+        assert_eq!(found, vec![(0, 0), (400, 0)]);
+        assert_eq!(buffers_overlapping(&mut map, 400, 400).count(), 0);
+    }
 }
