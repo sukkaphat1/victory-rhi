@@ -637,19 +637,22 @@ impl Shown {
 
     /// Where the title sees the page at `slice`: addresses and bytes.
     fn at(&self, slice: &Slice) -> Vec<(usize, usize)> {
-        let section = Arc::as_ptr(&slice.section) as usize;
+        self.at_identity(Arc::as_ptr(&slice.section) as usize, slice.index)
+    }
+
+    fn at_identity(&self, section: usize, page: usize) -> Vec<(usize, usize)> {
         let mut out: Vec<(usize, usize)> =
-            self.pages.get(&(section, slice.index)).into_iter().flatten().map(|&at| (at, PAGE)).collect();
+            self.pages.get(&(section, page)).into_iter().flatten().map(|&at| (at, PAGE)).collect();
         for &(base, len, of, index) in &self.long {
-            if of == section && (index..index + len / PAGE).contains(&slice.index) {
-                out.push((base + (slice.index - index) * PAGE, PAGE));
+            if of == section && (index..index + len / PAGE).contains(&page) {
+                out.push((base + (page - index) * PAGE, PAGE));
             }
         }
         out
     }
 }
 
-/// See [`pages_written`].
+/// See [`WriteTarget::notify`].
 pub(crate) fn stream_notice() -> bool {
     static ON: LazyLock<bool> =
         LazyLock::new(|| std::env::var_os("VICTORY_STREAM_NOTICE").is_none_or(|v| v != "0"));
@@ -916,26 +919,58 @@ pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(us
 /// One view per run of consecutive pages, not one per page: each view
 /// costs a map, a commit and an unmap (which flushes every core's TLB).
 /// False if a page is unknown or the host fails.
+#[cfg(test)]
 pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
-    let Some(runs) = runs(pages, offset, data.len()) else {
-        return false;
-    };
+    write_physical_target(pages, offset, data).is_some()
+}
+
+/// A successful write returns the exact physical identities it wrote.
+/// Keep those alive through notification, even if the title has freed the
+/// page numbers while their mapped aliases remain live.
+pub(crate) fn write_physical_target(pages: &[usize], offset: usize, data: &[u8]) -> Option<WriteTarget> {
+    let target = WriteTarget::new(pages, offset, data.len())?;
     let (mut within, mut done) = (offset % PAGE, 0);
-    for (slice, n) in &runs {
+    for (slice, n) in &target.runs {
         let k = (n * PAGE - within).min(data.len() - done);
         if let Some(at) = slice.section.window(slice.index, *n) {
-            // SAFETY: committed bytes of the section's view, which `runs`
+            // SAFETY: committed bytes of the section's view, which `target`
             // holds; the title's other uses of them race as on the console.
             unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), (at + within) as *mut u8, k) };
         } else {
-            let Some(mut view) = View::map(slice, *n) else {
-                return false;
-            };
+            let mut view = View::map(slice, *n)?;
             view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
         }
         (within, done) = (0, done + k);
     }
-    true
+    Some(target)
+}
+
+/// The section references and indices resolved before the physical write.
+/// Page numbers are names, not lifetime owners: freeing them does not
+/// unmap existing aliases. The sections stay alive through the write and
+/// its notification, with no lock held over decoding or GPU notifications.
+pub(crate) struct WriteTarget {
+    runs: Vec<(Slice, usize)>,
+    within: usize,
+    len: usize,
+}
+
+impl WriteTarget {
+    fn new(pages: &[usize], offset: usize, len: usize) -> Option<Self> {
+        Some(Self { runs: runs(pages, offset, len)?, within: offset % PAGE, len })
+    }
+
+    fn shown_written(&self) -> Vec<(usize, usize)> {
+        let slices = self.runs.iter().flat_map(|(first, n)| {
+            let section = Arc::as_ptr(&first.section) as usize;
+            (0..*n).map(move |i| Some((section, first.index + i)))
+        });
+        shown_slices(slices, self.within, self.len)
+    }
+
+    pub(crate) fn notify(&self) {
+        notify_written(self.shown_written());
+    }
 }
 
 /// Bytes `[offset, offset + len)` of physical pages, writable in place
@@ -945,6 +980,7 @@ pub(crate) struct PageWindow {
     view: Window,
     within: usize,
     len: usize,
+    target: WriteTarget,
 }
 
 enum Window {
@@ -964,16 +1000,20 @@ impl PageWindow {
             Window::Own(view) => &mut view.bytes()[within..within + len],
         }
     }
+
+    pub(crate) fn notify(&self) {
+        self.target.notify();
+    }
 }
 
 /// A window on bytes `[offset, offset + len)` of `pages` when they are
 /// consecutive pages of one allocation (how titles usually hand them out);
 /// `None` otherwise (pages of several allocations, out of order, or
-/// unknown, or a host failure), which `write_physical` then handles or
+/// unknown, or a host failure), which `write_physical_target` then handles or
 /// reports.
 pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
-    let runs = runs(pages, offset, len)?;
-    let [(slice, n)] = runs.as_slice() else {
+    let target = WriteTarget::new(pages, offset, len)?;
+    let [(slice, n)] = target.runs.as_slice() else {
         return None;
     };
     let view = match slice.section.window(slice.index, *n) {
@@ -984,6 +1024,7 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
         view,
         within: offset % PAGE,
         len,
+        target,
     })
 }
 
@@ -994,6 +1035,7 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
 /// addresses sees it. Empty if no view shows them. Byte for byte, not by
 /// whole pages: the title packs several small textures into one page and
 /// fills each with a request of its own.
+#[cfg(test)]
 pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize)> {
     let Some(end) = offset.checked_add(len) else {
         return Vec::new();
@@ -1006,15 +1048,28 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
         let table = page_table();
         touched.iter().map(|page| table.pages.get(page).cloned()).collect()
     };
+    let identities = slices.iter().map(|slice| slice.as_ref().map(|s| (Arc::as_ptr(&s.section) as usize, s.index)));
+    shown_slices(identities, offset % PAGE, len)
+}
+
+/// Resolve current virtual aliases of the captured physical identities.
+/// A page-table lookup here would lose a still-mapped page after free.
+fn shown_slices(slices: impl Iterator<Item = Option<(usize, usize)>>, within: usize, len: usize) -> Vec<(usize, usize)> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let Some(end) = within.checked_add(len) else {
+        return Vec::new();
+    };
     let mut pieces: Vec<(usize, usize)> = Vec::new();
     {
         let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
-        for (i, slice) in slices.iter().enumerate() {
-            let Some(slice) = slice else { continue };
+        for (i, slice) in slices.enumerate() {
+            let Some((section, page)) = slice else { continue };
             // The bytes of this page that the write covers.
-            let lo = if i == 0 { offset % PAGE } else { 0 };
-            let hi = (end - (first + i) * PAGE).min(PAGE);
-            pieces.extend(shown.at(slice).into_iter().map(|(at, _)| (at + lo, hi - lo)));
+            let lo = if i == 0 { within } else { 0 };
+            let hi = (end - i * PAGE).min(PAGE);
+            pieces.extend(shown.at_identity(section, page).into_iter().map(|(at, _)| (at + lo, hi - lo)));
         }
     }
     pieces.sort_unstable();
@@ -1035,11 +1090,8 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
 /// is copied again. Call when the bytes are there.
 /// `VICTORY_STREAM_NOTICE=0`: not told; what is then done is
 /// `VICTORY_PAGE_WRITES`' to say (`victory_gpu::title_memory_written`).
-pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
-    if len == 0 {
-        return;
-    }
-    for (at, bytes) in shown_at(pages, offset, len) {
+fn notify_written(ranges: Vec<(usize, usize)>) {
+    for (at, bytes) in ranges {
         if stream_notice() {
             victory_gpu::kernel_will_write(at, bytes);
         } else {
@@ -1992,7 +2044,7 @@ fn map_as(physical: &mut Physical, base: usize, len: usize, slice: Slice, quiet:
         return false;
     }
     // Noted before the GPU side is told: bytes DirectStorage put in earlier,
-    // without notice at these addresses ([`pages_written`]), are there by
+    // without notice at these addresses ([`WriteTarget::notify`]), are there by
     // the time the copies of them go.
     shown_mut().note(base, len, &slice);
     // New contents, read-write: the GPU side's copies no longer guard it.
@@ -3651,7 +3703,7 @@ mod tests {
                             let looked = began.elapsed();
                             window.bytes().fill(t as u8);
                             let began = Instant::now();
-                            pages_written(page, 0, PAGE);
+                            window.notify();
                             let took = (looked + began.elapsed()).as_nanos() as u64;
                             waited.fetch_add(took, Ordering::Relaxed);
                             worst.fetch_max(took, Ordering::Relaxed);
@@ -3814,5 +3866,71 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    // Exact aliases that a DirectStorage completion must invalidate, even
+    // when the original page IDs disappear before its post-write notice.
+    fn check_write_identity(scattered: bool) {
+        let pages = allocate(2);
+        let order = if scattered { [pages[1], pages[0]] } else { [pages[0], pages[1]] };
+        let reserve = || {
+            let at = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+            assert!(!at.is_null());
+            at
+        };
+        let (a, b) = (reserve(), reserve());
+        assert_eq!(XMemMapPhysicalPages(a, 2, order.as_ptr()), a);
+        assert_eq!(XMemMapPhysicalPages(b, 2, order.as_ptr()), b);
+        let offset = PAGE - 17;
+        let len = 43;
+        let data = [0x5a; 43];
+        let target = if scattered {
+            assert!(page_window(&order, offset, len).is_none());
+            write_physical_target(&order, offset, &data).unwrap()
+        } else {
+            let mut window = page_window(&order, offset, len).unwrap();
+            window.bytes().copy_from_slice(&data);
+            window.target
+        };
+        let mut expected = vec![(a as usize + offset, len), (b as usize + offset, len)];
+        expected.sort_unstable();
+        assert_eq!(target.shown_written(), expected);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        assert!(!pages_known(&order, offset, len));
+        assert!(write_physical_target(&order, offset, &data).is_none(), "new write must reject freed page IDs");
+        // Old aliases still show the bytes. The completion must not lose
+        // them merely because a fresh request would reject the page IDs.
+        assert_eq!(target.shown_written(), expected);
+        assert_eq!(unsafe { std::slice::from_raw_parts(a.cast::<u8>().add(offset), len) }, data);
+        assert_eq!(unsafe { std::slice::from_raw_parts(b.cast::<u8>().add(offset), len) }, data);
+        // A title address may have changed before completion: report only
+        // the live aliases of the captured physical pages.
+        assert_eq!(XMemMapPhysicalPages(b, 2, std::ptr::null()), b);
+        let replacement = allocate(2);
+        let new_order = if scattered { [replacement[1], replacement[0]] } else { [replacement[0], replacement[1]] };
+        assert_eq!(XMemMapPhysicalPages(b, 2, new_order.as_ptr()), b);
+        assert_eq!(target.shown_written(), vec![(a as usize + offset, len)]);
+        assert_eq!(unsafe { std::slice::from_raw_parts(b.cast::<u8>().add(offset), len) }, [0; 43]);
+        assert_eq!(XMemMapPhysicalPages(a, 2, std::ptr::null()), a);
+        assert!(target.shown_written().is_empty());
+        assert_eq!(XMemMapPhysicalPages(b, 2, std::ptr::null()), b);
+        assert_eq!(XMemFreePhysicalPages(2, replacement.as_ptr()), 1);
+        drop(target);
+        assert_eq!(title_virtual_free(a, 0, MEM_RELEASE), 1);
+        assert_eq!(title_virtual_free(b, 0, MEM_RELEASE), 1);
+        if scattered {
+            assert_eq!(title_virtual_free(a.wrapping_byte_add(PAGE), 0, MEM_RELEASE), 1);
+            assert_eq!(title_virtual_free(b.wrapping_byte_add(PAGE), 0, MEM_RELEASE), 1);
+        }
+    }
+
+    #[test]
+    fn streaming_write_identity_survives_free_direct() {
+        check_write_identity(false);
+    }
+
+    #[test]
+    fn streaming_write_identity_survives_free_scattered() {
+        check_write_identity(true);
     }
 }

@@ -1630,7 +1630,7 @@ fn into_destination(
         let filled = fill(out).map(drop);
         drop(writing);
         // Again now that the bytes are there: a texture looked at in between
-        // was uploaded without them (`xmem::pages_written`).
+        // was uploaded without them (physical writes use their captured target).
         if super::xmem::stream_notice() {
             victory_gpu::kernel_will_write(request.destination as usize, len);
         } else {
@@ -1675,7 +1675,7 @@ fn into_pages(
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
         let filled = fill(window.bytes()).map(drop);
-        super::xmem::pages_written(pages, offset, len);
+        window.notify();
         return filled;
     }
     let mut data = vec![0; len];
@@ -1688,15 +1688,15 @@ fn into_pages(
     let retries = *RETRIES.get_or_init(|| {
         std::env::var("VICTORY_DSTORAGE_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
     });
-    let mut written = super::xmem::write_physical(pages, offset, &data[..n]);
+    let mut written = super::xmem::write_physical_target(pages, offset, &data[..n]);
     let mut tries = 0;
-    while !written && tries < retries {
+    while written.is_none() && tries < retries {
         std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
         tries += 1;
-        written = super::xmem::write_physical(pages, offset, &data[..n]);
+        written = super::xmem::write_physical_target(pages, offset, &data[..n]);
     }
-    if written {
-        super::xmem::pages_written(pages, offset, n);
+    if let Some(written) = written {
+        written.notify();
         if tries > 0 {
             tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
         }
