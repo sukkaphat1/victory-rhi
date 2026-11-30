@@ -80,6 +80,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if native_title_on() && let Ok(mut pool) = NATIVE_TITLE.try_lock() {
         pool.reclaim(tick, 0, true);
     }
+    if native_window_on() && let Ok(mut pool) = NATIVE_WINDOWS.try_lock() {
+        pool.reclaim(tick, 0, true);
+    }
 }
 
 /// A completion can make a resting piece reusable even while the allocator
@@ -109,6 +112,9 @@ pub(crate) fn completed(finished: u64) {
         pool.completed_at(now, finished);
     }
     if native_title_on() && let Ok(mut pool) = NATIVE_TITLE.try_lock() {
+        pool.completed_at(now, finished);
+    }
+    if native_window_on() && let Ok(mut pool) = NATIVE_WINDOWS.try_lock() {
         pool.completed_at(now, finished);
     }
 }
@@ -504,6 +510,8 @@ static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
 static NATIVE_UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(0));
 static NATIVE_LOCALS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(0));
 static NATIVE_TITLE: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(0));
+// Unregistered windows and exact views must not starve registered buffers.
+static NATIVE_WINDOWS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(0));
 const NATIVE_BUFFER_BLOCKS: usize = 2;
 
 fn native_uploads_on() -> bool {
@@ -524,6 +532,35 @@ pub(crate) fn native_title_on() -> bool {
         && fence_reclaim()
 }
 
+pub(crate) fn native_window_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_WINDOW_POOL").is_some_and(|v| v == "1"))
+        && fence_reclaim()
+}
+
+/// The host copy's ownership class, not the title's virtual address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShadowBacking {
+    Registered,
+    Window,
+}
+
+impl ShadowBacking {
+    pub(crate) fn enabled(self) -> bool {
+        match self {
+            Self::Registered => native_title_on(),
+            Self::Window => native_window_on(),
+        }
+    }
+
+    fn kind(self) -> NativeKind {
+        match self {
+            Self::Registered => NativeKind::Title,
+            Self::Window => NativeKind::Window,
+        }
+    }
+}
+
 fn local_eligible(desc: &D3D12_RESOURCE_DESC, list_owned: bool, enabled: bool, pressure: bool) -> bool {
     list_owned && enabled && !pressure
         && desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
@@ -540,6 +577,7 @@ enum NativeKind {
     Upload,
     Local,
     Title,
+    Window,
 }
 
 // Cumulative actual-use counters. The existing host report reads these
@@ -553,16 +591,16 @@ const QUERIES: usize = 5;
 const SKIPPED: usize = 6;
 const HEAPS: usize = 7;
 const MAP_WAITS: usize = 8;
-static NATIVE_STATS: [[AtomicU64; 9]; 3] = [const { [const { AtomicU64::new(0) }; 9] }; 3];
+static NATIVE_STATS: [[AtomicU64; 9]; 4] = [const { [const { AtomicU64::new(0) }; 9] }; 4];
 
 pub(crate) fn native_committed(local: bool, width: u64, success: bool) {
     let kind = if local { NativeKind::Local } else { NativeKind::Upload };
     native_fallback(kind, width, success);
 }
 
-pub(crate) fn native_title_fallback(width: u64, success: bool) {
-    if native_title_on() {
-        native_fallback(NativeKind::Title, width, success);
+pub(crate) fn native_title_fallback(width: u64, success: bool, backing: ShadowBacking) {
+    if backing.enabled() {
+        native_fallback(backing.kind(), width, success);
     }
 }
 
@@ -580,6 +618,7 @@ pub(crate) fn native_report() {
         ("upload", NativeKind::Upload, native_uploads_on()),
         ("list-local", NativeKind::Local, native_locals_on()),
         ("title-shared", NativeKind::Title, native_title_on()),
+        ("title-window", NativeKind::Window, native_window_on()),
     ] {
         let [placed, placed_bytes, committed, committed_bytes, failed, queries, skipped, heaps, mapping_waits] = kind.snapshot();
         if placed == 0 && committed == 0 && failed == 0 && queries == 0 && skipped == 0 { continue; }
@@ -591,7 +630,7 @@ pub(crate) fn native_report() {
 
 impl NativeKind {
     fn stats(self) -> &'static [AtomicU64; 9] {
-        &NATIVE_STATS[match self { Self::Upload => 0, Self::Local => 1, Self::Title => 2 }]
+        &NATIVE_STATS[match self { Self::Upload => 0, Self::Local => 1, Self::Title => 2, Self::Window => 3 }]
     }
 
     fn count(self, index: usize, n: u64) {
@@ -612,6 +651,7 @@ impl NativeKind {
             Self::Upload => &NATIVE_UPLOADS,
             Self::Local => &NATIVE_LOCALS,
             Self::Title => &NATIVE_TITLE,
+            Self::Window => &NATIVE_WINDOWS,
         }
     }
 
@@ -619,12 +659,12 @@ impl NativeKind {
         match self {
             Self::Upload => D3D12_HEAP_TYPE_UPLOAD,
             Self::Local => D3D12_HEAP_TYPE_DEFAULT,
-            Self::Title => D3D12_HEAP_TYPE_CUSTOM,
+            Self::Title | Self::Window => D3D12_HEAP_TYPE_CUSTOM,
         }
     }
 
     fn heap_properties(self) -> D3D12_HEAP_PROPERTIES {
-        if matches!(self, Self::Title) {
+        if matches!(self, Self::Title | Self::Window) {
             D3D12_HEAP_PROPERTIES {
                 Type: self.heap_type(),
                 CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -640,7 +680,7 @@ impl NativeKind {
         match self {
             Self::Upload => D3D12_RESOURCE_STATE_GENERIC_READ,
             Self::Local => D3D12_RESOURCE_STATE_COMMON,
-            Self::Title => D3D12_RESOURCE_STATE_COMMON,
+            Self::Title | Self::Window => D3D12_RESOURCE_STATE_COMMON,
         }
     }
 }
@@ -980,20 +1020,21 @@ pub(crate) fn native_local(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, li
     Some(buffer)
 }
 
-/// Native host backing for a registered title buffer. Unlike upload heaps,
+/// Native host backing for a title buffer or window. Unlike upload heaps,
 /// custom write-back L0 memory permits the CPU and shaders to write, which
 /// preserves Shadow's existing refresh and copy-back contract. This is a
 /// different physical allocation from title memory and from every other
 /// live resource. The ordinary committed path remains the fallback.
-pub(crate) fn native_title_shared(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Resource, *mut u8)> {
-    if !native_title_on()
+pub(crate) fn native_title_shared(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, backing: ShadowBacking) -> Option<(ID3D12Resource, *mut u8)> {
+    if !backing.enabled()
         || !local_eligible(desc, true, true, false)
         || crate::residency::pressured() || crate::residency::critical_commit()
     {
         return None;
     }
-    let buffer = native_placed(device, desc, NativeKind::Title)?;
-    NativeKind::Title.count(MAP_WAITS, 1);
+    let kind = backing.kind();
+    let buffer = native_placed(device, desc, kind)?;
+    kind.count(MAP_WAITS, 1);
     crate::host::mapped(device).ok()?;
     let mut data = std::ptr::null_mut();
     unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
@@ -1004,8 +1045,8 @@ pub(crate) fn native_title_shared(device: &ID3D12Device, desc: &D3D12_RESOURCE_D
     // for the untouched ranges, including padding at the end of a view.
     unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0, desc.Width as usize) };
     #[cfg(feature = "diagnostics")]
-    crate::book::made(&buffer, || "a native registered title buffer in a block".into());
-    NativeKind::Title.placed(desc.Width);
+    crate::book::made(&buffer, || if backing == ShadowBacking::Window { "a native title window in a block" } else { "a native registered title buffer in a block" }.into());
+    kind.placed(desc.Width);
     Some((buffer, data.cast()))
 }
 
@@ -1153,6 +1194,35 @@ mod native_title_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_window_backing_has_its_own_bounded_writeback_pool() {
+        let window = ShadowBacking::Window.kind();
+        let title = ShadowBacking::Registered.kind();
+        assert!(!std::ptr::eq(window.pool(), title.pool()));
+        assert!(!std::ptr::eq(window.pool(), NativeKind::Local.pool()));
+        assert!(!std::ptr::eq(window.pool(), NativeKind::Upload.pool()));
+        let heap = window.heap_properties();
+        assert_eq!(heap.Type, D3D12_HEAP_TYPE_CUSTOM);
+        assert_eq!(heap.CPUPageProperty, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK);
+        assert_eq!(heap.MemoryPoolPreference, D3D12_MEMORY_POOL_L0);
+        assert_eq!(window.state(), D3D12_RESOURCE_STATE_COMMON);
+        // Window backing is bounded independently, with fresh ranges
+        // only. A failed admission leaves the original allocation path.
+        let mut pool = Pool::new(0);
+        let mut makes = 0;
+        for _ in 0..4 {
+            assert!(pool.take_fresh(BLOCK / 2, 64 << 10, 0, NATIVE_BUFFER_BLOCKS, || {
+                makes += 1;
+                Some(())
+            }).is_some());
+        }
+        assert_eq!(makes, 2);
+        assert!(!pool.may_take_fresh(1, 0, NATIVE_BUFFER_BLOCKS));
+        assert!(local_eligible(&local_desc(256), true, true, false));
+        assert!(!local_eligible(&local_desc(BLOCK / 2 + 1), true, true, false));
+        assert!(!local_eligible(&local_desc(256), true, true, true));
+    }
 
     #[test]
     fn native_title_class_has_independent_writeback_heap_and_bounds() {

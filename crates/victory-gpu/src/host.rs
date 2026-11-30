@@ -10506,7 +10506,7 @@ impl Host {
 
     /// [`Host::shared_buffer`], made now.
     pub(crate) fn shared_buffer_now(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        self.shared_buffer_impl(size, false)
+        self.shared_buffer_impl(size, None)
     }
 
     /// A registered title buffer, rather than a transient list buffer or
@@ -10516,11 +10516,21 @@ impl Host {
         if !crate::pool::native_title_on() {
             return self.shared_buffer(size);
         }
-        self.shared_buffer_impl(size, true)
+        self.shared_buffer_impl(size, Some(crate::pool::ShadowBacking::Registered))
     }
 
-    fn shared_buffer_impl(&self, size: u64, title_native: bool) -> Option<(ID3D12Resource, *mut u8)> {
-        if title_native {
+    /// Backing of an unregistered title window, exact view or address
+    /// arena. The CPU's title address and Shadow's copy contract stay the
+    /// same; native placement is independent of registered title buffers.
+    pub(crate) fn window_shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if !crate::pool::native_window_on() {
+            return self.shared_buffer(size);
+        }
+        self.shared_buffer_impl(size, Some(crate::pool::ShadowBacking::Window))
+    }
+
+    fn shared_buffer_impl(&self, size: u64, title_native: Option<crate::pool::ShadowBacking>) -> Option<(ID3D12Resource, *mut u8)> {
+        if let Some(backing) = title_native {
             let desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
                 Width: size.max(1),
@@ -10532,13 +10542,13 @@ impl Host {
                 Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                 ..Default::default()
             };
-            if let Some(native) = crate::pool::native_title_shared(&self.device, &desc) {
+            if let Some(native) = crate::pool::native_title_shared(&self.device, &desc, backing) {
                 MADE[2].fetch_add(1, Ordering::Relaxed);
                 MADE[3].fetch_add(size, Ordering::Relaxed);
                 return Some(native);
             }
             let fallback = self.shared_buffer(size);
-            crate::pool::native_title_fallback(size, fallback.is_some());
+            crate::pool::native_title_fallback(size, fallback.is_some(), backing);
             return fallback;
         }
         MADE[2].fetch_add(1, Ordering::Relaxed);
