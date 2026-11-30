@@ -199,9 +199,13 @@ fn log_summary() {
     }
     if let Some(line) = layer_descriptors::summary() {
         tracing::info!("{line}");
+    } else if coverage_report() {
+        tracing::info!("layer 1 descriptors coverage: requested={:?} installed=false replacement_sites=0 wrapped_sites=0; original path uninstrumented", layer_descriptors::mode());
     }
     if let Some(line) = layer_tracker::summary() {
         tracing::info!("{line}");
+    } else if coverage_report() {
+        tracing::info!("layer 2 tracker coverage: requested={:?} installed=false replacement_sites=0 wrapped_sites=0; original path uninstrumented", layer_tracker::mode());
     }
     if let Some(line) = batch::summary() {
         tracing::info!("shadow, since the start: {line}");
@@ -212,6 +216,14 @@ fn log_summary() {
     if let Some(line) = batch3::summary() {
         tracing::info!("shadow (batch 3), since the start: {line}");
     }
+}
+
+/// Opt-in explicit status for layers which did not install. The existing
+/// diagnostic summaries of installed layers remain enabled as before.
+#[cfg(feature = "diagnostics")]
+fn coverage_report() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RHI_COVERAGE").is_some_and(|v| v == "1"))
 }
 
 #[cfg(test)]

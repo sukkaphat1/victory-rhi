@@ -29,8 +29,23 @@ const DSV_LIST: [usize; 3] = [0x75E_7528, 0x75E_7530, 0x75E_7538];
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
-/// Pops, empty pops, pushes, calls of wrapped functions.
-static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static CHECKING: AtomicBool = AtomicBool::new(false);
+/// Counts actual replacement entries, not the installer or scratch models.
+/// Empty pops are a subset of pop calls, and flush includes internal calls.
+static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+const MAIN_POP: usize = 0;
+const EMPTY_POP: usize = 1;
+const MAIN_PUSH: usize = 2;
+const RTV_POP: usize = 3;
+const DSV_POP: usize = 4;
+const RTV_PUSH: usize = 5;
+const DSV_PUSH: usize = 6;
+const FLUSH: usize = 7;
+const SRV: usize = 8;
+const PLACED_SRV: usize = 9;
+const UAV: usize = 10;
+const SAMPLER: usize = 11;
+static WRAPPED_CALLS: [AtomicU64; WRAPS] = [const { AtomicU64::new(0) }; WRAPS];
 
 pub(super) fn installed() -> bool {
     INSTALLED.load(Relaxed)
@@ -40,12 +55,21 @@ pub(super) fn installed() -> bool {
 #[cfg(feature = "diagnostics")]
 pub(super) fn summary() -> Option<String> {
     installed().then(|| {
+        let get = |i: usize| STATS[i].load(Relaxed);
+        let wraps = wraps();
+        let counts = WRAPPED_CALLS.each_ref().map(|n| n.load(Relaxed));
+        let wrapped = counts.iter().sum::<u64>();
+        let used = wraps.iter().filter(|w| counts[w.slot] != 0).map(|w| {
+            format!("{}:{}", w.site.site.name, counts[w.slot])
+        }).collect::<Vec<_>>().join(",");
         format!(
-            "layer 1 descriptors: {} pops ({} found none free), {} pushes, {} calls of wrapped writers",
-            STATS[0].load(Relaxed),
-            STATS[1].load(Relaxed),
-            STATS[2].load(Relaxed),
-            STATS[3].load(Relaxed)
+            "layer 1 descriptors coverage (cumulative): mode={} replacement_sites={} wrapped_sites={}; main_pop={} rtv_pop={} dsv_pop={} empty_pop={} main_push={} rtv_push={} dsv_push={} flush_including_internal={} srv={} placed_srv={} uav={} sampler={}; wrapped_original_calls={} wrapped_used=[{}]; write_watch_check={}",
+            if CHECKING.load(Relaxed) { "check" } else { "1" },
+            replaces().len(), wraps.len(),
+            get(MAIN_POP), get(RTV_POP), get(DSV_POP), get(EMPTY_POP),
+            get(MAIN_PUSH), get(RTV_PUSH), get(DSV_PUSH), get(FLUSH),
+            get(SRV), get(PLACED_SRV), get(UAV), get(SAMPLER), wrapped, used,
+            CHECKING.load(Relaxed)
         )
     })
 }
@@ -146,30 +170,42 @@ fn list(g: [usize; 3]) -> List {
 extern "win64" fn pop_main(out: *mut usize) {
     // SAFETY: the title's globals; `out` is the caller's.
     let p = unsafe { list(MAIN_LIST).pop() };
-    STATS[if p == 0 { 1 } else { 0 }].fetch_add(1, Relaxed);
+    count_pop(MAIN_POP, p);
     // SAFETY: as above.
     unsafe { out.write(p) };
 }
 extern "win64" fn pop_rtv(out: *mut usize) {
     // SAFETY: as `pop_main`.
-    unsafe { out.write(list(RTV_LIST).pop()) };
+    let p = unsafe { list(RTV_LIST).pop() };
+    count_pop(RTV_POP, p);
+    unsafe { out.write(p) };
 }
 extern "win64" fn pop_dsv(out: *mut usize) {
     // SAFETY: as `pop_main`.
-    unsafe { out.write(list(DSV_LIST).pop()) };
+    let p = unsafe { list(DSV_LIST).pop() };
+    count_pop(DSV_POP, p);
+    unsafe { out.write(p) };
+}
+fn count_pop(kind: usize, ptr: usize) {
+    STATS[kind].fetch_add(1, Relaxed);
+    if ptr == 0 {
+        STATS[EMPTY_POP].fetch_add(1, Relaxed);
+    }
 }
 extern "win64" fn push_main(ptr: usize) {
-    STATS[2].fetch_add(1, Relaxed);
+    STATS[MAIN_PUSH].fetch_add(1, Relaxed);
     // SAFETY: as `pop_main`.
     unsafe { list(MAIN_LIST).push(ptr) };
     // The slot's first dword is no longer a view's: the sync makes the host slot null.
     notify::written_at(1, ptr, 4);
 }
 extern "win64" fn push_rtv(ptr: usize) {
+    STATS[RTV_PUSH].fetch_add(1, Relaxed);
     // SAFETY: as `pop_main`.
     unsafe { list(RTV_LIST).push(ptr) };
 }
 extern "win64" fn push_dsv(ptr: usize) {
+    STATS[DSV_PUSH].fetch_add(1, Relaxed);
     // SAFETY: as `pop_main`.
     unsafe { list(DSV_LIST).push(ptr) };
 }
@@ -177,6 +213,7 @@ extern "win64" fn push_dsv(ptr: usize) {
 // ---- the flush and the creation wrappers ----
 
 extern "win64" fn flush(ptr: usize, ty: u32) {
+    STATS[FLUSH].fetch_add(1, Relaxed);
     descriptor_flush::descriptor_flush(ptr, ty);
     if ty == 0 {
         notify::written_at(2, ptr, 32);
@@ -192,18 +229,21 @@ fn device_fn(slot: usize) -> (usize, usize) {
 }
 
 extern "win64" fn create_srv(resource: usize, desc: usize, handle: usize) {
+    STATS[SRV].fetch_add(1, Relaxed);
     let (device, f) = device_fn(0x90);
     // SAFETY: the device's `CreateShaderResourceView`, called as the title's function called it.
     unsafe { std::mem::transmute::<usize, extern "win64" fn(usize, usize, usize, usize)>(f)(device, resource, desc, handle) };
     flush(handle, 0);
 }
 extern "win64" fn create_placed_srv(resource: usize, view: usize, handle: usize) {
+    STATS[PLACED_SRV].fetch_add(1, Relaxed);
     let (device, f) = device_fn(0x230);
     // SAFETY: as `create_srv` (slot 0x230).
     unsafe { std::mem::transmute::<usize, extern "win64" fn(usize, usize, usize, usize)>(f)(device, resource, view, handle) };
     flush(handle, 0);
 }
 extern "win64" fn create_uav(resource: usize, desc: usize, handle: usize) {
+    STATS[UAV].fetch_add(1, Relaxed);
     let (device, f) = device_fn(0x98);
     // SAFETY: as `create_srv` (slot 0x98, no counter resource).
     unsafe {
@@ -212,6 +252,7 @@ extern "win64" fn create_uav(resource: usize, desc: usize, handle: usize) {
     flush(handle, 0);
 }
 extern "win64" fn create_sampler(desc: usize, handle: usize) {
+    STATS[SAMPLER].fetch_add(1, Relaxed);
     let (device, f) = device_fn(0x1E8);
     // SAFETY: as `create_srv` (slot 0x1E8).
     unsafe { std::mem::transmute::<usize, extern "win64" fn(usize, usize, usize)>(f)(device, desc, handle) };
@@ -240,7 +281,7 @@ static ORIG: [AtomicUsize; WRAPS] = [const { AtomicUsize::new(0) }; WRAPS];
 
 macro_rules! orig {
     ($i:expr, $t:ty) => {{
-        STATS[3].fetch_add(1, Relaxed);
+        WRAPPED_CALLS[$i].fetch_add(1, Relaxed);
         // SAFETY: the trampoline is the title's function with this signature.
         unsafe { std::mem::transmute::<usize, $t>(ORIG[$i].load(Relaxed)) }
     }};
@@ -536,6 +577,7 @@ pub(super) fn install(base: usize, size: usize) {
         return;
     }
     notify::enable(mode == Mode::Check);
+    CHECKING.store(mode == Mode::Check, Relaxed);
     INSTALLED.store(true, Relaxed);
     eprintln!(
         "VIctory: VICTORY_LAYER_DESCRIPTORS={}: {} functions replaced and {} wrapped; {}",
@@ -604,6 +646,28 @@ mod tests {
             assert_eq!(l.pop(), 0, "empty");
             assert_eq!(l.pop(), 0);
         }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn coverage09_actual_rtv_pop_and_push_are_reported() {
+        let f = Fake::new(1);
+        let mut globals = [*f.object_ptr, *f.base_ptr, 0];
+        let old = BASE.swap(globals.as_mut_ptr() as usize - RTV_LIST[0], Relaxed);
+        let installed = INSTALLED.swap(true, Relaxed);
+        let mut out = 0;
+        pop_rtv(&mut out);
+        assert_eq!(out, f.at(0));
+        pop_rtv(&mut out);
+        assert_eq!(out, 0);
+        push_rtv(f.at(0));
+        let line = summary().unwrap();
+        INSTALLED.store(installed, Relaxed);
+        BASE.store(old, Relaxed);
+        assert!(line.contains("rtv_pop=2"), "{line}");
+        assert!(line.contains("rtv_push=1"), "{line}");
+        assert!(line.contains("empty_pop=1"), "{line}");
+        assert!(line.contains("wrapped_original_calls=0"), "{line}");
     }
 
     #[test]

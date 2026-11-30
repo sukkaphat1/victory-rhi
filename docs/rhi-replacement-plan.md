@@ -298,9 +298,22 @@ writes outside the regions. The first N mismatches are printed with the call's i
 
 ### Counters (summary line)
 
-`1`: `layer 2 tracker: <front-end calls>, <tracker calls>, <first uses>, <emits>, <barrier appends>; left to the title:
-<full-array flushes>, <pool slow paths>, <virtual emits>`. `check`: `layer 2 tracker (check): TRACKER_FRONT <calls> calls,
-<n> match, <n> MISMATCH, <n> skipped; TRACKER_TRACK ...`.
+In a diagnostics build, the periodic `layer 1 descriptors coverage` and `layer 2 tracker coverage` lines give
+cumulative counts since startup. Setting `VICTORY_RHI_COVERAGE=1` also reports uninstalled layers explicitly, including
+the requested switch; it does not enable either layer. Both layer switches remain off by default.
+
+Layer 1: both `1` and `check` install 11 replacements and 14 wrappers. The counters name main/RTV/DSV pop and push,
+empty pops (a subset), flush invocations (including those from our creation wrappers), and each of the four
+replacement creation routines. Wrapped original calls are separate, with counts by used wrapper site. In `check`,
+the write watch also stays enabled for comparison; it is not a shadow execution of the replaced functions.
+
+Layer 2: `1` installs 12 replacements; calls sharing the same replacement implementation are grouped (track/core,
+emit/thunk, barrier/thunk). The report also includes chain B, layout and calls back into the original full-array
+flush, pool slow path, virtual emit and compute alias transition. `check` installs two wrappers and zero full
+replacements; it counts top-level and nested original calls separately from scratch match, mismatch and skip counts.
+The resolver at list close remains original and uninstrumented. These are entry/callback counts, not exclusive
+operation counts, elapsed time or a fraction of all renderer work. Uninstrumented original calls are unknown,
+not zero, including when both layers are disabled.
 
 ### Offline check
 

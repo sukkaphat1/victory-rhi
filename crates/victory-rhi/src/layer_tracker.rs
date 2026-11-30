@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static INSTALLED: AtomicU8 = AtomicU8::new(0);
 /// Calls of the replaced entries, and the slow cases ours leaves to the title.
-static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 const S_FRONT: usize = 0;
 const S_TRACK: usize = 1;
 const S_FIRST_USE: usize = 2;
@@ -34,6 +34,11 @@ const S_BARRIER: usize = 4;
 const S_OVERFLOW: usize = 5;
 const S_POOL_SLOW: usize = 6;
 const S_VIRTUAL: usize = 7;
+const S_B_NODE: usize = 8;
+const S_PUBLISH_B: usize = 9;
+const S_LAYOUT: usize = 10;
+const S_COMPUTE_ALIAS: usize = 11;
+const S_CHECK_NESTED: usize = 12;
 
 fn base() -> usize {
     BASE.load(Relaxed)
@@ -144,6 +149,7 @@ impl Host for Live {
     }
 
     fn call_alias_member_compute(&mut self, ctx: usize, member: usize) {
+        STATS[S_COMPUTE_ALIAS].fetch_add(1, Relaxed);
         let full = m::FULL.to_bytes();
         title::<extern "win64" fn(usize, u32, usize, *const u8, u32)>(0x546_4120)(
             ctx,
@@ -216,12 +222,15 @@ extern "win64" fn t_emit_compute(l: usize, tex: usize, old: u32, new: u32, range
     m::emit_texture(&mut Live, COMPUTE, l, tex, old, new, range_at(range));
 }
 extern "win64" fn t_b_node(ctx: usize, tex: usize) -> usize {
+    STATS[S_B_NODE].fetch_add(1, Relaxed);
     m::b_node(&mut Live, ctx, tex)
 }
 extern "win64" fn t_publish_b(ctx: usize, tex: usize, range: *const u8, usage: u32) {
+    STATS[S_PUBLISH_B].fetch_add(1, Relaxed);
     m::publish_b(&mut Live, ctx, tex, range_at(range), usage);
 }
 extern "win64" fn t_layout(usage: u32, plane: u32) -> u32 {
+    STATS[S_LAYOUT].fetch_add(1, Relaxed);
     m::layout(usage as u16, plane)
 }
 
@@ -808,6 +817,7 @@ extern "win64" fn w_front(ctx: usize, flag: u32, tex: usize, range: *const u8, u
     let orig: extern "win64" fn(usize, u32, usize, *const u8, usize) =
         unsafe { std::mem::transmute(FRONT.original()) };
     if IN_CHECK.get() {
+        STATS[S_CHECK_NESTED].fetch_add(1, Relaxed);
         return orig(ctx, flag, tex, range, usage);
     }
     let lock = CtxLock::take(ctx);
@@ -841,6 +851,7 @@ extern "win64" fn w_track(
     let orig: extern "win64" fn(usize, u32, usize, *const u8, usize, usize) -> u32 =
         unsafe { std::mem::transmute(TRACK.original()) };
     if IN_CHECK.get() {
+        STATS[S_CHECK_NESTED].fetch_add(1, Relaxed);
         return orig(ctx, flag, tex, range, usage, probe);
     }
     let lock = CtxLock::take(ctx);
@@ -1097,18 +1108,26 @@ pub(super) fn summary() -> Option<String> {
     let get = |i: usize| STATS[i].load(Relaxed);
     match kind {
         1 => Some(format!(
-            "layer 2 tracker: {} front-end calls, {} tracker calls, {} first uses, {} emits, {} barrier appends; left to the title: {} full-array flushes, {} pool slow paths, {} virtual emits",
+            "layer 2 tracker coverage (cumulative): mode=1 replacement_sites={} front={} track_or_core={} first_use={} emit_or_thunk={} barrier_or_thunk={} b_node={} publish_b={} layout={}; original_full_array_flush={} original_pool_slow={} original_virtual_emit={} original_compute_alias={}; resolver_uninstrumented",
+            replaces().len(),
             get(S_FRONT),
             get(S_TRACK),
             get(S_FIRST_USE),
             get(S_EMIT),
             get(S_BARRIER),
+            get(S_B_NODE),
+            get(S_PUBLISH_B),
+            get(S_LAYOUT),
             get(S_OVERFLOW),
             get(S_POOL_SLOW),
-            get(S_VIRTUAL)
+            get(S_VIRTUAL),
+            get(S_COMPUTE_ALIAS)
         )),
         2 => Some(format!(
-            "layer 2 tracker (check): {} [skipped: {}]; {} [skipped: {}]",
+            "layer 2 tracker coverage (cumulative): mode=check replacement_sites=0 wrapped_sites={} original_nested_calls={} original_top_level_calls={}; scratch comparisons: {} [skipped: {}]; {} [skipped: {}]; resolver_uninstrumented",
+            wraps().len(),
+            get(S_CHECK_NESTED),
+            FRONT.stats.calls.load(Relaxed) + TRACK.stats.calls.load(Relaxed),
             FRONT.stats.line(),
             skip_line(0),
             TRACK.stats.line(),
@@ -1121,6 +1140,20 @@ pub(super) fn summary() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn coverage09_actual_layout_entry_is_reported() {
+        let installed = INSTALLED.swap(1, Relaxed);
+        assert_eq!(t_layout(0x100, 0), m::layout(0x100, 0));
+        assert_eq!(t_layout(0x100, 1), m::layout(0x100, 1));
+        let line = summary().unwrap();
+        INSTALLED.store(installed, Relaxed);
+        assert!(line.contains("layout=2"), "{line}");
+        assert!(line.contains("replacement_sites=12"), "{line}");
+        assert!(line.contains("original_compute_alias=0"), "{line}");
+        assert!(line.contains("resolver_uninstrumented"), "{line}");
+    }
 
     #[test]
     fn every_site_has_bytes_a_plan_and_a_distinct_address() {
