@@ -136,14 +136,43 @@ pub(super) fn take(len: u64) -> Option<Reservation> {
     take_aligned(len.max(1), ALIGN)
 }
 
+pub(super) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HOST_UPLOAD_RING").is_some_and(|v| v == "1"))
+}
+
+/// A CBV can outlive the recording. When the shared ring cannot supply
+/// its range, use one independently owned native upload buffer, with the
+/// same reservation contract. Unlike list scratch chunks, the buffer
+/// cannot be handed to a different recording while a slot still holds it.
+pub(super) fn take_constant(len: u64) -> Option<Reservation> {
+    if !enabled() || !(1..=65536).contains(&len) {
+        return None;
+    }
+    take(len).or_else(|| {
+        let bytes = len.checked_next_multiple_of(ALIGN)?;
+        let (buffer, data) = super::host()?.upload_buffer(bytes)?;
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let cpu = data as usize;
+        if cpu == 0 || gpu == 0 || !gpu.is_multiple_of(ALIGN)
+            || cpu.checked_add(bytes as usize).is_none()
+            || gpu.checked_add(bytes).is_none()
+        {
+            return None;
+        }
+        super::name(&buffer, || "constant upload pressure fallback".into());
+        Ring::new(Mapped { _buffer: buffer, cpu, gpu }, bytes)
+            .take(bytes, ALIGN).map(Reservation)
+    })
+}
+
 /// Copyable texture footprints require 512-byte offsets; ordinary
 /// constants need only 256. Both share the same recording ownership.
 pub(super) fn take_aligned(len: u64, align: u64) -> Option<Reservation> {
     if !matches!(align, 256 | 512) || len == 0 {
         return None;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_HOST_UPLOAD_RING").is_some_and(|v| v == "1")) {
+    if !enabled() {
         return None;
     }
     let bytes = len.checked_next_multiple_of(align)?;
@@ -378,6 +407,99 @@ mod tests {
         assert_eq!(ring.take(512, 512).unwrap().at, 512);
         assert!(take_aligned(0, 512).is_none());
         assert!(take_aligned(1, 128).is_none());
+    }
+
+    /// A full shared ring must not force a descriptor to refer to scratch
+    /// storage that another recording can overwrite on reset.
+    #[test]
+    #[ignore = "physical D3D12; ring and slot holds on, bury lag zero"]
+    fn constant_pressure_retains_fallback_across_submissions() {
+        use crate::descriptor::host::HostHeap;
+        use windows::Win32::Graphics::Direct3D::{Fxc::D3DCompile, ID3DBlob};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::s;
+        let host = super::super::host().expect("D3D12 required");
+        let pressure = host.new_list().unwrap();
+        let (shared, _) = pressure.scratch(CAPACITY).unwrap();
+        let recording = host.new_list().unwrap();
+        let heap = HostHeap::new(false, 4).unwrap();
+        let first = heap.dynamic(2).unwrap();
+        let values = [[11u32, 22, 33, 44], [55, 66, 77, 88]];
+        let mut allocations = Vec::new();
+        for (i, value) in values.iter().enumerate() {
+            let (buffer, gpu, data, owner) = recording.scratch_held(480).unwrap();
+            let owner = owner.expect("pressure fallback must retain its range");
+            assert_eq!(gpu % 256, 0);
+            assert_ne!(gpu, shared);
+            assert_eq!(owner.bytes(), 512);
+            unsafe {
+                data.write_bytes(0, 512);
+                std::ptr::copy_nonoverlapping(value.as_ptr(), data.cast::<u32>(), 4);
+            }
+            allocations.push(Arc::downgrade(&owner));
+            heap.constant_at_with_upload(first + i as u32, &buffer, gpu, 480, Some(owner));
+        }
+        recording.close();
+        host.execute_sync_internal(&recording);
+        recording.reset();
+        assert!(allocations.iter().all(|r| r.upgrade().is_some()));
+        // Reuse ordinary scratch while both descriptor slots remain live.
+        for i in 0..16 {
+            let (gpu, data) = recording.scratch(512).unwrap();
+            assert_ne!(gpu, shared);
+            unsafe { data.write_bytes(i, 512) };
+            recording.close();
+            host.execute_sync_internal(&recording);
+            recording.reset();
+        }
+        const SOURCE: &str = "#define RS \"DescriptorTable(CBV(b0)),UAV(u0)\"\ncbuffer C:register(b0){uint4 value;}\nRWByteAddressBuffer output:register(u0);\n[RootSignature(RS)] [numthreads(1,1,1)] void main(){output.Store4(0,value);}";
+        let mut code: Option<ID3DBlob> = None;
+        unsafe {
+            D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("pressure"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, None).unwrap();
+            let code = code.unwrap();
+            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, bytes).unwrap();
+            let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                ..Default::default()
+            }).unwrap();
+            let read = host.read_back_buffer(32).unwrap();
+            let output = host.uav_buffer(256).unwrap();
+            recording.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+            recording.list.SetComputeRootSignature(&root);
+            recording.list.SetPipelineState(&pso);
+            for i in 0..2 {
+                recording.list.ResourceBarrier(&[super::super::transition(&output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                recording.list.SetComputeRootDescriptorTable(0, heap.gpu_handle(first + i));
+                recording.list.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
+                recording.list.Dispatch(1, 1, 1);
+                recording.list.ResourceBarrier(&[super::super::transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                recording.list.CopyBufferRegion(&read, u64::from(i) * 16, &output, 0, 16);
+                recording.list.ResourceBarrier(&[super::super::transition(&output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+            }
+            recording.close();
+            for _ in 0..16 {
+                host.execute_sync_internal(&recording);
+                let mut mapped = std::ptr::null_mut();
+                read.Map(0, None, Some(&mut mapped)).unwrap();
+                assert_eq!(std::slice::from_raw_parts(mapped.cast::<u32>(), 8), values.as_flattened());
+                read.Unmap(0, None);
+            }
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+        }
+        recording.reset();
+        heap.release(heap.id(), first, 1);
+        assert!(allocations[0].upgrade().is_none());
+        assert!(allocations[1].upgrade().is_some());
+        heap.release(heap.id(), first + 1, 1);
+        assert!(allocations[1].upgrade().is_none());
+        pressure.close();
+        pressure.reset();
+        let (again, _) = recording.scratch(CAPACITY).unwrap();
+        assert_eq!(again, shared);
+        recording.close();
+        eprintln!("128 shader words matched over 16 pressured submissions; both fallbacks released");
     }
 
     #[test]

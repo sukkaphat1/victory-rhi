@@ -7524,8 +7524,9 @@ impl HostList {
         if (1..=65536).contains(&len)
             && card_steps::stage() <= 1
             && std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0")
-            && let Some(reservation) = upload_ring::take(len)
+            && upload_ring::enabled()
         {
+            let reservation = upload_ring::take_constant(len)?;
             let (buffer, _, data) = reservation.region();
             let gpu = reservation.addresses().0;
             let reservation = std::sync::Arc::new(reservation);
