@@ -977,8 +977,16 @@ fn place<'a>(
         alignment: KIB_64,
     };
     for (i, desc) in descs.enumerate() {
-        let Some(one) = footprint(desc) else {
-            tracing::warn!(?desc, "no size for this resource");
+        // A valid individual footprint can still overflow when placed after
+        // the preceding resources. Validate the offset and end before
+        // publishing this entry, using the same failure contract as footprint.
+        let placement = footprint(desc).and_then(|one| {
+            let offset = total.size.checked_next_multiple_of(one.alignment)?;
+            let end = offset.checked_add(one.size)?;
+            Some((one, offset, end))
+        });
+        let Some((one, offset, end)) = placement else {
+            tracing::warn!(?desc, "no representable placement for this resource");
             each(
                 i,
                 AllocationInfo1 {
@@ -993,7 +1001,6 @@ fn place<'a>(
             };
         };
         tracing::debug!(?desc, ?one, "allocation info");
-        let offset = total.size.next_multiple_of(one.alignment);
         each(
             i,
             AllocationInfo1 {
@@ -1002,7 +1009,7 @@ fn place<'a>(
                 size: one.size,
             },
         );
-        total.size = offset + one.size;
+        total.size = end;
         total.alignment = total.alignment.max(one.alignment);
     }
     total
@@ -3846,6 +3853,61 @@ mod tests {
         );
         allocation_info(&mut info, std::ptr::null(), 0, 1, &texture(1, 1, 999, 1));
         assert_eq!(info.size, u64::MAX);
+    }
+
+    #[test]
+    fn allocation_info_rejects_end_overflow() {
+        let largest = u64::MAX & !(KIB_64 - 1);
+        let descs = [buffer(largest), buffer(1)];
+        assert_eq!(footprint(&descs[0]).unwrap().size, largest);
+        assert_eq!(footprint(&descs[1]).unwrap().size, KIB_64);
+        let mut each = Vec::new();
+        // Test the production helper directly first, so a regression panics
+        // within the test rather than across the device's non-unwinding ABI.
+        let total = place(descs.iter(), |_, info| each.push((info.offset, info.alignment, info.size)));
+        assert_eq!(total, AllocationInfo { size: u64::MAX, alignment: 0 });
+        assert_eq!(each, [(0, KIB_64, largest), (u64::MAX, 0, u64::MAX)]);
+        let mut info = AllocationInfo { size: 0, alignment: 0 };
+        allocation_info(&mut info, std::ptr::null(), 0, 2, descs.as_ptr());
+        assert_eq!(info, total);
+    }
+
+    #[test]
+    fn allocation_info_rejects_alignment_overflow() {
+        let largest = u64::MAX & !(KIB_64 - 1);
+        let aligned = ResourceDesc { alignment: MIB_4, ..buffer(1) };
+        let descs = [buffer(largest), aligned];
+        assert_eq!(footprint(&aligned).unwrap().alignment, MIB_4);
+        let mut each = Vec::new();
+        let total = place(descs.iter(), |_, info| each.push((info.offset, info.alignment, info.size)));
+        assert_eq!(total, AllocationInfo { size: u64::MAX, alignment: 0 });
+        assert_eq!(each, [(0, KIB_64, largest), (u64::MAX, 0, u64::MAX)]);
+
+        // The newer device method must report the same failure and mark the
+        // offending entry, rather than publishing a wrapped offset.
+        let descs = descs.map(|desc| ResourceDesc1 { desc, mip_region: [0; 3] });
+        let mut entries = std::array::from_fn::<_, 2, _>(|_| AllocationInfo1 {
+            offset: 0, alignment: 0, size: 0
+        });
+        let mut info = AllocationInfo { size: 0, alignment: 0 };
+        allocation_info2(&mut info, std::ptr::null(), 0, 2, descs.as_ptr(), entries.as_mut_ptr());
+        assert_eq!(info, total);
+        assert_eq!(entries.map(|i| (i.offset, i.alignment, i.size)), [each[0], each[1]]);
+    }
+
+    #[test]
+    fn allocation_info_preserves_representable_boundaries() {
+        let largest = u64::MAX & !(KIB_64 - 1);
+        let descs = [buffer(largest - KIB_64), buffer(1)];
+        let mut each = Vec::new();
+        let total = place(descs.iter(), |_, info| each.push((info.offset, info.alignment, info.size)));
+        assert_eq!(total, AllocationInfo { size: largest, alignment: KIB_64 });
+        assert_eq!(each, [(0, KIB_64, largest - KIB_64), (largest - KIB_64, KIB_64, KIB_64)]);
+        let descs = [buffer(1), ResourceDesc { alignment: MIB_4, ..buffer(1) }];
+        let mut each = Vec::new();
+        let total = place(descs.iter(), |_, info| each.push((info.offset, info.alignment, info.size)));
+        assert_eq!(total, AllocationInfo { size: MIB_4 + KIB_64, alignment: MIB_4 });
+        assert_eq!(each, [(0, KIB_64, KIB_64), (MIB_4, MIB_4, KIB_64)]);
     }
 
     #[test]
