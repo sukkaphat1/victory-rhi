@@ -12,6 +12,11 @@ pub struct Fake {
     pub wrote: HashMap<usize, u8>,
     pub effects: Vec<String>,
     pub overflow_clears: bool,
+    // Authored observation of the next group header at the retained flush.
+    pub overflow_next_group: Vec<u64>,
+    pub overflow_counts: Vec<(u32, u32, u32)>,
+    pub overflow_last_buffer_resource: Vec<u64>,
+    pub write_order: Vec<usize>,
 }
 
 impl Fake {
@@ -29,6 +34,7 @@ impl Fake {
         v
     }
     fn wr(&mut self, a: usize, n: usize, v: u64) {
+        self.write_order.push(a);
         for i in 0..n {
             self.wrote.insert(a + i, (v >> (8 * i)) as u8);
         }
@@ -82,6 +88,16 @@ impl Host for Fake {
     }
     fn barrier_overflow(&mut self, fl: Flavor, _ctx: usize, list: usize) {
         self.effects.push(format!("overflow {:#x}", fl.list_off));
+        let groups = self.r32(list + L_GROUP_COUNT);
+        let textures = self.r32(list + L_TEX_COUNT);
+        let buffers = self.r32(list + L_BUF_COUNT);
+        self.overflow_counts.push((groups, textures, buffers));
+        if (1..=MAX_BARRIERS).contains(&buffers) {
+            self.overflow_last_buffer_resource.push(self.r64(list + L_BUF_BARRIERS + buffers as usize * 40 + 16));
+        }
+        if groups < MAX_GROUPS {
+            self.overflow_next_group.push(self.r64(list + L_GROUPS + groups as usize * 16));
+        }
         if self.overflow_clears {
             // the title's flush clears the counters (16 bytes at +0x1B1A0 and the dword at +0x1B1B0)
             for i in 0..4 {
@@ -436,6 +452,154 @@ fn a_group_of_another_type_starts_a_new_one() {
     assert_eq!(f.r32(l + L_GROUP_COUNT), 2);
     assert_eq!(f.r32(l + L_GROUPS + 16), 1);
     assert_eq!(f.r32(l + L_GROUPS + 4), 3, "the buffer group is left alone");
+}
+
+#[test]
+fn barrier_order_full_buffer_array_flushes_before_new_group() {
+    // The earlier public BARRIER_ADD model refuses a full array even if
+    // there is room for another group: the original flushes first.
+    assert_eq!(super::super::batch3::barrier_slot(2, 1, MAX_BARRIERS), None);
+    assert_eq!(super::super::batch3::barrier_slot(0, 0, 0), Some((1, true, 1)));
+    for (thunk, flavor) in [(EMIT_GFX_THUNK, GFX), (EMIT_COMPUTE_THUNK, COMPUTE)] {
+        let mut f = world(thunk);
+        f.overflow_clears = true;
+        let (tex, _) = texture(&mut f, 0, 1, 1, 5, 7);
+        let l = CTX + flavor.list_off;
+        let unused_group = l + L_GROUPS + 32;
+        let untouched = 0x1122_3344_5566_7788;
+        f.put32(l + L_GROUP_COUNT, 2);
+        f.put32(l + L_GROUPS, 2);
+        f.put32(l + L_GROUPS + 4, MAX_BARRIERS);
+        f.put64(l + L_GROUPS + 8, (l + L_BUF_BARRIERS + 40) as u64);
+        f.put32(l + L_GROUPS + 16, 1);
+        f.put32(l + L_GROUPS + 20, 1);
+        f.put64(l + L_GROUPS + 24, (l + L_TEX_BARRIERS + 64) as u64);
+        f.put32(l + L_BUF_COUNT, MAX_BARRIERS);
+        f.put32(l + L_TEX_COUNT, 1);
+        f.put64(unused_group, untouched);
+        append_buffer(&mut f, flavor, CTX, l, 5, 6, tex);
+        assert_eq!(f.effects.len(), 1);
+        assert_eq!(f.overflow_next_group, vec![untouched], "no new group writes before flush");
+        assert_eq!(f.r64(unused_group), untouched, "no abandoned group header");
+        assert_eq!(f.r32(l + L_GROUP_COUNT), 1);
+        assert_eq!(f.r32(l + L_BUF_COUNT), 1);
+        assert_eq!(f.r32(l + L_GROUPS), 2);
+        assert_eq!(f.r64(l + L_GROUPS + 8), (l + L_BUF_BARRIERS + 40) as u64);
+    }
+}
+
+#[test]
+fn barrier_order_full_texture_array_flushes_before_new_group() {
+    for (thunk, flavor) in [(EMIT_GFX_THUNK, GFX), (EMIT_COMPUTE_THUNK, COMPUTE)] {
+        let mut f = world(thunk);
+        f.overflow_clears = true;
+        let (tex, _) = texture(&mut f, 0, 1, 1, 5, 7);
+        let l = CTX + flavor.list_off;
+        let unused_group = l + L_GROUPS + 32;
+        let untouched = 0x1122_3344_5566_7788;
+        f.put32(l + L_GROUP_COUNT, 2);
+        f.put32(l + L_GROUPS, 1);
+        f.put32(l + L_GROUPS + 4, MAX_BARRIERS);
+        f.put64(l + L_GROUPS + 8, (l + L_TEX_BARRIERS + 64) as u64);
+        f.put32(l + L_GROUPS + 16, 2);
+        f.put32(l + L_GROUPS + 20, 1);
+        f.put64(l + L_GROUPS + 24, (l + L_BUF_BARRIERS + 40) as u64);
+        f.put32(l + L_TEX_COUNT, MAX_BARRIERS);
+        f.put32(l + L_BUF_COUNT, 1);
+        f.put64(unused_group, untouched);
+        emit_texture(&mut f, flavor, l, tex, 5, 6, FULL);
+        assert_eq!(f.effects.len(), 1);
+        assert_eq!(f.overflow_next_group, vec![untouched]);
+        assert_eq!(f.r64(unused_group), untouched);
+        assert_eq!(f.r32(l + L_GROUP_COUNT), 1);
+        assert_eq!(f.r32(l + L_TEX_COUNT), 1);
+        assert_eq!(f.r32(l + L_GROUPS), 1);
+        assert_eq!(f.r64(l + L_GROUPS + 8), (l + L_TEX_BARRIERS + 64) as u64);
+    }
+}
+
+#[test]
+fn barrier_order_payload_is_complete_before_counters_and_pending_flag() {
+    for (thunk, flavor) in [(EMIT_GFX_THUNK, GFX), (EMIT_COMPUTE_THUNK, COMPUTE)] {
+        for kind in 0..3 {
+            let mut f = world(thunk);
+            let (tex, _) = texture(&mut f, 0, 1, 1, 5, 7);
+            let l = CTX + flavor.list_off;
+            let (count, last_field) = if kind == 0 {
+                append_buffer(&mut f, flavor, CTX, l, 5, 6, tex);
+                (L_BUF_COUNT, L_BUF_BARRIERS + 40 + 32)
+            } else {
+                let r = if kind == 1 { FULL } else { Range { w0: 0, w1: 0x21, w2: 0x1001 } };
+                emit_texture(&mut f, flavor, l, tex, 5, 6, r);
+                (L_TEX_COUNT, L_TEX_BARRIERS + 64 + 0x38)
+            };
+            let order = |a| f.write_order.iter().position(|&b| b == a).unwrap();
+            assert!(order(l + last_field) < order(l + count), "record before barrier count");
+            assert!(order(l + count) < order(l + L_GROUP_COUNT), "count before group count");
+            assert!(order(l + L_GROUP_COUNT) < order(CTX + CTX_FLAGS), "group count before pending flag");
+            assert_eq!(f.r32(l + count), 1);
+            assert_eq!(f.r8(CTX + CTX_FLAGS) & 2, 2);
+        }
+    }
+}
+
+#[test]
+fn barrier_order_full_group_array_can_join_existing_kind() {
+    assert_eq!(super::super::batch3::barrier_slot(MAX_GROUPS, 2, 1), Some((MAX_GROUPS, false, 2)));
+    let mut f = world(EMIT_GFX_THUNK);
+    let (tex, _) = texture(&mut f, 0, 1, 1, 5, 7);
+    let l = CTX + LIST_GFX;
+    let last = l + L_GROUPS + (MAX_GROUPS as usize - 1) * 16;
+    f.put32(l + L_GROUP_COUNT, MAX_GROUPS);
+    f.put32(last, 2);
+    f.put32(last + 4, 1);
+    f.put64(last + 8, (l + L_BUF_BARRIERS + 40) as u64);
+    f.put32(l + L_BUF_COUNT, 1);
+    append_buffer(&mut f, GFX, CTX, l, 5, 6, tex);
+    assert!(f.effects.is_empty());
+    assert_eq!(f.r32(l + L_GROUP_COUNT), MAX_GROUPS);
+    assert_eq!(f.r32(l + L_BUF_COUNT), 2);
+    assert_eq!(f.r32(last + 4), 2);
+    assert_eq!(f.r64(last + 8), (l + L_BUF_BARRIERS + 40) as u64);
+}
+
+#[test]
+fn barrier_order_alias_member_finishes_before_root_flush_and_transition() {
+    // The documented alias contract moves the member to 0x11c before
+    // emitting the root's transition out of 0x1c. Arrange for the root to
+    // exhaust its array, after the member has joined a buffer group.
+    let mut f = world(EMIT_GFX_THUNK);
+    f.overflow_clears = true;
+    let (root, root_rec) = texture(&mut f, 0, 1, 1, 0x1C, 7);
+    let (member, member_rec) = texture(&mut f, 1, 1, 1, 5, 7);
+    f.put16(member + 0x10, 0);
+    let group = 0x6000_0000;
+    f.put64(root + 0x30, group as u64);
+    f.put64(group, 2);
+    f.put32(group + 0x14, 1);
+    f.put64(group + 0x18, member as u64);
+    let l = CTX + LIST_GFX;
+    f.put32(l + L_GROUP_COUNT, 2);
+    f.put32(l + L_GROUPS, 1);
+    f.put32(l + L_GROUPS + 4, MAX_BARRIERS);
+    f.put64(l + L_GROUPS + 8, (l + L_TEX_BARRIERS + 64) as u64);
+    f.put32(l + L_GROUPS + 16, 2);
+    f.put32(l + L_GROUPS + 20, 1);
+    f.put64(l + L_GROUPS + 24, (l + L_BUF_BARRIERS + 40) as u64);
+    f.put32(l + L_TEX_COUNT, MAX_BARRIERS);
+    f.put32(l + L_BUF_COUNT, 1);
+    let untouched = 0x1122_3344_5566_7788;
+    f.put64(l + L_GROUPS + 32, untouched);
+    front(&mut f, CTX, 0, root, FULL, 5);
+    assert_eq!(f.overflow_counts, vec![(2, MAX_BARRIERS, 2)]);
+    assert_eq!(f.overflow_last_buffer_resource, vec![f.r64(member + 0x20)]);
+    assert_eq!(f.overflow_next_group, vec![untouched]);
+    assert_eq!(f.r32(l + L_TEX_COUNT), 1);
+    assert_eq!(f.r32(l + L_BUF_COUNT), 0);
+    assert_eq!(f.r64(l + L_TEX_BARRIERS + 64 + 0x18), f.r64(root + 0x20));
+    assert_eq!(f.r32(l + L_TEX_BARRIERS + 64 + 0x38), 1);
+    assert_eq!(column(&f, root_rec, 1), vec![(5, 7)]);
+    assert_eq!(column(&f, member_rec, 1), vec![(0x1000_001C, 7)]);
 }
 
 #[test]

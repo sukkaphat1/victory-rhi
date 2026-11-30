@@ -615,34 +615,21 @@ struct Slot {
 fn reserve<H: Host>(h: &mut H, fl: Flavor, ctx: usize, l: usize, ty: u32, count_at: usize) -> Slot {
     let groups = h.r32(l + L_GROUP_COUNT);
     let base = l + L_GROUPS;
-    let mut group;
-    let mut group_at;
-    let mut fresh = true;
-    if groups == 0 {
-        group = 1;
-        group_at = base;
-    } else if h.r32(base + groups as usize * 16 - 16) == ty {
-        group = groups;
-        group_at = base + groups as usize * 16 - 16;
-        fresh = false;
-    } else {
-        group = groups + 1;
-        if group > MAX_GROUPS {
-            h.barrier_overflow(fl, ctx, l);
-            group = 1;
-        }
-        group_at = base + group as usize * 16 - 16;
-    }
-    if fresh {
-        h.w64(group_at, u64::from(ty));
-    }
+    let mut fresh = groups == 0 || h.r32(base + groups as usize * 16 - 16) != ty;
+    let mut group = groups + u32::from(fresh);
     let mut index = h.r32(l + count_at).wrapping_add(1);
-    if index > MAX_BARRIERS {
+    // Like batch3's barrier_slot, decide whether either array needs a
+    // flush before writing a new group. The retained flush may also retire
+    // the list; do not leave an abandoned header in its old arrays.
+    if group > MAX_GROUPS || index > MAX_BARRIERS {
         h.barrier_overflow(fl, ctx, l);
         group = 1;
-        group_at = base;
         index = 1;
-        h.w64(base, u64::from(ty));
+        fresh = true;
+    }
+    let group_at = base + (group as usize - 1) * 16;
+    if fresh {
+        h.w64(group_at, u64::from(ty));
     }
     Slot {
         group,
@@ -651,13 +638,17 @@ fn reserve<H: Host>(h: &mut H, fl: Flavor, ctx: usize, l: usize, ty: u32, count_
     }
 }
 
-/// The common tail: the group's count and first pointer, the counters, the context's flag.
-fn commit<H: Host>(h: &mut H, ctx: usize, l: usize, s: &Slot, count_at: usize, first_ptr: usize) {
+/// Extend the selected group (before filling the barrier, as in batch3).
+fn link_barrier<H: Host>(h: &mut H, s: &Slot, first_ptr: usize) {
     let seen = h.r32(s.group_at + 4);
     h.w32(s.group_at + 4, seen.wrapping_add(1));
     if seen == 0 {
         h.w64(s.group_at + 8, first_ptr as u64);
     }
+}
+
+/// Publish the list counters and pending flag only after the record is filled.
+fn commit<H: Host>(h: &mut H, ctx: usize, l: usize, s: &Slot, count_at: usize) {
     h.w32(l + count_at, s.index);
     h.w32(l + L_GROUP_COUNT, s.group);
     let f = h.r8(ctx + CTX_FLAGS);
@@ -702,7 +693,7 @@ pub fn append_texture_range<H: Host>(
 ) {
     let s = reserve(h, fl, ctx, l, 1, L_TEX_COUNT);
     let at = l + L_TEX_BARRIERS + s.index as usize * 64;
-    commit(h, ctx, l, &s, L_TEX_COUNT, at);
+    link_barrier(h, &s, at);
     put_six(h, at, v);
     let resource = h.r64(tex + 0x20);
     h.w64(at + 0x18, resource);
@@ -713,6 +704,7 @@ pub fn append_texture_range<H: Host>(
     h.w32(at + 0x30, plane);
     h.w32(at + 0x34, 1 + u32::from(passes < planes_total));
     h.w32(at + 0x38, flags);
+    commit(h, ctx, l, &s, L_TEX_COUNT);
 }
 
 /// `0x99F0 (list, &desc)` as the title's callers pass it (`0x4DC0050`): the description holds pointers to the six
@@ -764,7 +756,7 @@ pub fn append_texture_whole<H: Host>(
 ) {
     let s = reserve(h, fl, ctx, l, 1, L_TEX_COUNT);
     let at = l + L_TEX_BARRIERS + s.index as usize * 64;
-    commit(h, ctx, l, &s, L_TEX_COUNT, at);
+    link_barrier(h, &s, at);
     put_six(h, at, v);
     let resource = h.r64(tex + 0x20);
     h.w64(at + 0x18, resource);
@@ -773,6 +765,7 @@ pub fn append_texture_whole<H: Host>(
     h.w64(at + 0x28, 0);
     h.w64(at + 0x30, 0);
     h.w32(at + 0x38, flags);
+    commit(h, ctx, l, &s, L_TEX_COUNT);
 }
 
 /// `0x95E0` / `0x9C30`: a buffer barrier `{sync, sync, access, access, resource, 0, -1}` (40 bytes).
@@ -787,7 +780,7 @@ pub fn append_buffer<H: Host>(
 ) {
     let s = reserve(h, fl, ctx, l, 2, L_BUF_COUNT);
     let at = l + L_BUF_BARRIERS + s.index as usize * 40;
-    commit(h, ctx, l, &s, L_BUF_COUNT, at);
+    link_barrier(h, &s, at);
     let dl = h.r8(ctx + CTX_MODE) != 0;
     h.w32(at, batch2::usage_sync(from, dl, false));
     h.w32(at + 4, batch2::usage_sync(to, dl, false));
@@ -797,6 +790,7 @@ pub fn append_buffer<H: Host>(
     h.w64(at + 16, resource);
     h.w64(at + 24, 0);
     h.w64(at + 32, u64::MAX);
+    commit(h, ctx, l, &s, L_BUF_COUNT);
 }
 
 // ---- the emit: one transition of a texture ----
