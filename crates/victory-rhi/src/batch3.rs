@@ -35,6 +35,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 static REPLACE_DISPATCH_C: AtomicBool = AtomicBool::new(false);
 static DISPATCH_C_REPLACED: AtomicU64 = AtomicU64::new(0);
 static DISPATCH_C_FALLBACK: AtomicU64 = AtomicU64::new(0);
+static REPLACE_DISPATCH_G: AtomicBool = AtomicBool::new(false);
+static DISPATCH_G_REPLACED: AtomicU64 = AtomicU64::new(0);
+static DISPATCH_G_FALLBACK: AtomicU64 = AtomicU64::new(0);
+static REPLACE_FLUSH: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+static FLUSH_REPLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static FLUSH_FALLBACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 // ---- the title's globals (offsets in the image) ----
 
@@ -379,13 +385,24 @@ fn all() -> [(&'static Shadow, usize); 15] {
 pub(super) fn install(base: usize, size: usize) {
     shadow::BASE.store(base, Relaxed);
     for (s, wrapper) in all() {
-        let replace = s.name == DISPATCH_C.name && super::Mode::of(s.name) == super::Mode::On;
+        let flush_index = match s.name {
+            "COMPUTE_FLUSH" => Some(0),
+            "COMPUTE_FLUSH_L" => Some(1),
+            _ => None,
+        };
+        let replace = (s.name == DISPATCH_C.name || s.name == DISPATCH_G.name || flush_index.is_some()) && super::Mode::of(s.name) == super::Mode::On;
         if !replace && !shadow::wanted(s.name) {
             continue;
         }
         if shadow::install(base, size, s, wrapper).is_ok() {
             if replace {
-                REPLACE_DISPATCH_C.store(true, Relaxed);
+                if let Some(i) = flush_index {
+                    REPLACE_FLUSH[i].store(true, Relaxed);
+                } else if s.name == DISPATCH_G.name {
+                    REPLACE_DISPATCH_G.store(true, Relaxed);
+                } else {
+                    REPLACE_DISPATCH_C.store(true, Relaxed);
+                }
             }
             eprintln!("VIctory: VICTORY_HOOK_{}={}", s.name, if replace { "1" } else { "check" });
         }
@@ -400,6 +417,16 @@ pub(super) fn summary() -> Option<String> {
             if s.name == DISPATCH_C.name && REPLACE_DISPATCH_C.load(Relaxed) {
                 format!("DISPATCH_C {} replaced, {} original fallback",
                     DISPATCH_C_REPLACED.load(Relaxed), DISPATCH_C_FALLBACK.load(Relaxed))
+            } else if s.name == DISPATCH_G.name && REPLACE_DISPATCH_G.load(Relaxed) {
+                format!("DISPATCH_G {} replaced, {} original fallback",
+                    DISPATCH_G_REPLACED.load(Relaxed), DISPATCH_G_FALLBACK.load(Relaxed))
+            } else if let Some(i) = match s.name {
+                "COMPUTE_FLUSH" => Some(0),
+                "COMPUTE_FLUSH_L" => Some(1),
+                _ => None,
+            } && REPLACE_FLUSH[i].load(Relaxed) {
+                format!("{} {} replaced, {} original fallback", s.name,
+                    FLUSH_REPLACED[i].load(Relaxed), FLUSH_FALLBACK[i].load(Relaxed))
             } else { s.stats.line() }
         }).collect();
     (!parts.is_empty()).then(|| parts.join("; "))
@@ -975,9 +1002,177 @@ pub fn flush(m: &mut Mem, log: &mut Vec<Call>, ctx: usize, f: Flavor) -> Out {
     Out::Done
 }
 
+/// Preflight the whole supported vtable path before making a write or call.
+/// This keeps the original allocator/callback/inline paths available without
+/// ever replaying a partially executed flush. Objects are live and owned by
+/// the recording thread as required by the original entrypoint.
+#[derive(Clone, Copy)]
+enum FlushOp {
+    Write(usize, u64),
+    Pipeline(usize, usize, usize),
+    Signature(usize, usize),
+    Barriers(usize, usize, u32, usize),
+    Root(usize, u32, u64),
+    Constants(usize, u32, u32, usize),
+}
+
+/// Bounded by four tables, two eight-entry root-view arrays, one constant
+/// write, pipeline/signature/barrier operations and their state stores.
+/// Avoid a heap allocation on every draw/dispatch state flush.
+struct FlushPlan {
+    ops: [Option<FlushOp>; 40],
+    len: usize,
+}
+
+impl FlushPlan {
+    fn new() -> Self { Self { ops: [None; 40], len: 0 } }
+    fn push(&mut self, op: FlushOp) {
+        self.ops[self.len] = Some(op);
+        self.len += 1;
+    }
+}
+
+fn prepare_flush(ctx: usize, f: Flavor, merged_mask: Option<u64>) -> Option<FlushPlan> {
+    if ctx == 0 { return None; }
+    // SAFETY: documented fields of the live context, state, pipeline and list.
+    unsafe {
+        let q = |a: usize| (a as *const u64).read_unaligned();
+        let b = |a: usize| (a as *const u8).read();
+        let list = q(ctx + f.list_at) as usize;
+        let state = q(ctx + 0x10) as usize;
+        if list == 0 || state == 0 || q(list + 0x18) < q(list + 0x30) {
+            return None;
+        }
+        let table = q(list) as usize;
+        if table == 0 { return None; }
+        let method = |slot: u16| {
+            let at = q(table + usize::from(slot)) as usize;
+            (at != 0).then_some(at)
+        };
+        let mut ops = FlushPlan::new();
+        let mut mask = merged_mask.unwrap_or_else(|| q(ctx + f.mask_at));
+        let pso = q(state + 0x120) as usize;
+        if q(ctx + f.pso_at) != pso as u64 &&
+            (!f.main || q(state + 0x50) & 0x300000000000000 != 0x200000000000000) {
+            if pso == 0 { return None; }
+            ops.push(FlushOp::Write(ctx + f.pso_at, pso as u64));
+            ops.push(FlushOp::Pipeline(method(ls::SET_PIPELINE)?, list, pso));
+            if f.main {
+                ops.push(FlushOp::Write(ctx + 0x123B0, 0));
+                ops.push(FlushOp::Write(ctx + 0x12520, 0x3fffffdffff));
+            }
+        }
+        let rs = q(state + 0x118) as usize;
+        if q(ctx + f.rs_at) != rs as u64 {
+            if rs == 0 { return None; }
+            ops.push(FlushOp::Signature(method(ls::COMPUTE_ROOT_SIGNATURE)?, rs));
+            ops.push(FlushOp::Write(ctx + f.rs_at, rs as u64));
+            mask |= 0x70u64 << 32;
+            ops.push(FlushOp::Write(ctx + f.mask_at, mask));
+        }
+        let obj = ctx + f.obj_at;
+        let count = (obj.wrapping_add(0x1B1A0) as *const u32).read_unaligned();
+        if count != 0 {
+            // The model describes 256 entries. Require the already-created
+            // list to match, rather than guessing a lazy creation contract.
+            if count > 256 || q(obj + 0x48) as usize != list { return None; }
+            ops.push(FlushOp::Barriers(method(ls::BARRIER_GROUPS)?, obj, count, obj + 0xA0));
+        }
+        for i in 0..4usize {
+            let param = b(state + 0x108 + i);
+            if param == 0xff { continue; }
+            let cur_at = ctx + f.cur_tables + i * 8;
+            let cur = q(cur_at);
+            let send = if (mask >> i) & 0x1011 != 0 || cur == 0 {
+                let pending = q(ctx + f.pend_tables + i * 8);
+                if pending == 0 { return None; } // title ring allocation
+                ops.push(FlushOp::Write(cur_at, pending));
+                Some(pending)
+            } else if mask & (1 << 17) != 0 { Some(cur) } else { None };
+            if let Some(address) = send {
+                ops.push(FlushOp::Root(method(ls::COMPUTE_TABLE)?, u32::from(param), address));
+            }
+        }
+        for (bit, first, count, saved, slot) in [
+            (36, 0x110, 0x111, 0xDAC0, ls::COMPUTE_SRV),
+            (37, 0x112, 0x113, 0xDB00, ls::COMPUTE_UAV),
+        ] {
+            if mask >> bit & 1 == 0 { continue; }
+            let n = u32::from(b(state + count));
+            // Only the documented eight-qword arrays, not adjoining fields.
+            if n > 8 { return None; }
+            if n != 0 {
+                let first = u32::from(b(state + first));
+                let entry = method(slot)?;
+                for k in 0..n {
+                    ops.push(FlushOp::Root(entry, first + k, q(ctx + saved + k as usize * 8)));
+                }
+            }
+        }
+        let n = u32::from(b(state + 0x10F));
+        if mask >> 38 & 1 != 0 && n != 0 {
+            ops.push(FlushOp::Constants(method(ls::COMPUTE_CONSTANTS)?,
+                u32::from(b(state + 0x10E)), n, ctx + f.consts_at));
+        }
+        ops.push(FlushOp::Write(ctx + f.mask_at, 0));
+        Some(ops)
+    }
+}
+
+fn execute_flush(list: usize, ops: FlushPlan) {
+    // SAFETY: the preflight obtained every entry from this live list's table.
+    // Execute in model order; no fallback is possible after the first write.
+    unsafe {
+        for op in ops.ops[..ops.len].iter().flatten().copied() {
+            match op {
+                FlushOp::Write(at, v) => (at as *mut u64).write_unaligned(v),
+                FlushOp::Pipeline(entry, list, pso) => {
+                    std::ptr::copy_nonoverlapping((pso + 0x10) as *const u8,
+                        (list + 0x544) as *mut u8, 32);
+                    let call: extern "win64" fn(usize, usize) = std::mem::transmute(entry);
+                    call(list, pso);
+                }
+                FlushOp::Signature(entry, rs) => {
+                    let call: extern "win64" fn(usize, usize) = std::mem::transmute(entry);
+                    call(list, rs);
+                }
+                FlushOp::Barriers(entry, obj, n, groups) => {
+                    let call: extern "win64" fn(usize, u32, usize) = std::mem::transmute(entry);
+                    call(list, n, groups);
+                    std::ptr::write_bytes((obj + 0x1B1A0) as *mut u8, 0, 24);
+                }
+                FlushOp::Root(entry, param, address) => {
+                    let call: extern "win64" fn(usize, u32, u64) = std::mem::transmute(entry);
+                    call(list, param, address);
+                }
+                FlushOp::Constants(entry, param, n, values) => {
+                    let call: extern "win64" fn(usize, u32, u32, usize, u32) = std::mem::transmute(entry);
+                    call(list, param, n, values, 0);
+                }
+            }
+        }
+    }
+}
+
+fn replace_flush(ctx: usize, f: Flavor) -> bool {
+    let Some(ops) = prepare_flush(ctx, f, None) else { return false; };
+    let list = unsafe { ((ctx + f.list_at) as *const usize).read_unaligned() };
+    execute_flush(list, ops);
+    true
+}
+
 extern "win64" fn flush_g_w(ctx: usize) {
     // SAFETY: the stub is the title's function with this signature.
     let orig: extern "win64" fn(usize) = unsafe { std::mem::transmute(COMPUTE_FLUSH.original()) };
+    if REPLACE_FLUSH[0].load(Relaxed) {
+        if replace_flush(ctx, FLAVOR_MAIN) {
+            FLUSH_REPLACED[0].fetch_add(1, Relaxed);
+        } else {
+            FLUSH_FALLBACK[0].fetch_add(1, Relaxed);
+            orig(ctx);
+        }
+        return;
+    }
     let mut plan = Plan::default();
     if !flush_plan(&probe(), &mut plan, ctx, FLAVOR_MAIN) {
         COMPUTE_FLUSH.stats.calls.fetch_add(1, Relaxed);
@@ -990,6 +1185,15 @@ extern "win64" fn flush_g_w(ctx: usize) {
 extern "win64" fn flush_l_w(ctx: usize) {
     // SAFETY: as `flush_g_w`.
     let orig: extern "win64" fn(usize) = unsafe { std::mem::transmute(COMPUTE_FLUSH_L.original()) };
+    if REPLACE_FLUSH[1].load(Relaxed) {
+        if replace_flush(ctx, FLAVOR_LIST) {
+            FLUSH_REPLACED[1].fetch_add(1, Relaxed);
+        } else {
+            FLUSH_FALLBACK[1].fetch_add(1, Relaxed);
+            orig(ctx);
+        }
+        return;
+    }
     let mut plan = Plan::default();
     if !flush_plan(&probe(), &mut plan, ctx, FLAVOR_LIST) {
         COMPUTE_FLUSH_L.stats.calls.fetch_add(1, Relaxed);
@@ -1108,28 +1312,65 @@ pub fn model_dispatch(m: &mut Mem, log: &mut Vec<Call>, ctx: usize, main: bool, 
 extern "win64" fn dispatch_g_w(ctx: usize, x: u32, y: u32, z: u32) {
     // SAFETY: the stub is the title's function with this signature (it ends in a tail call of the list's Dispatch).
     let orig: extern "win64" fn(usize, u32, u32, u32) = unsafe { std::mem::transmute(DISPATCH_G.original()) };
+    if REPLACE_DISPATCH_G.load(Relaxed) {
+        if replace_dispatch(ctx, FLAVOR_MAIN, x, y, z, REPLACE_FLUSH[0].load(Relaxed)) {
+            DISPATCH_G_REPLACED.fetch_add(1, Relaxed);
+        } else {
+            DISPATCH_G_FALLBACK.fetch_add(1, Relaxed);
+            orig(ctx, x, y, z);
+        }
+        return;
+    }
     let Some(plan) = main_plan(&probe(), ctx) else {
         return left_out(&DISPATCH_G, || orig(ctx, x, y, z));
     };
     run(&DISPATCH_G, plan, || orig(ctx, x, y, z), |m, log| model_dispatch(m, log, ctx, true, [x, y, z]), args!(ctx, x, y, z));
 }
 
-/// Only the clean-state, no-inline-room path of the documented model.
-/// Caller supplies a live recording context/list, exactly as for the original.
-/// Every rejection precedes any side effect, so the original can run unchanged.
-fn replace_clean_dispatch(ctx: usize, x: u32, y: u32, z: u32) -> bool {
+/// The no-inline-room path of both documented dispatch models, including
+/// supported dirty-state flushes when that replacement is also enabled.
+/// Preflight the entire call before changing the pending mask or issuing work.
+fn replace_dispatch(ctx: usize, f: Flavor, x: u32, y: u32, z: u32, allow_flush: bool) -> bool {
     if ctx == 0 { return false; }
     // SAFETY: live title context and list at the documented offsets; the
     // same ownership and synchronization contract as the original wrapper.
     unsafe {
         let read = |p: usize, offset: usize| (p.wrapping_add(offset) as *const usize).read_unaligned();
-        if read(ctx, 0x20) != 0 { return false; }
-        let list = read(ctx, 0x12348);
+        let pending = read(ctx, 0x20) as u64;
+        let list = read(ctx, f.list_at);
         if list == 0 || read(list, 0x18) < read(list, 0x28) { return false; }
         let table = read(list, 0);
         if table == 0 { return false; }
         let entry = read(table, 0x70);
         if entry == 0 { return false; }
+        let (lane0, mask) = if f.main {
+            // A clean pending word does not need to read the image's masks.
+            let (c0, c1) = if pending == 0 { (0, 0) } else {
+                if base() == 0 { return false; }
+                (read(base(), DIRTY_MASKS) as u64, read(base(), DIRTY_MASKS + 8) as u64)
+            };
+            ((pending & c0) | read(ctx, 0x12520) as u64,
+             (pending & c1) | read(ctx, 0x12528) as u64)
+        } else { (0, pending) };
+        if mask & CALLBACK_BITS != 0 && read(ctx, 0x122C0) != 0 { return false; }
+        let ops = if mask != 0 {
+            if !allow_flush { return false; }
+            let Some(ops) = prepare_flush(ctx, f, Some(mask)) else { return false; };
+            Some(ops)
+        } else { None };
+        let write = |at: usize, v: u64| (at as *mut u64).write_unaligned(v);
+        if f.main {
+            write(ctx + 0x12520, lane0);
+            write(ctx + 0x12528, mask);
+            write(ctx + 0x20, 0);
+        }
+        if let Some(ops) = ops {
+            execute_flush(list, ops);
+            FLUSH_REPLACED[usize::from(!f.main)].fetch_add(1, Relaxed);
+        }
+        if f.main && mask & LANE0_BITS != 0 {
+            write(ctx + 0x12520, read(ctx, 0x12520) as u64 | LANE0_BITS);
+        }
         let dispatch: extern "win64" fn(usize, u32, u32, u32) = std::mem::transmute(entry);
         dispatch(list, x, y, z);
         true
@@ -1140,7 +1381,7 @@ extern "win64" fn dispatch_c_w(ctx: usize, x: u32, y: u32, z: u32) {
     // SAFETY: as `dispatch_g_w`.
     let orig: extern "win64" fn(usize, u32, u32, u32) = unsafe { std::mem::transmute(DISPATCH_C.original()) };
     if REPLACE_DISPATCH_C.load(Relaxed) {
-        if replace_clean_dispatch(ctx, x, y, z) {
+        if replace_dispatch(ctx, FLAVOR_LIST, x, y, z, REPLACE_FLUSH[1].load(Relaxed)) {
             DISPATCH_C_REPLACED.fetch_add(1, Relaxed);
         } else {
             DISPATCH_C_FALLBACK.fetch_add(1, Relaxed);
@@ -1224,6 +1465,10 @@ extern "win64" fn indirect_mesh_w(ctx: usize, ptr: usize) {
     };
     run(&INDIRECT_MESH, plan, || orig(ctx, ptr), |m, log| model_indirect_mesh(m, log, ctx, ptr), args!(ctx, ptr));
 }
+
+#[cfg(test)]
+#[path = "compute_flush_gpu_test.rs"]
+mod compute_flush_gpu_test;
 
 #[cfg(test)]
 mod tests {
@@ -1827,6 +2072,136 @@ mod tests {
         f.set(ctx + 0x20, 8, 0x30000000000);
         f.set(ctx + 0x122C0, 8, 1);
         assert_eq!(f.exec(&plan, |m, log| model_dispatch(m, log, ctx, false, [1, 2, 3])).0, Out::Skip);
+    }
+
+    #[test]
+    fn compute_flush12_actual_wrappers_match_model_and_fall_back_atomically() {
+        use std::sync::atomic::AtomicUsize;
+        static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+        extern "win64" fn original(_: usize) { ORIGINAL.fetch_add(1, Relaxed); }
+        extern "win64" fn pipeline(l: usize, p: usize) {
+            calllog::push(calllog::list_call(ls::SET_PIPELINE, l as u64, &[p as u64], &[]));
+        }
+        extern "win64" fn signature(l: usize, p: usize) {
+            calllog::push(calllog::list_call(ls::COMPUTE_ROOT_SIGNATURE, l as u64, &[p as u64], &[]));
+        }
+        extern "win64" fn barriers(l: usize, n: u32, p: usize) {
+            calllog::push(calllog::list_call(ls::BARRIER_GROUPS, l as u64,
+                &[n as u64], &calllog::barrier_blob(n, p as *const u8)));
+        }
+        extern "win64" fn table(l: usize, p: u32, a: u64) {
+            calllog::push(calllog::list_call(ls::COMPUTE_TABLE, l as u64, &[p as u64, a], &[]));
+        }
+        extern "win64" fn srv(l: usize, p: u32, a: u64) {
+            calllog::push(calllog::list_call(ls::COMPUTE_SRV, l as u64, &[p as u64, a], &[]));
+        }
+        extern "win64" fn uav(l: usize, p: u32, a: u64) {
+            calllog::push(calllog::list_call(ls::COMPUTE_UAV, l as u64, &[p as u64, a], &[]));
+        }
+        extern "win64" fn constants(l: usize, p: u32, n: u32, a: usize, offset: u32) {
+            let bytes = unsafe { std::slice::from_raw_parts(a as *const u8, n as usize * 4) };
+            calllog::push(calllog::list_call(ls::COMPUTE_CONSTANTS, l as u64,
+                &[p as u64, n as u64, offset as u64], bytes));
+        }
+        extern "win64" fn dispatch(l: usize, x: u32, y: u32, z: u32) {
+            calllog::push(calllog::list_call(ls::DISPATCH, l as u64,
+                &[x as u64, y as u64, z as u64], &[]));
+        }
+        for (i, f, site, wrapper) in [
+            (0, FLAVOR_MAIN, &COMPUTE_FLUSH, flush_g_w as extern "win64" fn(usize)),
+            (1, FLAVOR_LIST, &COMPUTE_FLUSH_L, flush_l_w as extern "win64" fn(usize)),
+        ] {
+            let mut vt = vec![0usize; 0x498 / 8];
+            for (slot, entry) in [
+                (ls::SET_PIPELINE, pipeline as *const () as usize),
+                (ls::COMPUTE_ROOT_SIGNATURE, signature as *const () as usize),
+                (ls::BARRIER_GROUPS, barriers as *const () as usize),
+                (ls::COMPUTE_TABLE, table as *const () as usize),
+                (ls::COMPUTE_SRV, srv as *const () as usize),
+                (ls::COMPUTE_UAV, uav as *const () as usize),
+                (ls::COMPUTE_CONSTANTS, constants as *const () as usize),
+                (ls::DISPATCH, dispatch as *const () as usize),
+            ] { vt[usize::from(slot) / 8] = entry; }
+            let mut list = vec![0usize; 0x600 / 8];
+            let mut ctx = vec![0usize; 0x48000 / 8];
+            let mut state = vec![0usize; 0x128 / 8];
+            let pso = vec![0x1122334455667788usize; 8];
+            list[0] = vt.as_ptr() as usize;
+            let l = list.as_mut_ptr() as usize;
+            let c = ctx.as_mut_ptr() as usize;
+            let s = state.as_mut_ptr() as usize;
+            let obj = c + f.obj_at;
+            unsafe {
+                let put = |a: usize, n: u64| (a as *mut u64).write_unaligned(n);
+                put(c + f.list_at, l as u64);
+                put(c + 0x10, s as u64);
+                put(s + 0x120, pso.as_ptr() as u64);
+                put(s + 0x118, 0x1001);
+                put(s + 0x108, 0x0307_0000_ffff_ff02);
+                // Two SRVs, one UAV, then three constants.
+                put(s + 0x110, 0x0000_0000_0108_0205);
+                put(c + f.pend_tables, 0x7700);
+                put(c + 0xDAC0, 0xAA00);
+                put(c + 0xDAC8, 0xAA10);
+                put(c + 0xDB00, 0xBB00);
+                put(c + f.consts_at, 0x0000_0002_0000_0001);
+                ( (c + f.consts_at + 8) as *mut u32).write_unaligned(3);
+                put(c + f.mask_at, 1 | 1 << 36 | 1 << 37 | 1 << 38);
+                put(obj + 0x48, l as u64);
+                put(obj + 0x1B1A0, 1);
+                put(obj + 0xA0, 1); // one empty texture group
+            }
+            let old = site.tramp.swap(original as *const () as usize, Relaxed);
+            let mode = REPLACE_FLUSH[i].swap(true, Relaxed);
+            let mut plan = Plan::default();
+            assert!(flush_plan(&probe(), &mut plan, c, f));
+            let mut expected: Vec<_> = plan.0.iter().map(|&(a,n)| snap::read(a,n)).collect();
+            let mut calls = Vec::new();
+            assert_eq!(flush(&mut Mem::new(&plan.0, &mut expected, &real_bytes, base()), &mut calls, c, f), Out::Done);
+            let initial_ctx = ctx.clone();
+            let initial_list = list.clone();
+            let orig_before = ORIGINAL.load(Relaxed);
+            let (_, actual) = calllog::scope(|| wrapper(c));
+            let actual_regions: Vec<_> = plan.0.iter().map(|&(a,n)| snap::read(a,n)).collect();
+            let call_diff = calllog::compare(&calls, &actual);
+            let bytes_diff = snap::diff(&plan.0, &expected, &actual_regions);
+            let original_after = ORIGINAL.load(Relaxed);
+            // The dispatch replacement uses the exact same state plan.
+            ctx.copy_from_slice(&initial_ctx);
+            list.copy_from_slice(&initial_list);
+            let (_, dispatch_calls) = calllog::scope(|| {
+                assert!(replace_dispatch(c, f, 3, 5, 7, true));
+                assert!(replace_dispatch(c, f, 8, 9, 10, true));
+            });
+            let mut expected_dispatch = calls.clone();
+            expected_dispatch.push(calllog::list_call(ls::DISPATCH, l as u64, &[3,5,7], &[]));
+            expected_dispatch.push(calllog::list_call(ls::DISPATCH, l as u64, &[8,9,10], &[]));
+            assert!(calllog::compare(&expected_dispatch, &dispatch_calls).is_ok());
+            assert_eq!(ctx[f.mask_at / 8], 0);
+            // Rejection must leave even earlier pipeline/signature writes untouched.
+            ctx[f.pso_at / 8] = 0;
+            ctx[f.pend_tables / 8] = 0;
+            ctx[f.mask_at / 8] = 1;
+            let before_ctx = ctx.clone();
+            let before_list = list.clone();
+            let (supported, skipped) = calllog::scope(|| replace_dispatch(c, f, 1, 1, 1, true));
+            assert!(!supported);
+            assert!(skipped.is_empty());
+            assert_eq!(ctx, before_ctx);
+            assert_eq!(list, before_list);
+            let (_, rejected) = calllog::scope(|| wrapper(c));
+            let final_original = ORIGINAL.load(Relaxed);
+            REPLACE_FLUSH[i].store(mode, Relaxed);
+            site.tramp.store(old, Relaxed);
+            assert_eq!(original_after, orig_before, "supported path called original");
+            assert!(call_diff.is_ok(), "{call_diff:?}");
+            assert!(bytes_diff.is_ok(), "{bytes_diff:?}");
+            assert_eq!(calls.len(), 8);
+            assert_eq!(final_original, original_after + 1);
+            assert!(rejected.is_empty());
+            assert_eq!(ctx, before_ctx);
+            assert_eq!(list, before_list);
+        }
     }
 
     #[test]
