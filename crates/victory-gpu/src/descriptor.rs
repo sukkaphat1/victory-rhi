@@ -228,12 +228,13 @@ fn mirror(handle: u64) {
 
 /// Layer 1: the main heap of the title is made of the descriptor part (regions A and B, `ab_bytes` from its start) and
 /// the constant ring after it. The descriptor part is told by the writers (with `1`: not write-watched); the ring part
-/// carries constants as well as tables, and stays write-watched in both modes. Called when the init of the title returns.
+/// carries constants as well as tables, and stays write-watched in both modes where possible. In replacement mode
+/// the consumer scans the ring if watching fails. Called when the init of the title returns.
 #[cfg(windows)]
 pub fn split_main_heap(start: u64, ab_bytes: u64) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(from, end, at) in heaps.iter() {
-        if !(from..end).contains(&start) {
+        if from != start {
             continue;
         }
         // SAFETY: registered heaps are live (removed when dropped).
@@ -241,20 +242,36 @@ pub fn split_main_heap(start: u64, ab_bytes: u64) {
         let (Some(notes), Some(step)) = (heap.notes, increment(heap.desc.kind)) else {
             continue;
         };
-        let ab = ab_bytes.min(end - from);
-        let records = (ab / u64::from(step)) as usize;
-        notes.hook.split(records);
-        notes.dev.split(records);
+        // The documented base is the beginning of the main view heap. A
+        // partial record or a different extent cannot define its ring.
+        if heap.desc.kind != VIEWS_KIND || ab_bytes == 0 || ab_bytes >= end - from
+            || !ab_bytes.is_multiple_of(u64::from(step))
+        {
+            continue;
+        }
+        let _handoff = notes.handoff.lock().unwrap_or_else(|e| e.into_inner());
+        let records = (ab_bytes / u64::from(step)) as usize;
+        if notes.hook.limit() != heap.desc.count as usize {
+            if notes.hook.limit() != records {
+                tracing::warn!("layer 1: ignoring a changed ring boundary after initialization");
+            }
+            continue;
+        }
+        let ab = ab_bytes;
         if notify::on() {
             let ring = (from + ab, end);
-            if ring.0 < ring.1
-                && let Some(t) = crate::watch::track(ring.0 as usize, (ring.1 - ring.0) as usize, true)
-            {
+            if let Some(t) = crate::watch::track(ring.0 as usize, (ring.1 - ring.0) as usize, true) {
                 let _ = heap.written.set(t);
+            } else {
+                tracing::warn!("layer 1: ring write watch unavailable; scanning the ring each sync");
             }
             notify::UNWATCHED_PAGES.fetch_add(ab / 4096, std::sync::atomic::Ordering::Relaxed);
         }
-        eprintln!("VIctory: layer 1: the main heap has {records} descriptor records ({ab:#x} bytes); the ring after it stays write-watched");
+        // In replacement mode the consumer now has either a watch or a
+        // full-scan path for the entire tail.
+        notes.split(records);
+        eprintln!("VIctory: layer 1: the main heap has {records} descriptor records ({ab:#x} bytes); the ring after it uses {}",
+            if heap.written.get().is_some() { "write watch" } else if notify::on() { "full scans" } else { "no available write watch" });
     }
 }
 
@@ -492,6 +509,7 @@ pub(crate) fn sync_heaps() {
         if heap.written.get().is_none() && heap.notes.is_none() {
             continue;
         }
+        let _handoff = heap.notes.map(|n| n.handoff.lock().unwrap_or_else(|e| e.into_inner()));
         let step = u64::from(step);
         // Capped host heaps have no counterparts for the title slots reserved
         // for per-draw tables; raw writes there must not be mirrored.
@@ -523,11 +541,7 @@ pub(crate) fn sync_heaps() {
             if notify::checking() { heap.notes.map(|n| n.dev.take()).unwrap_or_default() } else { Vec::new() };
         // The watch's pages (all of the heap; with the layer on, the ring part alone), and with the layer on the
         // descriptor part's records from the writers.
-        let mut taken = heap.written.get().map(|w| w.take(start as usize, end as usize)).unwrap_or_default();
-        if notify::on() {
-            notify::took(hook_now.len());
-            taken.extend(notify::page_ranges(&hook_now, start as usize, step as usize, 4096));
-        }
+        let taken = sync_ranges(heap, start as usize, end as usize, step as usize, &hook_now);
         let mut all_changed: Vec<u32> = Vec::new();
         spent[0] += since(began);
         let mut parts: Vec<(usize, usize)> = Vec::new();
@@ -546,6 +560,7 @@ pub(crate) fn sync_heaps() {
         let samplers = heap.samplers();
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
         let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
+        let notes = heap.notes;
         crate::land::each_view(true, found.len(), &|n| {
             let mut out = SyncPart::default();
             let checking = notify::checking();
@@ -567,6 +582,9 @@ pub(crate) fn sync_heaps() {
                     // fails where a page is not there.
                     let whole =
                         unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) };
+                    if !whole {
+                        retry_sync_range(notes, from, to);
+                    }
                     out.pages += 1;
                     out.views += u64::from(crate::watch::guarded(from, to));
                     out.bytes += (to - from) as u64;
@@ -582,7 +600,7 @@ pub(crate) fn sync_heaps() {
                     // copy: a page the title unmaps meanwhile fails the read
                     // where 2,048 reads in place would fault.
                     page_bytes.resize(to - from, 0);
-                    if !crate::host::read_into(from as *const u8, &mut page_bytes) {
+                    if !read_sync_range(notes, from, &mut page_bytes) {
                         continue;
                     }
                     out.pages += 1;
@@ -868,6 +886,39 @@ pub(crate) fn sync_line(frames: f64) {
         split[3] / 1e6 / frames,
         split[4] / 1e6 / frames
     );
+}
+
+#[cfg(windows)]
+fn sync_ranges(heap: &Heap, start: usize, end: usize, step: usize, hook_now: &[u32]) -> Vec<(usize, usize)> {
+    let mut taken = heap.written.get().map(|w| w.take(start, end)).unwrap_or_default();
+    if notify::on() {
+        if let Some(ring) = heap.notes.and_then(|n| n.ring_scan(heap.written.get().is_some())) {
+            // The replacement-mode watch covers the ring only. Drain it,
+            // then replace its ranges with the full scan to avoid overlapping
+            // writes to the parallel consumer's last-seen records.
+            taken.clear();
+            taken.push(ring);
+        }
+        notify::took(hook_now.len());
+        taken.extend(notify::page_ranges(hook_now, start, step, 4096));
+    }
+    taken
+}
+
+#[cfg(windows)]
+fn retry_sync_range(notes: Option<&notify::Notes>, from: usize, to: usize) {
+    if notify::on() && let Some(notes) = notes {
+        notes.retry(from, to);
+    }
+}
+
+#[cfg(windows)]
+fn read_sync_range(notes: Option<&notify::Notes>, from: usize, bytes: &mut [u8]) -> bool {
+    let read = crate::host::read_into(from as *const u8, bytes);
+    if !read {
+        retry_sync_range(notes, from, from + bytes.len());
+    }
+    read
 }
 
 /// Title descriptor slots in a changed byte range that have host counterparts.
@@ -2162,6 +2213,140 @@ mod tests {
         }
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         // SAFETY: this allocation belongs to the test.
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn layer1_ring_handoff_and_retry() {
+        // Process-global layer mode and registry must not affect parallel tests.
+        const CHILD: &str = "VICTORY_TEST_RING_HANDOFF_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let mut failures = Vec::new();
+            for case in ["invalid", "repeat", "fallback", "initial", "retry", "check", "ring-retry"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "descriptor::tests::layer1_ring_handoff_and_retry", "--nocapture"])
+                    .env(CHILD, case)
+                    .output()
+                    .unwrap();
+                if !output.status.success() {
+                    failures.push(format!("{case}: {}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)));
+                }
+            }
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+            return;
+        }
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, PAGE_NOACCESS,
+            VirtualAlloc, VirtualFree, VirtualProtect,
+        };
+        let case = std::env::var(CHILD).unwrap();
+        notify::enable(case == "check");
+        let step = 32;
+        let size = crate::watch::PAGE;
+        let watch_flag = if case == "fallback" { 0 } else { 0x20_0000 };
+        let memory = unsafe {
+            VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT | watch_flag, PAGE_READWRITE)
+        };
+        assert!(!memory.is_null());
+        let start = memory as usize;
+        let mut h = std::ptr::null();
+        assert_eq!(create(
+            HeapDesc { kind: VIEWS_KIND, count: (size / step) as u32, flags: SHADER_VISIBLE, nodes: 1 },
+            Placement { address: start as u64, size: size as u64 },
+            &mut h,
+        ), S_OK);
+        let heap = heap(h);
+        let notes = heap.notes.unwrap();
+        let split = |base: usize, bytes: usize| split_main_heap(base as u64, bytes as u64);
+        let ranges = || sync_ranges(heap, start, start + size, step, &notes.hook.take());
+        let half = size / 2;
+        match case.as_str() {
+            "invalid" => {
+                split(start + step, half);
+                assert_eq!(notes.hook.limit(), size / step, "interior start is not the heap base");
+                split(start, half + 1);
+                assert_eq!(notes.hook.limit(), size / step, "partial descriptor split is invalid");
+                split(start, size + step);
+                assert_eq!(notes.hook.limit(), size / step);
+                assert!(heap.written.get().is_none());
+            }
+            "repeat" => {
+                split(start, half);
+                assert_eq!(notes.hook.limit(), half / step);
+                assert!(heap.written.get().is_some());
+                split(start, half / 2);
+                assert_eq!(notes.hook.limit(), half / step, "cannot move an installed ring boundary");
+                split(start, half);
+                assert_eq!(notes.hook.limit(), half / step);
+            }
+            "fallback" => {
+                split(start, half);
+                assert!(heap.written.get().is_none(), "private memory has no write watch");
+                assert_eq!(notes.hook.limit(), half / step);
+                assert_eq!(ranges(), vec![(start + half, start + size)]);
+                assert_eq!(ranges(), vec![(start + half, start + size)], "fallback remains active");
+            }
+            "initial" => {
+                split(start, half);
+                assert!(heap.written.get().is_some());
+                // No notifications or dirty pages are required for the first
+                // ring scan; later rounds use the actual watch again.
+                assert_eq!(ranges(), vec![(start + half, start + size)]);
+                assert!(ranges().is_empty());
+                unsafe { memory.cast::<u8>().add(half).write(1) };
+                assert!(ranges().iter().any(|&(a, b)| a <= start + half && start + half < b));
+            }
+            "retry" => {
+                notify::written_at(0, start, step);
+                assert_eq!(notes.hook.take(), vec![0]);
+                let mut old = 0;
+                assert_ne!(unsafe { VirtualProtect(memory, size, PAGE_NOACCESS, &mut old) }, 0);
+                let mut bytes = [0u8; 32];
+                assert!(!read_sync_range(heap.notes, start, &mut bytes));
+                assert_eq!(notes.hook.take(), vec![0], "failed read must restore the notification");
+                assert_ne!(unsafe { VirtualProtect(memory, size, PAGE_READWRITE, &mut old) }, 0);
+                unsafe { memory.cast::<u8>().write(42) };
+                assert!(read_sync_range(heap.notes, start, &mut bytes));
+                assert_eq!(bytes[0], 42);
+                assert!(notes.hook.take().is_empty(), "successful read does not retry");
+            }
+            "check" => {
+                split(start, half);
+                assert_eq!(notes.hook.limit(), half / step);
+                assert!(heap.written.get().is_some());
+                // Check mode must still observe raw writes on both sides of
+                // the split; it does not use notifications as evidence.
+                let _ = ranges();
+                unsafe {
+                    memory.cast::<u8>().write(1);
+                    memory.cast::<u8>().add(half).write(2);
+                }
+                let actual = ranges();
+                for at in [start, start + half] {
+                    assert!(actual.iter().any(|&(a, b)| a <= at && at < b));
+                }
+            }
+            "ring-retry" => {
+                split(start, half);
+                assert_eq!(ranges(), vec![(start + half, start + size)]);
+                assert!(ranges().is_empty());
+                // The same retry helper is called on an incomplete in-place
+                // comparison and on a failed copied read. No ring record
+                // should be inserted into the descriptor notification map.
+                retry_sync_range(heap.notes, start + half, start + half + step);
+                assert!(notes.hook.take().is_empty());
+                assert_eq!(ranges(), vec![(start + half, start + size)]);
+                assert!(ranges().is_empty());
+                // A simultaneous descriptor notification remains separate
+                // from a forced ring scan.
+                retry_sync_range(heap.notes, start + half, start + half + step);
+                notify::written_at(0, start, step);
+                assert_eq!(ranges(), vec![(start + half, start + size), (start, start + step)]);
+            }
+            _ => unreachable!(),
+        }
+        release(h);
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
     }
 

@@ -12,7 +12,7 @@
 //! write the layer mirrors by itself), or neither (a writer that escaped).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
 
 /// 0: layer off, 1: on (the map replaces the watch), 2: check (both, compared).
 pub(crate) static MODE: AtomicU8 = AtomicU8::new(0);
@@ -38,7 +38,7 @@ pub(crate) struct NotifyMap {
     start: usize,
     step: usize,
     count: usize,
-    /// Records at or past this are not told (the ring part of the main heap stays write-watched): [`NotifyMap::split`].
+    /// Records at or past this are not told (the ring uses a watch or a scan): [`NotifyMap::split`].
     limit: AtomicUsize,
     bits: Box<[AtomicU64]>,
     summary: Box<[AtomicU64]>,
@@ -115,6 +115,9 @@ struct CheckState {
 pub(crate) struct Notes {
     pub(crate) hook: NotifyMap,
     pub(crate) dev: NotifyMap,
+    /// Serializes the one-time ring handoff with the heap's sync consumer.
+    pub(crate) handoff: Mutex<()>,
+    ring_rescan: AtomicBool,
     check: Mutex<CheckState>,
 }
 
@@ -124,8 +127,45 @@ impl Notes {
         Box::new(Notes {
             hook: NotifyMap::new(start, step, count),
             dev: NotifyMap::new(start, step, dev_count),
+            handoff: Mutex::new(()),
+            ring_rescan: AtomicBool::new(false),
             check: Mutex::new(CheckState::default()),
         })
+    }
+
+    /// Caller holds handoff; the ring watch (if available) is installed first.
+    pub(crate) fn split(&self, records: usize) {
+        self.hook.split(records);
+        self.dev.split(records);
+        self.ring_rescan.store(true, Release);
+    }
+
+    fn ring(&self) -> Option<(usize, usize)> {
+        let first = self.hook.limit();
+        (first < self.hook.count).then(|| {
+            (self.hook.start + first * self.hook.step, self.hook.start + self.hook.count * self.hook.step)
+        })
+    }
+
+    /// Scan the ring once at the handoff, again after an incomplete read,
+    /// or every round if the ordinary write watch could not be established.
+    pub(crate) fn ring_scan(&self, watched: bool) -> Option<(usize, usize)> {
+        let ring = self.ring()?;
+        let rescan = self.ring_rescan.swap(false, AcqRel);
+        (rescan || !watched).then_some(ring)
+    }
+
+    /// A consumed notification is not evidence of a successful read. Keep
+    /// unread ranges eligible for the next sync; requeue only descriptor
+    /// records in the bitmap, and use the ring scan for the rest.
+    pub(crate) fn retry(&self, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        self.hook.set(from, to - from);
+        if self.ring().is_some_and(|(a, b)| from < b && a < to) {
+            self.ring_rescan.store(true, Release);
+        }
     }
 }
 
@@ -322,7 +362,10 @@ pub(crate) fn check_round(notes: &Notes, hook_now: &[u32], dev_now: &[u32], chan
     let cands = std::mem::take(&mut st.cands);
     let mut escaped: Vec<u32> = Vec::new();
     for c in cands {
-        if has(&st.hook_last, c) || has(hook_now, c) {
+        if c >= limit {
+            // The previous round may predate the initialization handoff.
+            COUNTS[N_RING].fetch_add(1, Relaxed);
+        } else if has(&st.hook_last, c) || has(hook_now, c) {
             COUNTS[N_COVERED].fetch_add(1, Relaxed);
         } else if has(&st.dev_last, c) || has(dev_now, c) {
             COUNTS[N_DEVICE].fetch_add(1, Relaxed);
@@ -485,5 +528,28 @@ mod tests {
         check_round(&notes, &[5], &[], &[9], 0, 32, "t");
         let st = notes.check.lock().unwrap();
         assert_eq!(st.cands, vec![9], "5 was covered one round late");
+    }
+
+    #[test]
+    fn check_excludes_pre_split_ring_candidates() {
+        let memory = vec![0u8; 32 * 8192];
+        let start = memory.as_ptr() as usize;
+        let notes = Notes {
+            hook: NotifyMap::new(start, 32, 8192),
+            dev: NotifyMap::new(start, 32, 8192),
+            handoff: Mutex::new(()),
+            ring_rescan: AtomicBool::new(false),
+            check: Mutex::new(CheckState::default()),
+        };
+        // Both changes were observed before initialization established the
+        // split. Only the descriptor-side change is an escaped writer.
+        const NAME: &str = "check-split-fixture";
+        check_round(&notes, &[], &[], &[2, 5000], start, 32, NAME);
+        notes.hook.split(4096);
+        notes.dev.split(4096);
+        check_round(&notes, &[], &[], &[], start, 32, NAME);
+        let buckets = BUCKETS.lock().unwrap();
+        let actual: Vec<_> = buckets.iter().filter(|b| b.0 == NAME).map(|b| (b.1, b.2)).collect();
+        assert_eq!(actual, vec![(0, 1)], "only the descriptor-side candidate escaped");
     }
 }
