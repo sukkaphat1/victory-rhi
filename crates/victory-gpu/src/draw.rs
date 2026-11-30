@@ -601,6 +601,15 @@ impl Drop for State {
 }
 
 impl State {
+    #[cfg(test)]
+    pub(crate) fn test_hold_table(&mut self, heap: usize, id: u64, first: u32) {
+        self.dynamic.push((heap, id, first, 1));
+    }
+    #[cfg(test)]
+    pub(crate) fn test_has_table(&self) -> bool {
+        !self.dynamic.is_empty()
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene

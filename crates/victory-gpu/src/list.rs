@@ -228,6 +228,12 @@ fn run_external(this: This, work: External) {
 /// keeps them: its state goes with its last part.
 #[cfg(windows)]
 pub(crate) fn tables_done(lists: &[This]) {
+    // Only the synchronous path leaves the same recording available for
+    // another submission. Detached lists still return tables on completion.
+    static RETAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *RETAIN.get_or_init(|| std::env::var_os("VICTORY_RETAIN_DYNAMIC_TABLES").is_some_and(|v| v == "1")) {
+        return;
+    }
     for &this in lists {
         if this.is_null() {
             continue;
@@ -2544,6 +2550,83 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires physical D3D12 and opt-in ring and table retention"]
+    fn repeated_constant_submission_keeps_dynamic_table_until_reset() {
+        use windows::Win32::Graphics::Direct3D::{Fxc::D3DCompile, ID3DBlob};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::s;
+        let host = crate::host::host().expect("D3D12 required");
+        let title_heap = crate::descriptor::test_visible_heap();
+        let heap = crate::descriptor::heap(title_heap).host().unwrap();
+        let mut object = boxed(0, std::ptr::null(), false);
+        let this = std::ptr::addr_of_mut!(*object).cast::<Object>().cast_const();
+        let list = object.host.as_ref().unwrap();
+        let first = heap.dynamic(1).unwrap();
+        let (buffer, gpu, data, owner) = list.scratch_held(256).unwrap();
+        assert!(owner.is_some(), "ring must be enabled");
+        heap.constant_at_with_upload(first, &buffer, gpu, 256, owner);
+        object.state.get_mut().unwrap().test_hold_table(title_heap as usize, heap.id(), first);
+        let mut input = [11u32, 22, 33, 44];
+        list.defer_fill(data, input.as_mut_ptr().cast(), 16);
+        let output = host.uav_buffer(256).unwrap();
+        let read = host.read_back_buffer(16).unwrap();
+        const SOURCE: &str = "#define RS \"DescriptorTable(CBV(b0)),UAV(u0)\"\ncbuffer C:register(b0){uint4 value;}\nRWByteAddressBuffer result:register(u0);\n[RootSignature(RS)] [numthreads(1,1,1)] void main(){result.Store4(0,value);}";
+        let mut code: Option<ID3DBlob> = None;
+        unsafe {
+            D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("repeat-test"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, None).unwrap();
+            let code = code.unwrap();
+            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, bytes).unwrap();
+            let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len()},
+                ..Default::default()
+            }).unwrap();
+            list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            list.list.ResourceBarrier(&[crate::host::transition(&output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            list.list.SetComputeRootDescriptorTable(0, heap.gpu_handle(first));
+            list.list.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
+            list.list.Dispatch(1,1,1);
+            list.list.ResourceBarrier(&[crate::host::transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.list.CopyBufferRegion(&read, 0, &output, 0, 16);
+            list.list.ResourceBarrier(&[crate::host::transition(&output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+            list.close();
+            for cycle in 0..3 {
+                input[0] = 11 + cycle;
+                std::hint::black_box(&input);
+                host.execute_sync_internal(list);
+                let mut mapped = std::ptr::null_mut();
+                read.Map(0, None, Some(&mut mapped)).unwrap();
+                assert_eq!(std::slice::from_raw_parts(mapped.cast::<u32>(), 4), &input);
+                read.Unmap(0, None);
+                tables_done(&[this]);
+                assert!(object.state.lock().unwrap().test_has_table(), "still-submittable recording lost its table");
+                if cycle == 0 {
+                    // A full-ring request cannot evict the retained CBV.
+                    let pressure = host.new_list().unwrap();
+                    let (other, _) = pressure.scratch(16 << 20).unwrap();
+                    assert_ne!(other, gpu);
+                    pressure.close();
+                }
+            }
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+        }
+        list.reset();
+        object.state.get_mut().unwrap().reset(std::ptr::null());
+        assert!(!object.state.get_mut().unwrap().test_has_table());
+        let next = host.new_list().unwrap();
+        let (reused, _) = next.scratch(16 << 20).unwrap();
+        assert_eq!(reused, unsafe { buffer.GetGPUVirtualAddress() }, "reset must free the entire ring");
+        next.close();
+        drop(object);
+        assert_eq!(slot::<extern "system" fn(This)->u32>(title_heap, 0x10)(title_heap), 0);
+        eprintln!("three repeated constant shader submissions matched 12 words");
+    }
 
     #[test]
     fn inline_state_fields_match_the_documented_offsets() {
