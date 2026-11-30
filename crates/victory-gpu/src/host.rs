@@ -1097,8 +1097,8 @@ mod tests {
     #[ignore = "requires a real D3D12 device"]
     fn plane_upload_preserves_offsets_and_recording_ownership() {
         use super::*;
-        let pooled = std::env::var_os("VICTORY_PLANE_POOL").is_some_and(|v| v == "1")
-            && crate::pool::on();
+        let requested = plane_switch_enabled(std::env::var_os("VICTORY_PLANE_POOL"));
+        let pooled = requested && plane_pool_enabled(true, crate::pool::on());
         let host = host().expect("D3D12 required");
         let a = host.new_list().unwrap();
         let b = host.new_list().unwrap();
@@ -2172,6 +2172,121 @@ impl<T> Spare<T> {
         self.kept.push((thing, size));
         None
     }
+}
+
+/// CPU-only model of the list scratch/plane fallback allocator. It uses the
+/// same exact-size spare list and the same first/next scratch chunk sizes,
+/// but synthetic handles instead of D3D12 resources.
+#[cfg(test)]
+pub(crate) fn synthetic_chunk_workload(
+    sizes: &[u64],
+    submissions: usize,
+    in_flight: usize,
+    pack_scratch: bool,
+) -> crate::perf_switch_bench::Metrics {
+    use crate::perf_switch_bench::Metrics;
+    use std::time::Instant;
+
+    let started = Instant::now();
+    let mut metrics = Metrics::default();
+    let spare = Mutex::new(Spare::<usize>::new());
+    let mut next = 0usize;
+    let mut live_bytes = 0u64;
+    let mut live_allocations = 0u64;
+    let mut in_flight_lists: std::collections::VecDeque<Vec<(usize, u64)>> =
+        std::collections::VecDeque::new();
+
+    for _ in 0..submissions {
+        let mut owned = Vec::new();
+        let mut current: Option<(usize, u64, u64)> = None;
+        for &requested in sizes {
+            let size = requested.max(1);
+            metrics.requests += 1;
+            metrics.requested_bytes += size;
+            if pack_scratch {
+                if current.is_none_or(|(_, capacity, used)| used + size > capacity) {
+                    let capacity = if owned.is_empty() && size <= SCRATCH_FIRST {
+                        SCRATCH_FIRST
+                    } else {
+                        SCRATCH_CHUNK
+                    };
+                    let id = if let Some(id) = spare
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take(capacity)
+                    {
+                        metrics.reuses += 1;
+                        id
+                    } else {
+                        next += 1;
+                        metrics.backing_allocations += 1;
+                        metrics.backing_bytes += capacity;
+                        next
+                    };
+                    owned.push((id, capacity));
+                    live_bytes += capacity;
+                    live_allocations += 1;
+                    current = Some((id, capacity, 0));
+                }
+                let (id, capacity, used) = current.expect("scratch chunk was selected");
+                current = Some((id, capacity, used + size));
+            } else {
+                let id = if let Some(id) = spare
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take(size)
+                {
+                    metrics.reuses += 1;
+                    id
+                } else {
+                    next += 1;
+                    metrics.backing_allocations += 1;
+                    metrics.backing_bytes += size;
+                    next
+                };
+                owned.push((id, size));
+                live_bytes += size;
+                live_allocations += 1;
+            }
+            metrics.peak_live_bytes = metrics.peak_live_bytes.max(live_bytes);
+            metrics.peak_live_allocations = metrics.peak_live_allocations.max(live_allocations);
+        }
+        in_flight_lists.push_back(owned);
+        if in_flight_lists.len() > in_flight {
+            let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
+            for (id, size) in in_flight_lists.pop_front().unwrap() {
+                live_bytes -= size;
+                live_allocations -= 1;
+                let _ = spare.give(id, size, SPARE_MOST);
+            }
+        }
+    }
+    while let Some(owned) = in_flight_lists.pop_front() {
+        let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, size) in owned {
+            let _ = spare.give(id, size, SPARE_MOST);
+        }
+    }
+    metrics.elapsed_us = started.elapsed().as_micros();
+    metrics
+}
+
+fn plane_pool_enabled(requested: bool, texture_pool: bool) -> bool {
+    requested && texture_pool
+}
+
+fn plane_switch_enabled(value: Option<std::ffi::OsString>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+#[cfg(test)]
+pub(crate) fn plane_pool_enabled_for_test(requested: bool, texture_pool: bool) -> bool {
+    plane_pool_enabled(requested, texture_pool)
+}
+
+#[cfg(test)]
+pub(crate) fn plane_switch_enabled_for_test(value: Option<std::ffi::OsString>) -> bool {
+    plane_switch_enabled(value)
 }
 
 /// Scratch chunks no list holds.
@@ -4010,6 +4125,20 @@ mod panel;
 mod place;
 mod upload_ring;
 pub(crate) use upload_ring::Reservation as UploadReservation;
+
+#[cfg(test)]
+pub(crate) fn synthetic_upload_ring_workload(
+    sizes: &[u64],
+    submissions: usize,
+    in_flight: usize,
+) -> crate::perf_switch_bench::Metrics {
+    upload_ring::synthetic_workload(sizes, submissions, in_flight)
+}
+
+#[cfg(test)]
+pub(crate) fn upload_ring_switch_enabled_for_test(value: Option<std::ffi::OsString>) -> bool {
+    upload_ring::switch_enabled_for_test(value)
+}
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -7916,7 +8045,8 @@ impl HostList {
         fill: impl Fn(usize) + Send + 'static,
     ) -> Option<(ID3D12Resource, u64)> {
         static POOLED: OnceLock<bool> = OnceLock::new();
-        if *POOLED.get_or_init(|| std::env::var_os("VICTORY_PLANE_POOL").is_some_and(|v| v == "1"))
+        if *POOLED.get_or_init(|| plane_switch_enabled(std::env::var_os("VICTORY_PLANE_POOL")))
+            && plane_pool_enabled(true, crate::pool::on())
             && let Some((piece, source, base, data)) = crate::pool::staging(host()?, size)
         {
             let destination = data as usize;

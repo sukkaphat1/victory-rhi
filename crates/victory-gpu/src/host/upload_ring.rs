@@ -28,6 +28,73 @@ pub(super) fn report() {
     }
 }
 
+/// Run the production ring's range allocator against a fixed CPU-only
+/// recording/submit schedule. `()` stands in for the mapped D3D12 resource.
+#[cfg(test)]
+pub(super) fn synthetic_workload(
+    sizes: &[u64],
+    submissions: usize,
+    in_flight: usize,
+) -> crate::perf_switch_bench::Metrics {
+    use crate::perf_switch_bench::Metrics;
+    use std::collections::VecDeque;
+    use std::time::Instant;
+
+    let started = Instant::now();
+    let ring = Ring::new((), CAPACITY);
+    let mut metrics = Metrics {
+        backing_allocations: 1,
+        backing_bytes: CAPACITY,
+        ..Metrics::default()
+    };
+    let mut in_flight_lists: VecDeque<Vec<Lease<()>>> = VecDeque::new();
+    let mut live_bytes = 0u64;
+    let mut live_allocations = 0u64;
+    let mut last_at = None;
+
+    for _ in 0..submissions {
+        let mut leases = Vec::with_capacity(sizes.len());
+        for &requested in sizes {
+            let bytes = requested.max(1).next_multiple_of(ALIGN);
+            let lease = ring
+                .take(bytes, ALIGN)
+                .expect("synthetic workload fits the live ring");
+            if last_at.is_some_and(|last| lease.at < last) {
+                metrics.ring_wraps += 1;
+            }
+            last_at = Some(lease.at);
+            metrics.requests += 1;
+            metrics.requested_bytes += requested;
+            live_bytes += lease.bytes;
+            live_allocations += 1;
+            leases.push(lease);
+            metrics.peak_live_bytes = metrics.peak_live_bytes.max(live_bytes);
+            metrics.peak_live_allocations = metrics.peak_live_allocations.max(live_allocations);
+        }
+        in_flight_lists.push_back(leases);
+        if in_flight_lists.len() > in_flight {
+            for lease in in_flight_lists.pop_front().unwrap() {
+                live_bytes -= lease.bytes;
+                live_allocations -= 1;
+                drop(lease);
+            }
+        }
+    }
+    while let Some(leases) = in_flight_lists.pop_front() {
+        for lease in leases {
+            live_bytes -= lease.bytes;
+            live_allocations -= 1;
+            drop(lease);
+        }
+    }
+    debug_assert_eq!((live_bytes, live_allocations), (0, 0));
+    assert!(
+        ring.state.lock().unwrap_or_else(|e| e.into_inner()).live.is_empty()
+    );
+    metrics.elapsed_us = started.elapsed().as_micros();
+    metrics
+}
+
 struct Ring<T> {
     backing: T,
     capacity: u64,
@@ -155,7 +222,16 @@ pub(super) fn take(len: u64) -> Option<Reservation> {
 
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HOST_UPLOAD_RING").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| switch_enabled(std::env::var_os("VICTORY_HOST_UPLOAD_RING")))
+}
+
+fn switch_enabled(value: Option<std::ffi::OsString>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+#[cfg(test)]
+pub(super) fn switch_enabled_for_test(value: Option<std::ffi::OsString>) -> bool {
+    switch_enabled(value)
 }
 
 /// A CBV can outlive the recording. When the shared ring cannot supply

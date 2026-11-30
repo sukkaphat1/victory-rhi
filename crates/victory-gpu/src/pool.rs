@@ -146,7 +146,16 @@ const REST: u64 = 2500;
 
 fn fence_reclaim() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FENCED_RECLAIM").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| fence_switch_enabled(std::env::var_os("VICTORY_POOL_FENCED_RECLAIM")))
+}
+
+fn fence_switch_enabled(value: Option<std::ffi::OsString>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+#[cfg(test)]
+pub(crate) fn fence_switch_enabled_for_test(value: Option<std::ffi::OsString>) -> bool {
+    fence_switch_enabled(value)
 }
 
 /// Same conservative submission boundary used by host retirement: include
@@ -156,8 +165,20 @@ pub(crate) fn return_after() -> u64 {
     if !fence_reclaim() {
         return 0;
     }
-    let queued = crate::queue::queued();
-    crate::host::submissions().0.saturating_add(queued)
+    return_after_watermark(
+        true,
+        crate::host::submissions().0,
+        crate::queue::queued(),
+    )
+}
+
+fn return_after_watermark(fenced: bool, started: u64, queued: u64) -> u64 {
+    if fenced { started.saturating_add(queued) } else { 0 }
+}
+
+#[cfg(test)]
+pub(crate) fn return_after_watermark_for_test(fenced: bool, started: u64, queued: u64) -> u64 {
+    return_after_watermark(fenced, started, queued)
 }
 
 fn now() -> u64 {
@@ -516,14 +537,170 @@ const NATIVE_BUFFER_BLOCKS: usize = 2;
 
 fn native_uploads_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_UPLOAD_POOL").is_some_and(|v| v == "1"))
-        && fence_reclaim()
+    let requested = *ON.get_or_init(|| {
+        native_switch_enabled(std::env::var_os("VICTORY_NATIVE_UPLOAD_POOL"))
+    });
+    requested && native_uploads_enabled(true, fence_reclaim())
 }
 
 fn native_locals_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_LOCAL_POOL").is_some_and(|v| v == "1"))
-        && fence_reclaim()
+    let requested = *ON.get_or_init(|| {
+        native_switch_enabled(std::env::var_os("VICTORY_NATIVE_LOCAL_POOL"))
+    });
+    requested && native_locals_enabled(true, fence_reclaim())
+}
+
+fn native_switch_enabled(value: Option<std::ffi::OsString>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+fn native_pool_enabled(requested: bool, fenced: bool) -> bool {
+    requested && fenced
+}
+
+fn native_uploads_enabled(requested: bool, fenced: bool) -> bool {
+    native_pool_enabled(requested, fenced)
+}
+
+fn native_locals_enabled(requested: bool, fenced: bool) -> bool {
+    native_pool_enabled(requested, fenced)
+}
+
+#[cfg(test)]
+pub(crate) fn native_uploads_enabled_for_test(requested: bool, fenced: bool) -> bool {
+    native_uploads_enabled(requested, fenced)
+}
+
+#[cfg(test)]
+pub(crate) fn native_locals_enabled_for_test(requested: bool, fenced: bool) -> bool {
+    native_locals_enabled(requested, fenced)
+}
+
+#[cfg(test)]
+pub(crate) fn native_switch_enabled_for_test(value: Option<std::ffi::OsString>) -> bool {
+    native_switch_enabled(value)
+}
+
+/// CPU-only model of the production staging allocator used by plane uploads.
+/// The backing handle is a number; range allocation, 512-byte alignment,
+/// rest time and list completion cadence are the production implementations.
+#[cfg(test)]
+pub(crate) fn synthetic_plane_pool_workload(
+    sizes: &[u64],
+    submissions: usize,
+    in_flight: usize,
+) -> crate::perf_switch_bench::Metrics {
+    use crate::perf_switch_bench::Metrics;
+    use std::collections::VecDeque;
+    use std::time::Instant;
+
+    let started = Instant::now();
+    let mut metrics = Metrics::default();
+    let mut pool: Pool<usize> = Pool::new(STAGING_KEPT);
+    let mut next = 0usize;
+    let mut live_bytes = 0u64;
+    let mut live_allocations = 0u64;
+    let mut lists: VecDeque<Vec<Piece>> = VecDeque::new();
+
+    for submission in 0..submissions {
+        let now = (submission as u64 + 1) * crate::perf_switch_bench::SUBMISSION_MS;
+        let mut pieces = Vec::with_capacity(sizes.len());
+        for &requested in sizes {
+            let bytes = requested.max(1).next_multiple_of(512);
+            let (piece, _, again) = pool
+                .take(bytes, 512, now, || {
+                    next += 1;
+                    Some(next)
+                })
+                .expect("synthetic plane allocation fits the staging pool");
+            metrics.requests += 1;
+            metrics.requested_bytes += requested;
+            metrics.reuses += u64::from(again);
+            live_bytes += piece.len;
+            live_allocations += 1;
+            pieces.push(piece);
+            metrics.peak_live_bytes = metrics.peak_live_bytes.max(live_bytes);
+            metrics.peak_live_allocations = metrics.peak_live_allocations.max(live_allocations);
+        }
+        lists.push_back(pieces);
+        if lists.len() > in_flight {
+            for piece in lists.pop_front().unwrap() {
+                live_bytes -= piece.len;
+                live_allocations -= 1;
+                pool.give_after(piece, now, 0);
+            }
+        }
+        pool.reclaim_at(now, 0, SPARE, false);
+        metrics.peak_pending = metrics.peak_pending.max(pool.resting.len() as u64);
+        metrics.peak_pending_allocations = metrics.peak_pending;
+        let pending_bytes = pool.resting.iter().map(|(_, _, piece)| piece.len).sum();
+        metrics.peak_pending_bytes = metrics.peak_pending_bytes.max(pending_bytes);
+    }
+
+    let final_now = (submissions as u64
+        + REST / crate::perf_switch_bench::SUBMISSION_MS
+        + 1)
+        * crate::perf_switch_bench::SUBMISSION_MS;
+    while let Some(pieces) = lists.pop_front() {
+        for piece in pieces {
+            pool.give_after(piece, final_now, 0);
+        }
+    }
+    pool.reclaim_at(final_now + REST, u64::MAX, SPARE, true);
+    metrics.backing_allocations = next as u64;
+    metrics.backing_bytes = metrics.backing_allocations * BLOCK;
+    metrics.elapsed_us = started.elapsed().as_micros();
+    metrics
+}
+
+/// Same synthetic allocation/submit schedule, returning each resource as
+/// soon as its recording is submitted. Only the completion watermark differs.
+#[cfg(test)]
+pub(crate) fn synthetic_fenced_pool_workload(
+    fenced: bool,
+    sizes: &[u64],
+    submissions: usize,
+) -> crate::perf_switch_bench::Metrics {
+    use crate::perf_switch_bench::{IN_FLIGHT, Metrics, SUBMISSION_MS, completed};
+    use std::time::Instant;
+
+    let started = Instant::now();
+    let mut metrics = Metrics::default();
+    let mut pool: Pool<usize> = Pool::new(SPARE);
+    let mut next = 0usize;
+
+    for index in 0..submissions {
+        let submitted = index as u64 + 1;
+        let now = submitted * SUBMISSION_MS;
+        let finished = completed(submitted);
+        pool.reclaim_at(now, finished, SPARE, true);
+        for &requested in sizes {
+            let bytes = requested.max(1).next_multiple_of(512);
+            let (piece, _, again) = pool
+                .take_ripe(bytes, 512, now, Ripe::ALL, || {
+                    next += 1;
+                    Some(next)
+                })
+                .expect("synthetic fenced allocation fits the generic pool");
+            metrics.requests += 1;
+            metrics.requested_bytes += requested;
+            metrics.reuses += u64::from(again);
+            let after = return_after_watermark(fenced, submitted, IN_FLIGHT as u64);
+            pool.give_after(piece, now, after);
+        }
+        let pending = pool.resting.len() as u64;
+        metrics.peak_pending = metrics.peak_pending.max(pending);
+        metrics.peak_pending_allocations = metrics.peak_pending_allocations.max(pending);
+        let pending_bytes = pool.resting.iter().map(|(_, _, piece)| piece.len).sum();
+        metrics.peak_pending_bytes = metrics.peak_pending_bytes.max(pending_bytes);
+    }
+    let final_now = (submissions as u64 + 4) * SUBMISSION_MS + REST;
+    pool.reclaim_at(final_now, u64::MAX, SPARE, true);
+    metrics.backing_allocations = next as u64;
+    metrics.backing_bytes = metrics.backing_allocations * BLOCK;
+    metrics.elapsed_us = started.elapsed().as_micros();
+    metrics
 }
 
 pub(crate) fn native_title_on() -> bool {

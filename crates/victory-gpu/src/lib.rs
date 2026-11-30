@@ -54,6 +54,8 @@ mod book;
 mod heap_marks;
 #[cfg(windows)]
 mod host;
+#[cfg(all(windows, test))]
+mod perf_switch_bench;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
