@@ -72,6 +72,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     {
         pool.reclaim(tick, 0, true);
     }
+    if native_locals_on()
+        && let Ok(mut pool) = NATIVE_LOCALS.try_lock()
+    {
+        pool.reclaim(tick, 0, true);
+    }
 }
 
 /// A completion can make a resting piece reusable even while the allocator
@@ -92,6 +97,11 @@ pub(crate) fn completed(finished: u64) {
     crate::tiles::completed(finished);
     if native_uploads_on()
         && let Ok(mut pool) = NATIVE_UPLOADS.try_lock()
+    {
+        pool.completed_at(now, finished);
+    }
+    if native_locals_on()
+        && let Ok(mut pool) = NATIVE_LOCALS.try_lock()
     {
         pool.completed_at(now, finished);
     }
@@ -466,12 +476,59 @@ static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
 // Dedicated heap class, same allocator and completed-return mechanism.
 static NATIVE_UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(0));
-const NATIVE_UPLOAD_BLOCKS: usize = 2;
+static NATIVE_LOCALS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(0));
+const NATIVE_BUFFER_BLOCKS: usize = 2;
 
 fn native_uploads_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_UPLOAD_POOL").is_some_and(|v| v == "1"))
         && fence_reclaim()
+}
+
+fn native_locals_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_LOCAL_POOL").is_some_and(|v| v == "1"))
+        && fence_reclaim()
+}
+
+fn local_eligible(desc: &D3D12_RESOURCE_DESC, list_owned: bool, enabled: bool, pressure: bool) -> bool {
+    list_owned && enabled && !pressure
+        && desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+        && (1..=BLOCK / 2).contains(&desc.Width)
+        && desc.Alignment == 0
+        && desc.Height == 1 && desc.DepthOrArraySize == 1 && desc.MipLevels == 1
+        && desc.Format.0 == 0 && desc.SampleDesc.Count == 1 && desc.SampleDesc.Quality == 0
+        && desc.Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR
+        && desc.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+}
+
+#[derive(Clone, Copy)]
+enum NativeKind {
+    Upload,
+    Local,
+}
+
+impl NativeKind {
+    fn pool(self) -> &'static Mutex<Pool<ID3D12Heap>> {
+        match self {
+            Self::Upload => &NATIVE_UPLOADS,
+            Self::Local => &NATIVE_LOCALS,
+        }
+    }
+
+    fn heap_type(self) -> D3D12_HEAP_TYPE {
+        match self {
+            Self::Upload => D3D12_HEAP_TYPE_UPLOAD,
+            Self::Local => D3D12_HEAP_TYPE_DEFAULT,
+        }
+    }
+
+    fn state(self) -> D3D12_RESOURCE_STATES {
+        match self {
+            Self::Upload => D3D12_RESOURCE_STATE_GENERIC_READ,
+            Self::Local => D3D12_RESOURCE_STATE_COMMON,
+        }
+    }
 }
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
@@ -542,7 +599,7 @@ struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
-    native_upload: bool,
+    native: Option<NativeKind>,
 }
 
 struct Methods([*const (); 3]);
@@ -580,8 +637,8 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
             let after = return_after();
-            if gone.native_upload {
-                lock(&NATIVE_UPLOADS).give_after(gone.piece, now(), after);
+            if let Some(kind) = gone.native {
+                lock(kind.pool()).give_after(gone.piece, now(), after);
             } else {
                 HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
                 lock(&TEXTURES).give_after(gone.piece, now(), after);
@@ -756,7 +813,7 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, native_upload: false }));
+    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, native: None }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -776,14 +833,46 @@ pub(crate) fn native_upload(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -
     if !native_uploads_on() || crate::residency::critical_commit() || desc.Width > BLOCK / 2 {
         return None;
     }
+    let buffer = native_placed(device, desc, NativeKind::Upload)?;
+    let mut data = std::ptr::null_mut();
+    unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
+    if data.is_null() {
+        return None;
+    }
+    // Committed upload callers expect fresh zeroed storage.
+    unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0, desc.Width as usize) };
+    #[cfg(feature = "diagnostics")]
+    crate::book::made(&buffer, || "a native upload buffer in a block".into());
+    Some((buffer, data.cast()))
+}
+
+/// Only callers with list-owned, written-before-read scratch resources opt
+/// in. Other device-local callers keep their committed allocation path.
+pub(crate) fn native_local(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, list_owned: bool) -> Option<ID3D12Resource> {
+    if !list_owned || !native_locals_on()
+        || !local_eligible(desc, true, true, crate::residency::pressured() || crate::residency::critical_commit())
+    {
+        return None;
+    }
+    let buffer = native_placed(device, desc, NativeKind::Local)?;
+    // Preserve the committed UAV path's wait for the GPU mapping.
+    crate::host::mapped(device).ok()?;
+    #[cfg(feature = "diagnostics")]
+    crate::book::made(&buffer, || "a native local buffer in a block".into());
+    Some(buffer)
+}
+
+/// Common allocation and native final-release path for both heap classes.
+/// Fresh, disjoint physical ranges never alias earlier resources in a heap.
+fn native_placed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, kind: NativeKind) -> Option<ID3D12Resource> {
     let info = unsafe { device.GetResourceAllocationInfo(0, &[*desc]) };
     if info.SizeInBytes == u64::MAX || info.SizeInBytes < desc.Width {
         return None;
     }
-    let (piece, heap, _) = lock(&NATIVE_UPLOADS).take_fresh(info.SizeInBytes, info.Alignment, now(), NATIVE_UPLOAD_BLOCKS, || {
+    let (piece, heap, _) = lock(kind.pool()).take_fresh(info.SizeInBytes, info.Alignment, now(), NATIVE_BUFFER_BLOCKS, || {
         let heap_desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+            Properties: D3D12_HEAP_PROPERTIES { Type: kind.heap_type(), ..Default::default() },
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
         };
@@ -794,20 +883,18 @@ pub(crate) fn native_upload(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -
         Some(heap)
     })?;
     let mut buffer: Option<ID3D12Resource> = None;
-    let mut data = std::ptr::null_mut();
     let made = unsafe {
-        device.CreatePlacedResource(&heap, piece.start, desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buffer)
-            .and_then(|()| buffer.as_ref().ok_or_else(windows::core::Error::empty)?.Map(0, None, Some(&mut data)))
+        device.CreatePlacedResource(&heap, piece.start, desc, kind.state(), None, &mut buffer)
     };
-    if made.is_err() || data.is_null() || buffer.is_none() {
+    if made.is_err() || buffer.is_none() {
         drop(buffer);
         let after = return_after();
-        lock(&NATIVE_UPLOADS).give_after(piece, now(), after);
+        lock(kind.pool()).give_after(piece, now(), after);
         return None;
     }
     let buffer = buffer.unwrap();
     const KEY: GUID = GUID::from_u128(0x4ad534bf_99c0_4f5b_8e77_77b2100976ae);
-    let raw = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, native_upload: true }));
+    let raw = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, native: Some(kind) }));
     let notice = unsafe { IUnknown::from_raw(raw.cast()) };
     if unsafe { buffer.SetPrivateDataInterface(&KEY, &notice) }.is_err() {
         // No resource was published. Drop it before releasing the notice.
@@ -815,11 +902,7 @@ pub(crate) fn native_upload(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -
         drop(notice);
         return None;
     }
-    // Committed upload callers expect fresh zeroed storage.
-    unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0, desc.Width as usize) };
-    #[cfg(feature = "diagnostics")]
-    crate::book::made(&buffer, || "a native upload buffer in a block".into());
-    Some((buffer, data.cast()))
+    Some(buffer)
 }
 
 /// A texture of `desc` (no target, depth or unordered access) in a block;
@@ -912,6 +995,125 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn local_desc(width: u64) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: width,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn native_local_accepts_only_bounded_list_owned_uav_buffers() {
+        let d = local_desc(256);
+        assert!(local_eligible(&d, true, true, false));
+        assert!(local_eligible(&local_desc(BLOCK / 2), true, true, false));
+        assert!(!local_eligible(&d, false, true, false));
+        assert!(!local_eligible(&d, true, false, false));
+        assert!(!local_eligible(&d, true, true, true));
+        assert!(!local_eligible(&local_desc(0), true, true, false));
+        assert!(!local_eligible(&local_desc(BLOCK / 2 + 1), true, true, false));
+        assert!(!local_eligible(&D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..d }, true, true, false));
+        assert!(!local_eligible(&D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, ..d }, true, true, false));
+        assert!(!local_eligible(&D3D12_RESOURCE_DESC { Alignment: 4096, ..d }, true, true, false));
+    }
+
+    #[test]
+    fn native_local_and_upload_have_distinct_heap_and_release_classes() {
+        let upload = NativeKind::Upload;
+        let local = NativeKind::Local;
+        assert!(!std::ptr::eq(upload.pool(), local.pool()));
+        assert_eq!(upload.heap_type(), D3D12_HEAP_TYPE_UPLOAD);
+        assert_eq!(local.heap_type(), D3D12_HEAP_TYPE_DEFAULT);
+        assert_eq!(upload.state(), D3D12_RESOURCE_STATE_GENERIC_READ);
+        assert_eq!(local.state(), D3D12_RESOURCE_STATE_COMMON);
+    }
+
+    #[test]
+    #[ignore = "native GPU copy and list lifetime; run alone on the GPU"]
+    fn native_local_indirect_growth_copy_and_lifetime() {
+        use crate::host::transition;
+        assert!(native_locals_on(), "set VICTORY_NATIVE_LOCAL_POOL=1 and VICTORY_POOL_FENCED_RECLAIM=1");
+        let host = crate::host::host().expect("native device");
+        let _ = host.log_messages();
+        let list = host.new_list().expect("list");
+        let bytes = 4096u64;
+        let (upload, data) = host.upload_buffer(bytes * 2).expect("upload");
+        unsafe {
+            std::ptr::write_bytes(data, 0xA5, bytes as usize);
+            std::ptr::write_bytes(data.add(bytes as usize), 0x3C, bytes as usize);
+        }
+        let first = list.indirect_scratch(bytes).expect("first scratch");
+        assert_eq!(list.indirect_state(&first), D3D12_RESOURCE_STATE_COMMON);
+        unsafe {
+            list.list.ResourceBarrier(&[transition(&first, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.list.CopyBufferRegion(&first, 0, &upload, 0, bytes);
+            list.list.ResourceBarrier(&[transition(&first, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            list.list.ResourceBarrier(&[transition(&first, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)]);
+        }
+        list.indirect_readable(&first);
+        let retained = first.clone();
+        let second = list.indirect_scratch(128 << 10).expect("grown scratch");
+        assert_eq!(list.indirect_state(&retained), D3D12_RESOURCE_STATE_COMMON);
+        assert_eq!(list.indirect_state(&second), D3D12_RESOURCE_STATE_COMMON);
+        assert_eq!(lock(&NATIVE_LOCALS).blocks(), 1);
+        assert_eq!(lock(&NATIVE_LOCALS).blocks.iter().flatten().map(|b| b.used_to).sum::<u64>(), 192 << 10);
+        let ordinary = host.uav_buffer(bytes).expect("ordinary fallback");
+        assert_eq!(lock(&NATIVE_LOCALS).blocks.iter().flatten().map(|b| b.used_to).sum::<u64>(), 192 << 10);
+        drop(ordinary);
+        drop(first);
+        assert!(lock(&NATIVE_LOCALS).resting.is_empty());
+        let readback = host.read_back_buffer(bytes * 2).expect("readback");
+        unsafe {
+            assert_ne!(retained.GetGPUVirtualAddress(), second.GetGPUVirtualAddress());
+            list.list.ResourceBarrier(&[transition(&second, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.list.CopyBufferRegion(&second, 0, &upload, bytes, bytes);
+            list.list.ResourceBarrier(&[
+                transition(&second, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&retained, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            ]);
+            list.list.CopyBufferRegion(&readback, 0, &retained, 0, bytes);
+            list.list.CopyBufferRegion(&readback, bytes, &second, 0, bytes);
+            list.list.ResourceBarrier(&[
+                transition(&retained, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+                transition(&second, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+            ]);
+        }
+        list.close();
+        assert_eq!(host.log_messages(), None, "debug layer reported a recording error");
+        host.execute_sync_internal(&list);
+        let mut mapped = std::ptr::null_mut();
+        unsafe {
+            readback.Map(0, None, Some(&mut mapped)).expect("readback map");
+            let read = std::slice::from_raw_parts(mapped.cast::<u8>(), (bytes * 2) as usize);
+            assert!(read[..bytes as usize].iter().all(|&b| b == 0xA5));
+            assert!(read[bytes as usize..].iter().all(|&b| b == 0x3C));
+            readback.Unmap(0, None);
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+        }
+        // The replaced buffer has a list reference until reset; the native
+        // clone still holds it afterwards. The new one remains list-owned.
+        assert!(lock(&NATIVE_LOCALS).resting.is_empty());
+        list.reset();
+        assert!(lock(&NATIVE_LOCALS).resting.is_empty());
+        drop(retained);
+        assert_eq!(lock(&NATIVE_LOCALS).resting.len(), 1);
+        drop(list);
+        assert_eq!(lock(&NATIVE_LOCALS).resting.len(), 1);
+        drop(second);
+        assert_eq!(lock(&NATIVE_LOCALS).resting.len(), 2);
+        let finished = crate::host::submissions().1;
+        lock(&NATIVE_LOCALS).reclaim_at(u64::MAX, finished, 0, true);
+        assert_eq!(lock(&NATIVE_LOCALS).blocks(), 0);
+        eprintln!("native local indirect growth copy and lifetime passed");
+    }
 
     #[test]
     fn native_buffer_fresh_ranges_do_not_alias_released_pieces() {
