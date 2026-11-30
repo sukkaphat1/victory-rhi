@@ -544,14 +544,7 @@ pub(crate) fn sync_heaps() {
         let taken = sync_ranges(heap, start as usize, end as usize, step as usize, &hook_now);
         let mut all_changed: Vec<u32> = Vec::new();
         spent[0] += since(began);
-        let mut parts: Vec<(usize, usize)> = Vec::new();
-        for (range_from, range_end) in taken {
-            let mut page = range_from & !(crate::watch::PAGE - 1);
-            while page < range_end {
-                parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
-                page += crate::watch::PAGE;
-            }
-        }
+        let parts = sync_parts(taken, start as usize, step as usize, mirrored_count);
         // A few pages a thread at a time: read, compared with what was last
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6).
@@ -569,8 +562,8 @@ pub(crate) fn sync_heaps() {
             let mut bits: Vec<u64> = Vec::new();
             for &(from, to) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
-                // A record that straddles the range's ends is left
-                // to the range that holds its first byte.
+                // sync_parts assigns complete records to disjoint jobs.
+                // Keep the host-count bounds in the consumer as well.
                 let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
                 let lead = (start + first * step) as usize;
                 let records: &[u8] = if in_place {
@@ -936,6 +929,50 @@ fn changed_slots(
     let first = from / step;
     let last = to.div_ceil(step).min(u64::from(mirrored_count));
     first.min(last)..last
+}
+
+/// Assign complete, disjoint descriptor records to the parallel sync jobs.
+/// The watch reports byte ranges, and a notified record can cross a physical
+/// page boundary. Round outwards in heap-relative record coordinates before
+/// combining ranges, then divide the result near physical page boundaries.
+#[cfg(windows)]
+fn sync_parts(mut taken: Vec<(usize, usize)>, start: usize, step: usize, count: u32) -> Vec<(usize, usize)> {
+    let Some(end) = (count as usize).checked_mul(step).and_then(|len| start.checked_add(len)) else {
+        return Vec::new();
+    };
+    if step == 0 || count == 0 {
+        return Vec::new();
+    }
+    taken.retain_mut(|(from, to)| {
+        let (a, b) = ((*from).max(start), (*to).min(end));
+        if a >= b {
+            return false;
+        }
+        *from = (a - start) / step;
+        *to = (b - start).div_ceil(step);
+        true
+    });
+    taken.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (first, last) in taken {
+        match merged.last_mut() {
+            Some((_, past)) if first <= *past => *past = (*past).max(last),
+            _ => merged.push((first, last)),
+        }
+    }
+    let mut parts = Vec::new();
+    for (mut first, last) in merged {
+        while first < last {
+            let from = start + first * step;
+            let page_end = (from & !(crate::watch::PAGE - 1)).saturating_add(crate::watch::PAGE);
+            // Assign a straddling record to the job containing its first
+            // byte. Never cut a record or assign it to another job as well.
+            let past = (page_end - start).div_ceil(step).min(last);
+            parts.push((from, start + past * step));
+            first = past;
+        }
+    }
+    parts
 }
 
 /// The title's view heap that shaders of a list without one get their views
@@ -2136,6 +2173,113 @@ mod tests {
             ),
             5..5
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sync_partition_preserves_cross_page_notification() {
+        // A placed heap accepts a base not aligned to its record stride.
+        // Put slot zero across a real 64 KiB page boundary.
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let page = crate::watch::PAGE;
+        let memory = unsafe { VirtualAlloc(std::ptr::null(), 2 * page, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!memory.is_null());
+        let start = memory as usize + page - 16;
+        let step = 32;
+        let count = 4;
+        let mut h = std::ptr::null();
+        assert_eq!(create(
+            HeapDesc { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 1 },
+            Placement { address: start as u64, size: (step * count as usize) as u64 },
+            &mut h,
+        ), S_OK);
+        let heap_start = heap(h).start as usize;
+        assert_eq!(heap_start, start);
+        let map = notify::NotifyMap::new(heap_start, step, count as usize);
+        unsafe { std::ptr::write_bytes(start as *mut u8, 0x5a, step) };
+        assert!(map.set(start + 16, 1));
+        let taken = notify::page_ranges(&map.take(), heap_start, step, 4096);
+        let parts = sync_parts(taken, heap_start, step, count);
+        // Execute the same whole-record bounds arithmetic as sync_heaps.
+        let mut read = Vec::new();
+        for (from, to) in parts {
+            let slots = changed_slots(from, to, start, step as u64, count);
+            let first = ((from - start) as u64).div_ceil(step as u64).max(slots.start);
+            let lead = start + first as usize * step;
+            let n = (to.saturating_sub(lead) / step).min(slots.end.saturating_sub(first) as usize);
+            let mut bytes = vec![0; n * step];
+            if n != 0 {
+                assert!(crate::host::read_into(lead as *const u8, &mut bytes));
+                read.extend(bytes);
+            }
+        }
+        release(h);
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+        assert_eq!(read, vec![0x5a; step], "a notified record crossing the page must be read whole");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sync_partition_unions_dirty_ranges_and_respects_host_cap() {
+        let start = 0x20000;
+        let step = 32;
+        let count = 5;
+        let taken = vec![(start + 32, start + 128), (start, start + 96), (start + 95, start + 224)];
+        assert_eq!(sync_parts(taken, start, step, count), vec![(start, start + 160)],
+            "overlapping records must have one worker and capped slots must not be visited");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sync_partition_keeps_aligned_disjoint_pages() {
+        let start = 0x20000;
+        let page = crate::watch::PAGE;
+        let count = (2 * page / 32) as u32;
+        let taken = vec![(start + 32, start + 64), (start + page - 32, start + page + 32)];
+        assert_eq!(sync_parts(taken, start, 32, count), vec![
+            (start + 32, start + 64),
+            (start + page - 32, start + page),
+            (start + page, start + page + 32),
+        ]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sync_partition_matches_record_coverage_oracle() {
+        let page = crate::watch::PAGE;
+        let mut seed = 0x1234_5678_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as usize
+        };
+        for step in [16, 32] {
+            for offset in 0..step {
+                let start = 2 * page - 2 * step + offset;
+                let count = 16;
+                let end = start + count * step;
+                let mut taken = Vec::new();
+                for _ in 0..12 {
+                    let from = start - step + next() % ((count + 2) * step);
+                    let to = from + next() % (4 * step + 1);
+                    taken.push((from, to));
+                }
+                let expected: Vec<_> = (0..count).filter(|&i| {
+                    let a = start + i * step;
+                    taken.iter().any(|&(from, to)| from < to && from < a + step && a < to)
+                }).collect();
+                let parts = sync_parts(taken, start, step, count as u32);
+                let mut actual = Vec::new();
+                for (from, to) in parts {
+                    assert!(start <= from && from < to && to <= end);
+                    assert_eq!((from - start) % step, 0);
+                    assert_eq!((to - start) % step, 0);
+                    actual.extend((from - start) / step..(to - start) / step);
+                }
+                assert_eq!(actual, expected, "stride {step}, heap offset {offset}");
+            }
+        }
     }
 
     #[test]
