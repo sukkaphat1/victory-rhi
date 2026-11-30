@@ -619,6 +619,23 @@ fn record(handle: u64) -> [u64; RECORD] {
 }
 const RECORD: usize = size_of::<RtvRecord>().div_ceil(8);
 
+/// The resource in the exact copied view, not a second read of its mutable
+/// descriptor slot. Accept only the expected tag and our resource table.
+/// As with explicit resource arguments, a valid view must name a live
+/// resource when the caller records the command; this is not a stale-pointer
+/// recovery mechanism.
+fn view_resource(words: &[u64], depth: bool) -> Option<This> {
+    debug_assert_eq!(words.len(), RECORD);
+    let handle = words.as_ptr() as u64;
+    let view = if depth {
+        crate::descriptor::dsv_record(handle)
+    } else {
+        crate::descriptor::rtv_record(handle)
+    }?;
+    let resource = view.resource;
+    (!resource.is_null() && crate::resource::is_resource(resource)).then_some(resource)
+}
+
 extern "system" fn list_close(this: This) -> HRESULT {
     front(this).close();
     S_OK
@@ -730,7 +747,12 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
     }
     records[count * RECORD..(count + 1) * RECORD].copy_from_slice(&record(depth));
     let records = &records[..(count + 1) * RECORD];
-    front(this).put_with(
+    let f = front(this);
+    f.keep_resources(
+        records[..count * RECORD].chunks_exact(RECORD).filter_map(|v| view_resource(v, false))
+            .chain(std::iter::once(&records[count * RECORD..]).filter_map(|v| view_resource(v, true))),
+    );
+    f.put_with(
         TARGETS,
         &[count as u64, present, u64::from(depth != 0)],
         &[bytes_of(records.as_ptr(), records.len())],
@@ -742,7 +764,9 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
     }
     let count = if rects.is_null() { 0 } else { count };
     let view = record(handle);
-    front(this).put_with(
+    let f = front(this);
+    f.keep_resources(std::iter::once(&view[..]).filter_map(|v| view_resource(v, false)));
+    f.put_with(
         CLEAR_RTV,
         &[u64::from(count)],
         &[bytes_of(view.as_ptr(), RECORD), bytes_of(color, 1), bytes_of(rects, count as usize)],
@@ -762,7 +786,9 @@ extern "system" fn clear_dsv(
     }
     let count = if rects.is_null() { 0 } else { count };
     let view = record(handle);
-    front(this).put_with(
+    let f = front(this);
+    f.keep_resources(std::iter::once(&view[..]).filter_map(|v| view_resource(v, true)));
+    f.put_with(
         CLEAR_DSV,
         &[u64::from(count), u64::from(flags) | u64::from(stencil) << 32, Word::word(depth)],
         &[bytes_of(view.as_ptr(), RECORD), bytes_of(rects, count as usize)],
@@ -1316,6 +1342,122 @@ mod tests {
         stream.fill(0);
         assert_eq!(keys(&recorded), expected, "state replay must survive stream reuse");
         assert_eq!(keys(&direct), expected, "direct and recorded snapshots agree");
+    }
+
+    #[test]
+    fn thin_target_ownership_bind_and_clear_survive_slot_rewrite_and_reset() {
+        use crate::descriptor::{create_dsv, create_rtv};
+        let mut list = cpu_front_list();
+        let null = std::ptr::null();
+        list.thin.begin(0, null);
+        let this = (&mut list as *mut List).cast::<Object>().cast_const();
+        let a = crate::resource::test_buffer(64);
+        let b = crate::resource::test_buffer(64);
+        let c = crate::resource::test_buffer(64);
+        let replacement = crate::resource::test_buffer(64);
+        let mut slots = [[0u64; 16]; 3];
+        let h = slots[0].as_mut_ptr() as u64;
+        let d = slots[1].as_mut_ptr() as u64;
+        let only_clear = slots[2].as_mut_ptr() as u64;
+        create_rtv(null, a, null.cast(), h);
+        create_dsv(null, b, null.cast(), d);
+        create_rtv(null, c, null.cast(), only_clear);
+        targets(this, 1, &h, 0, &d);
+        clear_rtv(this, h, &[0.0; 4], 0, null.cast());
+        clear_dsv(this, d, 1, 1.0, 0, 0, null.cast());
+        clear_rtv(this, only_clear, &[0.0; 4], 0, null.cast());
+        // The explicit resource path shares the same deduplication set.
+        copy_resource(this, c, a);
+        create_rtv(null, replacement, null.cast(), h);
+        create_dsv(null, replacement, null.cast(), d);
+        create_rtv(null, replacement, null.cast(), only_clear);
+        let release = |r| crate::object::slot::<extern "system" fn(This) -> u32>(r, 0x10)(r);
+        assert_eq!(object::add_ref(b), 3, "depth bind/clear owns exactly one reference");
+        assert_eq!(release(b), 2);
+        assert_eq!(object::add_ref(a), 3);
+        assert_eq!(release(a), 2);
+        assert_eq!(object::add_ref(c), 3);
+        assert_eq!(release(c), 2);
+        assert_eq!(release(replacement), 0, "rewritten descriptor is not owned");
+        let recording = list.thin.recording.clone().unwrap();
+        list.thin.submitted = true;
+        let first = submission_resources(&[recording.clone()]);
+        let last = first.clone();
+        list.thin.begin(0, null);
+        drop(recording);
+        for r in [a, b, c] {
+            assert_eq!(release(r), 1, "submission owns original view");
+        }
+        drop(first);
+        for r in [a, b, c] {
+            assert_eq!(object::add_ref(r), 2, "last part keeps original view");
+        }
+        drop(last);
+        for r in [a, b, c] {
+            assert_eq!(release(r), 0);
+        }
+    }
+
+    #[test]
+    fn thin_target_ownership_clear_only_and_abandonment() {
+        use crate::descriptor::{create_dsv, create_rtv};
+        let mut list = cpu_front_list();
+        let null = std::ptr::null();
+        list.thin.begin(0, null);
+        let this = (&mut list as *mut List).cast::<Object>().cast_const();
+        let a = crate::resource::test_buffer(64);
+        let b = crate::resource::test_buffer(64);
+        let mut slots = [[0u64; 16]; 2];
+        let h = slots[0].as_mut_ptr() as u64;
+        let d = slots[1].as_mut_ptr() as u64;
+        create_rtv(null, a, null.cast(), h);
+        create_dsv(null, b, null.cast(), d);
+        clear_rtv(this, h, &[0.0; 4], 0, null.cast());
+        clear_dsv(this, d, 1, 1.0, 0, 0, null.cast());
+        let release = |r| crate::object::slot::<extern "system" fn(This) -> u32>(r, 0x10)(r);
+        assert_eq!(object::add_ref(a), 3, "clear alone retains color");
+        assert_eq!(release(a), 2);
+        assert_eq!(object::add_ref(b), 3, "clear alone retains depth");
+        assert_eq!(release(b), 2);
+        list.thin.begin(0, null);
+        assert_eq!(release(a), 0);
+        assert_eq!(release(b), 0);
+    }
+
+    #[test]
+    fn thin_target_ownership_rejects_wrong_tag_null_unknown_and_closed() {
+        use crate::descriptor::{create_dsv, create_rtv};
+        let mut list = cpu_front_list();
+        let null = std::ptr::null();
+        list.thin.begin(0, null);
+        let this = (&mut list as *mut List).cast::<Object>().cast_const();
+        let a = crate::resource::test_buffer(64);
+        let b = crate::resource::test_buffer(64);
+        let mut slots = [[0u64; 16]; 5];
+        let h = slots[0].as_mut_ptr() as u64;
+        let d = slots[1].as_mut_ptr() as u64;
+        let unknown = slots[2].as_mut_ptr() as u64;
+        let typed_null = slots[3].as_mut_ptr() as u64;
+        let non_resource = slots[4].as_mut_ptr() as u64;
+        create_rtv(null, a, null.cast(), h);
+        create_dsv(null, b, null.cast(), d);
+        create_rtv(null, 0x1000usize as This, null.cast(), unknown);
+        create_rtv(null, null, null.cast(), typed_null);
+        // A valid readable object with a different table is not a resource.
+        create_rtv(null, this, null.cast(), non_resource);
+        targets(this, 4, [d, unknown, typed_null, non_resource].as_ptr(), 0, &h);
+        clear_rtv(this, d, &[0.0; 4], 0, null.cast());
+        clear_dsv(this, h, 1, 1.0, 0, 0, null.cast());
+        list.thin.closed = true;
+        targets(this, 1, &h, 0, &d);
+        clear_rtv(this, h, &[0.0; 4], 0, null.cast());
+        clear_dsv(this, d, 1, 1.0, 0, 0, null.cast());
+        assert_eq!(object::add_ref(this), 1, "foreign object was never retained");
+        object::release(this);
+        drop(list);
+        let release = |r| crate::object::slot::<extern "system" fn(This) -> u32>(r, 0x10)(r);
+        assert_eq!(release(a), 0);
+        assert_eq!(release(b), 0);
     }
 
     fn cpu_front_list() -> List {
