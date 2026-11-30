@@ -77,6 +77,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     {
         pool.reclaim(tick, 0, true);
     }
+    if native_title_on() && let Ok(mut pool) = NATIVE_TITLE.try_lock() {
+        pool.reclaim(tick, 0, true);
+    }
 }
 
 /// A completion can make a resting piece reusable even while the allocator
@@ -103,6 +106,9 @@ pub(crate) fn completed(finished: u64) {
     if native_locals_on()
         && let Ok(mut pool) = NATIVE_LOCALS.try_lock()
     {
+        pool.completed_at(now, finished);
+    }
+    if native_title_on() && let Ok(mut pool) = NATIVE_TITLE.try_lock() {
         pool.completed_at(now, finished);
     }
 }
@@ -497,6 +503,7 @@ static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
 // Dedicated heap class, same allocator and completed-return mechanism.
 static NATIVE_UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(0));
 static NATIVE_LOCALS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(0));
+static NATIVE_TITLE: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(0));
 const NATIVE_BUFFER_BLOCKS: usize = 2;
 
 fn native_uploads_on() -> bool {
@@ -508,6 +515,12 @@ fn native_uploads_on() -> bool {
 fn native_locals_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_LOCAL_POOL").is_some_and(|v| v == "1"))
+        && fence_reclaim()
+}
+
+pub(crate) fn native_title_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_TITLE_POOL").is_some_and(|v| v == "1"))
         && fence_reclaim()
 }
 
@@ -526,6 +539,7 @@ fn local_eligible(desc: &D3D12_RESOURCE_DESC, list_owned: bool, enabled: bool, p
 enum NativeKind {
     Upload,
     Local,
+    Title,
 }
 
 // Cumulative actual-use counters. The existing host report reads these
@@ -539,10 +553,20 @@ const QUERIES: usize = 5;
 const SKIPPED: usize = 6;
 const HEAPS: usize = 7;
 const MAP_WAITS: usize = 8;
-static NATIVE_STATS: [[AtomicU64; 9]; 2] = [const { [const { AtomicU64::new(0) }; 9] }; 2];
+static NATIVE_STATS: [[AtomicU64; 9]; 3] = [const { [const { AtomicU64::new(0) }; 9] }; 3];
 
 pub(crate) fn native_committed(local: bool, width: u64, success: bool) {
     let kind = if local { NativeKind::Local } else { NativeKind::Upload };
+    native_fallback(kind, width, success);
+}
+
+pub(crate) fn native_title_fallback(width: u64, success: bool) {
+    if native_title_on() {
+        native_fallback(NativeKind::Title, width, success);
+    }
+}
+
+fn native_fallback(kind: NativeKind, width: u64, success: bool) {
     if success {
         kind.count(COMMITTED, 1);
         kind.count(COMMITTED_BYTES, width);
@@ -555,6 +579,7 @@ pub(crate) fn native_report() {
     for (name, kind, enabled) in [
         ("upload", NativeKind::Upload, native_uploads_on()),
         ("list-local", NativeKind::Local, native_locals_on()),
+        ("title-shared", NativeKind::Title, native_title_on()),
     ] {
         let [placed, placed_bytes, committed, committed_bytes, failed, queries, skipped, heaps, mapping_waits] = kind.snapshot();
         if placed == 0 && committed == 0 && failed == 0 && queries == 0 && skipped == 0 { continue; }
@@ -566,7 +591,7 @@ pub(crate) fn native_report() {
 
 impl NativeKind {
     fn stats(self) -> &'static [AtomicU64; 9] {
-        &NATIVE_STATS[match self { Self::Upload => 0, Self::Local => 1 }]
+        &NATIVE_STATS[match self { Self::Upload => 0, Self::Local => 1, Self::Title => 2 }]
     }
 
     fn count(self, index: usize, n: u64) {
@@ -586,6 +611,7 @@ impl NativeKind {
         match self {
             Self::Upload => &NATIVE_UPLOADS,
             Self::Local => &NATIVE_LOCALS,
+            Self::Title => &NATIVE_TITLE,
         }
     }
 
@@ -593,6 +619,20 @@ impl NativeKind {
         match self {
             Self::Upload => D3D12_HEAP_TYPE_UPLOAD,
             Self::Local => D3D12_HEAP_TYPE_DEFAULT,
+            Self::Title => D3D12_HEAP_TYPE_CUSTOM,
+        }
+    }
+
+    fn heap_properties(self) -> D3D12_HEAP_PROPERTIES {
+        if matches!(self, Self::Title) {
+            D3D12_HEAP_PROPERTIES {
+                Type: self.heap_type(),
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            }
+        } else {
+            D3D12_HEAP_PROPERTIES { Type: self.heap_type(), ..Default::default() }
         }
     }
 
@@ -600,6 +640,7 @@ impl NativeKind {
         match self {
             Self::Upload => D3D12_RESOURCE_STATE_GENERIC_READ,
             Self::Local => D3D12_RESOURCE_STATE_COMMON,
+            Self::Title => D3D12_RESOURCE_STATE_COMMON,
         }
     }
 }
@@ -939,6 +980,35 @@ pub(crate) fn native_local(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, li
     Some(buffer)
 }
 
+/// Native host backing for a registered title buffer. Unlike upload heaps,
+/// custom write-back L0 memory permits the CPU and shaders to write, which
+/// preserves Shadow's existing refresh and copy-back contract. This is a
+/// different physical allocation from title memory and from every other
+/// live resource. The ordinary committed path remains the fallback.
+pub(crate) fn native_title_shared(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Resource, *mut u8)> {
+    if !native_title_on()
+        || !local_eligible(desc, true, true, false)
+        || crate::residency::pressured() || crate::residency::critical_commit()
+    {
+        return None;
+    }
+    let buffer = native_placed(device, desc, NativeKind::Title)?;
+    NativeKind::Title.count(MAP_WAITS, 1);
+    crate::host::mapped(device).ok()?;
+    let mut data = std::ptr::null_mut();
+    unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
+    if data.is_null() {
+        return None;
+    }
+    // Shadow refreshes only the ranges used; preserve zero initial bytes
+    // for the untouched ranges, including padding at the end of a view.
+    unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0, desc.Width as usize) };
+    #[cfg(feature = "diagnostics")]
+    crate::book::made(&buffer, || "a native registered title buffer in a block".into());
+    NativeKind::Title.placed(desc.Width);
+    Some((buffer, data.cast()))
+}
+
 /// Common allocation and native final-release path for both heap classes.
 /// Fresh, disjoint physical ranges never alias earlier resources in a heap.
 fn native_placed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, kind: NativeKind) -> Option<ID3D12Resource> {
@@ -956,7 +1026,7 @@ fn native_placed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, kind: Native
     let (piece, heap, _) = lock(kind.pool()).take_fresh(info.SizeInBytes, info.Alignment, now(), NATIVE_BUFFER_BLOCKS, || {
         let heap_desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
-            Properties: D3D12_HEAP_PROPERTIES { Type: kind.heap_type(), ..Default::default() },
+            Properties: kind.heap_properties(),
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
         };
@@ -1078,8 +1148,28 @@ pub(crate) unsafe fn texture(
 }
 
 #[cfg(test)]
+mod native_title_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_title_class_has_independent_writeback_heap_and_bounds() {
+        let title = NativeKind::Title;
+        assert!(!std::ptr::eq(title.pool(), NativeKind::Local.pool()));
+        assert!(!std::ptr::eq(title.pool(), NativeKind::Upload.pool()));
+        let properties = title.heap_properties();
+        assert_eq!(properties.Type, D3D12_HEAP_TYPE_CUSTOM);
+        assert_eq!(properties.CPUPageProperty, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK);
+        assert_eq!(properties.MemoryPoolPreference, D3D12_MEMORY_POOL_L0);
+        assert_eq!(title.state(), D3D12_RESOURCE_STATE_COMMON);
+        let desc = local_desc(BLOCK / 2);
+        assert!(local_eligible(&desc, true, true, false));
+        assert!(!local_eligible(&local_desc(BLOCK / 2 + 1), true, true, false));
+        assert!(!local_eligible(&desc, true, false, false));
+        assert!(!local_eligible(&desc, true, true, true));
+    }
 
     #[test]
     fn native_churn_skips_driver_query_when_no_fresh_capacity() {

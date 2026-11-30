@@ -10500,6 +10500,41 @@ impl Host {
 
     /// [`Host::shared_buffer`], made now.
     pub(crate) fn shared_buffer_now(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.shared_buffer_impl(size, false)
+    }
+
+    /// A registered title buffer, rather than a transient list buffer or
+    /// an anonymous memory window. Keep the existing ahead/committed path
+    /// available whenever native placement is disabled or refused.
+    pub(crate) fn title_shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if !crate::pool::native_title_on() {
+            return self.shared_buffer(size);
+        }
+        self.shared_buffer_impl(size, true)
+    }
+
+    fn shared_buffer_impl(&self, size: u64, title_native: bool) -> Option<(ID3D12Resource, *mut u8)> {
+        if title_native {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size.max(1),
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            if let Some(native) = crate::pool::native_title_shared(&self.device, &desc) {
+                MADE[2].fetch_add(1, Ordering::Relaxed);
+                MADE[3].fetch_add(size, Ordering::Relaxed);
+                return Some(native);
+            }
+            let fallback = self.shared_buffer(size);
+            crate::pool::native_title_fallback(size, fallback.is_some());
+            return fallback;
+        }
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
