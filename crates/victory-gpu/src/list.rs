@@ -898,6 +898,34 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+// Shared by the actual host dispatch and CPU-only regression fixtures.
+#[cfg(any(windows, test))]
+fn collect_host_barriers(
+    barriers: &[Barrier],
+    mut map: impl FnMut(&Barrier) -> Option<Barrier>,
+    mut needs_buffer_wait: impl FnMut(&Barrier) -> bool,
+) -> (Vec<Barrier>, u64) {
+    let mut host = Vec::with_capacity(barriers.len());
+    let mut waits = 0;
+    let mut previous_fallback = false;
+    for b in barriers {
+        if let Some(mapped) = map(b) {
+            host.push(mapped);
+            previous_fallback = false;
+        }
+        // Keep the conservative buffer wait at this barrier's position.
+        // Moving it to the end can move it across a later alias or texture
+        // transition. Only combine adjacent fallback waits with no mapped
+        // barrier between them.
+        if needs_buffer_wait(b) && !previous_fallback {
+            host.push(UAV_BARRIER);
+            waits += 1;
+            previous_fallback = true;
+        }
+    }
+    (host, waits)
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -909,19 +937,13 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
+        let (host, _waits) = collect_host_barriers(barriers, |b| host_barrier(list, b), |b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
-            host.push(UAV_BARRIER);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
-        }
+        });
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::WaitsForBuffers, _waits);
         if !host.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
@@ -2557,6 +2579,39 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn barrier_fallback_order14_preserves_alias_and_transition_order() {
+        let mk = |kind, id| super::Barrier {
+            kind, flags: 0, first: id as super::This, second: 0, last: 0,
+        };
+        // Two consecutive buffer barriers can share a global wait. The alias
+        // and texture transition must remain between the two wait runs.
+        let input = [mk(2, 1), mk(0, 2), mk(1, 3), mk(0, 4), mk(2, 5)];
+        let (host, waits) = super::collect_host_barriers(
+            &input,
+            |b| match b.first as usize { 1 | 2 | 5 => None, _ => Some(*b) },
+            |b| matches!(b.first as usize, 1 | 2 | 5),
+        );
+        let actual: Vec<_> = host.iter().map(|b| (b.kind, b.first as usize)).collect();
+        assert_eq!(actual, [(2, 0), (1, 3), (0, 4), (2, 0)]);
+        assert_eq!(waits, 2);
+    }
+
+    #[test]
+    fn barrier_fallback_order14_controls_keep_existing_mapping() {
+        let input = [
+            super::Barrier { kind: 1, flags: 0, first: 3usize as super::This, second: 4, last: 0 },
+            super::Barrier { kind: 0, flags: 0, first: 4usize as super::This, second: 0, last: 0 },
+        ];
+        let (host, waits) = super::collect_host_barriers(&input, |b| Some(*b), |_| false);
+        assert_eq!(waits, 0);
+        assert_eq!(host.iter().map(|b| (b.kind, b.first as usize, b.second)).collect::<Vec<_>>(),
+            [(1, 3, 4), (0, 4, 0)]);
+        let (host, waits) = super::collect_host_barriers(&input, |_| None, |_| true);
+        assert_eq!(waits, 1);
+        assert_eq!(host.len(), 1);
+        assert_eq!((host[0].kind, host[0].first as usize), (2, 0));
+    }
     use super::*;
     use crate::object::slot;
 
