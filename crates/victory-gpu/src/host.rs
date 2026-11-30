@@ -517,16 +517,16 @@ fn bury_lag() -> u64 {
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
-    let finished = finished.saturating_sub(bury_lag());
+    let cutoff = finished.saturating_sub(bury_lag());
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n == 0 {
-            return;
-        }
+        let n = retired.iter().take_while(|(at, _)| *at <= cutoff).count();
         retired.drain(..n).collect()
     };
     drop(done);
+    // The pool already retains its own rest interval and ownership rules.
+    // Pass the real completed watermark, not the retirement lag cutoff.
+    crate::pool::completed(finished);
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and

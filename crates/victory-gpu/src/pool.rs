@@ -66,6 +66,23 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
+/// A completion can make a resting piece reusable even while the allocator
+/// is idle. Follow the last budget limits, without waiting behind resource
+/// creation on the submission thread. A missed try-lock is harmless: the
+/// next completion, allocation or budget tick tries again.
+pub(crate) fn completed(finished: u64) {
+    if !fence_reclaim() {
+        return;
+    }
+    let now = now();
+    if let Ok(mut pool) = TEXTURES.try_lock() {
+        pool.completed_at(now, finished);
+    }
+    if let Ok(mut pool) = STAGING.try_lock() {
+        pool.completed_at(now, finished);
+    }
+}
+
 /// Empty blocks of staging buffers kept: [`STAGING_KEPT`] (8 blocks, 512 MB of the PC's memory),
 /// 2 (128 MB) on a [`crate::residency::small_machine`] (`VICTORY_STAGING_KEPT=<n>`). A block that
 /// holds a piece is never given back, only empty ones.
@@ -346,6 +363,12 @@ impl<B: Clone> Pool<B> {
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
         self.reclaim_at(now, crate::host::submissions().1, limit, sweep);
+    }
+
+    fn completed_at(&mut self, now: u64, finished: u64) {
+        if self.resting.front().is_some_and(|&(ready, _, _)| ready <= now) {
+            self.reclaim_at(now, finished, self.spare, false);
+        }
     }
 
     fn reclaim_at(&mut self, now: u64, finished: u64, limit: usize, sweep: bool) {
@@ -779,6 +802,41 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_reclaims_idle_blocks_without_another_allocation_or_budget_tick() {
+        let mut pool = Pool::new(2);
+        let (a, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
+        let (b, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
+        pool.give_after(a, 0, 4);
+        pool.give_after(b, 0, 6);
+        // The budget already asked for zero spare blocks, but both are
+        // still resting on the same block.
+        pool.reclaim_at(REST, 3, 0, true);
+        assert_eq!(pool.blocks(), 1);
+        pool.completed_at(REST, 4);
+        assert_eq!(pool.blocks(), 1);
+        assert_eq!(pool.resting.len(), 1);
+        pool.completed_at(REST, 5);
+        assert_eq!(pool.blocks(), 1);
+        pool.completed_at(REST, 6);
+        assert_eq!(pool.blocks(), 0);
+        assert!(pool.resting.is_empty());
+    }
+
+    #[test]
+    fn completion_preserves_budget_spares_and_unaged_ranges() {
+        let mut pool = Pool::new(2);
+        let (piece, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
+        pool.give_after(piece, 10, 2);
+        pool.reclaim_at(0, 0, 1, true);
+        pool.completed_at(10 + REST - 1, 2);
+        assert_eq!(pool.resting.len(), 1);
+        pool.completed_at(10 + REST, 2);
+        assert!(pool.resting.is_empty());
+        assert_eq!(pool.blocks(), 1);
+        assert_eq!(pool.spare, 1);
+    }
 
     #[test]
     fn reclamation_needs_both_age_and_completed_submission() {
