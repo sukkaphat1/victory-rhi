@@ -1788,30 +1788,36 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
 /// (a texture streams in whole mips; the small ones lie first). Read
 /// through the kernel, so pages not there count as zeros.
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
-    const WINDOW: usize = 16 << 10;
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let len = len as usize;
-    let mut print = 0u128;
     READ.with(|read| {
         let mut read = read.borrow_mut();
-        read.resize(3 * WINDOW, 0);
-        let mut take = |from: usize, bytes: usize| {
+        read.resize(3 * FINGERPRINT_WINDOW, 0);
+        sampled_fingerprint(len as usize, |from, bytes| {
             read[..bytes].fill(0);
             crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
-            print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
-        };
-        if len <= 3 * WINDOW {
-            take(0, len);
-        } else {
-            take(0, WINDOW);
-            take((len / 2) & !0xfff, WINDOW);
-            take(len - WINDOW, WINDOW);
-        }
-    });
-    let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
-    u64::from_le_bytes(first) | 1
+            digest(&read[..bytes])
+        })
+    })
+}
+
+const FINGERPRINT_WINDOW: usize = 16 << 10;
+
+fn finish_fingerprint(print: u128) -> u64 {
+    (print as u64 ^ (print >> 64) as u64) | 1
+}
+
+fn sampled_fingerprint(len: usize, mut take: impl FnMut(usize, usize) -> Digest) -> u64 {
+    let w = FINGERPRINT_WINDOW;
+    if len <= 3 * w {
+        return finish_fingerprint(take(0, len).0);
+    }
+    let mut print = 0u128;
+    for from in [0, (len / 2) & !0xfff, len - w] {
+        print = print.rotate_left(37) ^ take(from, w).0;
+    }
+    finish_fingerprint(print)
 }
 
 /// Whether a title texture has a staging buffer: a list recorded its
@@ -1841,33 +1847,180 @@ fn staged_from(resource: This) -> u32 {
 /// byte, and a texture uploaded again costs a staging buffer, a detiling and
 /// a copy more than this look.) `VICTORY_TEXTURE_SAME=0`: not asked.
 pub(crate) fn unchanged(resource: This, first: u32) -> bool {
+    unchanged_recheck(resource, first, false).is_some()
+}
+
+/// A successful unchanged check and, when requested and fully covered, the
+/// recheck fingerprint from the same bytes. None inside Some requests the
+/// original separate fingerprint read.
+pub(crate) fn unchanged_recheck(resource: This, first: u32, recheck: bool) -> Option<Option<(u64, u64, u64)>> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SAME").is_none_or(|v| v != "0")) {
-        return false;
+        return None;
     }
-    let Some(copy) = crate::resource::made_copy(resource) else {
-        return false;
-    };
-    let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
-        return false;
-    };
-    let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
-        return false;
-    };
-    let Some(layout) = crate::resource::texture_layout(&desc) else {
-        return false;
-    };
+    let copy = crate::resource::made_copy(resource)?;
+    let (from, held) = (*copy.holds.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let (memory, desc) = crate::resource::texture_memory(resource)?;
+    let layout = crate::resource::texture_layout(&desc)?;
     let layout = &layout.planes[0].layout;
-    if from > crate::resource::read_from(layout, first).max(copy.base) {
-        return false;
+    let requested = crate::resource::read_from(layout, first);
+    if from > requested.max(copy.base) {
+        return None;
     }
     let size = layout.bytes_from(from) as usize;
+    let span = (recheck && recheck_snapshot_on()).then(|| (memory as u64, layout.bytes_from(requested)));
     with_read(size, |read| {
-        if crate::host::read_there(memory, read) == 0 {
-            return false;
-        }
-        digest(read) == held
+        let got = crate::host::read_there(memory, read);
+        unchanged_snapshot(read, got, held, span)
     })
+}
+
+fn recheck_snapshot_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(feature = "diagnostics")]
+    if crate::copystat::mode() != 0 {
+        return false;
+    }
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_RECHECK_SNAPSHOT").is_some_and(|v| v == "1"))
+}
+
+fn unchanged_snapshot(read: &[u8], got: usize, held: Digest, span: Option<(u64, u64)>) -> Option<Option<(u64, u64, u64)>> {
+    if got == 0 || digest(read) != held {
+        return None;
+    }
+    // The existing same-content decision tolerates missing pages (zeros).
+    // Preserve that decision, but only reuse a fully read, covered span
+    // for the separate recheck. In particular a view whose host copy
+    // starts at a smaller mip may request a larger fingerprint span.
+    Some(span.and_then(|(at, len)| {
+        let n = usize::try_from(len).ok()?;
+        if got != read.len() || n == 0 || n > got {
+            return None;
+        }
+        let print = if n == read.len() && n <= 3 * FINGERPRINT_WINDOW {
+            // The full hash already computed for the equality test.
+            finish_fingerprint(held.0)
+        } else {
+            sampled_fingerprint(n, |from, bytes| digest(&read[from..from + bytes]))
+        };
+        Some((at, len, print))
+    }))
+}
+
+#[cfg(test)]
+mod recheck_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn same_content_recheck_reuses_complete_comparison_bytes() {
+        for len in [1, 4096, 49152, 49153, 65537, 262144] {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 13 + i / 509) as u8).collect();
+            let at = bytes.as_ptr() as u64;
+            let held = digest(&bytes);
+            for span in [len, len / 2 + 1] {
+                let result = unchanged_snapshot(&bytes, len, held, Some((at, span as u64)));
+                assert_eq!(result, Some(Some((at, span as u64, fingerprint(at, span as u64)))), "complete snapshot for {len}/{span}");
+            }
+            assert_eq!(unchanged_snapshot(&bytes, len, held, None), Some(None));
+            assert_eq!(unchanged_snapshot(&bytes, len, held, Some((at, len as u64 + 1))), Some(None));
+            assert_eq!(unchanged_snapshot(&bytes, len - 1, held, Some((at, len as u64))), if len == 1 { None } else { Some(None) });
+            assert_eq!(unchanged_snapshot(&bytes, 0, held, Some((at, len as u64))), None);
+            let mut changed = bytes.clone();
+            changed[0] ^= 1;
+            assert_eq!(unchanged_snapshot(&changed, len, held, Some((at, len as u64))), None);
+        }
+    }
+
+    #[test]
+    fn recheck_does_not_mask_a_write_after_the_same_content_decision() {
+        let mut title = vec![0x41u8; 128 << 10];
+        let snapshot = title.clone();
+        let at = title.as_ptr() as u64;
+        let held = digest(&snapshot);
+        let before = fingerprint(at, title.len() as u64);
+        // This title write lands after the comparison's read, before the
+        // descriptor is told its host copy is already up to date.
+        title[0] = 0x42;
+        let captured = unchanged_snapshot(&snapshot, snapshot.len(), held, Some((at, title.len() as u64)));
+        assert_eq!(captured, Some(Some((at, title.len() as u64, before))));
+        assert_ne!(fingerprint(at, title.len() as u64), before);
+        assert_eq!(unchanged_snapshot(&title, title.len(), held, Some((at, title.len() as u64))), None);
+    }
+
+    #[test]
+    #[ignore = "physical title texture upload/readback and recheck; run alone"]
+    fn same_content_recheck_after_actual_prelude_upload() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let expected = std::env::var_os("VICTORY_EXPECT_RECHECK_SNAPSHOT").is_some_and(|v| v == "1");
+        assert!(prelude_uploads());
+        let host = host().expect("native host");
+        let _ = host.log_messages();
+        // One regular RGBA8 texture, not the movie-plane path. The placed
+        // texture table keeps its title address for this standalone process.
+        let desc = [3u32, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let size = crate::resource::placed_bytes(&desc).expect("title layout") as usize;
+        let memory = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!memory.is_null());
+        let resource = crate::resource::texture_at(memory as u64, &desc).expect("title texture");
+        let copy = crate::resource::host_copy(resource).expect("host copy");
+        assert!(copy.tiled.is_none());
+        let d = unsafe { copy.texture.GetDesc() };
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut rows = 0;
+        let mut total = 0;
+        unsafe {
+            host.device.GetCopyableFootprints(&d, 0, 1, 0, Some(&mut footprint), Some(&mut rows), None, Some(&mut total));
+        }
+        assert_eq!((rows, footprint.Footprint.Width, footprint.Footprint.Height), (64, 64, 64));
+        let readback = host.read_back_buffer(total).expect("readback");
+        let upload = |value: u8| {
+            unsafe { memory.write_bytes(value, size) };
+            let list = host.new_list().expect("list");
+            PICKING.set(Some(u64::MAX));
+            upload_from(&list, resource, 0);
+            PICKING.set(None);
+            assert!(is_staged(resource));
+            let _ = list.transition(resource, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: unsafe { std::mem::transmute_copy(&readback) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: unsafe { std::mem::transmute_copy(&copy.texture) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            list.close();
+            host.execute_sync_internal(&list);
+            let mut data = std::ptr::null_mut();
+            unsafe {
+                readback.Map(0, None, Some(&mut data)).expect("readback map");
+                for row in 0..rows as usize {
+                    let at = data.cast::<u8>().add(footprint.Offset as usize + row * footprint.Footprint.RowPitch as usize);
+                    assert!(std::slice::from_raw_parts(at, 64 * 4).iter().all(|&b| b == value));
+                }
+                readback.Unmap(0, None);
+            }
+            drop(list);
+            unstage(resource);
+            assert!(!is_staged(resource));
+        };
+        upload(0x35);
+        let (at, len) = title_span(resource, 0).expect("title span");
+        let print = fingerprint(at, len);
+        assert_eq!(unchanged_recheck(resource, 0, true), Some(expected.then_some((at, len, print))));
+        assert!(unchanged(resource, 0));
+        unsafe { memory.write_bytes(0xA8, size) };
+        assert_ne!(fingerprint(at, len), print);
+        assert_eq!(unchanged_recheck(resource, 0, true), None);
+        upload(0xA8);
+        assert_eq!(unchanged_recheck(resource, 0, true), Some(expected.then_some((at, len, fingerprint(at, len)))));
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        assert_eq!(host.log_messages(), None);
+        eprintln!("actual prelude upload/readback and same/changed recheck passed (snapshot expected {expected})");
+    }
 }
 
 /// Where the levels from `first` on of a title texture are: address and
