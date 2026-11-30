@@ -32,12 +32,14 @@ impl State {
         let mut at = from.checked_next_multiple_of(align)?;
         // Only the predecessor can cross the starting point. Avoid walking
         // all earlier reservations on every forward allocation.
-        if let Some((_, &end)) = self.live.range(..=at).next_back() {
-            if end > at {
-                at = end.checked_next_multiple_of(align)?;
-            }
-        }
-        for (&start, &end) in self.live.range(at..) {
+        // Start at the original predecessor's key, not at the rounded-up
+        // end of that reservation: rounding can cross a live successor.
+        let first = self
+            .live
+            .range(..=at)
+            .next_back()
+            .map_or(at, |(&start, _)| start);
+        for (&start, &end) in self.live.range(first..) {
             if end <= at {
                 continue;
             }
@@ -118,16 +120,33 @@ impl Reservation {
     pub(super) fn bytes(&self) -> u64 {
         self.0.bytes
     }
+
+    pub(super) fn region(&self) -> (ID3D12Resource, u64, *mut u8) {
+        (
+            self.0.ring.backing._buffer.clone(),
+            self.0.at,
+            self.addresses().1,
+        )
+    }
 }
 
 /// Opt in only. Exhaustion, mapping refusal or an oversized request leaves
 /// the old scratch allocator available, without waiting for other lists.
 pub(super) fn take(len: u64) -> Option<Reservation> {
+    take_aligned(len.max(1), ALIGN)
+}
+
+/// Copyable texture footprints require 512-byte offsets; ordinary
+/// constants need only 256. Both share the same recording ownership.
+pub(super) fn take_aligned(len: u64, align: u64) -> Option<Reservation> {
+    if !matches!(align, 256 | 512) || len == 0 {
+        return None;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_HOST_UPLOAD_RING").is_some_and(|v| v == "1")) {
         return None;
     }
-    let bytes = len.max(1).checked_next_multiple_of(ALIGN)?;
+    let bytes = len.checked_next_multiple_of(align)?;
     if bytes > CAPACITY {
         return None;
     }
@@ -158,12 +177,166 @@ pub(super) fn take(len: u64) -> Option<Reservation> {
             ))
         })
         .as_ref()?;
-    ring.take(bytes, ALIGN).map(Reservation)
+    ring.take(bytes, align).map(Reservation)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constants_and_texture_footprints_share_aligned_nonoverlapping_ranges() {
+        let ring = Ring::new((), 2048);
+        let a = ring.take(256, 256).unwrap();
+        let b = ring.take(512, 512).unwrap();
+        let c = ring.take(256, 256).unwrap();
+        let d = ring.take(512, 512).unwrap();
+        assert_eq!((a.at, b.at, c.at, d.at), (0, 512, 1024, 1536));
+        assert!(ring.take(512, 512).is_none());
+        drop(b);
+        assert_eq!(ring.take(512, 512).unwrap().at, 512);
+        assert!(take_aligned(0, 512).is_none());
+        assert!(take_aligned(1, 128).is_none());
+    }
+
+    #[test]
+    fn alignment_cannot_skip_a_live_successor() {
+        let state = State {
+            cursor: 0,
+            live: BTreeMap::from([(0, 256), (256, 768)]),
+        };
+        assert_eq!(state.gap(0, 2048, 512, 512), Some(1024));
+        assert_eq!(state.gap(0, 1024, 512, 512), None);
+    }
+
+    #[test]
+    #[ignore = "requires D3D12; run with the upload ring both on and off"]
+    fn texture_zeroing_uses_correct_shared_footprints() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let host = super::super::host().expect("D3D12 required");
+        let list = host.new_list().unwrap();
+        // Force a nonzero texture offset in the shared ring.
+        let (_, scratch) = list.scratch(256).unwrap();
+        unsafe { scratch.write_bytes(0x3c, 256) };
+        let (upload, base, data) = list.copy_upload(host, 1024).unwrap();
+        assert!(base.is_multiple_of(512));
+        let enabled = std::env::var_os("VICTORY_HOST_UPLOAD_RING").is_some_and(|v| v == "1")
+            && super::super::card_steps::stage() <= 1;
+        if enabled {
+            assert_ne!(base, 0);
+            assert_eq!(list.scratch.lock().unwrap().ring.len(), 2);
+        } else {
+            assert_eq!(base, 0);
+        }
+        unsafe { data.write_bytes(0x7b, 1024) };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let mut texture: Option<ID3D12Resource> = None;
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut texture,
+                )
+                .unwrap();
+        }
+        let texture = texture.unwrap();
+        let before = host.read_back_buffer(1024).unwrap();
+        let after = host.read_back_buffer(1024).unwrap();
+        let sub = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(&texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
+        };
+        let rows = |buffer: &ID3D12Resource, at| D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: at,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: 4,
+                        Height: 4,
+                        Depth: 1,
+                        RowPitch: 256,
+                    },
+                },
+            },
+        };
+        let transition = super::super::transition;
+        let dst = D3D12_RESOURCE_STATE_COPY_DEST;
+        let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        // First prove the nonzero upload reaches the texture, then zero
+        // through the real production path and read it back again.
+        unsafe {
+            list.list
+                .CopyTextureRegion(&sub, 0, 0, 0, &rows(&upload, base), None);
+            list.list.ResourceBarrier(&[transition(&texture, dst, src)]);
+            list.list
+                .CopyTextureRegion(&rows(&before, 0), 0, 0, 0, &sub, None);
+            list.list.ResourceBarrier(&[transition(&texture, src, dst)]);
+        }
+        crate::texture::zeros(&list, host, &texture);
+        if enabled {
+            assert_eq!(list.scratch.lock().unwrap().ring.len(), 3);
+        }
+        unsafe {
+            list.list.ResourceBarrier(&[transition(&texture, dst, src)]);
+            list.list
+                .CopyTextureRegion(&rows(&after, 0), 0, 0, 0, &sub, None);
+        }
+        list.close();
+        host.execute_sync_internal(&list);
+        for (read, expected) in [(before, 0x7b), (after, 0)] {
+            unsafe {
+                let mut mapped = std::ptr::null_mut();
+                read.Map(
+                    0,
+                    Some(&D3D12_RANGE {
+                        Begin: 0,
+                        End: 1024,
+                    }),
+                    Some(&mut mapped),
+                )
+                .unwrap();
+                let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), 1024);
+                for row in 0..4 {
+                    assert!(
+                        bytes[row * 256..row * 256 + 16]
+                            .iter()
+                            .all(|&b| b == expected)
+                    );
+                }
+                read.Unmap(0, None);
+            }
+        }
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        eprintln!("shared={enabled}, copy offset={base}, 128 texel bytes matched");
+        list.reset();
+    }
 
     #[test]
     fn aligned_reservations_wrap_only_into_free_memory() {

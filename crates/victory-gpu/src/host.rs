@@ -7484,6 +7484,23 @@ impl HostList {
         Some((buffer, data))
     }
 
+    /// CPU-filled copy source with a D3D12 texture-placement-aligned
+    /// offset. Stage 2 can write the old upload buffer from the GPU,
+    /// so retain its dedicated writable allocation in that mode.
+    pub(crate) fn copy_upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        if size == 0 || size == u64::MAX {
+            return None;
+        }
+        if card_steps::stage() <= 1
+            && let Some(reservation) = upload_ring::take_aligned(size, 512)
+        {
+            let region = reservation.region();
+            self.scratch.lock().unwrap_or_else(|e| e.into_inner()).ring.push(reservation);
+            return Some(region);
+        }
+        self.upload(host, size).map(|(buffer, data)| (buffer, 0, data))
+    }
+
     /// `len` bytes of upload memory (256-byte aligned) until the list is
     /// reset: the host GPU address and the CPU pointer.
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
