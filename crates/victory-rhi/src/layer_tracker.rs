@@ -286,6 +286,8 @@ fn skip_line(f: usize) -> String {
 struct Plan {
     regions: Vec<(usize, usize)>,
     ignore: Vec<(usize, usize)>,
+    /// Room for the nodes this call may allocate across all its records.
+    pool_room: u64,
 }
 
 impl Plan {
@@ -400,15 +402,20 @@ fn add_record(
     }
     p.add(rec + 0x50 + idx * 4, 4);
     p.add(rec + 0x84 + idx * nsub * 8, nsub * 8);
-    if slotted && rd::<u32>(rec + 0x50 + idx * 4) == epoch {
+    if slotted {
+        let current = rd::<u32>(rec + 0x50 + idx * 4) == epoch;
         let sizes = [m::node_size_a(nsub as u16), m::node_size_b(nsub as u16)];
         for (at, size) in [(rec + slot * 8, sizes[0]), (rec + 0x28 + slot * 8, sizes[1])] {
             let node = rd::<usize>(at);
-            if node != 0 {
+            if current && node != 0 {
                 if !(0x1_0000..0x7FFF_FFFF_FFFF).contains(&node) {
                     return Err(R_POINTER);
                 }
                 p.add(node, size as usize);
+            } else {
+                // At most one of each kind per record for this epoch, with
+                // up to seven bytes of alignment between allocations.
+                p.pool_room += size + 7;
             }
         }
     }
@@ -520,7 +527,8 @@ fn plan(ctx: usize, tex: usize) -> Result<Plan, usize> {
             }
         }
     }
-    // the room the pool gives the next nodes (at most one of each kind per call)
+    // The next nodes: at most one of each kind per record, including alias
+    // members that the graphics emit may visit in the same call.
     let pool = ctx + m::CTX_POOL;
     let (pbase, cursor) = (rd::<u64>(pool), rd::<u32>(pool + 0x10));
     let addr = (u64::from(cursor).wrapping_add(pbase).wrapping_add(7)) & !7;
@@ -529,7 +537,7 @@ fn plan(ctx: usize, tex: usize) -> Result<Plan, usize> {
         return Err(R_POINTER);
     }
     if addr < pool_end {
-        let want = size_a + size_b + 32;
+        let want = (size_a + size_b + 32).max(p.pool_room);
         p.add(addr as usize, want.min(pool_end - addr) as usize);
     }
     // the list the emit goes to, by the context's class
@@ -1369,5 +1377,63 @@ mod tests {
         let member = 0xD40_0000 + 0x2000;
         assert_eq!(rd::<u32>(b + member + 0x84 + 3 * 3 * 8) & 0xFFFF, 0x1C);
         assert!(rd::<u32>(CTX + b + m::LIST_GFX + m::L_TEX_COUNT) >= 2);
+    }
+
+    // The root emits one barrier. Two members are first uses (no barriers), so
+    // their chain A nodes must both fit in the pre-call pool snapshot.
+    fn alias_first_uses(change_original: bool) -> (u64, u64, u64) {
+        let _g = ARENA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut arena = Arena::new();
+        let b = arena.base();
+        BASE.store(b, Relaxed);
+        let texs = arena_world(
+            &mut arena,
+            m::EMIT_GFX_THUNK,
+            0,
+            &[(1, 1, 0x1C, 7), (4, 8, 5, 6), (4, 8, 5, 6)],
+        );
+        let group = 0xE00_0000;
+        arena.p64(0xD00_0000 + 0x30, (b + group) as u64);
+        arena.p64(group, 2);
+        arena.p32(group + 0x14, 2);
+        arena.p64(group + 0x18, texs[1] as u64);
+        arena.p64(group + 0x20, texs[2] as u64);
+        let ctx = CTX + b;
+        let member_rec = b + 0xD40_0000 + 2 * 0x2000;
+        let stats = Stats::new("T");
+        checked(
+            &stats,
+            plan(ctx, texs[0]),
+            || {
+                m::front(&mut Live, ctx, 0, texs[0], m::FULL, 5);
+                let second_node = rd::<usize>(member_rec + 2 * 8);
+                assert_ne!(second_node, 0);
+                assert_eq!(rd::<usize>(second_node + 8), texs[2]);
+                assert_eq!(rd::<u32>(ctx + m::LIST_GFX + m::L_TEX_COUNT), 1);
+                if change_original {
+                    // A wrong texture pointer in the second chain node must
+                    // be detected even though that node is beyond the old bound.
+                    wr::<usize>(second_node + 8, texs[1]);
+                }
+            },
+            |ov| m::front(ov, ctx, 0, texs[0], m::FULL, 5),
+            String::new,
+            (0, 0),
+        );
+        (
+            stats.matches.load(Relaxed),
+            stats.mismatches.load(Relaxed),
+            stats.skipped.load(Relaxed),
+        )
+    }
+
+    #[test]
+    fn alias_first_use_nodes_are_compared() {
+        assert_eq!(alias_first_uses(false), (1, 0, 0));
+    }
+
+    #[test]
+    fn alias_first_use_second_node_difference_is_detected() {
+        assert_eq!(alias_first_uses(true), (0, 1, 0));
     }
 }
