@@ -929,20 +929,19 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
 /// page numbers while their mapped aliases remain live.
 pub(crate) fn write_physical_target(pages: &[usize], offset: usize, data: &[u8]) -> Option<WriteTarget> {
     let target = WriteTarget::new(pages, offset, data.len())?;
-    let (mut within, mut done) = (offset % PAGE, 0);
-    for (slice, n) in &target.runs {
-        let k = (n * PAGE - within).min(data.len() - done);
-        if let Some(at) = slice.section.window(slice.index, *n) {
-            // SAFETY: committed bytes of the section's view, which `target`
-            // holds; the title's other uses of them race as on the console.
-            unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), (at + within) as *mut u8, k) };
-        } else {
-            let mut view = View::map(slice, *n)?;
-            view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
-        }
-        (within, done) = (0, done + k);
-    }
+    target.write(data, prepare_stream_runs(), Window::for_slice, notify_written)?;
     Some(target)
+}
+
+/// Bound the additional simultaneously held writable views even if a
+/// request contains thousands of nonconsecutive physical pages. The
+/// optional prepare path falls back to the original one-view-at-a-time
+/// commit under pressure; failure notification is always correct.
+const STREAM_PREPARE_RUNS: usize = 8;
+
+fn prepare_stream_runs() -> usize {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_STREAM_PREPARE").is_some_and(|v| v == "1"));
+    if *ON { STREAM_PREPARE_RUNS } else { 1 }
 }
 
 /// The section references and indices resolved before the physical write.
@@ -960,12 +959,56 @@ impl WriteTarget {
         Some(Self { runs: runs(pages, offset, len)?, within: offset % PAGE, len })
     }
 
-    fn shown_written(&self) -> Vec<(usize, usize)> {
+    fn shown_prefix(&self, len: usize) -> Vec<(usize, usize)> {
+        let len = len.min(self.len);
         let slices = self.runs.iter().flat_map(|(first, n)| {
             let section = Arc::as_ptr(&first.section) as usize;
             (0..*n).map(move |i| Some((section, first.index + i)))
         });
-        shown_slices(slices, self.within, self.len)
+        shown_slices(slices.take((self.within + len).div_ceil(PAGE)), self.within, len)
+    }
+
+    fn shown_written(&self) -> Vec<(usize, usize)> {
+        self.shown_prefix(self.len)
+    }
+
+    /// Commit decoded data to the resolved physical identities. A failed
+    /// view/commit must not hide earlier successful writes from the GPU,
+    /// even when the whole request is about to be retried or fail. Hold
+    /// the identities through the notice; no page-table lock is held.
+    fn write(&self, data: &[u8], batch_runs: usize, mut prepare: impl FnMut(&Slice, usize) -> Option<Window>, mut notice: impl FnMut(Vec<(usize, usize)>)) -> Option<()> {
+        assert_eq!(data.len(), self.len);
+        let (mut within, mut done) = (self.within, 0);
+        let copy = |window: &mut Window, n: usize, within: &mut usize, done: &mut usize| {
+            let k = (n * PAGE - *within).min(data.len() - *done);
+            window.bytes_at(*within, k).copy_from_slice(&data[*done..*done + k]);
+            (*within, *done) = (0, *done + k);
+        };
+        for group in self.runs.chunks(batch_runs.clamp(1, STREAM_PREPARE_RUNS)) {
+            // Prepare before copying a group. If the host cannot hold
+            // these views together, the partially prepared Vec is dropped
+            // before attempting the original serial path. No extra
+            // destination bytes have been written by preparation.
+            if group.len() > 1 {
+                let prepared: Option<Vec<_>> = group.iter().map(|(slice, n)| prepare(slice, *n)).collect();
+                if let Some(prepared) = prepared {
+                    for ((_, n), mut window) in group.iter().zip(prepared) {
+                        copy(&mut window, *n, &mut within, &mut done);
+                    }
+                    continue;
+                }
+            }
+            for (slice, n) in group {
+                let Some(mut window) = prepare(slice, *n) else {
+                    if done != 0 {
+                        notice(self.shown_prefix(done));
+                    }
+                    return None;
+                };
+                copy(&mut window, *n, &mut within, &mut done);
+            }
+        }
+        Some(())
     }
 
     pub(crate) fn notify(&self) {
@@ -989,16 +1032,27 @@ enum Window {
     Own(View),
 }
 
+impl Window {
+    fn for_slice(slice: &Slice, n: usize) -> Option<Self> {
+        Some(match slice.section.window(slice.index, n) {
+            Some(at) => Self::Kept(at, slice.section.clone()),
+            None => Self::Own(View::map(slice, n)?),
+        })
+    }
+
+    fn bytes_at(&mut self, within: usize, len: usize) -> &mut [u8] {
+        match self {
+            // SAFETY: the requested extent lies in the committed view held
+            // by the window, and this is the same write as through View.
+            Self::Kept(at, _) => unsafe { std::slice::from_raw_parts_mut((*at + within) as *mut u8, len) },
+            Self::Own(view) => &mut view.bytes()[within..within + len],
+        }
+    }
+}
+
 impl PageWindow {
     pub(crate) fn bytes(&mut self) -> &mut [u8] {
-        let (within, len) = (self.within, self.len);
-        match &mut self.view {
-            // SAFETY: committed bytes of the section's view, ours alone as
-            // far as the runtime goes (other views alias them, as the
-            // console's do).
-            Window::Kept(at, _) => unsafe { std::slice::from_raw_parts_mut((*at + within) as *mut u8, len) },
-            Window::Own(view) => &mut view.bytes()[within..within + len],
-        }
+        self.view.bytes_at(self.within, self.len)
     }
 
     pub(crate) fn notify(&self) {
@@ -1016,10 +1070,7 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     let [(slice, n)] = target.runs.as_slice() else {
         return None;
     };
-    let view = match slice.section.window(slice.index, *n) {
-        Some(at) => Window::Kept(at, slice.section.clone()),
-        None => Window::Own(View::map(slice, *n)?),
-    };
+    let view = Window::for_slice(slice, *n)?;
     Some(PageWindow {
         view,
         within: offset % PAGE,
@@ -3932,5 +3983,99 @@ mod tests {
     #[test]
     fn streaming_write_identity_survives_free_scattered() {
         check_write_identity(true);
+    }
+
+    #[test]
+    fn streaming_scatter_pressure_reports_written_prefix_before_retry() {
+        // The title's one contiguous mapping, but an out-of-order request.
+        let pages = allocate(3);
+        let order = [pages[2], pages[1], pages[0]];
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!at.is_null());
+        assert_eq!(XMemMapPhysicalPages(at, 3, pages.as_ptr()), at);
+        let offset = PAGE - 17;
+        let len = PAGE + 43;
+        let data = vec![0x73; len];
+        let target = WriteTarget::new(&order, offset, len).unwrap();
+        let mut notices = Vec::new();
+        // The first page can be written, but the next view is refused.
+        assert!(target.write(&data, 1, |slice, n| {
+            if slice.index == 1 { None } else { Some(Window::Own(View::map(slice, n).unwrap())) }
+        }, |ranges| notices.extend(ranges)).is_none());
+        assert_eq!(notices, vec![(at as usize + 3 * PAGE - 17, 17)]);
+        assert_eq!(&page_bytes(pages[2])[PAGE - 17..], &[0x73; 17]);
+        assert!(page_bytes(pages[1]).iter().all(|&b| b == 0));
+        assert!(page_bytes(pages[0]).iter().all(|&b| b == 0));
+        // Same decoded input can be retried without decoding again.
+        target.write(&data, STREAM_PREPARE_RUNS, Window::for_slice, |_| panic!("successful write must not notify a partial failure")).unwrap();
+        assert_eq!(target.shown_written(), vec![(at as usize, 26), (at as usize + PAGE, PAGE), (at as usize + 3 * PAGE - 17, 17)]);
+        assert_eq!(&page_bytes(pages[0])[..26], &[0x73; 26]);
+        assert!(page_bytes(pages[0])[26..].iter().all(|&b| b == 0));
+        assert!(page_bytes(pages[1]).iter().all(|&b| b == 0x73));
+        // Owners of mapped aliases survive removal from the page-ID table.
+        let section = Arc::downgrade(&target.runs[0].0.section);
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+        assert!(!pages_known(&order, offset, len));
+        assert!(section.upgrade().is_some());
+        assert_eq!(target.shown_written().len(), 3);
+        assert_eq!(XMemMapPhysicalPages(at, 3, std::ptr::null()), at);
+        assert!(target.shown_written().is_empty());
+        assert!(section.upgrade().is_some());
+        drop(target);
+        assert!(section.upgrade().is_none(), "last owner releases section");
+        assert_eq!(title_virtual_free(at, 0, MEM_RELEASE), 1);
+    }
+
+    #[test]
+    fn streaming_scatter_preparation_falls_back_without_mutating_until_ready() {
+        let pages = allocate(3);
+        let order = [pages[2], pages[1], pages[0]];
+        let target = WriteTarget::new(&order, 0, 3 * PAGE).unwrap();
+        let data: Vec<u8> = (0..3 * PAGE).map(|i| (i / PAGE + 1) as u8).collect();
+        let mut calls = Vec::new();
+        target.write(&data, STREAM_PREPARE_RUNS, |slice, n| {
+            calls.push(slice.index);
+            if calls.len() == 2 {
+                // The second mapping is refused while the first is held.
+                // Preparation itself must not have written the first.
+                assert!(page_bytes(pages[2]).iter().all(|&b| b == 0));
+                return None;
+            }
+            Some(Window::Own(View::map(slice, n).unwrap()))
+        }, |_| panic!("serial fallback succeeded")).unwrap();
+        assert_eq!(calls, [2, 1, 2, 1, 0]);
+        assert!(page_bytes(pages[2]).iter().all(|&b| b == 1));
+        assert!(page_bytes(pages[1]).iter().all(|&b| b == 2));
+        assert!(page_bytes(pages[0]).iter().all(|&b| b == 3));
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn streaming_scatter_preparation_stays_bounded_and_reports_completed_groups() {
+        let pages = allocate(STREAM_PREPARE_RUNS + 2);
+        let order: Vec<_> = pages.iter().rev().copied().collect();
+        let bytes = pages.len() * PAGE;
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), bytes, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!at.is_null());
+        assert_eq!(XMemMapPhysicalPages(at, pages.len(), pages.as_ptr()), at);
+        let target = WriteTarget::new(&order, 0, bytes).unwrap();
+        let mut notices = Vec::new();
+        let mut calls = 0;
+        assert!(target.write(&vec![0x64; bytes], STREAM_PREPARE_RUNS, |slice, n| {
+            calls += 1;
+            if calls == STREAM_PREPARE_RUNS + 1 {
+                // Exactly the first group has been copied, not the next.
+                assert!(page_bytes(pages[2]).iter().all(|&b| b == 0x64));
+                assert!(page_bytes(pages[1]).iter().all(|&b| b == 0));
+            }
+            if slice.index == 1 { None } else { Some(Window::Own(View::map(slice, n).unwrap())) }
+        }, |ranges| notices.extend(ranges)).is_none());
+        assert_eq!(calls, STREAM_PREPARE_RUNS + 2);
+        assert_eq!(notices, vec![(at as usize + 2 * PAGE, STREAM_PREPARE_RUNS * PAGE)]);
+        assert!(page_bytes(pages[0]).iter().all(|&b| b == 0));
+        assert!(page_bytes(pages[1]).iter().all(|&b| b == 0));
+        assert_eq!(XMemMapPhysicalPages(at, pages.len(), std::ptr::null()), at);
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+        assert_eq!(title_virtual_free(at, 0, MEM_RELEASE), 1);
     }
 }
