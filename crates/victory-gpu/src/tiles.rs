@@ -41,7 +41,8 @@
 //! - shortcut: tiles are not taken back while the host copy lives. A level
 //!   the title lets go of, or that turns out to be the next texture's,
 //!   keeps its tiles; it is hidden by the views and written with zeros at
-//!   the next upload. Its tiles go back when the host copy does.
+//!   the next upload. Its tiles go back only when both the host wrapper
+//!   and the native resource's lifetime notice are gone.
 //!
 //! Only for a texture the title places in memory and fills, two-dimensional,
 //! one layer, more than one level, of [`floor`] bytes or more, whose memory
@@ -49,10 +50,12 @@
 //! every other texture is made as before. Off unless
 //! `VICTORY_LEVELS_ON_DEMAND=1`.
 
-use std::sync::Mutex;
+use std::ffi::c_void;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 use crate::host::host;
 
@@ -278,7 +281,7 @@ impl Tiled {
     /// layer: how the card cuts it into tiles. `None` if the card will not
     /// say, or cuts it in a way this does not handle; the caller then makes
     /// the texture the old way.
-    pub(crate) fn make(device: &ID3D12Device, texture: &ID3D12Resource, levels: u32) -> Option<Tiled> {
+    pub(crate) fn make(device: &ID3D12Device, texture: &ID3D12Resource, levels: u32) -> Option<Arc<Tiled>> {
         if levels == 0 || levels > 16 {
             return None;
         }
@@ -322,8 +325,7 @@ impl Tiled {
         let full = u64::from(total) * TILE;
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(full, Ordering::Relaxed);
-        STATS[4].fetch_add(1, Ordering::Relaxed);
-        Some(Tiled {
+        let tiled = retain_tiled(Tiled {
             given: Mutex::new(Given {
                 levels: vec![false; standard.len()],
                 packed: false,
@@ -337,7 +339,21 @@ impl Tiled {
             held: AtomicU32::new(0),
             card: AtomicU32::new(0),
             claimed: AtomicU32::new(0),
-        })
+        }, |notice| {
+            // A distinct key from the placed-texture pool and diagnostics.
+            const KEY: GUID = GUID::from_u128(0xa9c41b52_788d_4bf9_b7e0_1e9235d76d61);
+            // SAFETY: the resource and notice are live; the resource takes
+            // its own COM reference on success.
+            match unsafe { texture.SetPrivateDataInterface(&KEY, notice) } {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(%error, "could not attach tile ownership; using ordinary texture");
+                    false
+                }
+            }
+        })?;
+        STATS[4].fetch_add(1, Ordering::Relaxed);
+        Some(tiled)
     }
 
     /// At the submission of a list that uploads every level of `texture`
@@ -644,6 +660,67 @@ impl Drop for Tiled {
         STATS[1].fetch_sub(self.full, Ordering::Relaxed);
         STATS[2].fetch_sub(bytes, Ordering::Relaxed);
     }
+}
+
+/// The native texture may outlive HostTexture (for example, a caller may
+/// clone its ID3D12Resource). Retain the tile owner until both are gone.
+/// The notice must not hold the resource itself: that would create a cycle.
+#[repr(C)]
+struct TileNotice {
+    methods: &'static [*const (); 3],
+    references: AtomicU32,
+    _tiles: Arc<Tiled>,
+}
+
+struct NoticeMethods([*const (); 3]);
+// SAFETY: function addresses only.
+unsafe impl Sync for NoticeMethods {}
+static NOTICE: NoticeMethods = NoticeMethods([notice_query as *const (), notice_add_ref as *const (), notice_release as *const ()]);
+
+unsafe extern "system" fn notice_query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    // SAFETY: COM's arguments.
+    unsafe {
+        if out.is_null() {
+            return HRESULT(0x8000_4003_u32 as i32);
+        }
+        *out = std::ptr::null_mut();
+        if iid.as_ref().is_some_and(|iid| *iid == IUnknown::IID) {
+            notice_add_ref(this);
+            *out = this;
+            return HRESULT(0);
+        }
+    }
+    HRESULT(0x8000_4002_u32 as i32)
+}
+
+unsafe extern "system" fn notice_add_ref(this: *mut c_void) -> u32 {
+    // SAFETY: a live reference to one of our notices.
+    unsafe { (*this.cast::<TileNotice>()).references.fetch_add(1, Ordering::Relaxed) + 1 }
+}
+
+unsafe extern "system" fn notice_release(this: *mut c_void) -> u32 {
+    // SAFETY: a live reference; the final release owns the original box.
+    unsafe {
+        let left = (*this.cast::<TileNotice>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
+        if left == 0 {
+            drop(Box::from_raw(this.cast::<TileNotice>()));
+        }
+        left
+    }
+}
+
+fn retain_tiled(tiled: Tiled, attach: impl FnOnce(&IUnknown) -> bool) -> Option<Arc<Tiled>> {
+    let tiled = Arc::new(tiled);
+    let raw = Box::into_raw(Box::new(TileNotice {
+        methods: &NOTICE.0,
+        references: AtomicU32::new(1),
+        _tiles: tiled.clone(),
+    }));
+    // SAFETY: the box is a COM object of ours with one owned reference.
+    let notice = unsafe { IUnknown::from_raw(raw.cast()) };
+    // No tile mappings exist yet. If attachment fails, refuse this reserved
+    // texture and let the existing committed-texture fallback run.
+    attach(&notice).then_some(tiled)
 }
 
 /// Keeps a two-dimensional shader view (2D or 2D array) from the levels
@@ -987,7 +1064,7 @@ void look() {
 
         /// A texture without memory, in the state copies into it need, and
         /// how the card cuts it.
-        fn reserved(&self, desc: &D3D12_RESOURCE_DESC) -> (ID3D12Resource, Tiled) {
+        fn reserved(&self, desc: &D3D12_RESOURCE_DESC) -> (ID3D12Resource, Arc<Tiled>) {
             let mut made: Option<ID3D12Resource> = None;
             // SAFETY: plain creation; a texture that is no target has no clear value.
             let asked = unsafe {
@@ -1479,6 +1556,56 @@ void look() {
         assert_eq!(parse_floor(Some("2048")), 2048 << 10);
         assert_eq!(parse_floor(Some(&(1u64 << 54).to_string())), u64::MAX);
         assert_eq!(parse_floor(Some(&u64::MAX.to_string())), u64::MAX);
+    }
+
+    fn ownership_fixture() -> Tiled {
+        STATS[0].fetch_add(1, Ordering::Relaxed);
+        STATS[1].fetch_add(TILE, Ordering::Relaxed);
+        Tiled {
+            standard: vec![1], packed: 0, levels: 1, full: TILE,
+            given: Mutex::new(Given { levels: vec![false], packed: false, runs: Vec::new() }),
+            shown: AtomicU32::new(u32::MAX), held: AtomicU32::new(0),
+            card: AtomicU32::new(0), claimed: AtomicU32::new(0),
+        }
+    }
+
+    #[test]
+    fn native_ownership_retains_tiles_past_wrapper() {
+        // Simulate SetPrivateDataInterface retaining its own IUnknown.
+        let mut private = None;
+        let tiled = retain_tiled(ownership_fixture(), |notice| {
+            private = Some(notice.clone());
+            true
+        }).unwrap();
+        let weak = Arc::downgrade(&tiled);
+        drop(tiled);
+        assert!(weak.upgrade().is_some(), "native reference must keep tile ownership alive");
+        let extra = private.as_ref().unwrap().clone();
+        drop(private);
+        assert!(weak.upgrade().is_some());
+        drop(extra);
+        assert!(weak.upgrade().is_none(), "last native notice reference returns ownership");
+    }
+
+    #[test]
+    fn native_ownership_refuses_missing_attachment() {
+        assert!(retain_tiled(ownership_fixture(), |_| false).is_none(),
+            "cannot publish a tiled resource without its native lifetime attachment");
+    }
+
+    #[test]
+    fn native_ownership_wrapper_survives_notice_release() {
+        let mut private = None;
+        let tiled = retain_tiled(ownership_fixture(), |notice| {
+            // Exercise QueryInterface, not just AddRef via clone.
+            private = Some(notice.cast::<IUnknown>().unwrap());
+            true
+        }).unwrap();
+        let weak = Arc::downgrade(&tiled);
+        drop(private);
+        assert!(weak.upgrade().is_some(), "the wrapper still owns the tiles");
+        drop(tiled);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
