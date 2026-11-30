@@ -1996,6 +1996,9 @@ struct Scratch {
     chunks: Vec<(Chunk, u64)>,
     current: usize,
     used: u64,
+    /// Reservations in the opt-in host upload ring, held until this list
+    /// is reset after completion or discarded.
+    ring: Vec<upload_ring::Reservation>,
 }
 
 // SAFETY: the chunk pointers are persistent mappings of upload buffers.
@@ -3893,6 +3896,7 @@ pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
+mod upload_ring;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -6652,6 +6656,7 @@ impl HostList {
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
+            scratch.ring.clear();
             // Every submission of the list has run: nothing reads its
             // scratch memory any more, and the next list to ask takes it.
             if scratch_pool() {
@@ -7370,6 +7375,11 @@ impl HostList {
     /// `len` bytes of upload memory (256-byte aligned) until the list is
     /// reset: the host GPU address and the CPU pointer.
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
+        if let Some(reservation) = upload_ring::take(len) {
+            let addresses = reservation.addresses();
+            self.scratch.lock().unwrap_or_else(|e| e.into_inner()).ring.push(reservation);
+            return Some(addresses);
+        }
         let (buffer, at, data) = self.scratch_at(len)?;
         // SAFETY: a live buffer.
         Some((unsafe { buffer.GetGPUVirtualAddress() } + at, data))
@@ -7421,7 +7431,7 @@ impl HostList {
     /// none while lists share their chunks).
     pub(crate) fn scratch_kept(&self) -> u64 {
         let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        scratch.chunks.iter().map(|c| c.1).sum()
+        scratch.chunks.iter().map(|c| c.1).sum::<u64>() + scratch.ring.iter().map(|r| r.bytes()).sum::<u64>()
     }
 
     /// The host address of the list's indirect-work budget, zeroed at each

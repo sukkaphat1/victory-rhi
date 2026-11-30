@@ -1,0 +1,317 @@
+//! A bounded, persistently mapped host upload ring for list-owned scratch.
+//!
+//! Each reservation belongs to a recording, not a frame or a timer. The
+//! host's existing list retirement/reset path returns it after the list's
+//! last submission has finished (or an unsubmitted recording is discarded).
+//! No title pointers are relocated here, and descriptor slots that may
+//! outlive a recording still use their existing path.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+const CAPACITY: u64 = 16 << 20;
+const ALIGN: u64 = 256;
+
+struct Ring<T> {
+    backing: T,
+    capacity: u64,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    cursor: u64,
+    // Start and exclusive end of every live reservation.
+    live: BTreeMap<u64, u64>,
+}
+
+impl State {
+    fn gap(&self, from: u64, capacity: u64, bytes: u64, align: u64) -> Option<u64> {
+        let mut at = from.checked_next_multiple_of(align)?;
+        // Only the predecessor can cross the starting point. Avoid walking
+        // all earlier reservations on every forward allocation.
+        if let Some((_, &end)) = self.live.range(..=at).next_back() {
+            if end > at {
+                at = end.checked_next_multiple_of(align)?;
+            }
+        }
+        for (&start, &end) in self.live.range(at..) {
+            if end <= at {
+                continue;
+            }
+            if at.checked_add(bytes).is_some_and(|to| to <= start) {
+                return Some(at);
+            }
+            at = end.checked_next_multiple_of(align)?;
+        }
+        (at.checked_add(bytes)? <= capacity).then_some(at)
+    }
+}
+
+impl<T> Ring<T> {
+    fn new(backing: T, capacity: u64) -> Arc<Self> {
+        Arc::new(Self {
+            backing,
+            capacity,
+            state: Mutex::default(),
+        })
+    }
+
+    fn take(self: &Arc<Self>, bytes: u64, align: u64) -> Option<Lease<T>> {
+        if bytes == 0 || bytes > self.capacity || !align.is_power_of_two() {
+            return None;
+        }
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Search to the end first, then wrap. Searching the whole ring on
+        // wrap also finds a hole that straddles the old cursor.
+        let at = s
+            .gap(s.cursor, self.capacity, bytes, align)
+            .or_else(|| s.gap(0, self.capacity, bytes, align))?;
+        let end = at.checked_add(bytes)?;
+        s.live.insert(at, end);
+        s.cursor = if end == self.capacity { 0 } else { end };
+        Some(Lease {
+            ring: self.clone(),
+            at,
+            bytes,
+        })
+    }
+}
+
+/// A non-cloneable ownership token. A bare GPU address does not keep a
+/// reservation alive; the recording retains this token.
+struct Lease<T> {
+    ring: Arc<Ring<T>>,
+    at: u64,
+    bytes: u64,
+}
+
+impl<T> Drop for Lease<T> {
+    fn drop(&mut self) {
+        let removed = self
+            .ring
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .live
+            .remove(&self.at);
+        debug_assert_eq!(removed, Some(self.at + self.bytes));
+    }
+}
+
+struct Mapped {
+    _buffer: ID3D12Resource,
+    cpu: usize,
+    gpu: u64,
+}
+
+pub(super) struct Reservation(Lease<Mapped>);
+
+impl Reservation {
+    pub(super) fn addresses(&self) -> (u64, *mut u8) {
+        let b = &self.0.ring.backing;
+        (b.gpu + self.0.at, (b.cpu + self.0.at as usize) as *mut u8)
+    }
+
+    pub(super) fn bytes(&self) -> u64 {
+        self.0.bytes
+    }
+}
+
+/// Opt in only. Exhaustion, mapping refusal or an oversized request leaves
+/// the old scratch allocator available, without waiting for other lists.
+pub(super) fn take(len: u64) -> Option<Reservation> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_HOST_UPLOAD_RING").is_some_and(|v| v == "1")) {
+        return None;
+    }
+    let bytes = len.max(1).checked_next_multiple_of(ALIGN)?;
+    if bytes > CAPACITY {
+        return None;
+    }
+    static RING: OnceLock<Option<Arc<Ring<Mapped>>>> = OnceLock::new();
+    let ring = RING
+        .get_or_init(|| {
+            let (buffer, data) = super::host()?.upload_buffer(CAPACITY)?;
+            // SAFETY: a live buffer, retained by the ring.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let cpu = data as usize;
+            if cpu == 0
+                || gpu == 0
+                || !cpu.is_multiple_of(ALIGN as usize)
+                || !gpu.is_multiple_of(ALIGN)
+                || cpu.checked_add(CAPACITY as usize).is_none()
+                || gpu.checked_add(CAPACITY).is_none()
+            {
+                return None;
+            }
+            super::name(&buffer, || "shared host upload ring".into());
+            Some(Ring::new(
+                Mapped {
+                    _buffer: buffer,
+                    cpu,
+                    gpu,
+                },
+                CAPACITY,
+            ))
+        })
+        .as_ref()?;
+    ring.take(bytes, ALIGN).map(Reservation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aligned_reservations_wrap_only_into_free_memory() {
+        let r = Ring::new((), 1024);
+        let a = r.take(200, 256).unwrap();
+        let b = r.take(400, 256).unwrap();
+        let c = r.take(100, 128).unwrap();
+        assert_eq!((a.at, b.at, c.at), (0, 256, 768));
+        assert!(r.take(256, 256).is_none());
+        drop(a);
+        let d = r.take(256, 256).unwrap();
+        assert_eq!(d.at, 0);
+        assert!(r.take(1, 256).is_none());
+        drop((b, c, d));
+        assert_eq!(r.take(1024, 256).unwrap().at, 0);
+    }
+
+    #[test]
+    fn invalid_and_exhausted_requests_do_not_change_live_ranges() {
+        let r = Ring::new((), 512);
+        let a = r.take(512, 1).unwrap();
+        for (bytes, align) in [(0, 1), (1, 0), (1, 3), (513, 1), (u64::MAX, 256), (1, 1)] {
+            assert!(r.take(bytes, align).is_none());
+        }
+        assert_eq!(r.state.lock().unwrap().live, BTreeMap::from([(0, 512)]));
+        drop(a);
+        assert!(r.state.lock().unwrap().live.is_empty());
+        assert!(r.take(512, 256).is_some());
+    }
+
+    #[test]
+    fn recording_ownership_not_submission_order_controls_reuse() {
+        let r = Ring::new((), 1024);
+        // A list still being recorded, one submitted, one later completed.
+        let recording = vec![r.take(256, 256).unwrap()];
+        let flight = vec![r.take(256, 256).unwrap()];
+        let completed = vec![r.take(512, 256).unwrap()];
+        assert!(r.take(1, 1).is_none());
+        drop(completed);
+        let next = r.take(512, 256).unwrap();
+        assert_eq!(next.at, 512);
+        assert!(r.take(256, 256).is_none());
+        drop(recording); // abandoned recording
+        assert_eq!(r.take(256, 256).unwrap().at, 0);
+        drop(flight); // existing host completion/reset contract
+        drop(next);
+        assert!(r.take(1024, 256).is_some());
+    }
+
+    #[test]
+    fn reservations_from_recording_threads_never_overlap() {
+        let r = Ring::new((), 8 * 256);
+        let held = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..8)
+                .map(|_| {
+                    let r = r.clone();
+                    scope.spawn(move || r.take(256, 256).unwrap())
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|j| j.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let mut starts: Vec<_> = held.iter().map(|r| r.at).collect();
+        starts.sort_unstable();
+        assert_eq!(starts, (0..8).map(|n| n * 256).collect::<Vec<_>>());
+        assert!(r.take(1, 1).is_none());
+        drop(held);
+        assert!(r.take(8 * 256, 256).is_some());
+    }
+
+    /// Run explicitly on a real D3D12 device; no title data is required.
+    #[test]
+    #[ignore = "requires D3D12 and VICTORY_HOST_UPLOAD_RING=1"]
+    fn actual_list_scratch_is_read_by_gpu_and_reused_after_completion() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RANGE;
+        assert_eq!(
+            std::env::var("VICTORY_HOST_UPLOAD_RING").as_deref(),
+            Ok("1")
+        );
+        let host = super::super::host().expect("D3D12 device required");
+        let adapter = host.adapter.as_ref().expect("named D3D12 adapter");
+        // SAFETY: plain query of the live adapter.
+        let desc = unsafe { adapter.GetDesc1().unwrap() };
+        eprintln!(
+            "adapter vendor={:#x}, device={:#x}, {}",
+            desc.VendorId,
+            desc.DeviceId,
+            String::from_utf16_lossy(&desc.Description).trim_end_matches('\0')
+        );
+        let list = host.new_list().expect("host list");
+        let (gpu, ptr) = list.scratch(256).expect("ring allocation");
+        let (buffer, offset, ring) = {
+            let scratch = list.scratch.lock().unwrap();
+            assert_eq!(scratch.ring.len(), 1, "must use the new path");
+            assert!(scratch.chunks.is_empty());
+            let lease = &scratch.ring[0].0;
+            assert_eq!(gpu, lease.ring.backing.gpu + lease.at);
+            (
+                lease.ring.backing._buffer.clone(),
+                lease.at,
+                lease.ring.clone(),
+            )
+        };
+        let second = host.new_list().unwrap();
+        let (other_gpu, other) = second.scratch(256).unwrap();
+        assert_ne!(gpu, other_gpu);
+        let read = host.read_back_buffer(256).unwrap();
+        // SAFETY: distinct list-owned mapped spans, and live D3D12 resources.
+        unsafe {
+            ptr.write_bytes(0x5a, 256);
+            other.write_bytes(0xc3, 256);
+            list.list.CopyBufferRegion(&read, 0, &buffer, offset, 256);
+        }
+        list.close();
+        host.execute_sync_internal(&list);
+        // SAFETY: execution completed, readback buffer contains 256 bytes.
+        unsafe {
+            let mut data = std::ptr::null_mut();
+            read.Map(
+                0,
+                Some(&D3D12_RANGE { Begin: 0, End: 256 }),
+                Some(&mut data),
+            )
+            .unwrap();
+            assert!(
+                std::slice::from_raw_parts(data.cast::<u8>(), 256)
+                    .iter()
+                    .all(|&b| b == 0x5a)
+            );
+            read.Unmap(0, None);
+        }
+        assert_eq!(ring.state.lock().unwrap().live.len(), 2);
+        list.reset();
+        assert_eq!(ring.state.lock().unwrap().live.len(), 1);
+        assert!(ring.take(CAPACITY, ALIGN).is_none());
+        drop(second);
+        let whole = ring
+            .take(CAPACITY, ALIGN)
+            .expect("all old reservations returned");
+        let fallback = host.new_list().unwrap();
+        assert!(fallback.scratch(256).is_some(), "full ring falls back");
+        {
+            let scratch = fallback.scratch.lock().unwrap();
+            assert!(scratch.ring.is_empty());
+            assert_eq!(scratch.chunks.len(), 1);
+        }
+        drop(whole);
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+}
