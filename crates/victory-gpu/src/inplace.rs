@@ -45,7 +45,7 @@ use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::core::{Interface, s};
+use windows::core::{GUID, IUnknown, Interface, s};
 use windows_sys::Win32::System::Memory as mem;
 
 /// The unit heaps and placed buffers are cut on, and the console's page.
@@ -111,6 +111,9 @@ pub(crate) struct Placed {
     pub(crate) gpu: u64,
     /// Bytes from the buffer's first byte to the title memory's first.
     pub(crate) bias: u64,
+    /// Opened through our own secondary section view (not private title
+    /// memory, whose independent CPU allocation lifetime is not proven).
+    pub(crate) section_backed: bool,
 }
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
@@ -127,7 +130,7 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, section_backed: false })
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
@@ -272,6 +275,20 @@ pub(crate) fn place(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size:
     placed.ok_or_else(windows::core::Error::empty)
 }
 
+/// The section-backed port path owns its CPU mapping independently.
+/// Do not extend the private-title-memory path's unproven allocation lifetime.
+pub(crate) fn place_owned(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size: u64) -> windows::core::Result<ID3D12Resource> {
+    let placed = place(device, heap, offset, size)?;
+    // Native placed resources do not keep their heap alive by themselves.
+    // A descriptor can retain only the buffer, outliving the Shadow.
+    const KEY: GUID = GUID::from_u128(0xb97f917c_b855_49bf_b63c_7d0e5a6fc114);
+    let owner: IUnknown = heap.cast()?;
+    // SAFETY: the buffer retains its own reference to the heap. Refuse the
+    // placement before publication if the reference cannot be attached.
+    unsafe { placed.SetPrivateDataInterface(&KEY, &owner)? };
+    Ok(placed)
+}
+
 // The title's views of its physical pages, as the runtime maps them: the
 // census needs them to say which view memory is one run of a section (one
 // placed buffer could show it) and which is scattered pages.
@@ -327,9 +344,11 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 pub fn title_memory_section_gone(section: usize) {
     let whole = {
         let mut v = views_mut();
+        v.sections.retain(|s| s.0 != section);
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
+    crate::port::forget_section(section);
     if let Some(base) = whole.filter(|&base| base != 0) {
         // SAFETY: a view of ours. Who writes through it found the section
         // in a view the title saw and holds off its unmapping
@@ -549,9 +568,15 @@ pub(crate) fn cover(at: usize, len: usize) -> Cover {
 /// another in memory and in one section alike, if the range is one run of a
 /// section ([`Cover::Run`]): its first address, its bytes, the section and
 /// the offset of its first byte in it.
-pub(crate) fn stretch(at: usize, len: usize) -> Option<(usize, usize, usize, u64)> {
+pub(crate) fn native_section_span(at: usize, len: usize) -> Option<(usize, usize, usize, u64)> {
     let v = views();
-    stretch_in(&v.views, at, len)
+    if len == 0 || at.checked_add(len).is_none() { return None; }
+    let span @ (_, bytes, section, offset) = stretch_in(&v.views, at, len)?;
+    // A mapped address alone is not allocation provenance. The HLE
+    // physical allocator registers the section's actual capacity when
+    // creating it and removes it before closing its handle.
+    let &(_, capacity, _) = v.sections.iter().find(|s| s.0 == section)?;
+    (offset.checked_add(bytes as u64)? <= capacity).then_some(span)
 }
 
 fn stretch_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize) -> Option<(usize, usize, usize, u64)> {

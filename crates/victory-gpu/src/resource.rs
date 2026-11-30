@@ -3167,7 +3167,8 @@ pub(crate) extern "system" fn create_at_address(
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    if address == 0 {
+    if address == 0 || (desc.dimension == BUFFER &&
+        (desc.width == 0 || address.checked_add(desc.width).is_none())) {
         return E_INVALIDARG;
     }
     tracing::debug!(
@@ -3764,6 +3765,66 @@ mod tests {
             create(device, 0, &desc, u32::MAX, null, &RESOURCE_IIDS[0], &mut r),
             0
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn native18_address_device_resource_tracks_live_hle_section_and_extent() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory as mem;
+        type At = extern "system" fn(This, u64, *const ResourceDesc, u32,
+            *const c_void, *const Iid, *mut This) -> HRESULT;
+        let device = crate::device::device();
+        let create = slot::<At>(device, 0x428);
+        let null = std::ptr::null();
+        // A real Windows section and the same public allocation/view
+        // notifications as xmem, not a host D3D12 device.
+        unsafe {
+            let section = mem::CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(),
+                mem::PAGE_READWRITE | mem::SEC_COMMIT, 0, 2 * KIB_64 as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let view = mem::MapViewOfFile(section, mem::FILE_MAP_WRITE, 0, KIB_64 as u32, KIB_64 as usize);
+            assert!(!view.Value.is_null());
+            let at = view.Value as usize;
+            let handle = section as usize;
+            crate::inplace::title_memory_section(handle, 2 * KIB_64, true);
+            crate::inplace::title_memory_view(at, KIB_64 as usize, handle, KIB_64);
+            assert_eq!(crate::inplace::native_section_span(at + 64, 256),
+                Some((at, KIB_64 as usize, handle, KIB_64)));
+            assert_eq!(crate::inplace::native_section_span(at, KIB_64 as usize + 1), None);
+            let address = at as u64 + 64;
+            let mut r = std::ptr::null();
+            assert_eq!(create(device, address, &buffer(256), u32::MAX, null,
+                &RESOURCE_IIDS[0], &mut r), S_OK);
+            let mut data = std::ptr::null_mut();
+            assert_eq!(slot::<Map>(r, 0x40)(r, 0, null, &mut data), S_OK);
+            assert_eq!(data as u64, address);
+            assert_eq!(slot::<Address>(r, 0x58)(r), address);
+            assert_eq!(crate::shadow::in_buffer(address + 255, 1), Some((address, 256)));
+            assert_eq!(crate::shadow::in_buffer(address + 256, 1), None);
+            data.add(255).write(0xA5);
+            assert_eq!(slot::<Release>(r, 0x10)(r), 0);
+            assert_eq!(crate::shadow::in_buffer(address, 1), None);
+            assert_eq!((at as *const u8).add(64 + 255).read(), 0xA5,
+                "device wrapper never owns or unmaps the title's view");
+            // A region must not be placed against an unregistered or
+            // out-of-capacity allocation, even if a view record remains.
+            crate::inplace::title_memory_section_gone(handle);
+            assert_eq!(crate::inplace::native_section_span(at, 1), None);
+            crate::inplace::title_memory_section(handle, KIB_64, true);
+            assert_eq!(crate::inplace::native_section_span(at, 1), None);
+            crate::inplace::views_gone(at, KIB_64 as usize);
+            crate::inplace::title_memory_section_gone(handle);
+            assert_ne!(mem::UnmapViewOfFile(view), 0);
+            assert_ne!(CloseHandle(section), 0);
+            // Bad buffer extents fail before registry insertion/overflow.
+            let mut bad = std::ptr::null();
+            assert_eq!(create(device, address, &buffer(0), u32::MAX, null,
+                &RESOURCE_IIDS[0], &mut bad), E_INVALIDARG);
+            assert_eq!(create(device, u64::MAX - 7, &buffer(16), u32::MAX, null,
+                &RESOURCE_IIDS[0], &mut bad), E_INVALIDARG);
+            assert!(bad.is_null());
+        }
     }
 
     #[test]

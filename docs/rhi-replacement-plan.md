@@ -158,6 +158,17 @@ GPU base publication or fence policy is enabled by these cursor hooks.
   CPU, its title pages can be given back (`OfferVirtualMemory` / `MEM_RESET` behind a guard that reads the data
   back from the card if the title ever touches them). Up to ~1.5 GB of RAM in the opening (allocation census).
 
+The supported HLE/device native buffer path already starts with a registered physical-page section
+(`XMemAllocatePhysicalPages`), title view mapping, and device slot `0x428` address-backed resource creation.
+With the existing `VICTORY_PORT_CONSTANTS=1` opt-in, a registered buffer or window can open a contiguous,
+committed run of that section as native backing. Placement now requires the live allocation capacity and
+matching section offset under the mapping read guard; the host buffer retains its opened heap, and the heap
+owns the separate CPU view until its last native reference is released. HLE remap/section-close forget the
+cached region; native registered-buffer destruction uses the existing completion-retirement path. A busy
+mapping, invalid range, driver refusal, or failed owner attachment uses the copy path. The original title
+address and map ABI remain unchanged. This is production HLE/device ownership, not a bypass of title
+`0x2474690`, `0x6DC20` or `0x193DE10`; those allocator/init/free contracts remain separate.
+
 ## Step 4: command recording
 
 - **Now:** the title writes command packets inline at a put pointer; the layer sets that pointer's room to zero, so

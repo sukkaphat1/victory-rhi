@@ -40,8 +40,9 @@
 //! stands. Opened on our view, the title's own views stay free to change.
 //! When the title maps other pages at such an address, what is in place
 //! there is let go (`crate::inplace::title_memory_freeing`) and the region
-//! forgotten; the view of ours stays (shortcut: it is never unmapped, a
-//! few hundred MB of address space at most).
+//! forgotten. The extra view belongs to the native heap; each native buffer
+//! retains the heap even if only a descriptor or a recorded list holds it.
+//! After the final native owner releases it, the extra view is unmapped.
 //!
 //! What it assumes: the CPU steps of ours that read this memory at
 //! submission (fills of constant buffers, the title's buffer copies done on
@@ -54,9 +55,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::GUID;
 use windows_sys::Win32::System::Memory as mem;
 
-use crate::inplace::{Placed, cover, stretch};
+use crate::inplace::{Placed, cover, native_section_span};
+
+#[path = "port_owner.rs"]
+mod owner;
 
 const K64: u64 = 64 << 10;
 
@@ -82,6 +87,8 @@ pub(crate) fn on() -> bool {
 struct Region {
     start: u64,
     end: u64,
+    section: usize,
+    offset: u64,
     heap: ID3D12Heap,
 }
 
@@ -144,68 +151,119 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
 /// len)`, opened if none does, and a buffer placed in it. `Err` with the
 /// statistic to count and why.
 pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (usize, String)> {
-    let at = start & !(K64 - 1);
-    let end = (start + len.max(1)).next_multiple_of(K64);
-    let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
-    let i = match regions.iter().position(|r| r.start <= at && end <= r.end) {
-        Some(i) => i,
-        None => {
-            let region = open_region(device, at, end)?;
-            regions.push(region);
-            let n = regions.len() - 1;
-            let r = &regions[n];
-            STATS[0].fetch_add(1, Ordering::Relaxed);
-            STATS[1].fetch_add(r.end - r.start, Ordering::Relaxed);
-            bounds(&regions);
-            n
-        }
-    };
-    let region = &regions[i];
-    let buffer = crate::inplace::place(device, &region.heap, at - region.start, end - at).map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at })
+    owner::collect();
+    let result = place_current(device, start, len);
+    // Collect any mapping of a refused placement after its heap is dropped.
+    owner::collect();
+    result
 }
 
-/// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
-/// a view of ours of the same pages.
-fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usize, String)> {
-    let Some((first, bytes, section, offset)) = stretch(at as usize, (end - at) as usize) else {
+fn aligned_range(start: u64, len: u64) -> Option<(u64, u64)> {
+    if start == 0 || len == 0 { return None; }
+    let end = start.checked_add(len)?.checked_next_multiple_of(K64)?;
+    let at = start & !(K64 - 1);
+    (at < end && usize::try_from(end).is_ok()).then_some((at, end))
+}
+
+fn place_current(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (usize, String)> {
+    let (at, end) = aligned_range(start, len).ok_or_else(|| (3, "invalid placement extent".to_owned()))?;
+    // The shadow registry may already be locked by the caller; a remapper
+    // takes the mapping lock before invalidating it. Never wait in reverse
+    // order. A busy mapping uses the existing copy path instead.
+    let _reading = crate::watch::title_memory_reading_now()
+        .ok_or_else(|| (3, "title mapping is changing".to_owned()))?;
+    let Some((first, bytes, section, offset)) = native_section_span(at as usize, (end - at) as usize) else {
         return Err((3, format!("not one stretch of a section: {:?}", cover(at as usize, (end - at) as usize))));
     };
-    // The whole stretch, kept to what may be ported: the next buffer in it
-    // finds the region made.
-    let (mut first, mut bytes, mut offset) = (first as u64, bytes as u64, offset);
-    if first < LOW && first + bytes > LOW {
+    let layout = region_layout(first as u64, bytes as u64, offset, at, end)
+        .ok_or_else(|| (3, "stretch does not hold the aligned extent".to_owned()))?;
+    let asked_offset = offset.checked_add(at - first as u64)
+        .ok_or_else(|| (3, "section offset overflow".to_owned()))?;
+    let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(region) = regions.iter().find(|r| matches_region(r.start, r.end, r.section, r.offset, at, end, section, asked_offset)) {
+        return place_region(device, region, start, at, end);
+    }
+    // Do not keep a newly opened mapping if the first native buffer could
+    // not be created, attached to its owner, or addressed.
+    let region = open_region(device, section, layout)?;
+    let placed = place_region(device, &region, start, at, end)?;
+    STATS[0].fetch_add(1, Ordering::Relaxed);
+    STATS[1].fetch_add(region.end - region.start, Ordering::Relaxed);
+    regions.push(region);
+    bounds(&regions);
+    Ok(placed)
+}
+
+fn place_region(device: &ID3D12Device, region: &Region, start: u64, at: u64, end: u64)
+    -> Result<Placed, (usize, String)>
+{
+    let buffer = crate::inplace::place_owned(device, &region.heap, at - region.start, end - at)
+        .map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
+    // SAFETY: a live buffer.
+    let (gpu, bias) = translate_gpu(unsafe { buffer.GetGPUVirtualAddress() }, start, at, end)
+        .ok_or_else(|| (6, "native GPU address outside the representable range".to_owned()))?;
+    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias, section_backed: true })
+}
+
+fn translate_gpu(base: u64, start: u64, at: u64, end: u64) -> Option<(u64, u64)> {
+    if base == 0 || at > start || start >= end { return None; }
+    base.checked_add(end - at)?;
+    let bias = start - at;
+    Some((base + bias, bias))
+}
+
+fn matches_region(start: u64, stop: u64, section: usize, offset: u64,
+    at: u64, end: u64, asked_section: usize, asked_offset: u64) -> bool {
+    start <= at && at < end && end <= stop && section == asked_section
+        && offset.checked_add(at - start) == Some(asked_offset)
+}
+
+/// Select a bounded, aligned subrange of the actual mapped section.
+fn region_layout(mut first: u64, mut bytes: u64, mut offset: u64, at: u64, end: u64)
+    -> Option<(u64, u64, u64)>
+{
+    let stop = first.checked_add(bytes)?;
+    if first > at || at >= end || stop < end { return None; }
+    if first < LOW && stop > LOW {
         bytes = LOW.saturating_sub(first);
     }
     if bytes > MOST {
         // Only what was asked for.
-        offset += at - first;
+        offset = offset.checked_add(at - first)?;
         (first, bytes) = (at, end - at);
     }
-    if bytes > MOST {
-        return Err((3, format!("{bytes:#x} bytes, over the most of a region")));
-    }
-    if first > at || first + bytes < end || offset % K64 != 0 {
-        return Err((3, format!("the stretch {first:#x}+{bytes:#x} does not hold it")));
-    }
+    if bytes == 0 || bytes > MOST || first.checked_add(bytes)? < end
+        || first % K64 != 0 || bytes % K64 != 0 || offset % K64 != 0
+        || offset.checked_add(bytes).is_none() { return None; }
+    Some((first, bytes, offset))
+}
+
+/// Opens the selected range through a view of ours of the same pages.
+fn open_region(device: &ID3D12Device, section: usize, layout: (u64, u64, u64)) -> Result<Region, (usize, String)> {
+    let (first, bytes, offset) = layout;
     // SAFETY: the section of a view the title has; the runtime keeps its
     // handle open while a view of it is there, and the range is inside it.
     let view = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, bytes as usize) }.Value as usize;
     if view == 0 {
         return Err((5, format!("no view of the stretch: {}", std::io::Error::last_os_error())));
     }
-    let unmap = || {
-        // SAFETY: our own view, nothing opened on it.
-        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
-    };
+    // SAFETY: successful, exclusively owned MapViewOfFile above.
+    let mapping = unsafe { owner::View::from_raw(view) };
     if !committed(view, bytes as usize) {
-        unmap();
         return Err((4, "pages of the stretch are not committed".to_owned()));
     }
     match crate::inplace::open(device, crate::inplace::From::Part(view, bytes as usize)) {
         Ok(heap) => {
+            const KEY: GUID = GUID::from_u128(0x47ee2a14_8ce2_4c50_aed8_c971b5368459);
+            let notice = mapping.into_notice();
+            // SAFETY: private data keeps its own IUnknown reference. A
+            // buffer in this heap retains the heap via inplace::place_owned.
+            if let Err(e) = unsafe { heap.SetPrivateDataInterface(&KEY, &notice) } {
+                // Never publish a heap without ownership of its view.
+                drop(heap);
+                drop(notice);
+                return Err((5, format!("cannot retain native heap mapping: {e}")));
+            }
             tracing::info!(
                 start = format_args!("{first:#x}"),
                 bytes,
@@ -214,28 +272,26 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
                 view = format_args!("{view:#x}"),
                 "renderer port 1: a stretch of the title's graphics memory opened as a host heap through a view of ours"
             );
-            // shortcut: the view stays mapped for good (the heap holds its
-            // pages while anything names it).
-            Ok(Region { start: first, end: first + bytes, heap })
+            Ok(Region { start: first, end: first + bytes, section, offset, heap })
         }
-        Err(e) => {
-            unmap();
-            Err((5, format!("refused by the host: {e}")))
-        }
+        Err(e) => Err((5, format!("refused by the host: {e}"))),
     }
 }
 
 /// Whether every page of `[at, at + len)` is committed.
 fn committed(at: usize, len: usize) -> bool {
+    let Some(end) = at.checked_add(len) else { return false; };
     let mut here = at;
-    while here < at + len {
+    while here < end {
         // SAFETY: plain data filled in by the query.
         let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
         if unsafe { mem::VirtualQuery(here as *const _, &mut info, size_of_val(&info)) } == 0 || info.State != mem::MEM_COMMIT {
             return false;
         }
-        here = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        let Some(next) = (info.BaseAddress as usize).checked_add(info.RegionSize) else { return false; };
+        if next <= here { return false; }
+        here = next;
     }
     true
 }
@@ -251,14 +307,27 @@ fn bounds(regions: &[Region]) {
 /// forgotten (what is placed in them is let go by the caller).
 pub(crate) fn forget(at: usize, len: usize) {
     let (at, end) = (at as u64, (at as u64).saturating_add(len as u64));
-    if BOUNDS[1].load(Ordering::Relaxed) <= at || BOUNDS[0].load(Ordering::Relaxed) >= end {
-        return;
-    }
+    if at >= end { return; }
+    forget_where(|r| at < r.end && r.start < end);
+}
+
+/// A physical section's numeric handle is about to be closed. Its cached
+/// regions cannot be reused if that handle value is handed out again.
+pub(crate) fn forget_section(section: usize) {
+    forget_where(|r| r.section == section);
+}
+
+fn forget_where(mut gone: impl FnMut(&Region) -> bool) {
+    // No production regions can exist with the original switch off.
+    // The direct placement helper is also used by the existing probe.
+    if !on() && BOUNDS[1].load(Ordering::Relaxed) == 0 { return; }
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     let before = regions.len();
-    regions.retain(|r| r.end <= at || r.start >= end);
+    regions.retain(|r| !gone(r));
     STATS[7].fetch_add((before - regions.len()) as u64, Ordering::Relaxed);
     bounds(&regions);
+    drop(regions);
+    owner::collect();
 }
 
 /// Whether `[at, at + len)` touches ported memory (a quick look).
@@ -289,6 +358,7 @@ pub(crate) fn log(frames: f64) {
     if !on() {
         return;
     }
+    owner::collect();
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     let per: Vec<f64> = STATS[9..].iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
@@ -314,6 +384,32 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native18_exact_region_bounds_and_section_identity() {
+        const K: u64 = K64;
+        assert_eq!(aligned_range(2 * K + 0x40, K), Some((2 * K, 4 * K)));
+        assert_eq!(aligned_range(0, K), None);
+        assert_eq!(aligned_range(K, 0), None);
+        assert_eq!(aligned_range(u64::MAX - 1, 2), None);
+        assert_eq!(aligned_range(u64::MAX - K, K), None);
+        assert_eq!(region_layout(2 * K, 8 * K, 5 * K, 3 * K, 4 * K), Some((2 * K, 8 * K, 5 * K)));
+        assert_eq!(region_layout(2 * K, MOST + K, 5 * K, 3 * K, 4 * K), Some((3 * K, K, 6 * K)));
+        assert_eq!(region_layout(2 * K, 8 * K, 5 * K, K, 4 * K), None);
+        assert_eq!(region_layout(2 * K, 8 * K, 5 * K + 1, 3 * K, 4 * K), None);
+        assert_eq!(region_layout(2 * K, 8 * K, u64::MAX & !(K - 1), 3 * K, 4 * K), None);
+        assert_eq!(region_layout(LOW - K, 2 * K, 0, LOW - K, LOW + K), None);
+        assert!(matches_region(2 * K, 10 * K, 7, 5 * K, 3 * K, 4 * K, 7, 6 * K));
+        assert!(!matches_region(2 * K, 10 * K, 7, 5 * K, 3 * K, 4 * K, 8, 6 * K));
+        assert!(!matches_region(2 * K, 10 * K, 7, 5 * K, 3 * K, 4 * K, 7, 5 * K));
+        assert!(!matches_region(2 * K, 10 * K, 7, 5 * K, 3 * K, 11 * K, 7, 6 * K));
+        assert_eq!(translate_gpu(0x1000_0000, 2 * K + 64, 2 * K, 4 * K),
+            Some((0x1000_0040, 64)));
+        assert_eq!(translate_gpu(0, 2 * K, 2 * K, 3 * K), None);
+        assert_eq!(translate_gpu(u64::MAX - K + 1, 2 * K, 2 * K, 3 * K), None);
+        assert_eq!(translate_gpu(0x1000, K, 2 * K, 3 * K), None);
+        assert_eq!(translate_gpu(0x1000, 3 * K, 2 * K, 3 * K), None);
+    }
 
     /// Only the title's 32-bit memory is asked for.
     #[test]
@@ -356,6 +452,7 @@ mod tests {
                 std::ptr::null(),
             );
             assert!(!section.is_null());
+            crate::inplace::title_memory_section(section as usize, (8 * K) as u64, false);
             let hole = mem::VirtualAlloc2(process, std::ptr::null(), 8 * K, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, std::ptr::null_mut(), 0)
                 .cast::<u8>();
             assert!(!hole.is_null());
@@ -393,6 +490,7 @@ mod tests {
                 assert!(mem::UnmapViewOfFile2(process, view, mem::MEM_PRESERVE_PLACEHOLDER) != 0, "the title's own view can be unmapped");
             }
             crate::inplace::views_gone(base as usize, 8 * K);
+            crate::inplace::title_memory_section_gone(section as usize);
             mem::VirtualFree(hole.cast(), 0, mem::MEM_RELEASE);
             mem::VirtualFree(hole.add(3 * K).cast(), 0, mem::MEM_RELEASE);
             windows_sys::Win32::Foundation::CloseHandle(section);
