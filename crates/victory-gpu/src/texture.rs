@@ -65,6 +65,9 @@ pub(crate) struct Staging {
     /// The staging buffer's bytes (counted in `STAGED` while it lives).
     bytes: u64,
     memory: *const u8,
+    // A device-placed texture's actual local heap allocation. Deferred
+    // uploads outlive the title resource and heap COM wrappers.
+    _heap_backing: Option<Arc<crate::resource::Memory>>,
     last: Mutex<Last>,
     /// Whether the staging buffer was detiled since a submitted list last
     /// uploaded it, and whether one has uploaded it at all: a list records
@@ -148,6 +151,8 @@ static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 /// texture's layout first.
 struct Through {
     buffer: ID3D12Resource,
+    source_serial: u64,
+    destination_serial: u64,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -175,25 +180,28 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 /// it, or read it itself). Leaves `placed` in the copy destination state,
 /// as [`upload`] does. False if the copy cannot be made: the caller fills
 /// the texture from title memory, as before.
-pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+pub(crate) fn alias(list: &HostList, placed: This, source: crate::resource::AliasSource) -> bool {
     const TARGET_OR_UNORDERED: u32 = 0x4 | 0x8;
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
     // (All of its levels: the copy is level by level.)
     crate::resource::want_level(placed, 0);
-    let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
-        crate::resource::host_resource(source),
-    ) else {
+    let Some(destination) = crate::resource::host_copy(placed) else {
         return false;
     };
+    let to = &destination.texture;
+    let from = &source.native.texture;
+    if windows::core::Interface::as_raw(to) == windows::core::Interface::as_raw(from) {
+        return false;
+    }
     let Some(host) = host() else { return false };
     let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
         match map.get(&(placed as usize)) {
-            Some(through) => through.clone(),
-            None => {
+            Some(through) if through.source_serial == source.native.serial
+                && through.destination_serial == destination.serial => through.clone(),
+            _ => {
                 // SAFETY: live textures.
                 let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
                 // Levels times layers (a volume's slices are one part).
@@ -256,7 +264,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 });
                 tracing::info!(
                     view = ?placed,
-                    texture = ?source,
+                    texture = source.owner,
                     width = of_from.Width,
                     height = of_from.Height,
                     parts,
@@ -267,6 +275,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
                     buffer,
+                    source_serial: source.native.serial,
+                    destination_serial: destination.serial,
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
                 map.insert(placed as usize, through.clone());
@@ -274,11 +284,15 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             }
         }
     };
-    let first = list.first_use(placed as usize);
+    list.first_use(placed as usize);
+    // A newly acquired native source/destination pair must copy even
+    // when its source was already in COPY_SOURCE and the guest address
+    // was seen before. The list retains this buffer after recording.
+    let first = list.first_use(windows::core::Interface::as_raw(&through.buffer) as usize);
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
     // shows as a change of state.
-    let before = list.transition(source, COPY_SOURCE).map(|(texture, before)| {
+    let before = list.transition_copy(source.native.clone(), COPY_SOURCE).map(|(texture, before)| {
         let state = crate::host::legal_state(texture, COPY_SOURCE);
         let barrier = crate::host::transition(
             texture,
@@ -293,7 +307,12 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return true;
     }
     card_writes(list, placed, to, None);
-    crate::list::ensure_state(list, placed, COPY_DEST);
+    if let Some((texture, before)) = list.transition_copy(destination.clone(), COPY_DEST) {
+        let state = crate::host::legal_state(texture, COPY_DEST);
+        let barrier = crate::host::transition(texture, D3D12_RESOURCE_STATES(before as i32), D3D12_RESOURCE_STATES(state as i32));
+        // SAFETY: an open list owns the exact native destination.
+        unsafe { list.list.ResourceBarrier(&[barrier]) };
+    }
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -316,7 +335,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         D3D12_RESOURCE_STATE_COPY_DEST,
     );
     #[cfg(feature = "diagnostics")]
-    list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
+    list.note_op(|| format!("alias copy of {:#x} into {placed:?}", source.owner));
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
     unsafe {
@@ -342,7 +361,12 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if let Some(before) = before
         && before & TARGET_OR_UNORDERED != 0
     {
-        crate::list::ensure_state(list, source, before);
+        if let Some((texture, old)) = list.transition_copy(source.native.clone(), before) {
+            let state = crate::host::legal_state(texture, before);
+            let barrier = crate::host::transition(texture, D3D12_RESOURCE_STATES(old as i32), D3D12_RESOURCE_STATES(state as i32));
+            // SAFETY: an open list owns the exact native source.
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
+        }
     }
     true
 }
@@ -2368,6 +2392,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),
         bytes: total,
         memory,
+        _heap_backing: crate::resource::texture_heap_backing(resource),
         last: Mutex::default(),
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),

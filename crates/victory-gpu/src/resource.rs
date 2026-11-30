@@ -1148,7 +1148,7 @@ impl Drop for Memory {
 struct Heap {
     object: Object,
     desc: HeapDesc,
-    memory: Memory,
+    memory: std::sync::Arc<Memory>,
 }
 
 pub(crate) extern "system" fn create_heap(
@@ -1181,7 +1181,7 @@ pub(crate) extern "system" fn create_heap(
     let heap = Box::new(Heap {
         object: Object::new(&HEAP_FUNCTIONS),
         desc,
-        memory,
+        memory: std::sync::Arc::new(memory),
     });
     object::hand_out(HEAP, heap, iid, &HEAP_IIDS, out)
 }
@@ -1475,8 +1475,54 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 /// title places in that memory in another format shows ([`alias_of`]). A
 /// texture leaves the table before it is freed.
 #[cfg(windows)]
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
+static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, AliasTarget>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(windows)]
+struct AliasTarget {
+    owner: usize,
+    desc: ResourceDesc,
+    end: u64,
+    address_backed: bool,
+}
+
+/// The exact native texture acquired from a registered allocation.
+/// A copy need not dereference the original title resource again.
+#[cfg(windows)]
+pub(crate) struct AliasSource {
+    pub(crate) owner: usize,
+    pub(crate) native: std::sync::Arc<HostTexture>,
+}
+
+#[cfg(windows)]
+fn register_alias_target(this: This, r: &Resource) {
+    let start = r.data() as u64;
+    let Some(end) = footprint(&r.desc).and_then(|f| start.checked_add(f.size)).filter(|&end| end > start) else { return; };
+    TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).insert(start, AliasTarget {
+        owner: this as usize, desc: r.desc, end,
+        address_backed: matches!(r.backing, Backing::Address(_)),
+    });
+}
+
+#[cfg(windows)]
+struct AliasPin(This);
+
+#[cfg(windows)]
+impl Drop for AliasPin {
+    fn drop(&mut self) {
+        resource_release(self.0);
+    }
+}
+
+/// HLE mappings can change underneath an address-backed resource.
+#[cfg(windows)]
+pub(crate) fn forget_address_aliases(at: usize, len: usize) {
+    let start = at as u64;
+    let end = start.saturating_add(len as u64);
+    if start >= end { return; }
+    TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner())
+        .retain(|&base, entry| !entry.address_backed || base >= end || entry.end <= start);
+}
 
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
@@ -1499,7 +1545,36 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// `VICTORY_ALIAS_COPY=0`: none is found, as before; `=1`: only textures
 /// of one level and one layer, as at first.
 #[cfg(windows)]
-pub(crate) fn alias_of(this: This) -> Option<This> {
+pub(crate) fn alias_of(this: This) -> Option<AliasSource> {
+    let pin = pin_alias(this)?;
+    // Never create a host resource or release a pin under the registry
+    // lock. Preserve lazy target creation, and hold the native copy itself
+    // through the recording, independently of the guest wrapper.
+    let native = host_copy(pin.0)?;
+    let owner = pin.0 as usize;
+    let start = resource(this).data() as u64;
+    let still_registered = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner())
+        .get(&start).is_some_and(|entry| entry.owner == owner);
+    still_registered.then_some(AliasSource { owner, native })
+}
+
+#[cfg(windows)]
+fn pin_alias(this: This) -> Option<AliasPin> {
+    alias_target(this, |target| {
+        let ptr = target.owner as This;
+        // SAFETY: Resource::drop removes this entry before freeing the box.
+        // The table lock protects storage, and a zero refcount cannot revive.
+        unsafe { object::try_add_live_ref(ptr) }.then_some(AliasPin(ptr))
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn has_alias_target(this: This) -> bool {
+    alias_target(this, |_| Some(())).is_some()
+}
+
+#[cfg(windows)]
+fn alias_target<T>(this: This, take: impl FnOnce(&AliasTarget) -> Option<T>) -> Option<T> {
     use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if this.is_null()
@@ -1522,20 +1597,21 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one(&r.desc) {
         return None;
     }
-    // Under the table's lock: a texture leaves it before it is freed.
+    // The index owns the description, not a borrowed title object.
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let other = *targets.get(&(r.data() as u64))? as This;
-    let o = resource(other);
+    let target = targets.get(&(r.data() as u64))?;
+    let other = target.owner;
+    let o = &target.desc;
     const DEPTH: u32 = 0x2;
-    let same = one(&o.desc)
-        && o.desc.dimension == r.desc.dimension
-        && o.desc.width == r.desc.width
-        && o.desc.height == r.desc.height
-        && o.desc.mip_levels == r.desc.mip_levels
-        && o.desc.depth_or_array_size == r.desc.depth_or_array_size
-        && o.desc.flags & DEPTH == 0
-        && target_format(o.desc.format) == o.desc.format
-        && element(o.desc.format).is_some_and(|e| e.1 == 1 && Some(e) == element(r.desc.format));
+    let same = one(o)
+        && o.dimension == r.desc.dimension
+        && o.width == r.desc.width
+        && o.height == r.desc.height
+        && o.mip_levels == r.desc.mip_levels
+        && o.depth_or_array_size == r.desc.depth_or_array_size
+        && o.flags & DEPTH == 0
+        && target_format(o.format) == o.format
+        && element(o.format).is_some_and(|e| e.1 == 1 && Some(e) == element(r.desc.format));
     if !same && r.desc.sample_count <= 1 {
         // What shaders wrote there is on the card in the other texture; this
         // one is filled from title memory, which they never reached. Each
@@ -1546,9 +1622,9 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
             r.desc.width as u32,
             r.desc.height,
             r.desc.format,
-            o.desc.width as u32,
-            o.desc.height,
-            o.desc.format,
+            o.width as u32,
+            o.height,
+            o.format,
         ];
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if said.len() < 64 && said.insert(pair) {
@@ -1556,11 +1632,11 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
                 view = ?this,
                 texture = ?other,
                 "a placed texture lies where a texture the host writes does, and is not like it (width, height, format of each): {pair:?}, levels {} and {}, layers {} and {}",
-                r.desc.mip_levels, o.desc.mip_levels, r.desc.depth_or_array_size, o.desc.depth_or_array_size
+                r.desc.mip_levels, o.mip_levels, r.desc.depth_or_array_size, o.depth_or_array_size
             );
         }
     }
-    same.then_some(other)
+    same.then(|| take(target)).flatten()
 }
 
 /// Says (once per kind of pair, at most 64 lines) that the texture the
@@ -1575,13 +1651,13 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
 fn placed_inside_target(address: u64, this: This) {
     let hit = {
         let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-        targets.range(..address).next_back().map(|(&start, &other)| (start, other))
+        targets.range(..address).next_back().map(|(&start, target)| (start, target.owner, target.desc))
     };
-    let Some((start, other)) = hit else {
+    let Some((start, other, o)) = hit else {
         return;
     };
-    let (r, o) = (resource(this), resource(other as This));
-    let Some(size) = footprint(&o.desc).map(|f| f.size) else {
+    let r = resource(this);
+    let Some(size) = footprint(&o).map(|f| f.size) else {
         return;
     };
     if address >= start.saturating_add(size) {
@@ -1594,10 +1670,10 @@ fn placed_inside_target(address: u64, this: This) {
         r.desc.height,
         r.desc.format,
         u32::from(r.desc.mip_levels),
-        o.desc.width as u32,
-        o.desc.height,
-        o.desc.format,
-        u32::from(o.desc.mip_levels),
+        o.width as u32,
+        o.height,
+        o.format,
+        u32::from(o.mip_levels),
     ];
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if said.len() < 64 && said.insert(pair) {
@@ -1606,7 +1682,7 @@ fn placed_inside_target(address: u64, this: This) {
             texture = ?other,
             offset = format_args!("{:#x}", address - start),
             target_bytes = size,
-            target_flags = format_args!("{:#x}", o.desc.flags),
+            target_flags = format_args!("{:#x}", o.flags),
             "a placed texture lies inside the memory of a texture the host writes, not at its start: it is filled from title memory, which the host's writes never reach (width, height, format, levels of each): {pair:?}"
         );
     }
@@ -1711,7 +1787,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
         let mut base = 0;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
+        if shape_fits && r.host.placed.load(Relaxed) && held_only() && !has_alias_target(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -2886,6 +2962,18 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// A deferred upload of a device-placed texture retains the actual heap
+/// allocation, without creating a cycle with the title COM wrapper.
+#[cfg(windows)]
+pub(crate) fn texture_heap_backing(this: This) -> Option<std::sync::Arc<Memory>> {
+    if this.is_null() { return None; }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER { return None; }
+    let Backing::Placed { heap, .. } = r.backing else { return None; };
+    // SAFETY: the live placed resource owns a reference to this heap.
+    Some(unsafe { &*heap.cast::<Heap>() }.memory.clone())
+}
+
 /// Whether resource `this` lies in memory the title mapped itself (made at
 /// an address): the only resource memory that can be unmapped while the
 /// resource lives. A committed resource's memory and a heap's are ours,
@@ -2909,7 +2997,7 @@ impl Resource {
             Backing::Committed(ref memory) => memory.ptr.as_ptr(),
             // SAFETY: placement checked the range lies inside the heap.
             Backing::Placed { heap, offset } => unsafe {
-                (*heap.cast::<Heap>())
+                (&*heap.cast::<Heap>())
                     .memory
                     .ptr
                     .as_ptr()
@@ -2939,6 +3027,13 @@ fn hand_out_resource(
 ) -> HRESULT {
     #[cfg(not(windows))]
     let _ = (state, clear);
+    // Interface-only probes and failed creations are not live allocations.
+    if !object::is(iid, &RESOURCE_IIDS) {
+        return object::answer(RESOURCE, iid, None, out);
+    }
+    if out.is_null() {
+        return crate::object::S_FALSE;
+    }
     let resource = Box::new(Resource {
         object: Object::new(&RESOURCE_FUNCTIONS),
         desc,
@@ -2967,10 +3062,7 @@ fn hand_out_resource(
         textures().insert(at);
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
-            TARGETS_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(resource.data() as u64, at);
+            register_alias_target(at as This, &resource);
         }
         if !lazy() {
             let _ = hosted(at as This, true);
@@ -2996,7 +3088,7 @@ impl Drop for Resource {
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
-                if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
+                if targets.get(&at).is_some_and(|entry| entry.owner == address) {
                     targets.remove(&at);
                 }
             }
@@ -3765,6 +3857,95 @@ mod tests {
             create(device, 0, &desc, u32::MAX, null, &RESOURCE_IIDS[0], &mut r),
             0
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn native19_placed_texture_upload_owner_survives_device_release() {
+        type CreateHeap = extern "system" fn(This, *const HeapDesc, *const Iid, *mut This) -> HRESULT;
+        type CreatePlaced = extern "system" fn(This, This, u64, *const ResourceDesc, u32,
+            *const c_void, *const Iid, *mut This) -> HRESULT;
+        let device = crate::device::device();
+        let null = std::ptr::null();
+        let mut h = null;
+        let desc = HeapDesc { size: 2 * KIB_64, properties: PROPERTIES, alignment: 0, flags: 0 };
+        assert_eq!(slot::<CreateHeap>(device, 0xe0)(device, &desc, &HEAP_IIDS[0], &mut h), S_OK);
+        let d = texture(64, 64, 28, 1);
+        let mut a = null;
+        let mut b = null;
+        let create = slot::<CreatePlaced>(device, 0xe8);
+        for out in [&mut a, &mut b] {
+            assert_eq!(create(device, h, KIB_64, &d, 0, null.cast(), &RESOURCE_IIDS[0], out), S_OK);
+        }
+        let mut pa = std::ptr::null_mut();
+        let mut pb = std::ptr::null_mut();
+        assert_eq!(slot::<Map>(a, 0x40)(a, 0, null.cast(), &mut pa), S_OK);
+        assert_eq!(slot::<Map>(b, 0x40)(b, 0, null.cast(), &mut pb), S_OK);
+        assert_eq!(pa, pb);
+        let lease = texture_heap_backing(a).unwrap();
+        assert_eq!(pa as u64, lease.address() + KIB_64);
+        assert!(std::sync::Arc::ptr_eq(&lease, &texture_heap_backing(b).unwrap()));
+        let weak = std::sync::Arc::downgrade(&lease);
+        unsafe { pa.write(0xA7) };
+        assert_eq!(slot::<Release>(h, 0x10)(h), 2);
+        assert_eq!(slot::<Release>(a, 0x10)(a), 0);
+        assert_eq!(slot::<Release>(b, 0x10)(b), 0);
+        assert_eq!(std::sync::Arc::strong_count(&lease), 1);
+        // A deferred upload can still read the actual allocation after
+        // all device objects have gone, exactly as Staging does.
+        assert_eq!(unsafe { pa.read() }, 0xA7);
+        drop(lease);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn native19_address_alias_pin_release_remap_and_failed_probe() {
+        type At = extern "system" fn(This, u64, *const ResourceDesc, u32,
+            *const c_void, *const Iid, *mut This) -> HRESULT;
+        let device = crate::device::device();
+        let create = slot::<At>(device, 0x428);
+        let null: This = std::ptr::null();
+        let mut memory = vec![0u8; 2 * KIB_64 as usize];
+        let at = memory.as_mut_ptr() as u64;
+        let d = texture(64, 64, 28, 1);
+        let target = ResourceDesc { flags: 4, ..d };
+        let mut source = null;
+        let mut view = null;
+        assert_eq!(create(device, at, &target, 0, null.cast(), &RESOURCE_IIDS[0], &mut source), S_OK);
+        assert_eq!(create(device, at, &d, 0, null.cast(), &RESOURCE_IIDS[0], &mut view), S_OK);
+        // The synthetic placed-SRV path sets this bit in texture_at.
+        resource(view).host.placed.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(texture_heap_backing(view).is_none());
+        assert!(has_alias_target(view));
+        // Null output and unsupported IID must not replace the live target.
+        assert_eq!(create(device, at, &target, 0, null.cast(), &RESOURCE_IIDS[0], std::ptr::null_mut()), crate::object::S_FALSE);
+        let bad_iid = [0xff; 16];
+        let mut refused = null;
+        assert_eq!(create(device, at, &target, 0, null.cast(), &bad_iid, &mut refused), crate::object::E_NOINTERFACE);
+        assert!(refused.is_null());
+        let pin = pin_alias(view).unwrap();
+        assert_eq!(pin.0, source);
+        // Final guest Release is not final while the registry lookup owns a pin.
+        assert_eq!(slot::<Release>(source, 0x10)(source), 1);
+        assert!(has_alias_target(view));
+        drop(pin);
+        assert!(!has_alias_target(view));
+        assert!(pin_alias(view).is_none());
+        // A replacement target can be acquired; invalidating an adjacent
+        // half-open range does not remove it, an overlap does.
+        assert_eq!(create(device, at, &target, 0, null.cast(), &RESOURCE_IIDS[0], &mut source), S_OK);
+        let end = at + footprint(&target).unwrap().size;
+        forget_address_aliases(end as usize, 1);
+        assert!(has_alias_target(view));
+        forget_address_aliases(at as usize, 0);
+        assert!(has_alias_target(view));
+        forget_address_aliases((end - 1) as usize, 1);
+        assert!(!has_alias_target(view));
+        assert_eq!(slot::<Release>(source, 0x10)(source), 0);
+        assert_eq!(slot::<Release>(view, 0x10)(view), 0);
+        memory[0] = 0x5A; // borrowed title storage remains caller owned.
+        assert_eq!(memory[0], 0x5A);
     }
 
     #[test]
@@ -5082,7 +5263,7 @@ float4 lit() : SV_Target { return 1.0; }
         let mut placed = null;
         assert_eq!(place(KIB_64, &buffer(KIB_64), &mut placed), S_OK);
         // SAFETY: a heap we made.
-        let base = unsafe { (*heap.cast::<Heap>()).memory.ptr.as_ptr() } as u64;
+        let base = unsafe { (&*heap.cast::<Heap>()).memory.ptr.as_ptr() } as u64;
         assert_eq!(slot::<Address>(placed, 0x58)(placed), base + KIB_64);
         let mut other = null;
         assert_eq!(

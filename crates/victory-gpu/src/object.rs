@@ -85,6 +85,18 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// Acquire a reference from a registry that guarantees the object's
+/// storage stays valid under its lock, but does not itself own a reference.
+/// A final Release may have decremented the count before removing it.
+/// SAFETY: storage must remain live through this call.
+#[cfg(windows)]
+pub(crate) unsafe fn try_add_live_ref(this: This) -> bool {
+    let refs = &unsafe { &*this }.refs;
+    refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        if n == 0 { None } else { n.checked_add(1) }
+    }).is_ok()
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;

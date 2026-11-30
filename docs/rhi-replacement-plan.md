@@ -169,6 +169,16 @@ mapping, invalid range, driver refusal, or failed owner attachment uses the copy
 address and map ABI remain unchanged. This is production HLE/device ownership, not a bypass of title
 `0x2474690`, `0x6DC20` or `0x193DE10`; those allocator/init/free contracts remain separate.
 
+Device-placed texture uploads now retain the actual heap allocation across deferred
+submission even after the title releases both resource and heap wrappers. Address-backed
+target alias lookup pins a live resource under the target registry lock, acquires its
+native texture outside the lock (including lazy creation), and records transitions and
+copies against the owned native object. Copy scratch is keyed by the native source and
+destination generations. HLE mapping changes invalidate overlapping address-backed alias
+targets, while failed interface queries and creation probes do not replace live entries.
+This preserves the existing console-layout upload/alias-copy path and is not a claim
+that arbitrary XG textures can be directly placed in a PC native heap.
+
 ## Step 4: command recording
 
 - **Now:** the title writes command packets inline at a put pointer; the layer sets that pointer's room to zero, so
