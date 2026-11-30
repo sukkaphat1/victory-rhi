@@ -226,6 +226,17 @@ stride/count, zero/sub-byte unstrided element sizes and remap crossings/overflow
 any replacement writes. The original live context and initialized record-slot contract remains; actual
 backing mappings and slot bounds are not inferred. Counts `placed_g_replaced` and `placed_c_replaced` are separate.
 
+With `VICTORY_LAYER_DESCRIPTORS=1` and `VICTORY_LAYER_TARGET_VIEW=1` (default off), the RTV and DSV creation
+wrappers can bypass their originals for the documented texture dimensions and nonzero formats. They use the
+already-replaced RTV/DSV free-list pop (the same helper reached by the original one-instruction thunks), store
+the allocated handle at `view + 0x20`, then call device slot `0xA0` / `0xA8` with the existing six-dword
+descriptor model. The normal 128-byte heap notification follows the device call; there is no descriptor flush.
+Disabled/check mode, null or already-populated object fields, missing resource/device method, unsupported
+dimension/format, or an empty free list keep the original wrapper. All validation precedes the pop; an empty
+pop has no list mutation. The existing RTV/DSV push wrappers return handles during object teardown, so the
+replacement uses the same recyclable free-list lifetime as the original. Tests return and reuse one handle
+from each list. RTV and DSV bypass counts are separate.
+
 Not replaced in this step: ring allocation (`0x2484AA0`, `0x4D9F3E0` and the rest of rhi-map 11.2), the init and
 shutdown blocks (`0x2478440`, `0x248B570`), heap object creation. Writers outside the list are not notified:
 `0x4D9F200`, `0x4D9F510`, `0x4EECB40`, `0x4EECCB0` (ring copy plus a view, which go through device methods and are

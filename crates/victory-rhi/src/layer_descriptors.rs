@@ -11,7 +11,8 @@
 //! the tag, a push advances it), the descriptor flush, and the four creation wrappers that are a device call and a
 //! flush (SRV, placed SRV, UAV, sampler). Wrapped (the title's function runs through its trampoline, then ours
 //! tells what it wrote; the shadow batches checked what each writes): the RTV and DSV creation, the placed buffer
-//! SRVs, the raw CBV records, the scratch SRV copy, the four table copies and the two ring-table fills.
+//! SRVs, the raw CBV records, the scratch SRV copy, the four table copies and the two ring-table fills. The RTV/DSV
+//! pair also has an optional bounded bypass which reuses the layer's existing free-list pops.
 
 use super::shadow::{self, Shadow};
 use super::tramp::{self, Jump, ShadowSite};
@@ -36,10 +37,13 @@ static REPLACE_VIEW_COPY: AtomicBool = AtomicBool::new(false);
 static REPLACE_NULL_COPY: AtomicBool = AtomicBool::new(false);
 static REPLACE_CBV_RECORD: AtomicBool = AtomicBool::new(false);
 static REPLACE_PLACED_BUF: AtomicBool = AtomicBool::new(false);
+static REPLACE_TARGET_VIEW: AtomicBool = AtomicBool::new(false);
 static PLACED_G_REPLACED: AtomicU64 = AtomicU64::new(0);
 static PLACED_C_REPLACED: AtomicU64 = AtomicU64::new(0);
 static CBV_G_REPLACED: AtomicU64 = AtomicU64::new(0);
 static CBV_C_REPLACED: AtomicU64 = AtomicU64::new(0);
+static RTV_REPLACED: AtomicU64 = AtomicU64::new(0);
+static DSV_REPLACED: AtomicU64 = AtomicU64::new(0);
 static NULL_COPY_REPLACED: AtomicU64 = AtomicU64::new(0);
 static SRV_COPY_REPLACED: AtomicU64 = AtomicU64::new(0);
 static UAV_COPY_REPLACED: AtomicU64 = AtomicU64::new(0);
@@ -76,7 +80,7 @@ pub(super) fn summary() -> Option<String> {
             format!("{}:{}", w.site.site.name, counts[w.slot])
         }).collect::<Vec<_>>().join(",");
         format!(
-            "layer 1 descriptors coverage (cumulative): mode={} replacement_sites={} wrapped_sites={}; main_pop={} rtv_pop={} dsv_pop={} empty_pop={} main_push={} rtv_push={} dsv_push={} flush_including_internal={} srv={} placed_srv={} uav={} sampler={}; wrapped_original_calls={} wrapped_used=[{}]; raw_copy_replacement_enabled={} raw_copy_replaced={}; view_copy_replacement_enabled={} srv_copy_replaced={} uav_copy_replaced={}; null_copy_replacement_enabled={} null_copy_replaced={}; cbv_record_replacement_enabled={} cbv_g_replaced={} cbv_c_replaced={}; placed_buf_replacement_enabled={} placed_g_replaced={} placed_c_replaced={}; write_watch_check={}",
+            "layer 1 descriptors coverage (cumulative): mode={} replacement_sites={} wrapped_sites={}; main_pop={} rtv_pop={} dsv_pop={} empty_pop={} main_push={} rtv_push={} dsv_push={} flush_including_internal={} srv={} placed_srv={} uav={} sampler={}; wrapped_original_calls={} wrapped_used=[{}]; raw_copy_replacement_enabled={} raw_copy_replaced={}; view_copy_replacement_enabled={} srv_copy_replaced={} uav_copy_replaced={}; null_copy_replacement_enabled={} null_copy_replaced={}; cbv_record_replacement_enabled={} cbv_g_replaced={} cbv_c_replaced={}; placed_buf_replacement_enabled={} placed_g_replaced={} placed_c_replaced={}; target_view_replacement_enabled={} rtv_replaced={} dsv_replaced={}; write_watch_check={}",
             if CHECKING.load(Relaxed) { "check" } else { "1" },
             replaces().len(), wraps.len(),
             get(MAIN_POP), get(RTV_POP), get(DSV_POP), get(EMPTY_POP),
@@ -87,6 +91,7 @@ pub(super) fn summary() -> Option<String> {
             REPLACE_NULL_COPY.load(Relaxed), NULL_COPY_REPLACED.load(Relaxed),
             REPLACE_CBV_RECORD.load(Relaxed), CBV_G_REPLACED.load(Relaxed), CBV_C_REPLACED.load(Relaxed),
             REPLACE_PLACED_BUF.load(Relaxed), PLACED_G_REPLACED.load(Relaxed), PLACED_C_REPLACED.load(Relaxed),
+            REPLACE_TARGET_VIEW.load(Relaxed), RTV_REPLACED.load(Relaxed), DSV_REPLACED.load(Relaxed),
             CHECKING.load(Relaxed)
         )
     })
@@ -616,12 +621,97 @@ fn cbv_written(l: usize, slot: u32, rec_off: usize) {
     notify::written_at(8, r64(rec + 0x38), 16);
 }
 extern "win64" fn w_rtv(obj: usize, desc: usize) {
-    orig!(W_RTV, extern "win64" fn(usize, usize))(obj, desc);
+    if REPLACE_TARGET_VIEW.load(Relaxed)
+        && !CHECKING.load(Relaxed)
+        && try_target_view(obj, desc, false)
+    {
+        RTV_REPLACED.fetch_add(1, Relaxed);
+    } else {
+        orig!(W_RTV, extern "win64" fn(usize, usize))(obj, desc);
+    }
     notify::written_at(9, r64(obj + 0x20), 128);
 }
 extern "win64" fn w_dsv(obj: usize, desc: usize) {
-    orig!(W_DSV, extern "win64" fn(usize, usize))(obj, desc);
+    if REPLACE_TARGET_VIEW.load(Relaxed)
+        && !CHECKING.load(Relaxed)
+        && try_target_view(obj, desc, true)
+    {
+        DSV_REPLACED.fetch_add(1, Relaxed);
+    } else {
+        orig!(W_DSV, extern "win64" fn(usize, usize))(obj, desc);
+    }
     notify::written_at(10, r64(obj + 0x20), 128);
+}
+
+/// Reproduce the public target-view method after its free-list helper:
+/// allocate one RTV/DSV handle, store it in the view object, call the device
+/// method with the six-dword description, then let the wrapper notify.
+/// Every guard is before the pop, so an unsupported input has no partial
+/// allocation or object write.
+fn try_target_view(obj: usize, desc: usize, depth: bool) -> bool {
+    if obj == 0
+        || desc == 0
+        || obj.checked_add(0x28).is_none()
+        || desc.checked_add(if depth { 0x14 } else { 0x10 }).is_none()
+    {
+        return false;
+    }
+    let tex = r64(obj + 8);
+    if tex == 0 || tex.checked_add(0x42).is_none() {
+        return false;
+    }
+    let resource = r64(tex + 0x20);
+    let handle_at = obj + 0x20;
+    if resource == 0 || r64(handle_at) != 0 {
+        return false;
+    }
+    let words = if depth {
+        let Some(words) = batch::supported_dsv_words(tex, desc) else {
+            return false;
+        };
+        words
+    } else {
+        let Some(words) = batch::supported_rtv_words(tex, desc) else {
+            return false;
+        };
+        words
+    };
+    let device = r64(gp(DEVICE));
+    if device == 0 {
+        return false;
+    }
+    let vtable = r64(device);
+    let slot = if depth { 0xA8 } else { 0xA0 };
+    if vtable == 0 || vtable.checked_add(slot).is_none() {
+        return false;
+    }
+    let create = r64(vtable + slot);
+    if create == 0 {
+        return false;
+    }
+    let mut handle = 0usize;
+    if depth {
+        pop_dsv(&mut handle);
+    } else {
+        pop_rtv(&mut handle);
+    }
+    if handle == 0 {
+        return false;
+    }
+    // SAFETY: the title's view object owns this handle field; the original
+    // method stores the allocator result here before invoking the device.
+    unsafe { (handle_at as *mut usize).write_unaligned(handle) };
+    // SAFETY: the method and six-dword descriptor match the documented
+    // CreateRenderTargetView / CreateDepthStencilView device ABI.
+    unsafe {
+        std::mem::transmute::<usize, extern "win64" fn(usize, usize, *const [u32; 6], u64)>(create)(
+            device,
+            resource,
+            &words,
+            handle as u64,
+        );
+    }
+    true
 }
 /// The ring-table fill `(context, table description, ring block)`: the description's three counts (bytes `+0xB`,
 /// `+0xD`, `+0xF`) of packed dwords from `+0x18`, each naming a record `((packed >> 16) & 0x3FF) * 32` into the block.
@@ -859,6 +949,10 @@ pub(super) fn install(base: usize, size: usize) {
     );
     REPLACE_PLACED_BUF.store(
         mode == Mode::On && std::env::var_os("VICTORY_LAYER_PLACED_BUF").is_some_and(|v| v == "1"),
+        Relaxed,
+    );
+    REPLACE_TARGET_VIEW.store(
+        mode == Mode::On && std::env::var_os("VICTORY_LAYER_TARGET_VIEW").is_some_and(|v| v == "1"),
         Relaxed,
     );
     INSTALLED.store(true, Relaxed);
@@ -1144,6 +1238,431 @@ mod tests {
     static LIVE_FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static RAW_ORIGINAL: AtomicU64 = AtomicU64::new(0);
     static RAW_DEVICE: AtomicU64 = AtomicU64::new(0);
+    static TARGET_ORIGINAL: AtomicU64 = AtomicU64::new(0);
+    static TARGET_DEVICE: AtomicU64 = AtomicU64::new(0);
+    static TARGET_OBJECT: AtomicUsize = AtomicUsize::new(0);
+    static TARGET_HEAD: AtomicUsize = AtomicUsize::new(0);
+    static TARGET_HANDLE: AtomicUsize = AtomicUsize::new(0);
+    static TARGET_RESOURCE: AtomicUsize = AtomicUsize::new(0);
+    static TARGET_NEXT: AtomicUsize = AtomicUsize::new(0);
+    static TARGET_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+    extern "win64" fn original_target(_: usize, _: usize) {
+        TARGET_ORIGINAL.fetch_add(1, Relaxed);
+    }
+
+    fn target_device_call(slot: u16, resource: usize, desc: *const [u32; 6], handle: u64) {
+        assert_eq!(resource, TARGET_RESOURCE.load(Relaxed));
+        assert_eq!(handle as usize, TARGET_HANDLE.load(Relaxed));
+        assert_eq!(
+            r64(TARGET_OBJECT.load(Relaxed) + 0x20),
+            handle as usize,
+            "object handle stored before device call"
+        );
+        let head = unsafe { &*(TARGET_HEAD.load(Relaxed) as *const AtomicU64) };
+        assert_eq!(
+            head.load(SeqCst) as u32 as usize,
+            TARGET_NEXT.load(Relaxed),
+            "free-list pop precedes device call"
+        );
+        assert_eq!(slot as usize, TARGET_SLOT.load(Relaxed));
+        let words = unsafe { desc.read_unaligned() };
+        let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        victory_gpu::calllog::push(victory_gpu::calllog::Call::new(
+            slot,
+            [resource as u64, 0, 0, 0],
+            handle,
+            Some(&bytes),
+        ));
+        TARGET_DEVICE.fetch_add(1, Relaxed);
+    }
+
+    extern "win64" fn target_device_rtv(
+        _: usize,
+        resource: usize,
+        desc: *const [u32; 6],
+        handle: u64,
+    ) {
+        target_device_call(victory_gpu::calllog::CREATE_RTV, resource, desc, handle);
+    }
+    extern "win64" fn target_device_dsv(
+        _: usize,
+        resource: usize,
+        desc: *const [u32; 6],
+        handle: u64,
+    ) {
+        target_device_call(victory_gpu::calllog::CREATE_DSV, resource, desc, handle);
+    }
+
+    fn target_view_fixture(
+        run: impl FnOnce(&mut [usize; 22], &mut [u8], &mut [u8], &AtomicU64, &AtomicU64),
+    ) {
+        let _lock = LIVE_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut globals = vec![0u8; DEVICE - INCREMENT + 8];
+        let mut vtable = [0usize; 22];
+        vtable[0xA0 / 8] = target_device_rtv as *const () as usize;
+        vtable[0xA8 / 8] = target_device_dsv as *const () as usize;
+        let device = [vtable.as_ptr() as usize, 0, 0, 1];
+        let mut rtv_slots = vec![0u8; 5 * 128];
+        let mut dsv_slots = vec![0u8; 4 * 128];
+        for slots in [&mut rtv_slots, &mut dsv_slots] {
+            let count = slots.len() / 128;
+            for i in 0..count {
+                let next = if i + 1 == count {
+                    u32::MAX
+                } else {
+                    (i + 1) as u32
+                };
+                slots[i * 128..i * 128 + 4].copy_from_slice(&next.to_le_bytes());
+            }
+        }
+        let mut rtv_heap_object = Box::new([0u64; 8]);
+        let mut dsv_heap_object = Box::new([0u64; 8]);
+        rtv_heap_object[6] = 128;
+        dsv_heap_object[6] = 128;
+        let rtv_object_ptr = Box::new(rtv_heap_object.as_ptr() as usize);
+        let dsv_object_ptr = Box::new(dsv_heap_object.as_ptr() as usize);
+        let rtv_base_ptr = Box::new(rtv_slots.as_ptr() as usize);
+        let dsv_base_ptr = Box::new(dsv_slots.as_ptr() as usize);
+        // The head itself is the global qword (unlike the object/base
+        // globals, which point at their backing values).
+        let rtv_head_ptr = unsafe {
+            globals
+                .as_mut_ptr()
+                .add(RTV_LIST[2] - INCREMENT)
+                .cast::<AtomicU64>()
+        };
+        let dsv_head_ptr = unsafe {
+            globals
+                .as_mut_ptr()
+                .add(DSV_LIST[2] - INCREMENT)
+                .cast::<AtomicU64>()
+        };
+        let rtv_head = unsafe { &*rtv_head_ptr };
+        let dsv_head = unsafe { &*dsv_head_ptr };
+        rtv_head.store(0, SeqCst);
+        dsv_head.store(0, SeqCst);
+        let put = |globals: &mut [u8], off: usize, bytes: &[u8]| {
+            let at = off - INCREMENT;
+            globals[at..at + bytes.len()].copy_from_slice(bytes);
+        };
+        put(
+            &mut globals,
+            DEVICE,
+            &(device.as_ptr() as usize).to_le_bytes(),
+        );
+        for (list, object, base) in [
+            (RTV_LIST, &*rtv_object_ptr, &*rtv_base_ptr),
+            (DSV_LIST, &*dsv_object_ptr, &*dsv_base_ptr),
+        ] {
+            put(&mut globals, list[0], &object.to_le_bytes());
+            put(&mut globals, list[1], &base.to_le_bytes());
+        }
+        let base = BASE.swap(globals.as_ptr() as usize - INCREMENT, Relaxed);
+        let rtv = ORIG[W_RTV].swap(original_target as *const () as usize, Relaxed);
+        let dsv = ORIG[W_DSV].swap(original_target as *const () as usize, Relaxed);
+        let rtv_calls = WRAPPED_CALLS[W_RTV].load(Relaxed);
+        let dsv_calls = WRAPPED_CALLS[W_DSV].load(Relaxed);
+        let enabled = REPLACE_TARGET_VIEW.swap(true, Relaxed);
+        let checking = CHECKING.swap(false, Relaxed);
+        let rtv_replaced = RTV_REPLACED.swap(0, Relaxed);
+        let dsv_replaced = DSV_REPLACED.swap(0, Relaxed);
+        TARGET_ORIGINAL.store(0, Relaxed);
+        TARGET_DEVICE.store(0, Relaxed);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(
+                &mut vtable,
+                &mut rtv_slots,
+                &mut dsv_slots,
+                &rtv_head,
+                &dsv_head,
+            );
+        }));
+        BASE.store(base, Relaxed);
+        REPLACE_TARGET_VIEW.store(enabled, Relaxed);
+        CHECKING.store(checking, Relaxed);
+        ORIG[W_RTV].store(rtv, Relaxed);
+        ORIG[W_DSV].store(dsv, Relaxed);
+        WRAPPED_CALLS[W_RTV].store(rtv_calls, Relaxed);
+        WRAPPED_CALLS[W_DSV].store(dsv_calls, Relaxed);
+        RTV_REPLACED.store(rtv_replaced, Relaxed);
+        DSV_REPLACED.store(dsv_replaced, Relaxed);
+        if let Err(e) = result {
+            std::panic::resume_unwind(e);
+        }
+    }
+
+    fn view_texture(
+        texture: &mut [u8; 0x50],
+        object: &mut [u8; 0x30],
+        resource: usize,
+        dimension: u8,
+        array_size: u16,
+        format: u8,
+        multisampled: bool,
+    ) {
+        texture[0x20..0x28].copy_from_slice(&resource.to_le_bytes());
+        texture[0x3C..0x3E].copy_from_slice(&array_size.to_le_bytes());
+        texture[0x3E] = dimension;
+        texture[0x3F] = format;
+        texture[0x41] = u8::from(multisampled);
+        object[8..16].copy_from_slice(&(texture.as_ptr() as usize).to_le_bytes());
+    }
+
+    fn target_words_bytes(words: [u32; 6]) -> Vec<u8> {
+        words.into_iter().flat_map(u32::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn target_view14_hooks_replace_complete_rtv_and_dsv_creation_pairs() {
+        target_view_fixture(|vtable, rtv_slots, dsv_slots, rtv_head, dsv_head| {
+            let resource = [0u8; 16];
+            let rtv_cases: [(u8, u16, u8, u8, bool, [u32; 3], [u32; 6]); 5] = [
+                (1, 2, 28, 0, false, [3, 4, 5], [28, 5, 3, 4, 5, 0]),
+                (2, 1, 28, 42, true, [0, 0, 0], [42, 6, 0, 0, 0, 0]),
+                (3, 1, 33, 0, false, [7, 8, 9], [33, 8, 7, 8, 9, 0]),
+                (1, 1, 44, 0, false, [6, 0, 0], [44, 4, 6, 0, 0, 0]),
+                (1, 2, 28, 0, true, [0, 15, 16], [28, 7, 15, 16, 0, 0]),
+            ];
+            for (i, (dim, array, format, override_format, msaa, fields, expected)) in
+                rtv_cases.into_iter().enumerate()
+            {
+                let mut texture = [0u8; 0x50];
+                let mut object = [0u8; 0x30];
+                let mut desc = [0u8; 0x18];
+                view_texture(
+                    &mut texture,
+                    &mut object,
+                    resource.as_ptr() as usize,
+                    dim,
+                    array,
+                    format,
+                    msaa,
+                );
+                for (j, field) in fields.into_iter().enumerate() {
+                    desc[j * 4..j * 4 + 4].copy_from_slice(&field.to_le_bytes());
+                }
+                desc[0xC] = override_format;
+                let handle = rtv_slots.as_ptr() as usize + i * 128;
+                TARGET_OBJECT.store(object.as_ptr() as usize, Relaxed);
+                TARGET_HEAD.store(rtv_head as *const AtomicU64 as usize, Relaxed);
+                TARGET_HANDLE.store(handle, Relaxed);
+                TARGET_RESOURCE.store(resource.as_ptr() as usize, Relaxed);
+                TARGET_NEXT.store(if i == 4 { u32::MAX as usize } else { i + 1 }, Relaxed);
+                TARGET_SLOT.store(victory_gpu::calllog::CREATE_RTV as usize, Relaxed);
+                let (_, log) = victory_gpu::calllog::scope(|| {
+                    w_rtv(object.as_ptr() as usize, desc.as_ptr() as usize)
+                });
+                assert_eq!(log.len(), 1);
+                assert_eq!(log[0].slot, victory_gpu::calllog::CREATE_RTV);
+                assert_eq!(log[0].args, [resource.as_ptr() as u64, 0, 0, 0]);
+                assert_eq!(log[0].handle, handle as u64);
+                assert_eq!(
+                    log[0].desc.as_deref(),
+                    Some(target_words_bytes(expected).as_slice())
+                );
+                assert_eq!(r64(object.as_ptr() as usize + 0x20), handle);
+            }
+            // The existing destructor push returns the first handle; the
+            // next creation must pop and reuse that same slot.
+            push_rtv(rtv_slots.as_ptr() as usize);
+            let mut texture = [0u8; 0x50];
+            let mut object = [0u8; 0x30];
+            let mut desc = [0u8; 0x18];
+            view_texture(
+                &mut texture,
+                &mut object,
+                resource.as_ptr() as usize,
+                1,
+                1,
+                28,
+                false,
+            );
+            desc[..4].copy_from_slice(&13u32.to_le_bytes());
+            TARGET_OBJECT.store(object.as_ptr() as usize, Relaxed);
+            TARGET_HEAD.store(rtv_head as *const AtomicU64 as usize, Relaxed);
+            TARGET_HANDLE.store(rtv_slots.as_ptr() as usize, Relaxed);
+            TARGET_RESOURCE.store(resource.as_ptr() as usize, Relaxed);
+            TARGET_NEXT.store(u32::MAX as usize, Relaxed);
+            TARGET_SLOT.store(victory_gpu::calllog::CREATE_RTV as usize, Relaxed);
+            let (_, log) = victory_gpu::calllog::scope(|| {
+                w_rtv(object.as_ptr() as usize, desc.as_ptr() as usize)
+            });
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].handle, rtv_slots.as_ptr() as u64);
+            assert_eq!(
+                log[0].desc.as_deref(),
+                Some(target_words_bytes([28, 4, 13, 0, 0, 0]).as_slice())
+            );
+
+            let dsv_cases: [(u8, u16, bool, u8, [u32; 3], [u8; 2], [u32; 6]); 4] = [
+                (3, 1, false, 0x76, [6, 0, 0], [1, 1], [0x76, 3, 3, 6, 0, 0]),
+                (2, 2, false, 0x24, [7, 8, 9], [0, 0], [0x24, 4, 0, 7, 8, 9]),
+                (
+                    2,
+                    2,
+                    true,
+                    0x24,
+                    [10, 11, 0],
+                    [1, 0],
+                    [0x24, 6, 1, 11, 0, 0],
+                ),
+                (2, 1, true, 0x24, [12, 0, 0], [0, 0], [0x24, 5, 0, 0, 0, 0]),
+            ];
+            for (i, (dim, array, msaa, format, fields, flags, expected)) in
+                dsv_cases.into_iter().enumerate()
+            {
+                let mut texture = [0u8; 0x50];
+                let mut object = [0u8; 0x30];
+                let mut desc = [0u8; 0x18];
+                view_texture(
+                    &mut texture,
+                    &mut object,
+                    resource.as_ptr() as usize,
+                    dim,
+                    array,
+                    format,
+                    msaa,
+                );
+                for (j, field) in fields.into_iter().enumerate() {
+                    desc[j * 4..j * 4 + 4].copy_from_slice(&field.to_le_bytes());
+                }
+                desc[0x10] = flags[0];
+                desc[0x11] = flags[1];
+                let handle = dsv_slots.as_ptr() as usize + i * 128;
+                TARGET_OBJECT.store(object.as_ptr() as usize, Relaxed);
+                TARGET_HEAD.store(dsv_head as *const AtomicU64 as usize, Relaxed);
+                TARGET_HANDLE.store(handle, Relaxed);
+                TARGET_RESOURCE.store(resource.as_ptr() as usize, Relaxed);
+                TARGET_NEXT.store(if i == 3 { u32::MAX as usize } else { i + 1 }, Relaxed);
+                TARGET_SLOT.store(victory_gpu::calllog::CREATE_DSV as usize, Relaxed);
+                let (_, log) = victory_gpu::calllog::scope(|| {
+                    w_dsv(object.as_ptr() as usize, desc.as_ptr() as usize)
+                });
+                assert_eq!(log.len(), 1);
+                assert_eq!(log[0].slot, victory_gpu::calllog::CREATE_DSV);
+                assert_eq!(log[0].args, [resource.as_ptr() as u64, 0, 0, 0]);
+                assert_eq!(log[0].handle, handle as u64);
+                assert_eq!(
+                    log[0].desc.as_deref(),
+                    Some(target_words_bytes(expected).as_slice())
+                );
+                assert_eq!(r64(object.as_ptr() as usize + 0x20), handle);
+            }
+            push_dsv(dsv_slots.as_ptr() as usize);
+            let mut texture = [0u8; 0x50];
+            let mut object = [0u8; 0x30];
+            let mut desc = [0u8; 0x18];
+            view_texture(
+                &mut texture,
+                &mut object,
+                resource.as_ptr() as usize,
+                3,
+                1,
+                0x24,
+                false,
+            );
+            desc[..4].copy_from_slice(&14u32.to_le_bytes());
+            TARGET_OBJECT.store(object.as_ptr() as usize, Relaxed);
+            TARGET_HEAD.store(dsv_head as *const AtomicU64 as usize, Relaxed);
+            TARGET_HANDLE.store(dsv_slots.as_ptr() as usize, Relaxed);
+            TARGET_RESOURCE.store(resource.as_ptr() as usize, Relaxed);
+            TARGET_NEXT.store(u32::MAX as usize, Relaxed);
+            TARGET_SLOT.store(victory_gpu::calllog::CREATE_DSV as usize, Relaxed);
+            let (_, log) = victory_gpu::calllog::scope(|| {
+                w_dsv(object.as_ptr() as usize, desc.as_ptr() as usize)
+            });
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].handle, dsv_slots.as_ptr() as u64);
+            assert_eq!(
+                log[0].desc.as_deref(),
+                Some(target_words_bytes([0x24, 3, 0, 14, 0, 0]).as_slice())
+            );
+
+            assert_eq!(TARGET_ORIGINAL.load(Relaxed), 0);
+            assert_eq!(TARGET_DEVICE.load(Relaxed), 11);
+            assert_eq!(rtv_head.load(SeqCst) as u32, u32::MAX);
+            assert_eq!(dsv_head.load(SeqCst) as u32, u32::MAX);
+            assert_eq!(RTV_REPLACED.load(Relaxed), 6);
+            assert_eq!(DSV_REPLACED.load(Relaxed), 5);
+            assert_eq!(vtable[0xA0 / 8], target_device_rtv as *const () as usize);
+            assert_eq!(vtable[0xA8 / 8], target_device_dsv as *const () as usize);
+        });
+    }
+
+    #[test]
+    fn target_view14_hooks_fall_back_before_allocating_or_writing() {
+        target_view_fixture(|vtable, rtv_slots, dsv_slots, rtv_head, dsv_head| {
+            let resource = [0u8; 16];
+            let mut texture = [0u8; 0x50];
+            let mut object = [0u8; 0x30];
+            let desc = [0u8; 0x18];
+            view_texture(
+                &mut texture,
+                &mut object,
+                resource.as_ptr() as usize,
+                1,
+                1,
+                28,
+                false,
+            );
+            let object_ptr = object.as_ptr() as usize;
+            let desc_ptr = desc.as_ptr() as usize;
+            let before_rtv = rtv_slots.to_vec();
+            let before_dsv = dsv_slots.to_vec();
+            let call_rtv = |desc: usize| w_rtv(object_ptr, desc);
+            let call_dsv = |desc: usize| w_dsv(object_ptr, desc);
+
+            REPLACE_TARGET_VIEW.store(false, Relaxed);
+            call_rtv(desc_ptr);
+            REPLACE_TARGET_VIEW.store(true, Relaxed);
+            CHECKING.store(true, Relaxed);
+            call_rtv(desc_ptr);
+            CHECKING.store(false, Relaxed);
+            texture[0x3E] = 4;
+            call_rtv(desc_ptr);
+            texture[0x3E] = 1;
+            texture[0x3F] = 0;
+            call_rtv(desc_ptr);
+            texture[0x3F] = 28;
+            vtable[0xA0 / 8] = 0;
+            call_rtv(desc_ptr);
+            vtable[0xA0 / 8] = target_device_rtv as *const () as usize;
+            object[0x20..0x28].copy_from_slice(&0x1234usize.to_le_bytes());
+            call_rtv(desc_ptr);
+            object[0x20..0x28].fill(0);
+            texture[0x20..0x28].fill(0);
+            call_rtv(desc_ptr);
+            texture[0x20..0x28].copy_from_slice(&(resource.as_ptr() as usize).to_le_bytes());
+            call_rtv(0);
+            assert_eq!(
+                rtv_head.load(SeqCst) as u32,
+                0,
+                "unsupported RTV cases do not pop"
+            );
+            rtv_head.store(u64::from(u32::MAX), SeqCst);
+            call_rtv(desc_ptr);
+
+            vtable[0xA8 / 8] = 0;
+            call_dsv(desc_ptr);
+            assert_eq!(
+                dsv_head.load(SeqCst) as u32,
+                0,
+                "unsupported DSV device does not pop"
+            );
+            vtable[0xA8 / 8] = target_device_dsv as *const () as usize;
+            dsv_head.store(u64::from(u32::MAX), SeqCst);
+            call_dsv(desc_ptr);
+
+            assert_eq!(TARGET_ORIGINAL.load(Relaxed), 11);
+            assert_eq!(TARGET_DEVICE.load(Relaxed), 0);
+            assert_eq!(rtv_head.load(SeqCst) as u32, u32::MAX);
+            assert_eq!(dsv_head.load(SeqCst) as u32, u32::MAX);
+            assert_eq!(rtv_slots, before_rtv.as_slice());
+            assert_eq!(dsv_slots, before_dsv.as_slice());
+            assert_eq!(r64(object_ptr + 0x20), 0);
+        });
+    }
 
     extern "win64" fn original_raw(_: usize, _: u32, _: usize) {
         RAW_ORIGINAL.fetch_add(1, Relaxed);

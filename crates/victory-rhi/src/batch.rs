@@ -432,6 +432,46 @@ fn dsv_words(tex: usize, desc: usize) -> [u32; 6] {
     w
 }
 
+/// The public view model has a defined RTV mapping for texture dimensions 1–3
+/// and the device's D3D12 RTV dimensions 4–8. Unknown dimensions or formats
+/// remain on the original path.
+pub(super) fn supported_rtv_words(tex: usize, desc: usize) -> Option<[u32; 6]> {
+    if tex == 0 || desc == 0 || tex.checked_add(0x42).is_none() || desc.checked_add(0x10).is_none()
+    {
+        return None;
+    }
+    let dimension = r8(tex + 0x3E);
+    let array_size = r16(tex + 0x3C);
+    let format = if r8(desc + 0xC) == 0 {
+        r8(tex + 0x3F)
+    } else {
+        r8(desc + 0xC)
+    };
+    if !matches!(dimension, 1..=3) || array_size == 0 || format == 0 {
+        return None;
+    }
+    let words = rtv_words(tex, desc);
+    (matches!(words[1], 4..=8)).then_some(words)
+}
+
+/// The public view model emits only DSV dimensions 3–6 for the supported
+/// texture dimensions 1–3. The descriptor flags include the documented
+/// read-only stencil adjustment.
+pub(super) fn supported_dsv_words(tex: usize, desc: usize) -> Option<[u32; 6]> {
+    if tex == 0 || desc == 0 || tex.checked_add(0x42).is_none() || desc.checked_add(0x14).is_none()
+    {
+        return None;
+    }
+    let dimension = r8(tex + 0x3E);
+    let array_size = r16(tex + 0x3C);
+    let format = r8(tex + 0x3F);
+    if !matches!(dimension, 1..=3) || array_size == 0 || format == 0 {
+        return None;
+    }
+    let words = dsv_words(tex, desc);
+    (matches!(words[1], 3..=6)).then_some(words)
+}
+
 fn model_view(log: &mut Vec<Call>, slot: u16, obj: usize, desc: usize, build: fn(usize, usize) -> [u32; 6]) {
     let tex = r64(obj + 8);
     let handle = r64(obj + 0x20);
