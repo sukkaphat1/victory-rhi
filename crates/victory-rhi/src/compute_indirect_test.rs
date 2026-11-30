@@ -180,3 +180,50 @@ fn indirect16_actual_wrappers_match_model_and_reject_before_state_changes() {
     for i in 0..2 {REPLACE_FLUSH[i].store(old_flush[i],Relaxed);}
     if let Err(e)=result {std::panic::resume_unwind(e);}
 }
+
+/// Run alone with `VICTORY_XBOX_MESH_INDIRECT` unset. This proves the new
+/// Xbox signature does not enter the host path by default: the title's
+/// original mesh wrapper runs before any list state or command is changed.
+#[test]
+#[ignore = "run alone with VICTORY_XBOX_MESH_INDIRECT unset"]
+fn indirect17_mesh_default_off_uses_original_without_mutation() {
+    assert!(std::env::var_os("VICTORY_XBOX_MESH_INDIRECT").is_none());
+    let mut f = IndirectFixture::new();
+    let old_mode = REPLACE_INDIRECT[2].swap(true, Relaxed);
+    let old_tramp = INDIRECT_MESH
+        .tramp
+        .swap(original_mesh as *const () as usize, Relaxed);
+    let old_fallback = INDIRECT_FALLBACK[2].load(Relaxed);
+    let old_replaced = INDIRECT_REPLACED[2].load(Relaxed);
+    ORIGINAL.store(0, Relaxed);
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut table = vec![0usize; 0x498 / 8];
+        table[ls::EXECUTE_INDIRECT as usize / 8] = indirect as *const () as usize;
+        table[ls::COMPUTE_CONSTANTS as usize / 8] = constants as *const () as usize;
+        let mut list = vec![0usize; 0x600 / 8];
+        list[0] = table.as_ptr() as usize;
+        let mut state = vec![0usize; 0x128 / 8];
+        state[0x108 / 8] = 0x0100_0000_ffff_ffff;
+        let mut ctx = vec![0usize; 0x48000 / 8];
+        ctx[0x10 / 8] = state.as_ptr() as usize;
+        ctx[FLAVOR_LIST.list_at / 8] = list.as_ptr() as usize;
+        ctx[FLAVOR_LIST.mask_at / 8] = 1usize << 38;
+        ctx[FLAVOR_LIST.consts_at / 8] = 0xFEED;
+        let c = ctx.as_mut_ptr() as usize;
+        let before = ctx.clone();
+
+        let (_, calls) = calllog::scope(|| indirect_mesh_w(c, f.ring + 32));
+        assert_eq!(ORIGINAL.load(Relaxed), 1, "default-off must call the original");
+        assert_eq!(INDIRECT_FALLBACK[2].load(Relaxed), old_fallback + 1);
+        assert_eq!(INDIRECT_REPLACED[2].load(Relaxed), old_replaced);
+        assert!(calls.is_empty(), "fallback must not record host list commands");
+        assert_eq!(ctx, before, "fallback must not mutate title recording state");
+    }));
+
+    REPLACE_INDIRECT[2].store(old_mode, Relaxed);
+    INDIRECT_MESH.tramp.store(old_tramp, Relaxed);
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
