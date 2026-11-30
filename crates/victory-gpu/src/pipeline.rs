@@ -601,6 +601,13 @@ fn hand_out(
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }
 
+#[cfg(test)]
+pub(crate) fn test_empty_pipeline() -> This {
+    let mut out = std::ptr::null();
+    assert_eq!(hand_out(Vec::new(), #[cfg(windows)] None, &object::IUNKNOWN, &mut out), object::S_OK);
+    out
+}
+
 /// Device method.
 pub(crate) extern "system" fn create_graphics(
     _: This,
@@ -749,7 +756,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     let found = object::is(iid, &PIPELINE_IIDS).then_some(this);
     object::answer(PIPELINE, iid, found, out)
 }
-extern "system" fn release(this: This) -> u32 {
+pub(crate) extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Pipeline>(this)
 }
 

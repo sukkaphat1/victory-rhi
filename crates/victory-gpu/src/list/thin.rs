@@ -28,7 +28,7 @@
 //! not run any further.
 
 use super::*;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -114,6 +114,14 @@ impl Front {
         if !positions.is_empty() {
             self.keep_resources(positions.iter().map(|&i| args[i] as This));
         }
+        // These are also pointers to live objects, not GPU addresses.
+        // RESET carries the initial pipeline; a later SET_PIPELINE may
+        // replace it before the translator has read either one.
+        if op == RESET || op == Plain::SET_PIPELINE as u64 {
+            self.keep_objects(std::iter::once(args[0] as This), crate::pipeline::release);
+        } else if op == Plain::EXECUTE_INDIRECT as u64 {
+            self.keep_objects(std::iter::once(args[0] as This), crate::signature::release);
+        }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.words.len() >= CHUNK {
@@ -124,8 +132,12 @@ impl Front {
     /// Take references before handing a packet to the translator. Only
     /// accepted packets acquire references.
     fn keep_resources(&self, resources: impl IntoIterator<Item = This>) {
+        self.keep_objects(resources, crate::resource::resource_release);
+    }
+
+    fn keep_objects(&self, objects: impl IntoIterator<Item = This>, release: ReleaseObject) {
         if !self.closed && let Some(recording) = &self.recording {
-            recording.resources.keep(resources);
+            recording.resources.keep(objects, release);
         }
     }
 
@@ -210,19 +222,23 @@ pub(crate) struct Recording {
     abandoned: AtomicBool,
 }
 
-/// One reference to each explicitly named resource in a recording. The
+type ReleaseObject = extern "system" fn(This) -> u32;
+
+/// One reference to each explicitly named object in a recording. The
 /// producer and translator share the recording; the detached submission
 /// shares this set independently of the reusable back-list wrapper.
+/// Each object uses its own final-release implementation.
 #[derive(Default)]
-pub(crate) struct ResourceRefs(Mutex<HashSet<usize>>);
+pub(crate) struct ResourceRefs(Mutex<HashMap<usize, ReleaseObject>>);
 
 impl ResourceRefs {
-    fn keep(&self, resources: impl IntoIterator<Item = This>) {
+    fn keep(&self, objects: impl IntoIterator<Item = This>, release: ReleaseObject) {
         let mut owned = held(&self.0);
-        for resource in resources {
-            // The typed list methods receive live resource objects or null.
-            if !resource.is_null() && owned.insert(resource as usize) {
-                object::add_ref(resource);
+        for object in objects {
+            // The typed list methods receive live runtime objects or null.
+            if !object.is_null() && let std::collections::hash_map::Entry::Vacant(entry) = owned.entry(object as usize) {
+                object::add_ref(object);
+                entry.insert(release);
             }
         }
     }
@@ -230,8 +246,8 @@ impl ResourceRefs {
 
 impl Drop for ResourceRefs {
     fn drop(&mut self) {
-        for resource in self.0.get_mut().unwrap_or_else(|e| e.into_inner()).drain() {
-            crate::resource::resource_release(resource as This);
+        for (object, release) in self.0.get_mut().unwrap_or_else(|e| e.into_inner()).drain() {
+            release(object as This);
         }
     }
 }
@@ -704,7 +720,13 @@ extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
 }
 extern "system" fn heaps(this: This, count: u32, items: *const This) {
     let count = if items.is_null() { 0 } else { count };
-    front(this).put_with(HEAPS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
+    let f = front(this);
+    if count != 0 {
+        // SAFETY: the same live heap pointers copied into the packet below.
+        let heaps = unsafe { std::slice::from_raw_parts(items, count as usize) };
+        f.keep_objects(heaps.iter().copied(), crate::descriptor::release);
+    }
+    f.put_with(HEAPS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
 }
 fn constants(this: This, op: u64, slot: u32, count: u32, values: *const u32, offset: u32) {
     let count = if values.is_null() { 0 } else { count };
@@ -1563,5 +1585,81 @@ mod tests {
         drop(last);
         assert_eq!(release(a), 0);
         assert_eq!(release(b), 0);
+    }
+
+    fn release_object(r: This) -> u32 {
+        object::slot::<extern "system" fn(This) -> u32>(r, 0x10)(r)
+    }
+
+    #[test]
+    fn thin_object_ownership_pipeline_reset_and_set_survive_caller_release() {
+        let mut list = cpu_front_list();
+        let this = (&mut list as *mut List).cast::<Object>().cast_const();
+        let a = crate::pipeline::test_empty_pipeline();
+        let b = crate::pipeline::test_empty_pipeline();
+        let allocator = std::ptr::NonNull::<Object>::dangling().as_ptr().cast_const();
+        assert_eq!(list_reset(this, allocator, a), S_OK);
+        set_pipeline(this, b);
+        set_pipeline(this, a);
+        assert_eq!(release_object(a), 1, "reset and repeated set deduplicate");
+        assert_eq!(release_object(b), 1, "replaced pipeline is still queued");
+        let stream = std::mem::take(&mut list.thin.words);
+        assert_eq!(translate(this, &stream, || false), (3, false));
+        object::add_ref(a);
+        object::add_ref(b);
+        list.thin.begin(0, std::ptr::null());
+        assert_eq!(release_object(a), 0);
+        assert_eq!(release_object(b), 0);
+    }
+
+    #[test]
+    fn thin_object_ownership_heap_array_copy_and_submission_parts() {
+        let mut list = cpu_front_list();
+        list.thin.begin(0, std::ptr::null());
+        let this = (&mut list as *mut List).cast::<Object>().cast_const();
+        let heap = crate::descriptor::test_recording_heap();
+        let mut array = [heap, std::ptr::null(), heap];
+        heaps(this, array.len() as u32, array.as_ptr());
+        array.fill(std::ptr::null());
+        heaps(this, array.len() as u32, array.as_ptr());
+        assert_eq!(release_object(heap), 1, "binding retains one heap reference");
+        let stream = &list.thin.words[2..];
+        assert_eq!(stream[0] & 0xffff, HEAPS);
+        assert_eq!(stream[2..5], [heap as u64, 0, heap as u64]);
+        let recording = list.thin.recording.clone().unwrap();
+        list.thin.submitted = true;
+        let first = submission_resources(&[recording.clone()]);
+        let last = first.clone();
+        list.thin.begin(0, std::ptr::null());
+        drop(recording);
+        drop(first);
+        assert_eq!(object::add_ref(heap), 2);
+        drop(last);
+        assert_eq!(release_object(heap), 0);
+    }
+
+    #[test]
+    fn thin_object_ownership_signature_kept_and_closed_calls_ignored() {
+        let mut list = cpu_front_list();
+        let this = (&mut list as *mut List).cast::<Object>().cast_const();
+        let signature = crate::signature::test_recording_signature();
+        let unused = crate::signature::test_recording_signature();
+        // An unbegun front does not keep anything.
+        execute_indirect(this, unused, 1, std::ptr::null(), 0, std::ptr::null(), 0);
+        assert_eq!(object::add_ref(unused), 2);
+        assert_eq!(release_object(unused), 1);
+        list.thin.begin(0, std::ptr::null());
+        execute_indirect(this, signature, 1, std::ptr::null(), 0, std::ptr::null(), 0);
+        execute_indirect(this, signature, 1, std::ptr::null(), 0, std::ptr::null(), 0);
+        assert_eq!(release_object(signature), 1, "signature stays readable until translation");
+        let stream = std::mem::take(&mut list.thin.words);
+        assert_eq!(translate(this, &stream[2..], || false), (2, false));
+        assert_eq!(crate::signature::layout(signature), Some((12, &[[2, 0, 0, 0]][..])));
+        list.thin.closed = true;
+        execute_indirect(this, unused, 1, std::ptr::null(), 0, std::ptr::null(), 0);
+        assert_eq!(release_object(unused), 0);
+        object::add_ref(signature);
+        list.thin.begin(0, std::ptr::null());
+        assert_eq!(release_object(signature), 0);
     }
 }
