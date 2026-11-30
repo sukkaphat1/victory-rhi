@@ -9395,6 +9395,9 @@ impl Host {
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             ..Default::default()
         };
+        if let Some(buffer) = crate::pool::native_upload(&self.device, &desc) {
+            return Some(buffer);
+        }
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of an upload buffer.

@@ -67,6 +67,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if fence_reclaim() {
         crate::tiles::completed(crate::host::submissions().1);
     }
+    if native_uploads_on()
+        && let Ok(mut pool) = NATIVE_UPLOADS.try_lock()
+    {
+        pool.reclaim(tick, 0, true);
+    }
 }
 
 /// A completion can make a resting piece reusable even while the allocator
@@ -85,6 +90,11 @@ pub(crate) fn completed(finished: u64) {
         pool.completed_at(now, finished);
     }
     crate::tiles::completed(finished);
+    if native_uploads_on()
+        && let Ok(mut pool) = NATIVE_UPLOADS.try_lock()
+    {
+        pool.completed_at(now, finished);
+    }
 }
 
 /// Empty blocks of staging buffers kept: [`STAGING_KEPT`] (8 blocks, 512 MB of the PC's memory),
@@ -190,8 +200,12 @@ impl Ranges {
 
     /// The lowest place for `len` bytes at a multiple of `align`.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
+        self.take_from(len, align, 0)
+    }
+
+    fn take_from(&mut self, len: u64, align: u64, floor: u64) -> Option<u64> {
         let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
-            let at = start.next_multiple_of(align);
+            let at = start.max(floor).checked_next_multiple_of(align)?;
             (at + len <= start + size).then_some((start, size, at))
         })?;
         self.0.remove(&start);
@@ -263,6 +277,31 @@ impl<B: Clone> Pool<B> {
     /// part was ever used before; `make` makes a block when none has room.
     fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
         self.take_ripe(len, align, now, Ripe::ALL, make)
+    }
+
+    /// Placed buffers must not alias an older resource without a barrier.
+    /// Use only never-issued bytes, and retire whole empty blocks.
+    fn take_fresh(&mut self, len: u64, align: u64, now: u64, limit: usize, mut make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
+        if len == 0 || len > BLOCK / 2 || !align.is_power_of_two() || align > BLOCK {
+            return None;
+        }
+        self.reclaim(now, 0, true);
+        let found = self.blocks.iter_mut().enumerate().find_map(|(i, b)| {
+            let b = b.as_mut()?;
+            Some((i, b.free.take_from(len, align, b.used_to)?))
+        });
+        let (i, start) = match found {
+            Some(found) => found,
+            None => {
+                if self.blocks() >= limit { return None; }
+                let memory = self.grow(now, &mut make)?;
+                let i = self.add(memory, crate::host::submissions().0);
+                (i, self.blocks[i].as_mut()?.free.take(len, align)?)
+            }
+        };
+        let b = self.blocks[i].as_mut()?;
+        b.used_to = start + len;
+        Some((Piece { block: i, start, len }, b.memory.clone(), false))
     }
 
     /// The same from a block that is ripe, if one has room; `make` makes one
@@ -425,6 +464,15 @@ unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+// Dedicated heap class, same allocator and completed-return mechanism.
+static NATIVE_UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(0));
+const NATIVE_UPLOAD_BLOCKS: usize = 2;
+
+fn native_uploads_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_UPLOAD_POOL").is_some_and(|v| v == "1"))
+        && fence_reclaim()
+}
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -494,6 +542,7 @@ struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
+    native_upload: bool,
 }
 
 struct Methods([*const (); 3]);
@@ -530,9 +579,13 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
             let after = return_after();
-            lock(&TEXTURES).give_after(gone.piece, now(), after);
+            if gone.native_upload {
+                lock(&NATIVE_UPLOADS).give_after(gone.piece, now(), after);
+            } else {
+                HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+                lock(&TEXTURES).give_after(gone.piece, now(), after);
+            }
         }
         left
     }
@@ -703,7 +756,7 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
+    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, native_upload: false }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -714,6 +767,59 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
             std::mem::forget(object);
         }
     }
+}
+
+/// Independently mapped native upload resource (offset zero to callers).
+/// No resource aliasing in a live block; unsupported or failed placements
+/// return None so Host::upload_buffer retains its committed fallback.
+pub(crate) fn native_upload(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Resource, *mut u8)> {
+    if !native_uploads_on() || crate::residency::critical_commit() || desc.Width > BLOCK / 2 {
+        return None;
+    }
+    let info = unsafe { device.GetResourceAllocationInfo(0, &[*desc]) };
+    if info.SizeInBytes == u64::MAX || info.SizeInBytes < desc.Width {
+        return None;
+    }
+    let (piece, heap, _) = lock(&NATIVE_UPLOADS).take_fresh(info.SizeInBytes, info.Alignment, now(), NATIVE_UPLOAD_BLOCKS, || {
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: BLOCK,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        unsafe { device.CreateHeap(&heap_desc, &mut heap) }.ok()?;
+        let heap = heap?;
+        crate::host::resident(device, &heap).ok()?;
+        Some(heap)
+    })?;
+    let mut buffer: Option<ID3D12Resource> = None;
+    let mut data = std::ptr::null_mut();
+    let made = unsafe {
+        device.CreatePlacedResource(&heap, piece.start, desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buffer)
+            .and_then(|()| buffer.as_ref().ok_or_else(windows::core::Error::empty)?.Map(0, None, Some(&mut data)))
+    };
+    if made.is_err() || data.is_null() || buffer.is_none() {
+        drop(buffer);
+        let after = return_after();
+        lock(&NATIVE_UPLOADS).give_after(piece, now(), after);
+        return None;
+    }
+    let buffer = buffer.unwrap();
+    const KEY: GUID = GUID::from_u128(0x4ad534bf_99c0_4f5b_8e77_77b2100976ae);
+    let raw = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, native_upload: true }));
+    let notice = unsafe { IUnknown::from_raw(raw.cast()) };
+    if unsafe { buffer.SetPrivateDataInterface(&KEY, &notice) }.is_err() {
+        // No resource was published. Drop it before releasing the notice.
+        drop(buffer);
+        drop(notice);
+        return None;
+    }
+    // Committed upload callers expect fresh zeroed storage.
+    unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0, desc.Width as usize) };
+    #[cfg(feature = "diagnostics")]
+    crate::book::made(&buffer, || "a native upload buffer in a block".into());
+    Some((buffer, data.cast()))
 }
 
 /// A texture of `desc` (no target, depth or unordered access) in a block;
@@ -806,6 +912,83 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_buffer_fresh_ranges_do_not_alias_released_pieces() {
+        let mut pool = Pool::new(0);
+        let (first, _, _) = pool.take_fresh(65536, 65536, 0, 2, || Some(1)).unwrap();
+        let (live, _, _) = pool.take_fresh(65536, 65536, 0, 2, || Some(1)).unwrap();
+        pool.give_after(first, 0, 0);
+        pool.reclaim_at(REST, 0, 0, true);
+        let (next, _, again) = pool.take_fresh(65536, 65536, REST, 2, || Some(2)).unwrap();
+        assert_eq!(next.block, live.block);
+        assert_eq!(next.start, live.start + live.len);
+        assert!(!again, "never alias a previous placed resource in a live block");
+    }
+
+    #[test]
+    fn native_buffer_fresh_ranges_bound_growth_and_wait_for_completion() {
+        let mut pool = Pool::new(0);
+        let (first, _, _) = pool.take_fresh(BLOCK / 2, 65536, 0, 1, || Some(1)).unwrap();
+        let (second, _, _) = pool.take_fresh(BLOCK / 2, 65536, 0, 1, || Some(1)).unwrap();
+        assert_eq!(first.block, second.block);
+        assert!(pool.take_fresh(65536, 65536, 0, 1, || Some(2)).is_none(), "bounded pool must fall back");
+        pool.give_after(first, 0, 9);
+        pool.give_after(second, 0, 9);
+        pool.reclaim_at(REST, 8, 0, true);
+        assert_eq!(pool.blocks(), 1);
+        pool.reclaim_at(REST, 9, 0, true);
+        assert_eq!(pool.blocks(), 0);
+        let (third, backing, again) = pool.take_fresh(65536, 65536, REST, 1, || Some(2)).unwrap();
+        assert_eq!((third.start, backing, again), (0, 2, false));
+    }
+
+    #[test]
+    #[ignore = "native GPU copy and lifetime; run alone on the GPU"]
+    fn native_buffer_upload_copy_and_clone_lifetime() {
+        assert!(native_uploads_on(), "set VICTORY_NATIVE_UPLOAD_POOL=1 and VICTORY_POOL_FENCED_RECLAIM=1");
+        let host = crate::host::host().expect("native device");
+        let size = 4096;
+        let (first, data) = host.upload_buffer(size).expect("first upload");
+        let (second, other) = host.upload_buffer(size).expect("second upload");
+        assert_eq!(lock(&NATIVE_UPLOADS).blocks(), 1, "both must be pooled");
+        assert!(lock(&NATIVE_UPLOADS).resting.is_empty());
+        unsafe {
+            assert_ne!(first.GetGPUVirtualAddress(), second.GetGPUVirtualAddress());
+            assert!((0..size as usize).all(|i| *data.add(i) == 0 && *other.add(i) == 0));
+            std::ptr::write_bytes(data, 0xA5, size as usize);
+            std::ptr::write_bytes(other, 0x3C, size as usize);
+        }
+        let clone = first.clone();
+        drop(first);
+        assert!(lock(&NATIVE_UPLOADS).resting.is_empty(), "clone retains native allocation");
+        let readback = host.read_back_buffer(size * 2).expect("readback");
+        let list = host.new_list().expect("list");
+        unsafe {
+            list.list.CopyBufferRegion(&readback, 0, &clone, 0, size);
+            list.list.CopyBufferRegion(&readback, size, &second, 0, size);
+        }
+        list.close();
+        host.execute_sync_internal(&list);
+        let mut mapped = std::ptr::null_mut();
+        unsafe {
+            readback.Map(0, None, Some(&mut mapped)).expect("readback map");
+            let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), (size * 2) as usize);
+            assert!(bytes[..size as usize].iter().all(|&b| b == 0xA5));
+            assert!(bytes[size as usize..].iter().all(|&b| b == 0x3C));
+            readback.Unmap(0, None);
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+        }
+        drop(list);
+        drop(clone);
+        assert_eq!(lock(&NATIVE_UPLOADS).resting.len(), 1);
+        drop(second);
+        assert_eq!(lock(&NATIVE_UPLOADS).resting.len(), 2);
+        let finished = crate::host::submissions().1;
+        lock(&NATIVE_UPLOADS).reclaim_at(u64::MAX, finished, 0, true);
+        assert_eq!(lock(&NATIVE_UPLOADS).blocks(), 0);
+        eprintln!("native upload pool copy and clone lifetime passed");
+    }
 
     #[test]
     fn completion_reclaims_idle_blocks_without_another_allocation_or_budget_tick() {
