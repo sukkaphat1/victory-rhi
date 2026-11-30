@@ -290,6 +290,20 @@ pop has no list mutation. The existing RTV/DSV push wrappers return handles duri
 replacement uses the same recyclable free-list lifetime as the original. Tests return and reuse one handle
 from each list. RTV and DSV bypass counts are separate.
 
+With `VICTORY_LAYER_DESCRIPTORS=1` and `VICTORY_LAYER_SCRATCH_COPY=1` (default off), the scratch SRV
+wrapper can bypass `0x4E31BB0` only for the established device-backed branch. Before making either device
+call it snapshots the current thread's static TLS block, selector plus carry, one of the seven initialized
+scratch handles, the owner's 32-byte destination, the CPU-to-GPU remap, format pair and both device methods.
+It then calls `CreatePlacedSRV` (device slot `0x230`) and `CopyDescriptorsSimple` (slot `0xC0`), notifying
+both the scratch source slot and final table slot. The loader now preserves the OS-assigned static TLS index
+and template extent from the PE TLS directory before clearing `_tls_index`, and passes that metadata to RHI;
+the replacement accepts only `AddressOfIndex` RVA `0x6E08B2C` and a block extending through `0x12DC`.
+Missing/mismatched TLS metadata, first-use initialization, an invalid selector/handle/destination, a non-32-byte
+descriptor stride, a remap crossing, missing device methods, or an unsupported format pair retain the original
+trampoline before any replacement write. The original raw 32-byte copy path remains original as well. The
+replacement is therefore an opt-in device-backed scratch-copy slice, not a replacement of the title's TLS
+allocator, scratch-slot allocator, ring, or the descriptor layer as a whole.
+
 Not replaced in this step: ring allocation (`0x2484AA0`, `0x4D9F3E0` and the rest of rhi-map 11.2), the init and
 shutdown blocks (`0x2478440`, `0x248B570`), heap object creation. Writers outside the list are not notified:
 `0x4D9F200`, `0x4D9F510`, `0x4EECB40`, `0x4EECCB0` (ring copy plus a view, which go through device methods and are

@@ -24,14 +24,14 @@
 //! rhi-map 10): the ring-bumping constant writers `0x4D9F200`, `0x4D9F510`, `0x4EECCB0`, the slot allocators and the
 //! give-back, the graphics state flushes `0x32130`/`0x32520` and the draw wrappers that call them.
 
-use super::Site;
+use super::{Site, StaticTlsInfo};
 use super::batch::remap;
 use super::batch2::{usage_access, usage_sync};
 use victory_gpu::calllog::{self, Call, ls};
 use super::shadow::{self, Shadow, base};
 use super::snap::{self, Expect};
 use super::tramp::{Jump, ShadowSite};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 static REPLACE_DISPATCH_C: AtomicBool = AtomicBool::new(false);
 static DISPATCH_C_REPLACED: AtomicU64 = AtomicU64::new(0);
 static DISPATCH_C_FALLBACK: AtomicU64 = AtomicU64::new(0);
@@ -53,6 +53,8 @@ mod barrier_recording;
 #[cfg(test)]
 #[path = "barrier_recording_test.rs"]
 mod barrier_recording_test;
+static TITLE_TLS_SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
+static TITLE_TLS_BLOCK_SIZE: AtomicUsize = AtomicUsize::new(0);
 
 // ---- the title's globals (offsets in the image) ----
 
@@ -64,7 +66,7 @@ pub(super) const REMAP_GPU: usize = 0x9E1_DAD0;
 pub(super) const FORMAT_ELEMS: usize = 0x61E_DB9C; // dwords by format code (1-based), the table of `0x4D9DEB0`
 pub(super) const FORMAT_SIZES: usize = 0x61E_D5B8; // dwords by format code (1-based): the element bits, the table of `0x4D9F3C0`
 pub(super) const FORMAT_PAIR: usize = 0x615_C080; // a qword the placed buffer descriptions repeat in two lanes
-const TLS_INDEX: usize = 0x6E0_8B2C; // dword: the title's TLS slot
+const TLS_INDEX_RVA: usize = 0x6E0_8B2C; // AddressOfIndex in the public RHI map
 const SCRATCH_SLOTS: usize = 0x75E_75A0; // handles of the per-thread scratch SRV slots
 const DIRTY_MASKS: usize = 0x615_C3A0; // 16 bytes: the two lanes the indirect wrappers AND the dirty bits with
 const SIG_DISPATCH: usize = 0x75E_75F0; // the DISPATCH ExecuteIndirect signature
@@ -404,8 +406,15 @@ fn barrier_index(name: &str) -> Option<usize> {
 }
 
 /// Installs check wrappers and optional typed recording replacements. Called once, before the title runs.
-pub(super) fn install(base: usize, size: usize) {
+pub(super) fn install(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
     shadow::BASE.store(base, Relaxed);
+    if let Some(tls) = tls.filter(|t| t.index_rva as usize == TLS_INDEX_RVA) {
+        TITLE_TLS_SLOT.store(tls.index as usize, Relaxed);
+        TITLE_TLS_BLOCK_SIZE.store(tls.block_size, Relaxed);
+    } else {
+        TITLE_TLS_SLOT.store(usize::MAX, Relaxed);
+        TITLE_TLS_BLOCK_SIZE.store(0, Relaxed);
+    }
     for (s, wrapper) in all() {
         let flush_index = match s.name {
             "COMPUTE_FLUSH" => Some(0),
@@ -637,23 +646,69 @@ fn scratch_dest(m: &Mem, owner: usize, packed_ptr: usize) -> usize {
     step.wrapping_add(m.r64(owner + 0x10))
 }
 
-fn model_scratch(m: &mut Mem, log: &mut Vec<Call>, owner: usize, packed_ptr: usize, ptr: usize, tls: usize) -> Out {
-    let obj = m.r64(tls + (m.g(TLS_INDEX, 4) as usize) * 8);
-    if m.rd(obj + 8, 1) == 0 {
-        return Out::Skip; // the thread's first use: the title sets the thread up first
+#[derive(Clone, Copy, Debug)]
+struct ScratchTlsSnapshot {
+    block: usize,
+    initialized: bool,
+    selector: usize,
+    carry: usize,
+    slot: usize,
+    handle: usize,
+}
+
+/// Captures the current thread's title TLS block before the original call.
+/// The loader supplies the real static TLS index because it clears the PE
+/// `_tls_index` after installing its `gs:[0x58]` redirect thunks.
+fn scratch_tls_snapshot(
+    probe: &Mem,
+    tls_array: usize,
+    tls_slot: usize,
+    block_size: usize,
+) -> Option<ScratchTlsSnapshot> {
+    const TLS_FIELDS_END: usize = 0x12DC;
+    const SCRATCH_SLOT_COUNT: usize = 7;
+    if tls_array == 0 || block_size < TLS_FIELDS_END {
+        return None;
     }
-    let block = m.r64(tls);
-    let carry = (m.rd(block + 0x12D8, 4) >> 2) & 1;
-    let n = (m.rd(block + 0x1294, 1) + carry) as usize;
-    let handle = m.g(SCRATCH_SLOTS + n * 8, 8);
-    let pair = m.g(FORMAT_PAIR, 8);
-    let call = buffer_srv_call(handle, 1, 0x7FC, 0, 0, m.to_gpu(ptr) as u64, 0, pair, 0x7FC, 0);
+    let tls_entry = tls_array.checked_add(tls_slot.checked_mul(8)?)?;
+    let block = probe.r64(tls_entry);
+    if block == 0 || block.checked_add(TLS_FIELDS_END).is_none() || block.checked_add(block_size).is_none() {
+        return None;
+    }
+    let initialized = probe.rd(block + 8, 1) != 0;
+    let selector = probe.rd(block + 0x1294, 1) as usize;
+    let carry = ((probe.rd(block + 0x12D8, 4) >> 2) & 1) as usize;
+    let slot = selector.checked_add(carry)?;
+    if slot >= SCRATCH_SLOT_COUNT {
+        return None;
+    }
+    let handle = probe.g(SCRATCH_SLOTS + slot * 8, 8) as usize;
+    if handle == 0 || handle.checked_add(32).is_none() {
+        return None;
+    }
+    Some(ScratchTlsSnapshot { block, initialized, selector, carry, slot, handle })
+}
+
+fn model_scratch(
+    m: &mut Mem,
+    log: &mut Vec<Call>,
+    tls: Option<ScratchTlsSnapshot>,
+    dest: usize,
+    gpu: u64,
+    pair: u64,
+    device_flag: bool,
+) -> Out {
+    let Some(tls) = tls else { return Out::Skip };
+    if !tls.initialized {
+        return Out::Skip; // the title's first-use initializer owns this call
+    }
+    let _snapshot_evidence = (tls.block, tls.selector, tls.carry, tls.slot);
+    let call = buffer_srv_call(tls.handle as u64, 1, 0x7FC, 0, 0, gpu, 0, pair, 0x7FC, 0);
     log.push(call);
-    let dest = scratch_dest(m, owner, packed_ptr);
-    if m.device_flag() {
-        log.push(Call::new(calllog::COPY_SIMPLE, [1, dest as u64, handle, 0], 0, None));
+    if device_flag {
+        log.push(Call::new(calllog::COPY_SIMPLE, [1, dest as u64, tls.handle as u64, 0], 0, None));
     } else {
-        let src = m.bytes(handle as usize, 32);
+        let src = m.bytes(tls.handle, 32);
         m.put(dest, &src);
     }
     Out::Done
@@ -663,16 +718,23 @@ extern "win64" fn scratch_w(owner: usize, packed_ptr: usize, ptr: usize) {
     // SAFETY: the stub is the title's function with this signature.
     let orig: extern "win64" fn(usize, usize, usize) = unsafe { std::mem::transmute(SCRATCH_SRV_COPY.original()) };
     let tls = tls_array();
+    let tls_slot = TITLE_TLS_SLOT.load(Relaxed);
+    let block_size = TITLE_TLS_BLOCK_SIZE.load(Relaxed);
     let mut plan = Plan::default();
     let probe = probe();
-    if !probe.device_flag() {
-        plan.add(scratch_dest(&probe, owner, packed_ptr), 32);
+    let tls_snapshot = scratch_tls_snapshot(&probe, tls, tls_slot, block_size);
+    let dest = scratch_dest(&probe, owner, packed_ptr);
+    let gpu = probe.to_gpu(ptr) as u64;
+    let pair = probe.g(FORMAT_PAIR, 8);
+    let device_flag = probe.device_flag();
+    if !device_flag {
+        plan.add(dest, 32);
     }
     run(
         &SCRATCH_SRV_COPY,
         plan,
         || orig(owner, packed_ptr, ptr),
-        |m, log| model_scratch(m, log, owner, packed_ptr, ptr, tls),
+        |m, log| model_scratch(m, log, tls_snapshot, dest, gpu, pair, device_flag),
         args!(owner, packed_ptr, ptr),
     );
 }
@@ -1807,19 +1869,23 @@ mod tests {
         let f = Fake::new();
         globals(&f, 1);
         let (tls, owner, packed) = (0x6000_0000, 0x7000_0000, 0x7100_0000);
-        f.global(TLS_INDEX, 4, 3);
-        let obj = 0x6100_0000usize;
-        f.set(tls + 3 * 8, 8, obj as u64);
-        f.set(obj + 8, 1, 1);
-        let block = 0x6200_0000;
-        f.set(tls, 8, block);
-        f.set(block as usize + 0x1294, 1, 2);
-        f.set(block as usize + 0x12D8, 4, 0b100); // bit 2: the carry
+        let block = 0x6200_0000usize;
+        f.set(tls + 3 * 8, 8, block as u64);
+        f.set(block + 8, 1, 1);
+        f.set(block + 0x1294, 1, 2);
+        f.set(block + 0x12D8, 4, 0b100); // bit 2: the carry
         f.global(SCRATCH_SLOTS + 3 * 8, 8, 0xABC0);
         f.set(owner + 0x10, 8, 0x7200_0000);
         f.set(packed + 2, 2, 0xFC05); // index 5
         let plan = Plan::default();
-        let (out, log, _) = f.exec(&plan, |m, log| model_scratch(m, log, owner, packed, 0x8000_0010, tls));
+        let (out, log, _) = f.exec(&plan, |m, log| {
+            let tls = scratch_tls_snapshot(m, tls, 3, 0x12DC);
+            let dest = scratch_dest(m, owner, packed);
+            let gpu = m.to_gpu(0x8000_0010) as u64;
+            let pair = m.g(FORMAT_PAIR, 8);
+            let device_flag = m.device_flag();
+            model_scratch(m, log, tls, dest, gpu, pair, device_flag)
+        });
         assert_eq!(out, Out::Done);
         assert_eq!(log.len(), 2);
         assert_eq!((log[0].slot, log[0].handle), (calllog::PLACED_SRV, 0xABC0));
@@ -1828,8 +1894,15 @@ mod tests {
         assert_eq!(qword(d, 56 + 40), 0xC000_0010);
         assert_eq!((log[1].slot, log[1].args), (calllog::COPY_SIMPLE, [1, 0x7200_0000 + 5 * 32, 0xABC0, 0]));
         // the first use of a thread is left out
-        f.set(obj + 8, 1, 0);
-        let (out, _, _) = f.exec(&plan, |m, log| model_scratch(m, log, owner, packed, 0x8000_0010, tls));
+        f.set(block + 8, 1, 0);
+        let (out, _, _) = f.exec(&plan, |m, log| {
+            let tls = scratch_tls_snapshot(m, tls, 3, 0x12DC);
+            let dest = scratch_dest(m, owner, packed);
+            let gpu = m.to_gpu(0x8000_0010) as u64;
+            let pair = m.g(FORMAT_PAIR, 8);
+            let device_flag = m.device_flag();
+            model_scratch(m, log, tls, dest, gpu, pair, device_flag)
+        });
         assert_eq!(out, Out::Skip);
     }
 
@@ -2513,13 +2586,24 @@ mod tests {
             }
             "scratch" => {
                 let (owner, packed, ptr, tls) = (u(0), u(1), u(2), u(3));
+                let tls_slot = TITLE_TLS_SLOT.load(Relaxed);
+                let block_size = TITLE_TLS_BLOCK_SIZE.load(Relaxed);
+                if tls_slot == usize::MAX {
+                    return None;
+                }
                 let mut plan = Plan::default();
-                f.with_probe(|p| {
-                    if !p.device_flag() {
-                        plan.add(scratch_dest(p, owner, packed), 32);
+                let (tls_snapshot, dest, gpu, pair, device_flag) = f.with_probe(|p| {
+                    let tls_snapshot = scratch_tls_snapshot(p, tls, tls_slot, block_size);
+                    let dest = scratch_dest(p, owner, packed);
+                    let gpu = p.to_gpu(ptr) as u64;
+                    let pair = p.g(FORMAT_PAIR, 8);
+                    let device_flag = p.device_flag();
+                    if !device_flag {
+                        plan.add(dest, 32);
                     }
+                    (tls_snapshot, dest, gpu, pair, device_flag)
                 });
-                (plan, Box::new(move |m, log| model_scratch(m, log, owner, packed, ptr, tls)))
+                (plan, Box::new(move |m, log| model_scratch(m, log, tls_snapshot, dest, gpu, pair, device_flag)))
             }
             "barrier_add" => {
                 let (obj, desc) = (u(0), u(1));

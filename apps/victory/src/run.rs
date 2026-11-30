@@ -331,7 +331,12 @@ pub fn run(
     // `VICTORY_HOOK_<NAME>=1|check`: functions of the title's renderer backend replaced by ours (retail build only:
     // each site checks its bytes).
     #[cfg(windows)]
-    victory_rhi::install_hooks(image.base(), image.info().size_of_image as usize);
+    let rhi_tls = image.static_tls().map(|tls| victory_rhi::StaticTlsInfo {
+        index_rva: tls.index_rva,
+        index: tls.index,
+        block_size: tls.block_size,
+    });
+    victory_rhi::install_hooks(image.base(), image.info().size_of_image as usize, rhi_tls);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main

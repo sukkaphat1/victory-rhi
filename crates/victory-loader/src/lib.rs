@@ -64,6 +64,22 @@ pub use windows::{
     BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dlls,
 };
 
+/// Runtime static-TLS metadata retained before an executable's `_tls_index`
+/// is reset by `tls::redirect`. The index is process-wide; the block it
+/// selects in `TEB.ThreadLocalStoragePointer` is different on every thread.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaticTls {
+    /// RVA of the DWORD named by `IMAGE_TLS_DIRECTORY64::AddressOfIndex`.
+    pub index_rva: u32,
+    /// The OS-assigned TLS slot captured before `_tls_index` is cleared.
+    pub index: u32,
+    /// Static template bytes plus the TLS directory's zero-fill size.
+    pub block_size: usize,
+    /// Number of direct `gs:[0x58]` loads redirected to use `index`.
+    pub patched_loads: usize,
+}
+
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.
 pub const DLL_PROCESS_ATTACH: u32 = 1;
 /// `DLL_PROCESS_DETACH`.

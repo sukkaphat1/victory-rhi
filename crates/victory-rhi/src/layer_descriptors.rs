@@ -16,7 +16,7 @@
 
 use super::shadow::{self, Shadow};
 use super::tramp::{self, Jump, ShadowSite};
-use super::{Mode, Site, batch, batch2, batch3, check_bytes, descriptor_flush};
+use super::{Mode, Site, StaticTlsInfo, batch, batch2, batch3, check_bytes, descriptor_flush};
 use victory_gpu::descriptor::notify;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 
@@ -27,6 +27,12 @@ const SAMPLER_DELTA: usize = 0x75E_7010;
 const MAIN_LIST: [usize; 3] = [0x75E_74E0, 0x75E_74E8, 0x75E_74F0];
 const RTV_LIST: [usize; 3] = [0x75E_7510, 0x75E_7518, 0x75E_7520];
 const DSV_LIST: [usize; 3] = [0x75E_7528, 0x75E_7530, 0x75E_7538];
+/// PE AddressOfIndex RVA for the title's static TLS block (rhi-map 10.3).
+const SCRATCH_TLS_INDEX_RVA: usize = 0x6E0_8B2C;
+/// The scratch selector and carry are the last fields read by the replacement.
+const SCRATCH_TLS_FIELDS_END: usize = 0x12DC;
+const SCRATCH_SLOT_BASE: usize = 0x75E_75A0;
+const SCRATCH_SLOT_COUNT: usize = 7;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -38,6 +44,15 @@ static REPLACE_NULL_COPY: AtomicBool = AtomicBool::new(false);
 static REPLACE_CBV_RECORD: AtomicBool = AtomicBool::new(false);
 static REPLACE_PLACED_BUF: AtomicBool = AtomicBool::new(false);
 static REPLACE_TARGET_VIEW: AtomicBool = AtomicBool::new(false);
+static REPLACE_SCRATCH_COPY: AtomicBool = AtomicBool::new(false);
+static SCRATCH_TLS_INDEX: AtomicUsize = AtomicUsize::new(usize::MAX);
+static SCRATCH_TLS_BLOCK_SIZE: AtomicUsize = AtomicUsize::new(0);
+static SCRATCH_COPY_REPLACED: AtomicU64 = AtomicU64::new(0);
+static SCRATCH_COPY_FALLBACK: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static SCRATCH_NOTIFIED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+static TEST_TLS_ARRAY: AtomicUsize = AtomicUsize::new(0);
 static PLACED_G_REPLACED: AtomicU64 = AtomicU64::new(0);
 static PLACED_C_REPLACED: AtomicU64 = AtomicU64::new(0);
 static CBV_G_REPLACED: AtomicU64 = AtomicU64::new(0);
@@ -80,7 +95,7 @@ pub(super) fn summary() -> Option<String> {
             format!("{}:{}", w.site.site.name, counts[w.slot])
         }).collect::<Vec<_>>().join(",");
         format!(
-            "layer 1 descriptors coverage (cumulative): mode={} replacement_sites={} wrapped_sites={}; main_pop={} rtv_pop={} dsv_pop={} empty_pop={} main_push={} rtv_push={} dsv_push={} flush_including_internal={} srv={} placed_srv={} uav={} sampler={}; wrapped_original_calls={} wrapped_used=[{}]; raw_copy_replacement_enabled={} raw_copy_replaced={}; view_copy_replacement_enabled={} srv_copy_replaced={} uav_copy_replaced={}; null_copy_replacement_enabled={} null_copy_replaced={}; cbv_record_replacement_enabled={} cbv_g_replaced={} cbv_c_replaced={}; placed_buf_replacement_enabled={} placed_g_replaced={} placed_c_replaced={}; target_view_replacement_enabled={} rtv_replaced={} dsv_replaced={}; write_watch_check={}",
+            "layer 1 descriptors coverage (cumulative): mode={} replacement_sites={} wrapped_sites={}; main_pop={} rtv_pop={} dsv_pop={} empty_pop={} main_push={} rtv_push={} dsv_push={} flush_including_internal={} srv={} placed_srv={} uav={} sampler={}; wrapped_original_calls={} wrapped_used=[{}]; raw_copy_replacement_enabled={} raw_copy_replaced={}; view_copy_replacement_enabled={} srv_copy_replaced={} uav_copy_replaced={}; null_copy_replacement_enabled={} null_copy_replaced={}; cbv_record_replacement_enabled={} cbv_g_replaced={} cbv_c_replaced={}; placed_buf_replacement_enabled={} placed_g_replaced={} placed_c_replaced={}; target_view_replacement_enabled={} rtv_replaced={} dsv_replaced={}; scratch_copy_replacement_enabled={} scratch_copy_replaced={} scratch_copy_fallback={}; write_watch_check={}",
             if CHECKING.load(Relaxed) { "check" } else { "1" },
             replaces().len(), wraps.len(),
             get(MAIN_POP), get(RTV_POP), get(DSV_POP), get(EMPTY_POP),
@@ -92,6 +107,7 @@ pub(super) fn summary() -> Option<String> {
             REPLACE_CBV_RECORD.load(Relaxed), CBV_G_REPLACED.load(Relaxed), CBV_C_REPLACED.load(Relaxed),
             REPLACE_PLACED_BUF.load(Relaxed), PLACED_G_REPLACED.load(Relaxed), PLACED_C_REPLACED.load(Relaxed),
             REPLACE_TARGET_VIEW.load(Relaxed), RTV_REPLACED.load(Relaxed), DSV_REPLACED.load(Relaxed),
+            REPLACE_SCRATCH_COPY.load(Relaxed), SCRATCH_COPY_REPLACED.load(Relaxed), SCRATCH_COPY_FALLBACK.load(Relaxed),
             CHECKING.load(Relaxed)
         )
     })
@@ -443,11 +459,237 @@ extern "win64" fn w_null_desc(obj: usize, edx: u32, r8d: u32) {
         notify::written_at(5, dest, 32);
     }
 }
+/// Inputs captured before the scratch SRV function would run. The wrapper
+/// makes no device call until every field below has been checked.
+#[derive(Clone, Copy, Debug)]
+struct ScratchSnapshot {
+    tls_array: usize,
+    tls_index: usize,
+    tls_block: usize,
+    selector: usize,
+    carry: usize,
+    slot: usize,
+    handle: usize,
+    owner_table: usize,
+    packed_index: u16,
+    destination: usize,
+    gpu_address: usize,
+    format_pair: u64,
+    device: usize,
+    create: usize,
+    copy: usize,
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn current_tls_array() -> usize {
+    #[cfg(test)]
+    if TEST_TLS_ARRAY.load(Relaxed) != 0 {
+        return TEST_TLS_ARRAY.load(Relaxed);
+    }
+    let value: usize;
+    // SAFETY: reads the current thread's TEB TLS pointer, as the title does.
+    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) value, options(nostack, readonly, preserves_flags)) };
+    value
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+fn current_tls_array() -> usize {
+    0
+}
+
+fn scratch_tls_metadata(tls: Option<StaticTlsInfo>) -> Option<StaticTlsInfo> {
+    tls.filter(|t| {
+        t.index_rva as usize == SCRATCH_TLS_INDEX_RVA && t.block_size >= SCRATCH_TLS_FIELDS_END
+    })
+}
+
+fn scratch_notify(addr: usize) {
+    notify::written_at(6, addr, 32);
+    #[cfg(test)]
+    SCRATCH_NOTIFIED.lock().unwrap_or_else(|e| e.into_inner()).push(addr);
+}
+
+fn scratch_snapshot(owner: usize, packed_ptr: usize, ptr: usize, tls_array: usize) -> Option<ScratchSnapshot> {
+    let tls_index = SCRATCH_TLS_INDEX.load(Relaxed);
+    let block_size = SCRATCH_TLS_BLOCK_SIZE.load(Relaxed);
+    if tls_index == usize::MAX || tls_array == 0 || block_size < SCRATCH_TLS_FIELDS_END {
+        return None;
+    }
+    let tls_entry = tls_array.checked_add(tls_index.checked_mul(8)?)?;
+    tls_entry.checked_add(8)?;
+    let tls_block = r64(tls_entry);
+    if tls_block == 0
+        || tls_block.checked_add(SCRATCH_TLS_FIELDS_END).is_none()
+        || tls_block.checked_add(block_size).is_none()
+        || r8(tls_block + 8) == 0
+    {
+        return None; // the title owns first-use initialization
+    }
+    let selector = usize::from(r8(tls_block + 0x1294));
+    let carry = ((r32(tls_block + 0x12D8) >> 2) & 1) as usize;
+    let slot = selector.checked_add(carry)?;
+    if slot >= SCRATCH_SLOT_COUNT {
+        return None;
+    }
+    let handle_at = gp(SCRATCH_SLOT_BASE).checked_add(slot.checked_mul(8)?)?;
+    handle_at.checked_add(8)?;
+    let handle = r64(handle_at);
+    if handle == 0 || handle & 31 != 0 || handle.checked_add(32).is_none() {
+        return None;
+    }
+    if owner == 0 || packed_ptr == 0 || ptr == 0 {
+        return None;
+    }
+    let owner_table = r64(owner.checked_add(0x10)?);
+    if owner_table == 0 {
+        return None;
+    }
+    let packed_index = r16(packed_ptr.checked_add(2)?) & 0x3FF;
+    let increment = r32(gp(INCREMENT));
+    if increment != 32 {
+        return None;
+    }
+    let step = u32::from(packed_index).wrapping_mul(increment) as usize;
+    let destination = owner_table.checked_add(step)?;
+    if destination == 0 || destination & 31 != 0 || destination.checked_add(32).is_none() {
+        return None;
+    }
+    let end = ptr.checked_add(0x7FC)?;
+    let cpu = r64(gp(batch3::REMAP_CPU));
+    let span = r64(gp(batch3::REMAP_SIZE));
+    let gpu = r64(gp(batch3::REMAP_GPU));
+    let cpu_end = cpu.checked_add(span)?;
+    if span != 0 && (cpu == 0 || gpu == 0 || gpu.checked_add(span).is_none()) {
+        return None;
+    }
+    if span != 0 && ptr < cpu_end && end > cpu && (ptr < cpu || end > cpu_end) {
+        return None;
+    }
+    let gpu_address = batch::remap(ptr, cpu, span, gpu);
+    if gpu_address == 0 || gpu_address.checked_add(0x7FC).is_none() {
+        return None;
+    }
+    let device = r64(gp(DEVICE));
+    if device == 0 || r8(device + 0x18) == 0 {
+        return None; // raw descriptor-copy mode remains with the original
+    }
+    let vtable = r64(device);
+    if vtable == 0 {
+        return None;
+    }
+    let create = r64(vtable.checked_add(0x230)?);
+    let copy = r64(vtable.checked_add(0xC0)?);
+    if create == 0 || copy == 0 {
+        return None;
+    }
+    let format_pair = r64(gp(batch3::FORMAT_PAIR)) as u64;
+    if format_pair == 0 {
+        return None;
+    }
+    Some(ScratchSnapshot {
+        tls_array,
+        tls_index,
+        tls_block,
+        selector,
+        carry,
+        slot,
+        handle,
+        owner_table,
+        packed_index,
+        destination,
+        gpu_address,
+        format_pair,
+        device,
+        create,
+        copy,
+    })
+}
+
+/// Executes only the device-backed `CreatePlacedSRV` + `CopyDescriptorsSimple`
+/// branch. Unsupported/raw-copy cases are rejected before this point.
+fn try_scratch_copy(snapshot: ScratchSnapshot) {
+    let (resource, view) = batch3::buffer_srv_words(
+        1,
+        0x7FC,
+        0,
+        0,
+        snapshot.gpu_address as u64,
+        0,
+        snapshot.format_pair,
+        0x7FC,
+        0,
+    );
+    // SAFETY: the snapshot captured the live device and vtable functions,
+    // per-thread scratch handle, and destination before the first write.
+    unsafe {
+        std::mem::transmute::<usize, extern "win64" fn(usize, *const [u32; 14], *const [u32; 16], u64)>(snapshot.create)(
+            snapshot.device,
+            &resource,
+            &view,
+            snapshot.handle as u64,
+        );
+    }
+    // CreatePlacedSRV wrote the per-thread scratch slot. Notify it before the
+    // copy so the source record is visible independently of the destination.
+    scratch_notify(snapshot.handle);
+    unsafe {
+        std::mem::transmute::<usize, extern "win64" fn(usize, u32, u64, u64, u32)>(snapshot.copy)(
+            snapshot.device,
+            1,
+            snapshot.destination as u64,
+            snapshot.handle as u64,
+            0,
+        );
+    }
+    let _pre_call_snapshot = (
+        snapshot.tls_array,
+        snapshot.tls_index,
+        snapshot.tls_block,
+        snapshot.selector,
+        snapshot.carry,
+        snapshot.slot,
+        snapshot.owner_table,
+        snapshot.packed_index,
+    );
+}
+
+fn scratch_destination(owner: usize, packed_ptr: usize) -> Option<usize> {
+    if owner == 0 || packed_ptr == 0 {
+        return None;
+    }
+    let owner_table = r64(owner.checked_add(0x10)?);
+    if owner_table == 0 {
+        return None;
+    }
+    let increment = r32(gp(INCREMENT));
+    if increment != 32 {
+        return None;
+    }
+    let index = u32::from(r16(packed_ptr.checked_add(2)?) & 0x3FF);
+    let step = index.wrapping_mul(increment) as usize;
+    let destination = owner_table.checked_add(step)?;
+    (destination != 0 && destination & 31 == 0 && destination.checked_add(32).is_some()).then_some(destination)
+}
+
 extern "win64" fn w_scratch(owner: usize, packed_ptr: usize, ptr: usize) {
-    orig!(W_SCRATCH, extern "win64" fn(usize, usize, usize))(owner, packed_ptr, ptr);
-    // The destination in the owner's table: `[owner + 0x10] + (word [packed + 2] & 0x3FF) * increment`.
-    let index = u32::from(r16(packed_ptr + 2) & 0x3FF);
-    notify::written_at(6, r64(owner + 0x10).wrapping_add(index.wrapping_mul(r32(gp(INCREMENT))) as usize), 32);
+    let enabled = REPLACE_SCRATCH_COPY.load(Relaxed) && !CHECKING.load(Relaxed);
+    let pre_call_destination = scratch_destination(owner, packed_ptr);
+    let snapshot = enabled.then(|| scratch_snapshot(owner, packed_ptr, ptr, current_tls_array())).flatten();
+    let notified_destination = if let Some(snapshot) = snapshot {
+        let destination = snapshot.destination;
+        try_scratch_copy(snapshot);
+        SCRATCH_COPY_REPLACED.fetch_add(1, Relaxed);
+        Some(destination)
+    } else {
+        if enabled {
+            SCRATCH_COPY_FALLBACK.fetch_add(1, Relaxed);
+        }
+        orig!(W_SCRATCH, extern "win64" fn(usize, usize, usize))(owner, packed_ptr, ptr);
+        pre_call_destination
+    };
+    if let Some(destination) = notified_destination {
+        scratch_notify(destination);
+    }
 }
 type Buf = extern "win64" fn(usize, u32, usize, u64, u64, u8);
 extern "win64" fn w_placed_buf(l: usize, slot: u32, ptr: usize, size: u64, stride: u64, fmt: u8) {
@@ -875,12 +1117,20 @@ pub fn mode() -> Mode {
 }
 
 /// Installs the layer when `VICTORY_LAYER_DESCRIPTORS` is `1` or `check`. All or nothing.
-pub(super) fn install(base: usize, size: usize) {
+pub(super) fn install(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
     let mode = mode();
     if mode == Mode::Off {
         return;
     }
     BASE.store(base, Relaxed);
+    let tls_ready = scratch_tls_metadata(tls);
+    if let Some(tls) = tls_ready {
+        SCRATCH_TLS_INDEX.store(tls.index as usize, Relaxed);
+        SCRATCH_TLS_BLOCK_SIZE.store(tls.block_size, Relaxed);
+    } else {
+        SCRATCH_TLS_INDEX.store(usize::MAX, Relaxed);
+        SCRATCH_TLS_BLOCK_SIZE.store(0, Relaxed);
+    }
     descriptor_flush::set_base(base);
     let (replaces, wraps) = (replaces(), wraps());
     if let Err(why) = dry_run(base, size, &replaces, &wraps) {
@@ -953,6 +1203,12 @@ pub(super) fn install(base: usize, size: usize) {
     );
     REPLACE_TARGET_VIEW.store(
         mode == Mode::On && std::env::var_os("VICTORY_LAYER_TARGET_VIEW").is_some_and(|v| v == "1"),
+        Relaxed,
+    );
+    REPLACE_SCRATCH_COPY.store(
+        mode == Mode::On
+            && tls_ready.is_some()
+            && std::env::var_os("VICTORY_LAYER_SCRATCH_COPY").is_some_and(|v| v == "1"),
         Relaxed,
     );
     INSTALLED.store(true, Relaxed);
@@ -1235,6 +1491,281 @@ mod tests {
             assert_eq!(RAW_DEVICE.load(Relaxed), 0);
         });
     }
+
+    static SCRATCH_TEST_BLOCK: AtomicUsize = AtomicUsize::new(0);
+    static SCRATCH_TEST_SLOT_AT: AtomicUsize = AtomicUsize::new(0);
+    static SCRATCH_TEST_OTHER_HANDLE: AtomicUsize = AtomicUsize::new(0);
+    static SCRATCH_MUTATE_ON_CREATE: AtomicBool = AtomicBool::new(false);
+    static SCRATCH_MUTATE_ORIGINAL: AtomicBool = AtomicBool::new(false);
+
+    extern "win64" fn original_scratch(_: usize, _: usize, _: usize) {
+        RAW_ORIGINAL.fetch_add(1, Relaxed);
+        if SCRATCH_MUTATE_ORIGINAL.load(Relaxed) {
+            let block = SCRATCH_TEST_BLOCK.load(Relaxed);
+            if block != 0 {
+                unsafe { (block as *mut u8).add(8).write(1) };
+            }
+        }
+    }
+
+    extern "win64" fn device_scratch(
+        _: usize,
+        resource: *const [u32; 14],
+        view: *const [u32; 16],
+        handle: u64,
+    ) {
+        RAW_DEVICE.fetch_add(1, Relaxed);
+        let resource = unsafe { resource.read_unaligned() };
+        let view = unsafe { view.read_unaligned() };
+        let bytes: Vec<u8> = resource.into_iter().chain(view).flat_map(u32::to_le_bytes).collect();
+        victory_gpu::calllog::push(victory_gpu::calllog::Call::new(
+            victory_gpu::calllog::PLACED_SRV,
+            [0, 0, 0, 56],
+            handle,
+            Some(&bytes),
+        ));
+        unsafe { std::ptr::write_bytes(handle as *mut u8, 0xA5, 32) };
+        if SCRATCH_MUTATE_ON_CREATE.load(Relaxed) {
+            let block = SCRATCH_TEST_BLOCK.load(Relaxed);
+            let slot_at = SCRATCH_TEST_SLOT_AT.load(Relaxed);
+            let other = SCRATCH_TEST_OTHER_HANDLE.load(Relaxed);
+            unsafe {
+                (block as *mut u8).add(0x1294).write(6);
+                (slot_at as *mut usize).write(other);
+            }
+        }
+    }
+
+    fn align32(bytes: &mut [u8]) -> usize {
+        (bytes.as_mut_ptr() as usize + 31) & !31
+    }
+
+    fn scratch_fixture(
+        run: impl FnOnce(&mut [usize; 4], &mut [u8], &mut [u8], usize, usize, usize, usize, usize, &mut [usize; 128]),
+    ) {
+        let _lock = LIVE_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+        const FIRST: usize = 0x615_C080;
+        let mut globals = vec![0u8; 0x9E1_DAD8 - FIRST];
+        let mut vtable = [0usize; 71];
+        vtable[0x230 / 8] = device_scratch as *const () as usize;
+        vtable[0xC0 / 8] = copy_device as *const () as usize;
+        let mut device = [vtable.as_ptr() as usize, 0, 0, 1];
+        let mut put = |off: usize, bytes: &[u8]| globals[off - FIRST..off - FIRST + bytes.len()].copy_from_slice(bytes);
+        put(DEVICE, &(device.as_ptr() as usize).to_le_bytes());
+        put(INCREMENT, &32u32.to_le_bytes());
+        put(FIRST, &(1u64 << 32).to_le_bytes());
+        put(batch3::REMAP_CPU, &0x8000_0000usize.to_le_bytes());
+        put(batch3::REMAP_SIZE, &0x1000usize.to_le_bytes());
+        put(batch3::REMAP_GPU, &0xC000_0000usize.to_le_bytes());
+        drop(put);
+
+        let mut scratch_storage = vec![0u8; 64];
+        let scratch = align32(&mut scratch_storage);
+        let mut other_storage = vec![0u8; 64];
+        let other = align32(&mut other_storage);
+        let mut tls_block = vec![0u8; 0x1480];
+        tls_block[8] = 1;
+        tls_block[0x1294] = 2;
+        tls_block[0x12D8..0x12DC].copy_from_slice(&0b100u32.to_le_bytes());
+        let mut tls_array = [0usize; 128];
+        tls_array[3] = tls_block.as_ptr() as usize;
+        tls_array[67] = tls_block.as_ptr() as usize;
+        let mut destination_storage = vec![0x77u8; 32 * 1024 + 64];
+        let destination = align32(&mut destination_storage);
+        let mut owner = [0usize; 4];
+        owner[2] = destination;
+        let mut packed = [0u8; 4];
+        packed[2..4].copy_from_slice(&0xFC05u16.to_le_bytes());
+
+        let base = BASE.swap(globals.as_ptr() as usize - FIRST, Relaxed);
+        let tls_index = SCRATCH_TLS_INDEX.swap(3, Relaxed);
+        let tls_size = SCRATCH_TLS_BLOCK_SIZE.swap(0x1480, Relaxed);
+        let tls_array_old = TEST_TLS_ARRAY.swap(tls_array.as_ptr() as usize, Relaxed);
+        let replace = REPLACE_SCRATCH_COPY.swap(true, Relaxed);
+        let checking = CHECKING.swap(false, Relaxed);
+        let original = ORIG[W_SCRATCH].swap(original_scratch as *const () as usize, Relaxed);
+        let wrapped = WRAPPED_CALLS[W_SCRATCH].load(Relaxed);
+        let old_original = RAW_ORIGINAL.swap(0, Relaxed);
+        let old_device = RAW_DEVICE.swap(0, Relaxed);
+        let old_replaced = SCRATCH_COPY_REPLACED.swap(0, Relaxed);
+        let old_fallback = SCRATCH_COPY_FALLBACK.swap(0, Relaxed);
+        let old_notified = {
+            let mut notified = SCRATCH_NOTIFIED.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *notified)
+        };
+        let old_block = SCRATCH_TEST_BLOCK.swap(tls_block.as_ptr() as usize, Relaxed);
+        let old_slot = SCRATCH_TEST_SLOT_AT.swap(gp(SCRATCH_SLOT_BASE + 3 * 8), Relaxed);
+        let old_other = SCRATCH_TEST_OTHER_HANDLE.swap(other, Relaxed);
+        let mutate_create = SCRATCH_MUTATE_ON_CREATE.swap(false, Relaxed);
+        let mutate_original = SCRATCH_MUTATE_ORIGINAL.swap(false, Relaxed);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(
+                &mut device,
+                &mut tls_block,
+                &mut destination_storage,
+                destination,
+                scratch,
+                other,
+                owner.as_ptr() as usize,
+                packed.as_ptr() as usize,
+                &mut tls_array,
+            );
+        }));
+
+        SCRATCH_MUTATE_ORIGINAL.store(mutate_original, Relaxed);
+        SCRATCH_MUTATE_ON_CREATE.store(mutate_create, Relaxed);
+        SCRATCH_TEST_OTHER_HANDLE.store(old_other, Relaxed);
+        SCRATCH_TEST_SLOT_AT.store(old_slot, Relaxed);
+        SCRATCH_TEST_BLOCK.store(old_block, Relaxed);
+        SCRATCH_COPY_FALLBACK.store(old_fallback, Relaxed);
+        SCRATCH_COPY_REPLACED.store(old_replaced, Relaxed);
+        *SCRATCH_NOTIFIED.lock().unwrap_or_else(|e| e.into_inner()) = old_notified;
+        RAW_DEVICE.store(old_device, Relaxed);
+        RAW_ORIGINAL.store(old_original, Relaxed);
+        WRAPPED_CALLS[W_SCRATCH].store(wrapped, Relaxed);
+        ORIG[W_SCRATCH].store(original, Relaxed);
+        CHECKING.store(checking, Relaxed);
+        REPLACE_SCRATCH_COPY.store(replace, Relaxed);
+        TEST_TLS_ARRAY.store(tls_array_old, Relaxed);
+        SCRATCH_TLS_BLOCK_SIZE.store(tls_size, Relaxed);
+        SCRATCH_TLS_INDEX.store(tls_index, Relaxed);
+        BASE.store(base, Relaxed);
+        if let Err(e) = result { std::panic::resume_unwind(e); }
+    }
+
+    #[test]
+    fn scratch_tls_metadata_requires_exact_index_rva_and_complete_fields() {
+        assert!(scratch_tls_metadata(None).is_none());
+        assert!(scratch_tls_metadata(Some(StaticTlsInfo {
+            index_rva: (SCRATCH_TLS_INDEX_RVA + 4) as u32,
+            index: 3,
+            block_size: 0x1480,
+        })).is_none());
+        assert!(scratch_tls_metadata(Some(StaticTlsInfo {
+            index_rva: SCRATCH_TLS_INDEX_RVA as u32,
+            index: 3,
+            block_size: SCRATCH_TLS_FIELDS_END - 1,
+        })).is_none());
+        assert_eq!(scratch_tls_metadata(Some(StaticTlsInfo {
+            index_rva: SCRATCH_TLS_INDEX_RVA as u32,
+            index: 67,
+            block_size: SCRATCH_TLS_FIELDS_END,
+        })).unwrap().index, 67);
+    }
+
+    #[test]
+    fn scratch_srv15_wrapper_bypasses_original_using_a_pre_call_snapshot() {
+        scratch_fixture(|_, tls_block, dest, dest_at, scratch, other, owner, packed, tls_array| {
+            for slot in 0..SCRATCH_SLOT_COUNT {
+                tls_block[0x1294] = slot as u8;
+                tls_block[0x12D8..0x12DC].copy_from_slice(&0u32.to_le_bytes());
+                unsafe { (gp(SCRATCH_SLOT_BASE + slot * 8) as *mut usize).write(scratch) };
+                let snapshot = scratch_snapshot(owner, packed, 0x8000_0100, current_tls_array()).unwrap();
+                assert_eq!(snapshot.slot, slot);
+            }
+            SCRATCH_TLS_INDEX.store(67, Relaxed);
+            let high_slot = scratch_snapshot(owner, packed, 0x8000_0100, current_tls_array()).unwrap();
+            assert_eq!(high_slot.tls_index, 67, "static TLS module index 67 is not a dynamic TlsSlots index");
+            assert_eq!(tls_array[67], tls_block.as_ptr() as usize);
+            SCRATCH_TLS_INDEX.store(3, Relaxed);
+            tls_block[0x1294] = 2;
+            tls_block[0x12D8..0x12DC].copy_from_slice(&0b100u32.to_le_bytes());
+            unsafe { (gp(SCRATCH_SLOT_BASE + 3 * 8) as *mut usize).write(scratch) };
+            SCRATCH_MUTATE_ON_CREATE.store(true, Relaxed);
+            let (_, log) = victory_gpu::calllog::scope(|| w_scratch(owner, packed, 0x8000_0100));
+            assert_eq!(RAW_ORIGINAL.load(Relaxed), 0, "the title wrapper was bypassed");
+            assert_eq!(RAW_DEVICE.load(Relaxed), 2, "CreatePlacedSRV then CopyDescriptorsSimple");
+            assert_eq!(SCRATCH_COPY_REPLACED.load(Relaxed), 1);
+            assert_eq!(log.len(), 2);
+            assert_eq!((log[0].slot, log[0].handle), (victory_gpu::calllog::PLACED_SRV, scratch as u64));
+            let desc = log[0].desc.as_ref().unwrap();
+            assert_eq!(u32::from_le_bytes(desc[16..20].try_into().unwrap()), 0x7FC);
+            assert_eq!(u32::from_le_bytes(desc[56+24..56+28].try_into().unwrap()), 1);
+            assert_eq!(u32::from_le_bytes(desc[56+28..56+32].try_into().unwrap()), 0x7FC);
+            assert_eq!(u64::from_le_bytes(desc[56+40..56+48].try_into().unwrap()), 0xC000_0100);
+            let dest_index = 5 * 32;
+            assert_eq!(log[1].args, [1, (dest_at + dest_index) as u64, scratch as u64, 0]);
+            assert_eq!(
+                *SCRATCH_NOTIFIED.lock().unwrap_or_else(|e| e.into_inner()),
+                vec![scratch, dest_at + dest_index],
+                "both the scratch heap slot and final table slot are notified",
+            );
+            let offset = dest_at - dest.as_ptr() as usize + dest_index;
+            assert_eq!(&dest[offset..offset+32], &[0xA5; 32]);
+            assert_eq!(tls_block[0x1294], 6, "fake CreatePlacedSRV changed live TLS after snapshot");
+            assert_eq!(unsafe { (gp(SCRATCH_SLOT_BASE + 3 * 8) as *const usize).read() }, other);
+        });
+    }
+
+    #[test]
+    fn scratch_srv15_wrapper_falls_back_for_first_use_bad_selector_raw_copy_and_missing_tls() {
+        scratch_fixture(|device, tls_block, _, _, _, _, owner, packed, _| {
+            SCRATCH_MUTATE_ORIGINAL.store(true, Relaxed);
+            tls_block[8] = 0;
+            w_scratch(owner, packed, 0x8000_0100);
+            assert_eq!(tls_block[8], 1, "the original first-use initializer ran");
+
+            tls_block[0x1294] = 6;
+            tls_block[0x12D8..0x12DC].copy_from_slice(&0b100u32.to_le_bytes());
+            w_scratch(owner, packed, 0x8000_0100);
+
+            tls_block[0x1294] = 2;
+            tls_block[0x12D8..0x12DC].copy_from_slice(&0b100u32.to_le_bytes());
+            device[3] = 0;
+            w_scratch(owner, packed, 0x8000_0100);
+
+            device[3] = 1;
+            SCRATCH_TLS_INDEX.store(usize::MAX, Relaxed);
+            w_scratch(owner, packed, 0x8000_0100);
+
+            SCRATCH_TLS_INDEX.store(usize::MAX - 1, Relaxed);
+            w_scratch(owner, packed, 0x8000_0100);
+
+            SCRATCH_TLS_INDEX.store(3, Relaxed);
+            SCRATCH_TLS_BLOCK_SIZE.store(SCRATCH_TLS_FIELDS_END - 1, Relaxed);
+            w_scratch(owner, packed, 0x8000_0100);
+
+            SCRATCH_TLS_BLOCK_SIZE.store(0x1480, Relaxed);
+            w_scratch(owner, packed, usize::MAX - 0x100);
+
+            w_scratch(owner, packed, 0x8000_0F80); // crosses the known remap end
+
+            assert_eq!(RAW_ORIGINAL.load(Relaxed), 8, "each unsupported call uses original exactly once");
+            assert_eq!(RAW_DEVICE.load(Relaxed), 0, "no device write occurs on fallback");
+            assert_eq!(SCRATCH_COPY_FALLBACK.load(Relaxed), 8);
+        });
+    }
+
+    #[test]
+    fn scratch_srv15_default_off_keeps_the_original_function() {
+        scratch_fixture(|_, _, _, _, _, _, owner, packed, _| {
+            REPLACE_SCRATCH_COPY.store(false, Relaxed);
+            w_scratch(owner, packed, 0x8000_0100);
+            assert_eq!(RAW_ORIGINAL.load(Relaxed), 1);
+            assert_eq!(RAW_DEVICE.load(Relaxed), 0);
+            assert_eq!(SCRATCH_COPY_REPLACED.load(Relaxed), 0);
+        });
+    }
+
+    #[test]
+    fn scratch_srv15_fallback_notification_requires_32_byte_stride_and_alignment() {
+        scratch_fixture(|_, _, _, destination, _, _, owner, packed, _| {
+            unsafe { (gp(INCREMENT) as *mut u32).write(16) };
+            w_scratch(owner, packed, 0x8000_0100);
+            assert!(SCRATCH_NOTIFIED.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+            unsafe {
+                (gp(INCREMENT) as *mut u32).write(32);
+                ((owner + 0x10) as *mut usize).write(destination + 1);
+            }
+            w_scratch(owner, packed, 0x8000_0100);
+            assert!(SCRATCH_NOTIFIED.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+            assert_eq!(RAW_ORIGINAL.load(Relaxed), 2);
+            assert_eq!(RAW_DEVICE.load(Relaxed), 0);
+        });
+    }
+
     static LIVE_FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static RAW_ORIGINAL: AtomicU64 = AtomicU64::new(0);
     static RAW_DEVICE: AtomicU64 = AtomicU64::new(0);

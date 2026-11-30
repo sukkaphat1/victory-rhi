@@ -26,6 +26,7 @@ pub struct LoadedImage {
     module: HMODULE,
     path: PathBuf,
     info: ImageInfo,
+    static_tls: Option<crate::StaticTls>,
 }
 
 // SAFETY: HMODULE is a process-wide handle (the base address); using it from
@@ -74,20 +75,36 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
             }
         );
     }
+    // A DLL indexes its TLS properly; only an exe assumes index 0.
+    let static_tls = if !prepared.info.is_dll() {
+        // SAFETY: just mapped, and no title code has run.
+        match unsafe { crate::tls::redirect(module as usize, &prepared.info) } {
+            Ok(tls) => tls,
+            Err(error) => {
+                // A failed TLS redirect must not leave an image mapped with
+                // only some of its direct TLS loads patched.
+                // SAFETY: `module` is the successful LoadLibraryExW result
+                // above, and no LoadedImage has been published yet.
+                unsafe { FreeLibrary(module) };
+                return Err(error)
+                    .with_context(|| format!("redirecting static TLS in {}", path.display()));
+            }
+        }
+    } else {
+        None
+    };
     let loaded = LoadedImage {
         module,
         path,
         info: prepared.info.clone(),
+        static_tls,
     };
-    // A DLL indexes its TLS properly; only an exe assumes index 0.
-    if !loaded.info.is_dll() {
-        // SAFETY: just mapped, and no title code has run.
-        unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
-    }
     tracing::info!(
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),
         path = %loaded.path.display(),
+        tls_index = ?loaded.static_tls.map(|tls| tls.index),
+        tls_patched = ?loaded.static_tls.map(|tls| tls.patched_loads),
         "image mapped"
     );
     crate::threads::mapped(&loaded);
@@ -195,6 +212,13 @@ impl LoadedImage {
     /// Parsed from the original image (imports, entry point, TLS callbacks).
     pub fn info(&self) -> &ImageInfo {
         &self.info
+    }
+
+    /// Runtime static-TLS metadata captured before the executable's
+    /// `_tls_index` is cleared. The slot is shared by all threads, but each
+    /// thread has its own block at `gs:[0x58] + index * 8`.
+    pub fn static_tls(&self) -> Option<crate::StaticTls> {
+        self.static_tls
     }
 
     /// Address of an export of the image, if it has one by that name.

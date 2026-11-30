@@ -39,6 +39,18 @@ pub struct Site {
     pub expected: &'static [u8],
 }
 
+/// Runtime static-TLS metadata supplied by the loader before title code runs.
+/// The index is process-wide; the selected block is per-thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaticTlsInfo {
+    /// RVA of the PE TLS directory's `AddressOfIndex` DWORD.
+    pub index_rva: u32,
+    /// OS-assigned static TLS slot captured before `_tls_index` is cleared.
+    pub index: u32,
+    /// Static template bytes plus the TLS directory's zero-fill size.
+    pub block_size: usize,
+}
+
 /// How a function is hooked. Only the full replacement exists so far (wrap and branch hooks come with the steps
 /// that need them).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,19 +178,19 @@ pub fn install(base: usize, size: usize, site: &Site, target: usize, kind: Kind)
 }
 
 /// Installs every hook whose switch is on. Called once, before the title runs.
-pub fn install_hooks(base: usize, size: usize) {
+pub fn install_hooks(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
     #[cfg(feature = "diagnostics")]
     victory_gpu::census::init(base, size);
     #[cfg(feature = "diagnostics")]
     victory_gpu::summary::register(log_summary);
-    layer_descriptors::install(base, size);
+    layer_descriptors::install(base, size, tls);
     layer_tracker::install(base, size);
     if !layer_descriptors::installed() {
         descriptor_flush::install(base, size);
     }
     batch::install(base, size);
     batch2::install(base, size);
-    batch3::install(base, size);
+    batch3::install(base, size, tls);
 }
 
 /// The summary line of the hooks that are installed (one INFO line; nothing when none is). Registered with

@@ -27,8 +27,16 @@ pub const OPT_DATA_DIRECTORY: usize = 112;
 /// Size of one `IMAGE_DATA_DIRECTORY`.
 pub const DATA_DIRECTORY_SIZE: usize = 8;
 
+/// `IMAGE_TLS_DIRECTORY64::StartAddressOfRawData` (u64 VA).
+pub const TLS64_START_ADDRESS_OF_RAW_DATA: usize = 0;
+/// `IMAGE_TLS_DIRECTORY64::EndAddressOfRawData` (u64 VA).
+pub const TLS64_END_ADDRESS_OF_RAW_DATA: usize = 8;
+/// `IMAGE_TLS_DIRECTORY64::AddressOfIndex` (u64 VA).
+pub const TLS64_ADDRESS_OF_INDEX: usize = 16;
 /// `IMAGE_TLS_DIRECTORY64::AddressOfCallBacks` (u64 VA).
 pub const TLS64_ADDRESS_OF_CALLBACKS: usize = 24;
+/// `IMAGE_TLS_DIRECTORY64::SizeOfZeroFill` (u32).
+pub const TLS64_SIZE_OF_ZERO_FILL: usize = 32;
 
 /// Data directory indices.
 pub mod dir {

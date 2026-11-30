@@ -88,6 +88,10 @@ pub struct ExportInfo {
 pub struct TlsInfo {
     /// RVA of `IMAGE_TLS_DIRECTORY64`.
     pub directory_rva: u32,
+    /// RVA of the DWORD named by `AddressOfIndex`, when the image has one.
+    pub address_of_index_rva: Option<u32>,
+    /// Static TLS template length plus `SizeOfZeroFill`.
+    pub template_size: usize,
     /// VA (at the preferred base) of the callback array, 0 if none.
     pub callbacks_va: u64,
     /// Callback RVAs, in call order.
@@ -191,7 +195,13 @@ impl ImageInfo {
         };
         let delay_imports = parse_delay_imports(&file, opt.size_of_image())?;
         let exports = parse_exports(&file, opt.image_base())?;
-        let tls = parse_tls(&file, data, opt.image_base())?;
+        let tls = parse_tls(
+            &file,
+            data,
+            opt.image_base(),
+            opt.size_of_image(),
+            &sections,
+        )?;
         let codeview = file.pdb_info()?.map(|cv| CodeViewInfo {
             pdb_path: String::from_utf8_lossy(cv.path()).into_owned(),
             guid: cv.guid(),
@@ -395,6 +405,8 @@ fn parse_tls(
     file: &PeFile64<'_>,
     data: &[u8],
     image_base: u64,
+    size_of_image: u32,
+    image_sections: &[SectionInfo],
 ) -> Result<Option<TlsInfo>, PeError> {
     let Some(dd) = file.data_directory(pe::IMAGE_DIRECTORY_ENTRY_TLS) else {
         return Ok(None);
@@ -407,8 +419,55 @@ fn parse_tls(
     let tls = sections
         .pe_data_at(data, directory_rva)
         .ok_or_else(|| PeError::Malformed("TLS directory outside of sections".into()))?;
+    let start_va = layout::read_u64(tls, layout::TLS64_START_ADDRESS_OF_RAW_DATA)
+        .ok_or_else(|| PeError::Malformed("truncated TLS template start".into()))?;
+    let end_va = layout::read_u64(tls, layout::TLS64_END_ADDRESS_OF_RAW_DATA)
+        .ok_or_else(|| PeError::Malformed("truncated TLS template end".into()))?;
+    let index_va = layout::read_u64(tls, layout::TLS64_ADDRESS_OF_INDEX)
+        .ok_or_else(|| PeError::Malformed("truncated TLS index pointer".into()))?;
     let callbacks_va = layout::read_u64(tls, layout::TLS64_ADDRESS_OF_CALLBACKS)
         .ok_or_else(|| PeError::Malformed("truncated TLS directory".into()))?;
+    let zero_fill = layout::read_u32(tls, layout::TLS64_SIZE_OF_ZERO_FILL)
+        .ok_or_else(|| PeError::Malformed("truncated TLS zero-fill size".into()))?;
+    let template_raw_bytes = if start_va == 0 && end_va == 0 {
+        0
+    } else {
+        if start_va == 0 || end_va == 0 {
+            return Err(PeError::Malformed(
+                "TLS template has only one boundary".into(),
+            ));
+        }
+        let start_rva = va_to_rva(start_va, image_base)?;
+        let end_rva = va_to_rva(end_va, image_base)?;
+        let length = end_rva
+            .checked_sub(start_rva)
+            .ok_or_else(|| PeError::Malformed("TLS template end precedes its start".into()))?;
+        if end_rva > size_of_image {
+            return Err(PeError::Malformed(
+                "TLS template extends beyond SizeOfImage".into(),
+            ));
+        }
+        if length != 0 && !file_backed_range(image_sections, start_rva, length as usize) {
+            return Err(PeError::Malformed(
+                "TLS template is not fully file-backed by image sections".into(),
+            ));
+        }
+        length as usize
+    };
+    let template_bytes = template_raw_bytes
+        .checked_add(zero_fill as usize)
+        .ok_or_else(|| PeError::Malformed("TLS template size overflows".into()))?;
+    let address_of_index_rva = if index_va == 0 {
+        None
+    } else {
+        let rva = va_to_rva(index_va, image_base)?;
+        if rva & 3 != 0 || rva.checked_add(4).is_none_or(|end| end > size_of_image) {
+            return Err(PeError::Malformed(
+                "TLS AddressOfIndex is misaligned or outside SizeOfImage".into(),
+            ));
+        }
+        Some(rva)
+    };
 
     let mut callback_rvas = Vec::new();
     if callbacks_va != 0 {
@@ -426,6 +485,8 @@ fn parse_tls(
     }
     Ok(Some(TlsInfo {
         directory_rva,
+        address_of_index_rva,
+        template_size: template_bytes,
         callbacks_va,
         callback_rvas,
     }))
@@ -435,6 +496,38 @@ fn va_to_rva(va: u64, image_base: u64) -> Result<u32, PeError> {
     va.checked_sub(image_base)
         .and_then(|rva| u32::try_from(rva).ok())
         .ok_or_else(|| PeError::Malformed(format!("VA 0x{va:x} is outside the image")))
+}
+
+/// True when the complete RVA range is backed by raw section bytes. A TLS
+/// template may span adjacent sections, so walk the union rather than
+/// assuming it is contained in one section.
+fn file_backed_range(sections: &[SectionInfo], start: u32, length: usize) -> bool {
+    let Some(end) = u64::from(start).checked_add(length as u64) else {
+        return false;
+    };
+    let mut cursor = u64::from(start);
+    while cursor < end {
+        let Some(section) = sections.iter().find(|section| {
+            let backed = if section.virtual_size == 0 {
+                section.file_size
+            } else {
+                section.virtual_size.min(section.file_size)
+            };
+            let section_start = u64::from(section.rva);
+            let section_end = section_start + u64::from(backed);
+            cursor >= section_start && cursor < section_end
+        }) else {
+            return false;
+        };
+        let backed = if section.virtual_size == 0 {
+            section.file_size
+        } else {
+            section.virtual_size.min(section.file_size)
+        };
+        let section_end = u64::from(section.rva) + u64::from(backed);
+        cursor = end.min(section_end);
+    }
+    true
 }
 
 #[cfg(test)]
@@ -463,6 +556,80 @@ mod tests {
         // Rust std uses static TLS, so a TLS directory must be present (its
         // callback array may legitimately be empty).
         assert!(info.tls.is_some());
+    }
+
+    #[test]
+    fn tls_metadata_retains_address_of_index_and_template_extent() {
+        let info = ImageInfo::parse(&own_image()).unwrap();
+        let tls = info.tls.expect("the test executable has static TLS");
+        let index_rva = tls
+            .address_of_index_rva
+            .expect("TLS directory has AddressOfIndex");
+        assert!(index_rva < info.size_of_image);
+        assert!(tls.template_size > 0);
+    }
+
+    #[test]
+    fn tls_directory_without_address_of_index_has_no_static_slot_metadata() {
+        let mut data = own_image();
+        let info = ImageInfo::parse(&data).unwrap();
+        let tls = info.tls.as_ref().unwrap();
+        let directory = info.rva_to_file_offset(tls.directory_rva).unwrap() as usize;
+        data[directory + layout::TLS64_ADDRESS_OF_INDEX
+            ..directory + layout::TLS64_ADDRESS_OF_INDEX + 8]
+            .fill(0);
+        let info = ImageInfo::parse(&data).unwrap();
+        assert!(info.tls.unwrap().address_of_index_rva.is_none());
+    }
+
+    #[test]
+    fn rejects_misaligned_or_out_of_image_tls_index_pointer() {
+        let original = own_image();
+        let info = ImageInfo::parse(&original).unwrap();
+        let tls = info.tls.as_ref().unwrap();
+        let directory = info.rva_to_file_offset(tls.directory_rva).unwrap() as usize;
+        let index_rva = tls.address_of_index_rva.unwrap();
+
+        let mut misaligned = original.clone();
+        let index_va = info.image_base + u64::from(index_rva) + 1;
+        misaligned[directory + 16..directory + 24].copy_from_slice(&index_va.to_le_bytes());
+        assert!(matches!(
+            ImageInfo::parse(&misaligned),
+            Err(PeError::Malformed(_))
+        ));
+
+        let mut outside = original;
+        let index_va = info.image_base + u64::from(info.size_of_image) + 4;
+        outside[directory + 16..directory + 24].copy_from_slice(&index_va.to_le_bytes());
+        assert!(matches!(
+            ImageInfo::parse(&outside),
+            Err(PeError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_tls_template_with_reversed_or_unbacked_bounds() {
+        let original = own_image();
+        let info = ImageInfo::parse(&original).unwrap();
+        let tls = info.tls.as_ref().unwrap();
+        let directory = info.rva_to_file_offset(tls.directory_rva).unwrap() as usize;
+        let start_va = u64::from_le_bytes(original[directory..directory + 8].try_into().unwrap());
+
+        let mut reversed = original.clone();
+        reversed[directory + 8..directory + 16]
+            .copy_from_slice(&start_va.saturating_sub(1).to_le_bytes());
+        assert!(matches!(
+            ImageInfo::parse(&reversed),
+            Err(PeError::Malformed(_))
+        ));
+
+        let mut unbacked = original;
+        let end_va = info.image_base + u64::from(info.size_of_image);
+        unbacked[directory + 8..directory + 16].copy_from_slice(&end_va.to_le_bytes());
+        assert!(matches!(
+            ImageInfo::parse(&unbacked),
+            Err(PeError::Malformed(_))
+        ));
     }
 
     #[test]
