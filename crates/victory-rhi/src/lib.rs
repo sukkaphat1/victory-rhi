@@ -14,6 +14,7 @@ pub mod batch;
 pub mod batch2;
 pub mod batch3;
 pub mod descriptor_flush;
+pub mod inline_packets;
 pub mod layer_descriptors;
 pub mod layer_tracker;
 pub mod shadow;

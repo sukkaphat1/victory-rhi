@@ -104,6 +104,10 @@ original before it is trusted. Nothing is rewritten in one go; at every step the
 - **Change:** give the title room again and decode the packets it writes, in batches, instead of one call at a
   time. A decoder for the inline packet formats the title uses (`0x32520`, `0x32130`, the root-argument pairs of
   `0x248C2A0`) is the work.
+  The offline `victory-rhi/src/inline_packets.rs` decoder covers the fixed draw, topology, stencil and buffer
+  packets documented in rhi-map 8.1. It is for word ranges already known to contain only these packet kinds.
+  Root arguments and raw pipeline copies need recording context; buffer lengths must also be supplied before
+  binding. The layer still gives the put pointer no room.
 - Further up: the draw wrappers (`0x248CA90`, `0x248CE00`, `0x248CD20`) and the state flush (`0x248C2A0`,
   `0x248C6B0`) replaced by ours, recording host D3D12 directly with what the title meant.
 
