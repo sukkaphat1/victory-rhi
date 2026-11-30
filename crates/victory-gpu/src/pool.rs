@@ -16,6 +16,9 @@
 //! texture's piece comes back when the last reference to the host texture
 //! goes (an object of ours the texture holds says so), a staging buffer's
 //! when the last list that recorded its copy is reset.
+//! With VICTORY_POOL_FENCED_RECLAIM=1, the existing rest time is also
+//! gated by the host's completed submission watermark. A slow or blocked
+//! submission cannot make a returned range available merely by aging it.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
@@ -87,6 +90,22 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
 /// frames, a tenth of a second while the title shows a loading screen at 30
 /// a second, with up to 18 submissions in the air.)
 const REST: u64 = 2500;
+
+fn fence_reclaim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FENCED_RECLAIM").is_some_and(|v| v == "1"))
+}
+
+/// Same conservative submission boundary used by host retirement: include
+/// work queued by the title that has not started on the host yet. The
+/// normal reference/recording ownership rules still have to be met first.
+fn return_after() -> u64 {
+    if !fence_reclaim() {
+        return 0;
+    }
+    let queued = crate::queue::queued();
+    crate::host::submissions().0.saturating_add(queued)
+}
 
 fn now() -> u64 {
     crate::host::now_ms()
@@ -207,7 +226,7 @@ struct Pool<B> {
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
     /// Pieces given back, and when each may be used again.
-    resting: VecDeque<(u64, Piece)>,
+    resting: VecDeque<(u64, u64, Piece)>,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
@@ -312,7 +331,11 @@ impl<B: Clone> Pool<B> {
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
-        self.resting.push_back((now + REST, piece));
+        self.give_after(piece, now, 0);
+    }
+
+    fn give_after(&mut self, piece: Piece, now: u64, submission: u64) {
+        self.resting.push_back((now.saturating_add(REST), submission, piece));
     }
 
     /// Makes the pieces that rested long enough free, and lets go of empty
@@ -322,15 +345,29 @@ impl<B: Clone> Pool<B> {
     }
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+        self.reclaim_at(now, crate::host::submissions().1, limit, sweep);
+    }
+
+    fn reclaim_at(&mut self, now: u64, finished: u64, limit: usize, sweep: bool) {
         let mut any = false;
-        while let Some(&(ready, piece)) = self.resting.front()
-            && ready <= now
-        {
-            self.resting.pop_front();
+        // Returns can have different submission watermarks. A not-yet-safe
+        // older range must not prevent an independent ready range being used.
+        let mut pending = Vec::new();
+        // Time is sampled under the pool lock on return, so the unaged
+        // suffix is ordered. Keep the default timer-only path's early stop.
+        while self.resting.front().is_some_and(|&(ready, _, _)| ready <= now) {
+            let (ready, submission, piece) = self.resting.pop_front().unwrap();
+            if submission > finished {
+                pending.push((ready, submission, piece));
+                continue;
+            }
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
                 any |= block.free.whole(BLOCK);
             }
+        }
+        for entry in pending.into_iter().rev() {
+            self.resting.push_front(entry);
         }
         // (Without a piece given back too, once there is less room.)
         let most = limit.min(self.most);
@@ -386,7 +423,8 @@ pub(crate) struct StagingPiece(Piece);
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&STAGING).give(self.0, now());
+        let after = return_after();
+        lock(&STAGING).give_after(self.0, now(), after);
     }
 }
 
@@ -466,7 +504,8 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-            lock(&TEXTURES).give(gone.piece, now());
+            let after = return_after();
+            lock(&TEXTURES).give_after(gone.piece, now(), after);
         }
         left
     }
@@ -740,6 +779,43 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reclamation_needs_both_age_and_completed_submission() {
+        let mut pool = Pool::new(2);
+        let (a, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
+        let (b, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
+        pool.give_after(a, 0, 10);
+        pool.give_after(b, 0, 5);
+        // Neither a completed but young piece nor an old in-flight piece is free.
+        pool.reclaim_at(REST - 1, 10, 0, true);
+        assert_eq!(pool.resting.len(), 2);
+        pool.reclaim_at(REST, 4, 0, true);
+        assert_eq!(pool.resting.len(), 2);
+        assert_eq!(pool.blocks(), 1);
+        assert!(pool.blocks[a.block].as_mut().unwrap().free.take(1, 1).is_none());
+        // The later return is independently eligible.
+        pool.reclaim_at(REST, 5, 0, true);
+        assert_eq!(pool.resting.len(), 1);
+        let block = pool.blocks[a.block].as_mut().unwrap();
+        assert_eq!(block.free.take(b.len, 1), Some(b.start));
+        block.free.give(b.start, b.len);
+        assert!(!block.free.whole(BLOCK));
+        pool.reclaim_at(REST, 10, 0, true);
+        assert_eq!(pool.blocks(), 0);
+        assert!(pool.resting.is_empty());
+    }
+
+    #[test]
+    fn never_submitted_piece_keeps_original_rest_policy() {
+        let mut pool = Pool::new(2);
+        let (a, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
+        pool.give(a, 0);
+        pool.reclaim_at(REST - 1, u64::MAX, 0, true);
+        assert_eq!(pool.blocks(), 1);
+        pool.reclaim_at(REST, 0, 0, true);
+        assert_eq!(pool.blocks(), 0);
+    }
 
     #[test]
     fn ranges_are_cut_aligned_and_join_again() {
