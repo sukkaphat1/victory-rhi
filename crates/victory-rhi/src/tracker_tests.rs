@@ -494,6 +494,10 @@ struct Case {
 }
 
 fn unhex(s: &str) -> Vec<u8> {
+    assert!(
+        s.len().is_multiple_of(2),
+        "vector bytes must contain whole hex pairs"
+    );
     (0..s.len() / 2)
         .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
         .collect()
@@ -507,6 +511,7 @@ fn parse(text: &str) -> Vec<Case> {
         let w: Vec<&str> = line.split(' ').collect();
         match w[0] {
             "CASE" => {
+                assert!(cur.is_none(), "vector CASE before the previous END");
                 cur = Some(Case {
                     name: w[1].to_string(),
                     func: w[2].to_string(),
@@ -530,6 +535,8 @@ fn parse(text: &str) -> Vec<Case> {
             _ => {}
         }
     }
+    assert!(cur.is_none(), "vector file ends before END");
+    assert!(!out.is_empty(), "vector file contains no complete cases");
     out
 }
 
@@ -622,6 +629,9 @@ fn run_case(c: &Case) -> Result<(), String> {
         }
         other => return Err(format!("unknown function {other}")),
     }
+    if ret.is_some() && c.ret.is_none() {
+        return Err("vector is missing the expected return value".into());
+    }
     if let (Some(want), Some(got)) = (c.ret, ret) {
         let mask = match c.func.as_str() {
             "b_node" => u64::MAX,
@@ -664,16 +674,53 @@ fn run_case(c: &Case) -> Result<(), String> {
     Ok(())
 }
 
-/// `VICTORY_L2_VECTORS=<file> cargo test -p victory-rhi tracker -- --ignored vectors --nocapture`: every case of a vector
-/// file made by an interpreter running the title's tracker instructions (kept outside the repository: it is derived from
-/// the title) must come out byte for byte, results included.
+#[test]
+fn vector_check_compares_the_expected_return_value() {
+    let cases = parse(
+        "CASE good norm 1,3 1\nEND\nCASE wrong norm 1,3 2\nEND\nCASE missing norm 1,3 -\nEND\n",
+    );
+    assert_eq!(cases.len(), 3);
+    assert!(run_case(&cases[0]).is_ok());
+    assert!(run_case(&cases[1]).unwrap_err().contains("result differs"));
+    assert!(
+        run_case(&cases[2])
+            .unwrap_err()
+            .contains("missing the expected return")
+    );
+}
+
+#[test]
+#[should_panic(expected = "no complete cases")]
+fn vector_check_rejects_empty_input() {
+    parse("");
+}
+
+#[test]
+#[should_panic(expected = "ends before END")]
+fn vector_check_rejects_truncated_input_after_a_valid_case() {
+    parse("CASE good norm 1,3 1\nEND\nCASE truncated norm 1,3 1\n");
+}
+
+#[test]
+#[should_panic(expected = "previous END")]
+fn vector_check_rejects_overwritten_cases() {
+    parse("CASE lost norm 1,3 1\nCASE good norm 1,3 1\nEND\n");
+}
+
+#[test]
+#[should_panic(expected = "whole hex pairs")]
+fn vector_check_rejects_incomplete_hex_bytes() {
+    parse("CASE bad norm 1,3 1\nMEM 100 abc\nEND\n");
+}
+
+/// `VICTORY_L2_VECTORS=<file> cargo test -p victory-rhi tracker_model::tests::vectors -- --exact --ignored --nocapture`:
+/// every case of a vector file made by an interpreter running the title's tracker instructions (kept outside the
+/// repository: it is derived from the title) must come out byte for byte, results included.
 #[test]
 #[ignore]
 fn vectors() {
-    let Ok(path) = std::env::var("VICTORY_L2_VECTORS") else {
-        eprintln!("VICTORY_L2_VECTORS is not set");
-        return;
-    };
+    let path =
+        std::env::var("VICTORY_L2_VECTORS").expect("set VICTORY_L2_VECTORS to the vector file");
     let cases = parse(&std::fs::read_to_string(path).unwrap());
     let (mut bad, mut per): (usize, HashMap<String, (usize, usize)>) = (0, HashMap::new());
     for c in &cases {

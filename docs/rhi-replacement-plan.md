@@ -293,11 +293,12 @@ writes outside the regions. The first N mismatches are printed with the call's i
 
 ### Offline check
 
-`VICTORY_L2_VECTORS=<file> cargo test -p victory-rhi tracker -- --ignored vectors --nocapture` runs every case of a
+`VICTORY_L2_VECTORS=<file> cargo test -p victory-rhi tracker_model::tests::vectors -- --exact --ignored --nocapture` runs every case of a
 vector file made by an interpreter running the title's own instructions (`front`, `track`, `first_use`, the two emits,
 chain B, `need_barrier`, layout, normalise, the barrier description entry): the memory the function read, the bytes it
 wrote, its result. The model must leave the same bytes and return the same. The vector files and the interpreter stay
-outside the repository (derived from the title).
+outside the repository (derived from the title). The test fails if the file is not set, has no complete cases, or
+ends inside a case; a vector for a function with a return value must supply the expected result.
 
 ### Run
 
