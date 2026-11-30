@@ -1123,6 +1123,38 @@ mod tests {
         in_order(0x9300, [256 << 10, 256 << 10, LEN]);
     }
 
+    /// CPU-owned source copies use the shared upload ring, while GPU-owned
+    /// sources must still read the current device buffer in command order.
+    #[test]
+    #[ignore = "physical GPU; VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_HOST_UPLOAD_RING=1"]
+    fn placed_cpu_copies_share_upload_ring_and_keep_order() {
+        let host = host().expect("physical GPU required");
+        assert!(super::super::upload_ring::enabled());
+        assert!(super::super::card_steps::stage() <= 1);
+        let (src, from, _) = title_of(0x9420, true, LEN);
+        let (dst, to, shadow) = title_of(0x9421, true, LEN);
+        let (out, data) = host.shared_buffer(1 << 16).unwrap();
+        src[..64].fill(0x31);
+        src[64..128].fill(0x72);
+        let list = host.new_list().unwrap();
+        assert!(list.place_copy(to, from, 64));
+        read_out(&list, &shadow, 0, 64, (&out, 0));
+        assert!(list.place_copy(to, from + 64, 64));
+        read_out(&list, &shadow, 0, 64, (&out, 64));
+        assert_eq!(list.scratch.lock().unwrap().ring.len(), 2, "actual copy sources must use ring reservations");
+        list.close();
+        host.execute_own(&list);
+        settle_now(WHY_SYNC);
+        let read = unsafe { std::slice::from_raw_parts(data, 128) };
+        assert_eq!(&read[..64], &[0x31; 64]);
+        assert_eq!(&read[64..], &[0x72; 64]);
+        assert_eq!(&dst[..64], &[0x72; 64]);
+        list.reset();
+        assert!(list.scratch.lock().unwrap().ring.is_empty());
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        eprintln!("two actual placed CPU copies used the ring; 128 ordered GPU bytes matched");
+    }
+
     /// As the title records it: copy, draw, copy, draw in one list; a source
     /// a shader writes first; a counter copied to zero and counted up.
     #[test]

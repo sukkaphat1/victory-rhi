@@ -7505,14 +7505,20 @@ impl HostList {
     /// `len` bytes of upload memory (256-byte aligned) until the list is
     /// reset: the host GPU address and the CPU pointer.
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
-        if let Some(reservation) = upload_ring::take(len) {
-            let addresses = reservation.addresses();
-            self.scratch.lock().unwrap_or_else(|e| e.into_inner()).ring.push(std::sync::Arc::new(reservation));
-            return Some(addresses);
-        }
-        let (buffer, at, data) = self.scratch_at(len)?;
+        let (buffer, at, data) = self.scratch_region(len)?;
         // SAFETY: a live buffer.
         Some((unsafe { buffer.GetGPUVirtualAddress() } + at, data))
+    }
+
+    /// CPU-filled list scratch with its exact native buffer and offset.
+    /// A reservation is retained by the recording, as with scratch().
+    fn scratch_region(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        if let Some(reservation) = upload_ring::take(len) {
+            let region = reservation.region();
+            self.scratch.lock().unwrap_or_else(|e| e.into_inner()).ring.push(std::sync::Arc::new(reservation));
+            return Some(region);
+        }
+        self.scratch_at(len)
     }
 
     /// [`HostList::scratch`] and the buffer it lies in, for a descriptor
