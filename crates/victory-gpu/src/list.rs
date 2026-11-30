@@ -2069,9 +2069,10 @@ extern "system" fn draw(_: This) {
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
 /// offset)`. The title's signatures (title+0x2479466, 2026-11-24)
 /// hold one argument each: draw (stride 16), indexed draw (20), dispatch
-/// (12), mesh dispatch (12), and the console's single-pass dispatch, type
-/// 105 (stride 12: the three group counts; its flags live in the
-/// signature, the title passes none), run as a plain dispatch. They run
+/// (12), the Xbox mesh dispatch (type 0x69, stride 12), and the standard
+/// mesh dispatch (type 0xA, stride 12). The Xbox mesh signature is normalized
+/// to the host's mesh kind (10), so it reaches the same checked mesh path as
+/// the standard mesh signature. They run
 /// through the host's indirect execution (`State::execute_indirect`).
 /// shortcut: signatures that change root arguments are dropped (logged
 /// once per signature).
@@ -2084,30 +2085,40 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
-    crate::note_list!(crate::calllog::ls::EXECUTE_INDIRECT, this, signature, max, arguments, offset, count, count_offset);
+    crate::note_list!(
+        crate::calllog::ls::EXECUTE_INDIRECT,
+        this,
+        signature,
+        max,
+        arguments,
+        offset,
+        count,
+        count_offset
+    );
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    if max == 0 {
+        return;
+    }
+    let raw_kind = args.first().map(|a| a[0]).unwrap_or(u32::MAX);
+    let allowed = indirect_kind_allowed(raw_kind, xbox_mesh_indirect_enabled());
+    let prepared = if allowed {
+        prepare_indirect_inputs(stride, args, max, arguments, offset, count, count_offset)
+    } else {
+        None
+    };
     let mut ran = false;
     #[cfg(windows)]
-    if let ([[kind, ..]], Some(address)) = (args, address)
-        && (count.is_null() || counter.is_some())
-    {
-        const DISPATCH: u32 = 2;
-        const DISPATCH_SINGLE: u32 = 105;
-        let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+    if let Some((kind, address, counter)) = prepared {
         with_state_on(host_list_held(this), this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
     } else {
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::pipeline::note_why(format!(
-            "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
-            address.is_some(),
-            count.is_null() || counter.is_some()
+            "indirect signature {args:?}: disabled mesh path, unsupported layout, or argument/count range"
         ));
     }
     if ran {
@@ -2122,11 +2133,85 @@ extern "system" fn execute_indirect(
             stride,
             ?args,
             max,
-            address = ?address.map(|a| format!("{a:#x}")),
+            address = ?prepared.map(|(_, a, _)| format!("{a:#x}")),
             counted = !count.is_null(),
             "indirect execution dropped (first time for this signature)"
         );
     }
+}
+
+/// The title map identifies 0x69 (105) as the Xbox mesh signature and 0xA
+/// (10) as the standard mesh signature. State::execute_indirect uses the
+/// host's PC numbering, where 10 selects the mesh path. Do not turn the
+/// Xbox mesh signature into kind 2 (compute): that rejects mesh pipelines.
+pub const fn indirect_host_kind(kind: u32) -> Option<u32> {
+    match kind {
+        0 | 1 | 2 | 10 => Some(kind),
+        105 => Some(10),
+        _ => None,
+    }
+}
+
+/// The Xbox mesh path stays opt-in until its full draw/visual path is checked
+/// on hardware. Batch3's preflight retains the original title function until
+/// this is explicitly enabled.
+fn xbox_mesh_indirect_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_XBOX_MESH_INDIRECT").as_deref() == Ok("1"))
+}
+
+const fn indirect_kind_allowed(raw: u32, xbox_mesh_enabled: bool) -> bool {
+    raw != 0x69 || xbox_mesh_enabled
+}
+
+fn indirect_record_bytes(kind: u32, stride: u32, max: u32) -> Option<u64> {
+    let min = match kind {
+        0 => 16,
+        1 => 20,
+        2 | 10 => 12,
+        _ => return None,
+    };
+    if max == 0 || stride < min || !stride.is_multiple_of(4) {
+        return None;
+    }
+    // The existing clamp reads stride * records and its scratch size is
+    // limited to u32::MAX. Validate before opening or changing a list.
+    let bytes = u64::from(stride) * u64::from(max);
+    (bytes <= u64::from(u32::MAX)).then_some(bytes)
+}
+
+fn indirect_buffer_address(buffer: This, offset: u64, bytes: u64) -> Option<u64> {
+    let (data, len) = crate::resource::buffer_bytes(buffer)?;
+    if data.is_null() || !offset.is_multiple_of(4) || offset.checked_add(bytes)? > len {
+        return None;
+    }
+    let address = (data as u64).checked_add(offset)?;
+    if !address.is_multiple_of(4) {
+        return None;
+    }
+    address.checked_add(bytes)?;
+    Some(address)
+}
+
+fn prepare_indirect_inputs(
+    stride: u32,
+    args: &[[u32; 4]],
+    max: u32,
+    arguments: This,
+    offset: u64,
+    count: This,
+    count_offset: u64,
+) -> Option<(u32, u64, Option<u64>)> {
+    let [[raw, ..]] = args else { return None; };
+    let kind = indirect_host_kind(*raw)?;
+    let bytes = indirect_record_bytes(kind, stride, max)?;
+    let address = indirect_buffer_address(arguments, offset, bytes)?;
+    let counter = if count.is_null() {
+        None
+    } else {
+        Some(indirect_buffer_address(count, count_offset, 4)?)
+    };
+    Some((kind, address, counter))
 }
 
 /// Preflight the known single-dispatch argument path for the RHI wrapper.
@@ -2136,7 +2221,12 @@ extern "system" fn execute_indirect(
 /// The recording thread must own live references to both console objects
 /// until its list method has consumed them, as for ExecuteIndirect itself.
 #[cfg(windows)]
-pub unsafe fn single_dispatch_arguments_fit(signature: usize, buffer: usize, offset: u64, mesh: bool) -> bool {
+pub unsafe fn single_dispatch_arguments_fit(
+    signature: usize,
+    buffer: usize,
+    offset: u64,
+    mesh: bool,
+) -> bool {
     let signature = signature as This;
     let buffer = buffer as This;
     if offset & 3 != 0 || !crate::signature::is_signature(signature) || !crate::resource::is_resource(buffer) {
@@ -2144,9 +2234,19 @@ pub unsafe fn single_dispatch_arguments_fit(signature: usize, buffer: usize, off
     }
     let Some((12, [[kind, ..]])) = crate::signature::layout(signature) else { return false; };
     if *kind != if mesh { 0x69 } else { 2 } { return false; }
-    let Some((data, len)) = crate::resource::buffer_bytes(buffer) else { return false; };
-    !data.is_null() && offset.checked_add(12).is_some_and(|end| end <= len &&
-        (data as usize as u64).checked_add(end).is_some())
+    if mesh && !xbox_mesh_indirect_enabled() { return false; }
+    // Share the same range and classification check as the actual list
+    // method. This checks a single record, without reading its contents.
+    prepare_indirect_inputs(
+        12,
+        &[[*kind, 0, 0, 0]],
+        1,
+        buffer,
+        offset,
+        std::ptr::null(),
+        0,
+    )
+    .is_some()
 }
 
 /// Indirect executions dropped since the last call.
@@ -2599,6 +2699,93 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn indirect14_exact_resource_extent_and_signature() {
+        use super::*;
+        let buffer = crate::resource::test_buffer(64);
+        let count = crate::resource::test_buffer(4);
+        let null = std::ptr::null();
+        let base = crate::resource::buffer_bytes(buffer).unwrap().0 as u64;
+        let count_base = crate::resource::buffer_bytes(count).unwrap().0 as u64;
+        for (raw, kind, stride) in [
+            (0, 0, 16),
+            (1, 1, 20),
+            (2, 2, 12),
+            (10, 10, 12),
+            (105, 10, 12),
+        ] {
+            let sig = [[raw, 0, 0, 0]];
+            assert_eq!(
+                prepare_indirect_inputs(
+                    stride,
+                    &sig,
+                    1,
+                    buffer,
+                    64 - u64::from(stride),
+                    count,
+                    0,
+                ),
+                Some((kind, base + 64 - u64::from(stride), Some(count_base)))
+            );
+            assert_eq!(
+                prepare_indirect_inputs(stride, &sig, 1, buffer, 68 - u64::from(stride), count, 0),
+                None
+            );
+            assert_eq!(
+                prepare_indirect_inputs(stride, &sig, 1, buffer, u64::MAX - 3, null, 0),
+                None
+            );
+            assert_eq!(prepare_indirect_inputs(stride, &sig, 1, buffer, 1, null, 0), None);
+            assert_eq!(prepare_indirect_inputs(stride, &sig, 1, buffer, 0, count, 4), None);
+            assert_eq!(prepare_indirect_inputs(stride, &sig, 0, buffer, 0, null, 0), None);
+            assert_eq!(prepare_indirect_inputs(stride - 4, &sig, 1, buffer, 0, null, 0), None);
+        }
+        assert_eq!(
+            prepare_indirect_inputs(16, &[[2, 0, 0, 0]], 4, buffer, 0, null, 0),
+            Some((2, base, None))
+        );
+        assert_eq!(prepare_indirect_inputs(16, &[[2, 0, 0, 0]], 5, buffer, 0, null, 0), None);
+        assert_eq!(
+            prepare_indirect_inputs(12, &[[2, 0, 0, 0]], u32::MAX, buffer, 0, null, 0),
+            None
+        );
+        assert_eq!(prepare_indirect_inputs(12, &[[3, 0, 0, 0]], 1, buffer, 0, null, 0), None);
+        assert_eq!(
+            prepare_indirect_inputs(12, &[[2, 0, 0, 0]; 2], 1, buffer, 0, null, 0),
+            None
+        );
+        assert_eq!(
+            indirect_host_kind(0x69),
+            Some(10),
+            "Xbox mesh maps to host mesh"
+        );
+        assert_eq!(
+            indirect_host_kind(0x0A),
+            Some(10),
+            "standard mesh stays mesh"
+        );
+        assert_eq!(indirect_host_kind(2), Some(2), "compute stays compute");
+        assert_eq!(
+            indirect_host_kind(3),
+            None,
+            "unknown signature remains unsupported"
+        );
+        assert!(
+            !indirect_kind_allowed(0x69, false),
+            "Xbox mesh remains off by default"
+        );
+        assert!(
+            indirect_kind_allowed(0x69, true),
+            "Xbox mesh can be opted in after validation"
+        );
+        assert!(
+            indirect_kind_allowed(2, false),
+            "compute is not affected by the mesh switch"
+        );
+        let release = |o: This| crate::object::slot::<extern "system" fn(This)->u32>(o,0x10)(o);
+        assert_eq!(release(buffer),0);
+        assert_eq!(release(count),0);
+    }
     #[test]
     fn barrier_fallback_order14_preserves_alias_and_transition_order() {
         let mk = |kind, id| super::Barrier {

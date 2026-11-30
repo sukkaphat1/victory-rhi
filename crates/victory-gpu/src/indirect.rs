@@ -2209,6 +2209,86 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         assert_eq!(&out[14..21], &[0; 7], "past the count: empty");
     }
 
+    /// The same emulated mesh clamp on the user's physical RTX 3060. This
+    /// validates the GPU-written dispatch/draw records, not title visual parity
+    /// or the full host pipeline; the Xbox signature remains opt-in separately.
+    #[test]
+    #[ignore = "requires the exclusive RTX 3060 lock"]
+    fn hardware_mesh_emulation_clamp_roundtrip() {
+        let Some(mut gpu) = WarpHarness::on(false) else {
+            panic!("the physical D3D12 adapter is required for this test");
+        };
+        // SAFETY: adapter identity query for the device created by this test.
+        let name = unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter = factory
+                .EnumAdapterByLuid::<IDXGIAdapter1>(gpu.device.GetAdapterLuid())
+                .unwrap();
+            let desc = adapter.GetDesc1().unwrap();
+            assert_eq!(desc.VendorId, 0x10DE, "expected the NVIDIA adapter");
+            String::from_utf16_lossy(&desc.Description)
+                .trim_end_matches('\0')
+                .to_owned()
+        };
+        assert!(name.contains("RTX 3060"), "expected the RTX 3060, found {name}");
+        const KIND_MESH: u32 = 10;
+        const STRIDE: u32 = 12;
+        let records: [[u32; 3]; 3] = [[40, 1, 1], [7, 1, 1], [9, 1, 1]];
+        let (src_buf, src_ptr, _) = gpu.shared_buffer(256);
+        let (count_buf, count_ptr, _) = gpu.shared_buffer(256);
+        let (_budget_buf, budget_ptr, budget_gpu) = gpu.shared_buffer(256);
+        let (readback_buf, readback_ptr, _) = gpu.shared_buffer(256);
+        let dst_buf = gpu.default_uav(256);
+        // SAFETY: buffers mapped with the capacities above.
+        unsafe {
+            for (i, record) in records.iter().enumerate() {
+                for (word, value) in record.iter().enumerate() {
+                    (src_ptr as *mut u32).add(i * 3 + word).write_volatile(*value);
+                }
+            }
+            (count_ptr as *mut u32).write_volatile(2);
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            std::ptr::write_bytes(readback_ptr, 0xAB, 256);
+        }
+        EMU.set(Some((126 * 3, 32)));
+        let recorded = record_clamp_as(
+            &gpu.clamp,
+            &gpu.list,
+            (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu,
+            (&src_buf, 0),
+            Some((&count_buf, 0)),
+            (KIND_MESH, STRIDE, records.len() as u32),
+            false,
+        );
+        EMU.set(None);
+        assert!(recorded);
+        // SAFETY: open list; the clamp left dst_buf in INDIRECT_ARGUMENT.
+        unsafe {
+            gpu.list.ResourceBarrier(&[transition(
+                &dst_buf,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            gpu.list
+                .CopyBufferRegion(&readback_buf, 0, &dst_buf, 0, u64::from(EMU_RECORD) * 3);
+        }
+        gpu.submit_and_wait();
+        // SAFETY: the GPU completed and readback_buf remains mapped.
+        let out: Vec<u32> = unsafe {
+            std::slice::from_raw_parts(readback_ptr.cast::<u32>().cast_const(), 21).to_vec()
+        };
+        assert_eq!(
+            &out[0..7],
+            &[32, 1, 1, 378, 32, 0, 0],
+            "40 groups: cut to 32"
+        );
+        assert_eq!(&out[7..14], &[7, 1, 1, 378, 7, 0, 0], "7 groups");
+        assert_eq!(&out[14..21], &[0; 7], "past the count: empty");
+        assert!(unsafe { gpu.device.GetDeviceRemovedReason() }.is_ok());
+        println!("physical {name}: Xbox mesh clamp records matched dispatch/draw output");
+    }
+
     /// WARP D3D12 execution test proving:
     /// (a) `countBuffer` with a small count (`3`) and `4,093` garbage tail slots
     ///     (`max = 4096`) does NOT blow `BUDGET` or zero valid dispatches in

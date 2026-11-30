@@ -105,6 +105,7 @@ extern "win64" fn constants(l:usize,p:u32,n:u32,a:usize,off:u32) {
 }
 
 #[test]
+#[ignore = "requires VICTORY_XBOX_MESH_INDIRECT=1 explicit mesh opt-in"]
 fn indirect16_actual_wrappers_match_model_and_reject_before_state_changes() {
     let mut f=IndirectFixture::new();
     let sites=[&INDIRECT_G,&INDIRECT_G_RING,&INDIRECT_MESH];

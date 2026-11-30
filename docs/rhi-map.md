@@ -359,6 +359,10 @@ the ExecuteIndirect signatures `0x75E75D8` / `0x75E75E0`; frame begin and end.
   (compute) / `0x120` (graphics), not `0x150`.
 - `0x75E75F8` is a fifth ExecuteIndirect signature: the standard DISPATCH_MESH (argument type `0xA`, stride 12).
   `0x75E75E8` stays the Xbox mesh signature (type `0x69`).
+- The host indirect path uses kind `10` for mesh pipelines. Normalize the Xbox `0x69` signature to that host mesh
+  kind; do not route it as compute kind `2`, which fails the host pipeline-kind check. Keep the Xbox mesh replacement
+  behind `VICTORY_XBOX_MESH_INDIRECT=1` until its full hardware draw and visual path is validated; unset, Batch 3 keeps
+  the original title `INDIRECT_MESH` function.
 - `0x555E640` is a direct DispatchMesh (list slot `0x408`), not an inline packet.
 - `0x5B1B510` is a sky and ocean init stage ("Rhythm", "sky_system"), not the CPU occlusion buffer.
 
