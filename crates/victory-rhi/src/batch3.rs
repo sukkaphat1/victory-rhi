@@ -3,7 +3,7 @@
 //! copy, the raw constant-buffer records), the buffer barrier builder and its flush, the two compute state flushes
 //! and the dispatch and indirect-dispatch wrappers that call them (rhi-map 6.3, 8.1, 8.3, 9 and 10).
 //!
-//! Same method as `batch2.rs`: the title's function always runs (through its trampoline) with the device and list
+//! In check mode the same method as `batch2.rs`: the title's function runs (through its trampoline) with the device and list
 //! call logs open (`calllog.rs`); the regions of the title's memory it may write are copied before; ours computes
 //! what they must hold and what it would call, in a scratch copy and a second log; the three are compared
 //! (`snap.rs`). What is new here is the list-call log (the layer's list methods note their slot and arguments: root
@@ -31,7 +31,10 @@ use victory_gpu::calllog::{self, Call, ls};
 use super::shadow::{self, Shadow, base};
 use super::snap::{self, Expect};
 use super::tramp::{Jump, ShadowSite};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+static REPLACE_DISPATCH_C: AtomicBool = AtomicBool::new(false);
+static DISPATCH_C_REPLACED: AtomicU64 = AtomicU64::new(0);
+static DISPATCH_C_FALLBACK: AtomicU64 = AtomicU64::new(0);
 
 // ---- the title's globals (offsets in the image) ----
 
@@ -372,15 +375,19 @@ fn all() -> [(&'static Shadow, usize); 15] {
     ]
 }
 
-/// Installs the wrappers whose switch is `check` (or `VICTORY_HOOK_SHADOW_ALL=1`). Called once, before the title runs.
+/// Installs check wrappers and the optional bounded DISPATCH_C replacement. Called once, before the title runs.
 pub(super) fn install(base: usize, size: usize) {
     shadow::BASE.store(base, Relaxed);
     for (s, wrapper) in all() {
-        if !shadow::wanted(s.name) {
+        let replace = s.name == DISPATCH_C.name && super::Mode::of(s.name) == super::Mode::On;
+        if !replace && !shadow::wanted(s.name) {
             continue;
         }
         if shadow::install(base, size, s, wrapper).is_ok() {
-            eprintln!("VIctory: VICTORY_HOOK_{}=check", s.name);
+            if replace {
+                REPLACE_DISPATCH_C.store(true, Relaxed);
+            }
+            eprintln!("VIctory: VICTORY_HOOK_{}={}", s.name, if replace { "1" } else { "check" });
         }
     }
 }
@@ -389,7 +396,12 @@ pub(super) fn install(base: usize, size: usize) {
 #[cfg(feature = "diagnostics")]
 pub(super) fn summary() -> Option<String> {
     let parts: Vec<String> =
-        all().iter().filter(|(s, _)| s.stats.installed.load(Relaxed)).map(|(s, _)| s.stats.line()).collect();
+        all().iter().filter(|(s, _)| s.stats.installed.load(Relaxed)).map(|(s, _)| {
+            if s.name == DISPATCH_C.name && REPLACE_DISPATCH_C.load(Relaxed) {
+                format!("DISPATCH_C {} replaced, {} original fallback",
+                    DISPATCH_C_REPLACED.load(Relaxed), DISPATCH_C_FALLBACK.load(Relaxed))
+            } else { s.stats.line() }
+        }).collect();
     (!parts.is_empty()).then(|| parts.join("; "))
 }
 
@@ -1102,9 +1114,40 @@ extern "win64" fn dispatch_g_w(ctx: usize, x: u32, y: u32, z: u32) {
     run(&DISPATCH_G, plan, || orig(ctx, x, y, z), |m, log| model_dispatch(m, log, ctx, true, [x, y, z]), args!(ctx, x, y, z));
 }
 
+/// Only the clean-state, no-inline-room path of the documented model.
+/// Caller supplies a live recording context/list, exactly as for the original.
+/// Every rejection precedes any side effect, so the original can run unchanged.
+fn replace_clean_dispatch(ctx: usize, x: u32, y: u32, z: u32) -> bool {
+    if ctx == 0 { return false; }
+    // SAFETY: live title context and list at the documented offsets; the
+    // same ownership and synchronization contract as the original wrapper.
+    unsafe {
+        let read = |p: usize, offset: usize| (p.wrapping_add(offset) as *const usize).read_unaligned();
+        if read(ctx, 0x20) != 0 { return false; }
+        let list = read(ctx, 0x12348);
+        if list == 0 || read(list, 0x18) < read(list, 0x28) { return false; }
+        let table = read(list, 0);
+        if table == 0 { return false; }
+        let entry = read(table, 0x70);
+        if entry == 0 { return false; }
+        let dispatch: extern "win64" fn(usize, u32, u32, u32) = std::mem::transmute(entry);
+        dispatch(list, x, y, z);
+        true
+    }
+}
+
 extern "win64" fn dispatch_c_w(ctx: usize, x: u32, y: u32, z: u32) {
     // SAFETY: as `dispatch_g_w`.
     let orig: extern "win64" fn(usize, u32, u32, u32) = unsafe { std::mem::transmute(DISPATCH_C.original()) };
+    if REPLACE_DISPATCH_C.load(Relaxed) {
+        if replace_clean_dispatch(ctx, x, y, z) {
+            DISPATCH_C_REPLACED.fetch_add(1, Relaxed);
+        } else {
+            DISPATCH_C_FALLBACK.fetch_add(1, Relaxed);
+            orig(ctx, x, y, z);
+        }
+        return;
+    }
     let Some(plan) = list_plan(&probe(), ctx) else {
         return left_out(&DISPATCH_C, || orig(ctx, x, y, z));
     };
@@ -1784,6 +1827,51 @@ mod tests {
         f.set(ctx + 0x20, 8, 0x30000000000);
         f.set(ctx + 0x122C0, 8, 1);
         assert_eq!(f.exec(&plan, |m, log| model_dispatch(m, log, ctx, false, [1, 2, 3])).0, Out::Skip);
+    }
+
+    #[test]
+    fn clean_dispatch11_calls_list_without_original() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+        static ACTUAL: AtomicUsize = AtomicUsize::new(0);
+        extern "win64" fn original(_: usize, _: u32, _: u32, _: u32) {
+            ORIGINAL.fetch_add(1, Relaxed);
+        }
+        extern "win64" fn list_dispatch(list: usize, x: u32, y: u32, z: u32) {
+            if list != 0 && [x, y, z] == [3, 5, 7] {
+                ACTUAL.fetch_add(1, Relaxed);
+            }
+        }
+        let mut table = vec![0usize; 0x80 / 8];
+        table[0x70 / 8] = list_dispatch as *const () as usize;
+        let mut list = vec![0usize; 0x600 / 8];
+        list[0] = table.as_ptr() as usize;
+        let mut ctx = vec![0usize; 0x48000 / 8];
+        ctx[0x12348 / 8] = list.as_ptr() as usize;
+        let old = DISPATCH_C.tramp.swap(original as *const () as usize, Relaxed);
+        let mode = REPLACE_DISPATCH_C.swap(true, Relaxed);
+        let before = ctx.clone();
+        dispatch_c_w(ctx.as_mut_ptr() as usize, 3, 5, 7);
+        let after_clean = ctx.clone();
+        ctx[0x20 / 8] = 1; // dirty state needs original flush
+        dispatch_c_w(ctx.as_mut_ptr() as usize, 3, 5, 7);
+        ctx[0x20 / 8] = 0;
+        list[0x28 / 8] = 16; // inline room
+        dispatch_c_w(ctx.as_mut_ptr() as usize, 3, 5, 7);
+        list[0x28 / 8] = 0;
+        table[0x70 / 8] = 0; // missing method
+        dispatch_c_w(ctx.as_mut_ptr() as usize, 3, 5, 7);
+        list[0] = 0; // missing table
+        dispatch_c_w(ctx.as_mut_ptr() as usize, 3, 5, 7);
+        ctx[0x12348 / 8] = 0; // no list
+        dispatch_c_w(ctx.as_mut_ptr() as usize, 3, 5, 7);
+        REPLACE_DISPATCH_C.store(mode, Relaxed);
+        DISPATCH_C.tramp.store(old, Relaxed);
+        assert_eq!(ACTUAL.load(Relaxed), 1);
+        assert_eq!(ORIGINAL.load(Relaxed), 5);
+        assert_eq!(after_clean, before);
+        assert_eq!(DISPATCH_C_REPLACED.load(Relaxed), 1);
+        assert_eq!(DISPATCH_C_FALLBACK.load(Relaxed), 5);
     }
 
     #[test]
