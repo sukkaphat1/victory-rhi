@@ -738,6 +738,21 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+/// Reconstruct the temporary descriptor handles for the target bind.
+/// The receiving state must copy the records while this packet is live.
+fn target_args(w: &[u64]) -> ([u64; 8], usize, u64) {
+    let n = w[0] as usize;
+    let mut handles = [0u64; 8];
+    let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
+    for (k, h) in handles.iter_mut().enumerate().take(n) {
+        if w[1] >> k & 1 != 0 {
+            *h = place(k);
+        }
+    }
+    let depth = if w[2] != 0 { place(n) } else { 0 };
+    (handles, n, depth)
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
@@ -806,14 +821,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
             }
             TARGETS => {
-                let mut handles = [0u64; 8];
-                let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
-                for (k, h) in handles.iter_mut().enumerate().take(n) {
-                    if w[1] >> k & 1 != 0 {
-                        *h = place(k);
-                    }
-                }
-                let depth = if w[2] != 0 { place(n) } else { 0 };
+                let (handles, n, depth) = target_args(w);
                 state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
             }
             CLEAR_RTV => {
@@ -1186,5 +1194,61 @@ mod tests {
         slot[1] = 99;
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    #[test]
+    fn target_replay_actual_thin_stream_survives_recycling() {
+        use crate::descriptor::{create_dsv, create_rtv};
+        use crate::draw::TargetBindings;
+        let mut list = List {
+            object: Object::new(&super::super::THIN_FUNCTIONS),
+            kind: 0,
+            put: [0; 5],
+            reserved: [0; 64],
+            inline_flags: [0; 4],
+            graphics_root_headers: [0; 128],
+            compute_root_headers: [0; 128],
+            pipeline_shadow: [0; 8],
+            newer: [0; 256],
+            uploads: Default::default(),
+            host: None,
+            state: Default::default(),
+            earlier: Vec::new(),
+            gate: Vec::new(),
+            thin: Front::default(),
+        };
+        list.thin.begin(0, std::ptr::null());
+        let this = std::ptr::addr_of_mut!(list).cast::<Object>().cast_const();
+        let mut slots = [[0u64; 16]; 3];
+        let a = slots[0].as_mut_ptr() as u64;
+        let b = slots[1].as_mut_ptr() as u64;
+        let d = slots[2].as_mut_ptr() as u64;
+        let null = std::ptr::null();
+        let desc = [28, 4, 0, 0, 0, 0];
+        let depth_desc = [40, 3, 0, 0, 0, 0];
+        create_rtv(null, 0x1000usize as _, &desc, a);
+        create_rtv(null, null, &desc, b);
+        create_dsv(null, 0x2000usize as _, &depth_desc, d);
+        let keys = |s: &TargetBindings| {
+            (s.records().map(|(_, r)| r.map(|r| r.key())).collect::<Vec<_>>(),
+             s.depth_record().map(|r| r.key()))
+        };
+        let mut direct = TargetBindings::default();
+        direct.remember(&[a, b], d);
+        let expected = keys(&direct);
+        // Actual thin list method with a contiguous descriptor range.
+        targets(this, 2, &a, 1, &d);
+        create_rtv(null, 0x3000usize as _, &desc, a);
+        create_dsv(null, 0x4000usize as _, &depth_desc, d);
+        let mut stream = std::mem::take(&mut list.thin.words);
+        assert_eq!(stream[0] & 0xffff, RESET);
+        assert_eq!(stream[2] & 0xffff, TARGETS);
+        let (handles, n, depth) = target_args(&stream[3..]);
+        let mut recorded = TargetBindings::default();
+        recorded.remember(&handles[..n], depth);
+        assert_eq!(keys(&recorded), expected, "the stream copied the original views");
+        stream.fill(0);
+        assert_eq!(keys(&recorded), expected, "state replay must survive stream reuse");
+        assert_eq!(keys(&direct), expected, "direct and recorded snapshots agree");
     }
 }

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{ResourceType, RootType, UsedResource};
 
-use crate::descriptor::View;
+use crate::descriptor::{RtvRecord, View};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -486,6 +486,30 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
     live.iter().map(|s| (s.id(), s.buffer.clone())).collect()
 }
 
+#[derive(Default)]
+pub(crate) struct TargetBindings {
+    // Keep the handle value only for diagnostics, never to dereference on
+    // replay. Both direct and deferred binds own the descriptor values.
+    color: Vec<(u64, Option<RtvRecord>)>,
+    depth: Option<RtvRecord>,
+}
+
+impl TargetBindings {
+    pub(crate) fn remember(&mut self, handles: &[u64], depth: u64) {
+        self.color.clear();
+        self.color.extend(handles.iter().map(|&h| (h, crate::descriptor::rtv_record(h))));
+        self.depth = crate::descriptor::dsv_record(depth);
+    }
+
+    pub(crate) fn records(&self) -> impl Iterator<Item = (u64, Option<RtvRecord>)> + '_ {
+        self.color.iter().copied()
+    }
+
+    pub(crate) fn depth_record(&self) -> Option<RtvRecord> {
+        self.depth
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -505,11 +529,10 @@ pub(crate) struct State {
     topology: u32,
     /// What the title set that goes straight onto the host list, kept for
     /// the host list that continues this one after a cut ([`State::replay`]):
-    /// whether a topology was set, the render target and depth handles, the
+    /// whether a topology was set, the render target and depth records, the
     /// viewports, the scissors, the blend factor and the stencil reference.
     topology_set: bool,
-    target_handles: Vec<u64>,
-    depth_handle: u64,
+    bound_targets: TargetBindings,
     targets_set: bool,
     /// The render target views and the depth view the host list has, once
     /// it has any ([`State::set_targets`]): per view the host texture (0:
@@ -1476,18 +1499,20 @@ impl State {
     /// (25,662 times in a frame of another fork). `VICTORY_BIND_CACHE=0`
     /// sets them every time.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
+        self.bound_targets.remember(handles, depth);
+        self.targets_set = true;
+        self.apply_targets(list);
+    }
+
+    fn apply_targets(&mut self, list: &HostList) {
         let Some(host) = crate::host::host() else {
             return;
         };
-        self.target_handles.clear();
-        self.target_handles.extend_from_slice(handles);
-        self.depth_handle = depth;
-        self.targets_set = true;
         self.targets.clear();
-        let mut views = Vec::with_capacity(handles.len());
-        let mut keys = Vec::with_capacity(handles.len());
-        for &h in handles {
-            let Some(record) = crate::descriptor::rtv_record(h) else {
+        let mut views = Vec::with_capacity(self.bound_targets.color.len());
+        let mut keys = Vec::with_capacity(self.bound_targets.color.len());
+        for (h, record) in self.bound_targets.records() {
+            let Some(record) = record else {
                 once!(
                     handle = format_args!("{h:#x}"),
                     "render target without a recorded view"
@@ -1518,7 +1543,7 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
-        let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
+        let dsv = self.bound_targets.depth_record().and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
@@ -1605,9 +1630,9 @@ impl State {
     /// draw anyway. The dynamic descriptor slots and the tables made in
     /// them stay: the parts before the cut have not run yet, and they are
     /// given back when the title's list is reset.
-    /// shortcut: the render target views are made again from the handles'
-    /// descriptors as they are now, not as they were when the title set
-    /// the targets (a descriptor rewritten in between names another view).
+    /// The render target and depth descriptors are the copies from the bind,
+    /// not the mutable slots (which may have been rewritten or recycled).
+    /// Resources themselves retain the existing command-list lifetime contract.
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
@@ -1618,8 +1643,7 @@ impl State {
         }
         self.host_targets = None;
         if self.targets_set {
-            let handles = std::mem::take(&mut self.target_handles);
-            self.set_targets(list, &handles, self.depth_handle);
+            self.apply_targets(list);
         }
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
@@ -6160,6 +6184,69 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    fn target_keys(bindings: &super::TargetBindings) -> (Vec<Option<(usize, [u32; 7])>>, Option<(usize, [u32; 7])>) {
+        (bindings.records().map(|(_, r)| r.map(|r| r.key())).collect(),
+         bindings.depth_record().map(|r| r.key()))
+    }
+
+    #[test]
+    fn target_replay_direct_and_recorded_views_survive_descriptor_rewrites() {
+        use crate::descriptor::{create_dsv, create_rtv};
+        use super::TargetBindings;
+        let mut slots = [[0u64; 16]; 3];
+        let a = slots[0].as_mut_ptr() as u64;
+        let b = slots[1].as_mut_ptr() as u64;
+        let d = slots[2].as_mut_ptr() as u64;
+        let null = std::ptr::null();
+        let color = [28, 4, 0, 0, 0, 0];
+        let depth = [40, 3, 0, 0, 0, 0];
+        create_rtv(null, 0x1000usize as _, &color, a);
+        create_rtv(null, null, &color, b); // typed null
+        create_dsv(null, 0x2000usize as _, &depth, d);
+        let mut direct = TargetBindings::default();
+        direct.remember(&[a, 0, b], d);
+        let expected = target_keys(&direct);
+        assert_eq!(expected.0.iter().map(|v| v.map(|v| v.0)).collect::<Vec<_>>(), vec![Some(0x1000), None, Some(0)]);
+        assert_eq!(expected.1.unwrap().0, 0x2000);
+
+        // The thin front copies descriptors to its stream at the call.
+        let mut stream = slots;
+        let ra = stream[0].as_mut_ptr() as u64;
+        let rb = stream[1].as_mut_ptr() as u64;
+        let rd = stream[2].as_mut_ptr() as u64;
+        create_rtv(null, 0x3000usize as _, &color, a);
+        create_dsv(null, 0x4000usize as _, &depth, d);
+        let mut recorded = TargetBindings::default();
+        recorded.remember(&[ra, 0, rb], rd);
+        assert_eq!(target_keys(&recorded), expected);
+        assert_eq!(target_keys(&direct), expected, "direct replay retains original views");
+        // Once the command was translated, its copied descriptor memory
+        // can be recycled; state must not depend on it on later replay.
+        stream.fill([0; 16]);
+        assert_eq!(target_keys(&recorded), expected, "recorded replay retains original views");
+        assert_eq!(stream[0][0], 0);
+    }
+
+    #[test]
+    fn target_replay_rebinding_replaces_old_state_and_reset_clears_it() {
+        use crate::descriptor::{create_dsv, create_rtv};
+        let mut slot = [0u64; 16];
+        let h = slot.as_mut_ptr() as u64;
+        let null = std::ptr::null();
+        let desc = [28, 4, 0, 0, 0, 0];
+        create_rtv(null, 0x1000usize as _, &desc, h);
+        let mut state = super::State::default();
+        state.bound_targets.remember(&[h], 0);
+        assert_eq!(target_keys(&state.bound_targets).0[0].unwrap().0, 0x1000);
+        create_dsv(null, 0x2000usize as _, &desc, h);
+        state.bound_targets.remember(&[], h);
+        assert!(target_keys(&state.bound_targets).0.is_empty());
+        assert_eq!(target_keys(&state.bound_targets).1.unwrap().0, 0x2000);
+        state.reset(null);
+        assert_eq!(target_keys(&state.bound_targets), (vec![], None));
+        assert!(!state.targets_set);
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {
