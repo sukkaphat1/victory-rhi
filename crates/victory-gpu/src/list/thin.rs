@@ -1324,6 +1324,7 @@ mod tests {
             kind: 0,
             put: [0; 5],
             reserved: [0; 64],
+            inline_flags: [0; 4],
             graphics_root_headers: [0; 128],
             compute_root_headers: [0; 128],
             pipeline_shadow: [0; 8],

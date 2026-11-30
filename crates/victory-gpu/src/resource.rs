@@ -4197,6 +4197,111 @@ mod tests {
         }
     }
 
+    /// Exercise actual graphics clear/copy calls in the same order through
+    /// immediate and thin list tables. The thin recording retains the
+    /// explicit copy source even if the caller releases it before close.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "physical D3D12 comparison; run once per VICTORY_THIN mode"]
+    fn ordered_target_clears_and_copies_survive_recording() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let host = crate::host::host().expect("physical GPU required");
+        let null = std::ptr::null();
+        let rgba = ResourceDesc { flags: 1, ..texture(4, 4, 28, 1) };
+        let make = || {
+            let mut image = null;
+            assert_eq!(create_committed(null, &PROPERTIES, 0, &rgba, 4, null.cast(), &RESOURCE_IIDS[0], &mut image), S_OK);
+            image
+        };
+        let source = make();
+        let targets = [make(), make()];
+        let queue_iid = guid(0x0ec870a6, 0x5d7e, 0x4c22, [0x8c,0xfc,0x5b,0xaa,0xe0,0x76,0x16,0xed]);
+        let allocator_iid = guid(0x6102dee4, 0xaf59, 0x4b09, [0xb9,0x99,0xb4,0x4d,0x73,0xf0,0x9b,0x24]);
+        let list_iid = guid(0x5b160d0f, 0xac1b, 0x4185, [0x8b,0xa8,0xb3,0xae,0x42,0xa5,0xa4,0x55]);
+        let (mut queue, mut allocator, mut list) = (null, null, null);
+        let queue_desc = [0u32;4];
+        assert_eq!(crate::queue::create(null, queue_desc.as_ptr().cast(), &queue_iid, &mut queue), S_OK);
+        assert_eq!(crate::list::create_allocator(null, 0, &allocator_iid, &mut allocator), S_OK);
+        assert_eq!(crate::list::create_list(null, 0, 0, allocator, null, &list_iid, &mut list), S_OK);
+        let thin = std::env::var_os("VICTORY_THIN").is_some_and(|v| v == "1");
+        assert_eq!(crate::list::thin::on(), thin);
+        let mut record = [0u64;16];
+        let handle = record.as_mut_ptr() as u64;
+        crate::descriptor::create_rtv(null, source, null.cast(), handle);
+        type Clear = extern "system" fn(This, u64, *const [f32;4], u32, *const u8);
+        type Copy = extern "system" fn(This, This, This);
+        for (target, color) in targets.into_iter().zip([[1.,0.,0.,1.],[0.,1.,0.,1.]]) {
+            slot::<Clear>(list, 0x1a0)(list, handle, &color, 0, null.cast());
+            slot::<Copy>(list, 0x88)(list, target, source);
+        }
+        // The recorded clear arguments must not refer back to this record.
+        crate::descriptor::create_rtv(null, targets[0], null.cast(), handle);
+        if thin {
+            assert!(slot::<Release>(source, 0x10)(source) > 0, "copy source must remain owned by the recording");
+        }
+        assert_eq!(slot::<extern "system" fn(This)->HRESULT>(list, 0x48)(list), S_OK);
+        slot::<extern "system" fn(This,u32,*const This)>(queue,0x50)(queue,1,&list);
+        crate::queue::before_sync();
+        crate::host::settle_now(0);
+        if !thin {
+            assert_eq!(slot::<Release>(source, 0x10)(source), 0);
+        }
+        let readback = host.read_back_buffer(2048).unwrap();
+        let back = host.new_list().unwrap();
+        for (i, target) in targets.into_iter().enumerate() {
+            let native = host_resource(target).unwrap();
+            let (_, before) = host_transition(target, 0x800).unwrap();
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(native.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(readback.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: i as u64 * 1024,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: 4, Height: 4, Depth: 1, RowPitch: 256,
+                        },
+                    }
+                },
+            };
+            unsafe {
+                back.list.ResourceBarrier(&[crate::host::transition(native, D3D12_RESOURCE_STATES(before as i32), D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                back.list.CopyTextureRegion(&dst,0,0,0,&src,None);
+            }
+            // These location structures do not own the resource references
+            // after recording; release our temporary clones.
+            drop(std::mem::ManuallyDrop::into_inner(src.pResource));
+            drop(std::mem::ManuallyDrop::into_inner(dst.pResource));
+        }
+        back.close();
+        host.execute_sync_internal(&back);
+        unsafe {
+            let mut mapped = std::ptr::null_mut();
+            readback.Map(0,None,Some(&mut mapped)).unwrap();
+            let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(),2048);
+            for (i, color) in [[255,0,0,255],[0,255,0,255]].into_iter().enumerate() {
+                for row in 0..4 {
+                    let at = i*1024+row*256;
+                    for pixel in bytes[at..at+16].chunks_exact(4) {
+                        assert_eq!(pixel, color, "target {i}, row {row}");
+                    }
+                }
+            }
+            readback.Unmap(0,None);
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+        }
+        for target in targets { slot::<Release>(target,0x10)(target); }
+        slot::<Release>(list,0x10)(list);
+        slot::<Release>(allocator,0x10)(allocator);
+        slot::<Release>(queue,0x10)(queue);
+        eprintln!("actual thin={thin}: 128 graphics clear/copy bytes matched");
+    }
+
     /// A 16-bit depth texture the title also asks unordered access for gets
     /// a colour twin, and the host copies one into the other, both ways: a
     /// pattern put into the twin is copied to the depth texture, the twin
