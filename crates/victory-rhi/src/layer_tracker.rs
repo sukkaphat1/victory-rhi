@@ -422,6 +422,16 @@ fn add_record(
     Ok(())
 }
 
+/// Only the front end has the enable-byte early return. A direct tracker
+/// call still needs its state and barrier snapshot even when that byte is
+/// not one (the model's alias-member front calls are gated separately).
+fn plan_front(ctx: usize, tex: usize) -> Result<Plan, usize> {
+    if rd::<u8>(ctx + m::CTX_ENABLE) != 1 {
+        return Ok(Plan::default());
+    }
+    plan(ctx, tex)
+}
+
 /// The regions a call of the front end or the tracker for `(ctx, tex)` may write, from the state before it: this
 /// context's own fields of the texture's record, its column, the pool cursor and the chain tails (and what they point
 /// at), the nodes (existing, and the room the next ones take from the pool), and the tail of the barrier arrays of
@@ -429,9 +439,6 @@ fn add_record(
 /// class).
 fn plan(ctx: usize, tex: usize) -> Result<Plan, usize> {
     let mut p = Plan::default();
-    if rd::<u8>(ctx + m::CTX_ENABLE) != 1 {
-        return Ok(p);
-    }
     let b = base();
     // pointers the call would follow: a null or wild one is not bounded (and not read here)
     let ok = |p: usize| (0x1_0000..0x7FFF_FFFF_FFFF).contains(&p);
@@ -808,7 +815,7 @@ extern "win64" fn w_front(ctx: usize, flag: u32, tex: usize, range: *const u8, u
     let r = range_at(range);
     checked(
         &FRONT.stats,
-        if lock.0.is_some() { plan(ctx, tex) } else { Err(R_BUSY) },
+        if lock.0.is_some() { plan_front(ctx, tex) } else { Err(R_BUSY) },
         || orig(ctx, flag, tex, range, usage),
         |ov| m::front(ov, ctx, flag as u8, tex, r, usage as u16),
         || {
@@ -1435,5 +1442,66 @@ mod tests {
     #[test]
     fn alias_first_use_second_node_difference_is_detected() {
         assert_eq!(alias_first_uses(true), (0, 1, 0));
+    }
+
+    // The front gate does not gate a direct call to the track model.
+    // Compare the same model over live and scratch hosts, not captured
+    // original instructions.
+    fn direct_track_disabled_case(thunk: usize, corrupt: bool) {
+        let _g = ARENA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut arena = Arena::new();
+        let b = arena.base();
+        BASE.store(b, Relaxed);
+        let texs = arena_world(&mut arena, thunk, 2, &[(1, 1, 5, 7)]);
+        arena.put(CTX + m::CTX_ENABLE, &[0]);
+        let ctx = CTX + b;
+        let tex = texs[0];
+        let state = b + 0xD40_0000 + 0x84 + 3 * 8;
+        let stats = Stats::new("TRACKER_TRACK");
+        let p = plan(ctx, tex);
+        assert!(checked(
+            &stats, p,
+            || {
+                let r = m::track(&mut Live, ctx, 0, tex, m::FULL, 6, 0);
+                assert_eq!(rd::<u32>(state), 6);
+                if corrupt { wr::<u32>(state, 9); }
+                r
+            },
+            |ov| m::track(ov, ctx, 0, tex, m::FULL, 6, 0),
+            String::new, (0, 0),
+        ));
+        let got = (stats.matches.load(Relaxed), stats.mismatches.load(Relaxed), stats.skipped.load(Relaxed));
+        assert_eq!(got, if corrupt { (0, 1, 0) } else { (1, 0, 0) });
+    }
+
+    #[test]
+    fn direct_track_disabled_graphics_match_is_judged() {
+        direct_track_disabled_case(m::EMIT_GFX_THUNK, false);
+    }
+
+    #[test]
+    fn direct_track_disabled_compute_difference_is_judged() {
+        direct_track_disabled_case(m::EMIT_COMPUTE_THUNK, true);
+    }
+
+    #[test]
+    fn direct_track_disabled_front_gate_control() {
+        let _g = ARENA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut arena = Arena::new();
+        let b = arena.base();
+        BASE.store(b, Relaxed);
+        let texs = arena_world(&mut arena, m::EMIT_GFX_THUNK, 2, &[(1, 1, 5, 7)]);
+        arena.put(CTX + m::CTX_ENABLE, &[0]);
+        let ctx = CTX + b;
+        let tex = texs[0];
+        let p = plan_front(ctx, tex).unwrap();
+        assert!(p.regions.is_empty(), "front can short-circuit without dereferencing texture");
+        let stats = Stats::new("TRACKER_FRONT");
+        checked(&stats, Ok(p),
+            || m::front(&mut Live, ctx, 0, tex, m::FULL, 6),
+            |ov| m::front(ov, ctx, 0, tex, m::FULL, 6),
+            String::new, (0, 0));
+        assert_eq!(stats.matches.load(Relaxed), 1);
+        assert_eq!(rd::<u32>(b + 0xD40_0000 + 0x84 + 3 * 8), 5);
     }
 }
