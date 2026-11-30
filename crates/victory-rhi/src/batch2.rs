@@ -37,6 +37,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 #[path = "state_address.rs"]
 mod state_address;
 
+#[path = "tracker_state.rs"]
+mod tracker_state;
+
 // ---- reading the title's memory (inputs, and the globals the original reads too) ----
 
 fn r8(a: usize) -> u8 {
@@ -650,6 +653,16 @@ pub(super) fn install(base: usize, size: usize) {
                     state_address::mark_installed(index);
                     eprintln!("VIctory: VICTORY_HOOK_{}=1", s.name);
                 }
+            } else if let Some((index, target, global_end)) = tracker_state::replacement(s) {
+                // The layer's comparison run must observe original behavior.
+                if super::layer_tracker::mode() == Mode::Check {
+                    eprintln!("VIctory: {} replacement skipped: tracker comparison mode", s.name);
+                    continue;
+                }
+                if global_end <= size && shadow::install_replacement(base, size, s, target).is_ok() {
+                    tracker_state::mark_installed(index);
+                    eprintln!("VIctory: VICTORY_HOOK_{}=1", s.name);
+                }
             }
             continue;
         }
@@ -669,7 +682,8 @@ pub(super) fn summary() -> Option<String> {
         .iter()
         .filter(|(s, _)| s.stats.installed.load(Relaxed) &&
             !ring_replacement(s).is_some_and(|(i, _)| RING_REPLACEMENTS[i].installed.load(Relaxed)) &&
-            !state_address::replacement(s).is_some_and(|(i, _, _)| state_address::installed(i)))
+            !state_address::replacement(s).is_some_and(|(i, _, _)| state_address::installed(i)) &&
+            !tracker_state::replacement(s).is_some_and(|(i, _, _)| tracker_state::installed(i)))
         .map(|(s, _)| s.stats.line())
         .collect();
     (!parts.is_empty()).then(|| parts.join("; "))
@@ -688,6 +702,9 @@ pub(super) fn ring_summary() -> Option<String> {
 
 #[cfg(feature = "diagnostics")]
 pub(super) fn address_summary() -> Option<String> { state_address::summary() }
+
+#[cfg(feature = "diagnostics")]
+pub(super) fn tracker_summary() -> Option<String> { tracker_state::summary() }
 
 // ---- the models that are pure functions of their inputs ----
 

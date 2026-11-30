@@ -407,7 +407,17 @@ chain B (`0x4DBE340`, `0x4DBE440`, `0x4DBE5F0` inline); `0x4DBE2C0` and `0x4DBF3
 `0x4DC0070` the emit on the compute list; `0x4DBFFB0` layout; `0x4DC0050` and `0x99F0` the texture barrier append.
 `0x4DBE1A0` (usage normalise) and `0x4DBE5E0` (chain B node init) are inlined as Rust and not patched (their only callers
 are replaced functions); the range helpers (`0x4DBE170`, `0x4DBE190`, `0x4DBE210`) and the sync/access tables
-(`0x4E3A780`, `0x4E3A820`) are used as the batch 2 models and stay the title's for their other callers. The barrier
+(`0x4E3A780`, `0x4E3A820`) use the batch 2 models. Their other callers can opt into
+the existing byte-checked batch 2 entrypoints with `VICTORY_HOOK_RANGE_SELECT=1`,
+`VICTORY_HOOK_RANGE_DEFAULT=1`, `VICTORY_HOOK_RANGE_PACK=1`,
+`VICTORY_HOOK_USAGE_SYNC=1`, `VICTORY_HOOK_USAGE_ACCESS=1`. The record size
+entrypoint `0x4DBD8F0` likewise supports `VICTORY_HOOK_TRACK_RECORD_SIZE=1`
+for valid record ids. All six remain off by default; the layer's check mode
+suppresses replacement so it observes original behavior. The range operations
+write only six bytes, respect the original explicit/whole/default branches,
+and defer uncertain overlapping input/output to the original. Record size
+uses the live record table and count without changing ownership. These
+replacements do not modify chain layout, resolver, or retirement. The barrier
 appends of the other kinds (`0x95E0` buffer, `0x97F0` whole-resource texture, and the compute twins `0x9C30`, `0x9E40`,
 `0xA130`) are ported as Rust for the tracker's own use; the title's copies stay for their other callers and write the
 same arrays.
