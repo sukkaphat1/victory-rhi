@@ -444,11 +444,28 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// A resolved request can own a slice before its first commitment.
+    /// Once exposed, its physical identity must never be rearranged.
+    exposed: Box<[AtomicU64]>,
     /// What the title asked of the pages (`XMemAllocatePhysicalPages`), for the census.
     flags: u64,
 }
 
 impl Section {
+    fn expose(&self, index: usize) {
+        self.exposed[index / 64].fetch_or(1 << (index % 64), Ordering::AcqRel);
+    }
+
+    fn fresh(&self, index: usize) -> bool {
+        let bit = 1 << (index % 64);
+        (self.exposed[index / 64].load(Ordering::Acquire)
+            | self.committed[index / 64].load(Ordering::Acquire)) & bit == 0
+    }
+
+    fn committed(&self, index: usize, n: usize) -> bool {
+        (index..index + n).all(|p| self.committed[p / 64].load(Ordering::Acquire) & (1 << (p % 64)) != 0)
+    }
+
     /// Where bytes of `n` pages from page `index` on can be written,
     /// whether or not the pages are mapped anywhere, committed.
     ///
@@ -577,6 +594,61 @@ impl Physical {
                 section: s.section.clone(),
             })
     }
+
+    /// Keep the whole old views (including neighbours of a split) alive
+    /// until the mapping transaction has succeeded or been restored.
+    fn snapshot(&self, base: usize, len: usize) -> Vec<SavedView> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let end = base.saturating_add(len);
+        let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+        self.views.range(..end).rev()
+            .take_while(|&(&at, view)| at.saturating_add(view.0) > base)
+            .map(|(&at, (size, slice))| SavedView {
+                at, size: *size, slice: slice.clone(), lazy: lazy.contains_key(&at),
+            }).collect()
+    }
+}
+
+struct SavedView {
+    at: usize,
+    size: usize,
+    slice: Slice,
+    lazy: bool,
+}
+
+/// Restore missing old pages without replacing a surviving host view.
+/// A second host refusal cannot be made atomic; report it and keep our
+/// tables truthful. Every restored page gets its original section/index.
+fn restore_missing(physical: &mut Physical, before: &[SavedView]) -> bool {
+    let mut ok = true;
+    for old in before {
+        for k in (0..old.size).step_by(PAGE) {
+            let at = old.at + k;
+            let slice = Slice { section: old.slice.section.clone(), index: old.slice.index + k / PAGE };
+            if let Some(live) = physical.slice_at(at) {
+                ok &= Arc::ptr_eq(&live.section, &slice.section) && live.index == slice.index;
+            } else {
+                ok &= if old.lazy {
+                    map_lazy(physical, at, PAGE, slice, None)
+                } else {
+                    map(physical, at, PAGE, slice)
+                };
+            }
+        }
+    }
+    if !ok {
+        tracing::warn!("physical mapping rollback could not restore every old page");
+    }
+    ok
+}
+
+fn rollback(physical: &mut Physical, base: usize, changed: usize, before: &[SavedView]) {
+    // Only the successfully installed replacement prefix is ours to remove.
+    // Never discard a surviving host view merely to make the books agree.
+    let _ = unmap(physical, base, changed);
+    restore_missing(physical, before);
 }
 
 /// The title's pages by number.
@@ -770,6 +842,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         pages: n,
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        exposed: (0..n.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
         flags,
     });
     let mut table = page_table_mut();
@@ -841,7 +914,7 @@ impl View {
             return None;
         }
         let view = View { at, len };
-        if !commit(at.Value as usize, len) {
+        if !slice.section.commit_shown(slice.index, at.Value as usize, len) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }
@@ -878,6 +951,7 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
             tracing::warn!(page, offset, len, "a physical page the title does not own (any more)");
             return None;
         };
+        slice.section.expose(slice.index);
         match runs.last_mut() {
             Some((first, n))
                 if Arc::ptr_eq(&first.section, &slice.section)
@@ -1372,7 +1446,7 @@ fn arrange(base: usize, pages: &[usize]) {
         }
         return;
     }
-    let fresh = |index: usize| section.committed[index / 64].load(Ordering::Acquire) >> (index % 64) & 1 == 0;
+    let fresh = |index: usize| section.fresh(index);
     // Which number has which slice of the section.
     let mut owner: HashMap<usize, usize> = table
         .pages
@@ -1432,6 +1506,12 @@ pub extern "system" fn XMemMapPhysicalPages(
 /// touched ([`lazy_views`], [`soft_views`]).
 fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) -> *mut c_void {
     let base = address as usize;
+    let Some(len) = n.checked_mul(PAGE).filter(|&len| base.checked_add(len).is_some() && len <= isize::MAX as usize) else {
+        return std::ptr::null_mut();
+    };
+    if base == 0 || base % PAGE != 0 {
+        return std::ptr::null_mut();
+    }
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
@@ -1455,31 +1535,39 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
-    unmap(&mut physical, base, n * PAGE);
-    let Some(pages) = pages else {
-        return address;
-    };
-    let slices: Vec<Option<Slice>> = {
+    let slices = if let Some(pages) = &pages {
         let table = page_table();
-        pages.iter().map(|page| table.pages.get(page).cloned()).collect()
-    };
-    let mut i = 0;
-    while i < n {
-        let Some(first) = slices[i].clone() else {
-            tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
+        let Some(slices) = pages.iter().map(|page| table.pages.get(page).cloned()).collect::<Option<Vec<_>>>() else {
+            tracing::warn!("XMemMapPhysicalPages: unknown page");
             return std::ptr::null_mut();
         };
+        for slice in &slices {
+            slice.section.expose(slice.index);
+        }
+        slices
+    } else {
+        Vec::new()
+    };
+    let before = physical.snapshot(base, len);
+    if !unmap(&mut physical, base, len) {
+        return std::ptr::null_mut();
+    }
+    if pages.is_none() {
+        return address;
+    }
+    let mut i = 0;
+    while i < n {
+        let first = slices[i].clone();
         // One view per run of consecutive slices of one section.
         let run = 1 + slices[i + 1..]
             .iter()
             .zip(1..)
             .take_while(|&(slice, k)| {
-                slice.as_ref().is_some_and(|s| {
-                    Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k
-                })
+                Arc::ptr_eq(&slice.section, &first.section) && slice.index == first.index + k
             })
             .count();
         if !place(&mut physical, base + i * PAGE, run * PAGE, first, lazy.then_some(Soft::NotedPool)) {
+            rollback(&mut physical, base, i * PAGE, &before);
             return std::ptr::null_mut();
         }
         i += run;
@@ -1547,13 +1635,23 @@ fn alias(to: u64, from: u64, len: u64) -> bool {
 /// books alone ([`soft_views`]), a page each.
 fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
+    if to == 0 || to % PAGE != 0 || from % PAGE != 0 || len % PAGE != 0
+        || to.checked_add(len).is_none() || from.checked_add(len).is_none() {
+        return false;
+    }
     let lazy = lazy.then_some(Soft::NotedCopies);
     let _busy = Busy::begin();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap (taken
     // before the views, as there).
     let _changing = victory_gpu::title_memory_remapping();
     let mut physical = physical();
-    unmap(&mut physical, to, len);
+    // Preserve the existing non-overlapping alias prefix semantics when a
+    // source page is absent (see a_copy_of_consecutive_pages_shows_them_through_one_view).
+    // Host failures, unlike an absent source, must attempt restoration.
+    let before = physical.snapshot(to, len);
+    if !unmap(&mut physical, to, len) {
+        return false;
+    }
     if from == 0 {
         return true;
     }
@@ -1562,9 +1660,11 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
     if to < from + len && from < to + len {
         for k in (0..len).step_by(PAGE) {
             let Some(slice) = physical.slice_at(from + k) else {
+                rollback(&mut physical, to, k, &before);
                 return false;
             };
             if !place(&mut physical, to + k, PAGE, slice, lazy) {
+                rollback(&mut physical, to, k, &before);
                 return false;
             }
         }
@@ -1599,6 +1699,7 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
             let one = run > 1
                 && if one_placeholder(&mut physical, base, len) {
                     if !map(&mut physical, base, len, slices[k].clone()) {
+                        rollback(&mut physical, to, k * PAGE, &before);
                         return false;
                     }
                     true
@@ -1612,6 +1713,7 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
             if !one {
                 for page in k..k + run {
                     if !map(&mut physical, to + page * PAGE, PAGE, slices[page].clone()) {
+                        rollback(&mut physical, to, page * PAGE, &before);
                         return false;
                     }
                 }
@@ -1622,6 +1724,7 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
     }
     for (k, slice) in slices.into_iter().enumerate() {
         if !place(&mut physical, to + k * PAGE, PAGE, slice, lazy) {
+            rollback(&mut physical, to, k * PAGE, &before);
             return false;
         }
     }
@@ -1733,10 +1836,12 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
                 break;
             }
             let slice = from.map(|from| physical.slice_at(from));
-            ok &= !matches!(slice, Some(None));
             touched.insert(to);
-            ops.push(Op::new(to, slice.flatten()));
             at += 1;
+            match slice {
+                Some(None) => ok = false, // missing source is not an unmap
+                _ => ops.push(Op::new(to, slice.flatten())),
+            }
         }
         ok &= change(&mut physical, ops);
     }
@@ -1768,6 +1873,11 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
                 if page != 0 && slice.is_none() {
                     tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
                     ok = false;
+                    at += 1;
+                    continue;
+                }
+                if let Some(slice) = &slice {
+                    slice.section.expose(slice.index);
                 }
                 ops.push(Op::new(to, slice));
                 at += 1;
@@ -1892,15 +2002,25 @@ struct Op {
     had: bool,
     /// The placeholder is the page's own (or will be, after the unmapping).
     own: bool,
+    /// Ownership of the previous real mapping, retained until the host
+    /// result is known (including a failed unmap).
+    old: Option<Slice>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Done,
+    UnmapFailed,
+    MapFailed,
 }
 
 impl Op {
     fn new(at: usize, slice: Option<Slice>) -> Op {
-        Op { at, slice, had: false, own: false }
+        Op { at, slice, had: false, own: false, old: None }
     }
 
     /// The system calls; whether the host did as asked.
-    fn run(&self) -> bool {
+    fn run(&self) -> Outcome {
         if self.had {
             // SAFETY: a view we mapped; it becomes a placeholder again.
             let gone = counted(Call::Unmap, || unsafe {
@@ -1911,13 +2031,13 @@ impl Op {
                 )
             });
             if gone == 0 {
-                return false;
+                return Outcome::UnmapFailed;
             }
         }
         let Some(slice) = &self.slice else {
-            return true;
+            return Outcome::Done;
         };
-        show(self.at, PAGE, slice, self.own)
+        if show(self.at, PAGE, slice, self.own) { Outcome::Done } else { Outcome::MapFailed }
     }
 }
 
@@ -1925,8 +2045,13 @@ impl Op {
 /// the pages goes, then the system calls, then what is there now is noted.
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
-fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
-    for op in &mut ops {
+fn change(physical: &mut Physical, ops: Vec<Op>) -> bool {
+    change_with(physical, ops, pool::all)
+}
+
+fn change_with(physical: &mut Physical, mut ops: Vec<Op>, execute: impl FnOnce(Vec<Op>) -> Vec<(Op, Outcome)>) -> bool {
+    let mut ok = true;
+    ops.retain_mut(|op| {
         let there = physical
             .views
             .range(..=op.at)
@@ -1938,6 +2063,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
                     census::unview(op.at, size);
                     shown_mut().forget(op.at, size, &slice);
+                    op.old = Some(slice);
                 }
                 victory_gpu::title_memory_unmapping(op.at, PAGE);
                 physical.holes.remove(&op.at);
@@ -1948,18 +2074,22 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                         physical.holes.insert(op.at, PAGE);
                     }
                     op.own = true;
-                    continue;
+                    return true;
                 }
                 (op.had, op.own) = (true, lean());
             }
             // Part of a larger view.
             Some(_) => {
-                unmap(physical, op.at, PAGE);
+                op.old = physical.slice_at(op.at);
+                if !unmap(physical, op.at, PAGE) {
+                    ok = false;
+                    return false;
+                }
             }
             None => {}
         }
         if op.had {
-            continue;
+            return true;
         }
         op.own = physical.holes.remove(&op.at) == Some(PAGE) && lean();
         if op.slice.is_some() && !op.own {
@@ -1969,23 +2099,35 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             split(op.at, PAGE);
             op.own = true;
         }
-    }
-    let done = pool::all(ops);
-    let mut ok = true;
+        true
+    });
+    let done = execute(ops);
     for (op, done) in done {
-        match op.slice {
-            Some(slice) if done => {
-                // As in `map`.
-                shown_mut().note(op.at, PAGE, &slice);
-                victory_gpu::title_memory_remapped(op.at, PAGE);
-                victory_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
-                census::view(op.at, PAGE, slice.section.flags);
-                physical.views.insert(op.at, (PAGE, slice));
+        match done {
+            Outcome::Done => {
+                if let Some(slice) = op.slice {
+                    publish_view(physical, op.at, PAGE, slice);
+                } else if op.had {
+                    physical.holes.insert(op.at, PAGE);
+                }
             }
-            None if op.had && done => {
-                physical.holes.insert(op.at, PAGE);
+            Outcome::UnmapFailed => {
+                // The old host view still exists. Re-publish the same
+                // section, not the requested replacement or a hole.
+                if let Some(old) = op.old {
+                    publish_view(physical, op.at, PAGE, old);
+                }
+                ok = false;
             }
-            _ => ok &= done,
+            Outcome::MapFailed => {
+                // A successful unmap followed by a failed map is a hole.
+                // Restore the previous page where possible.
+                remember_hole(physical, op.at, PAGE);
+                if let Some(old) = op.old {
+                    map(physical, op.at, PAGE, old);
+                }
+                ok = false;
+            }
         }
     }
     ok
@@ -1994,13 +2136,13 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
 /// The threads that do the system calls of [`change`].
 mod pool {
     use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-    use super::{Op, side_by_side};
+    use super::{Op, Outcome, side_by_side};
 
     struct Batch {
-        ops: Vec<(Op, AtomicBool)>,
+        ops: Vec<(Op, std::sync::atomic::AtomicU8)>,
         next: AtomicUsize,
         /// Ops not done yet.
         left: AtomicUsize,
@@ -2015,7 +2157,7 @@ mod pool {
                 let Some((op, done)) = self.ops.get(i) else {
                     return;
                 };
-                done.store(op.run(), Ordering::Release);
+                done.store(op.run() as u8, Ordering::Release);
                 if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
                     *self.over.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
                     self.over.1.notify_all();
@@ -2068,7 +2210,7 @@ mod pool {
     }
 
     /// Runs `ops`; each with whether the host did it.
-    pub(super) fn all(ops: Vec<Op>) -> Vec<(Op, bool)> {
+    pub(super) fn all(ops: Vec<Op>) -> Vec<(Op, Outcome)> {
         // Waking the others takes longer than a few quick calls.
         if ops.len() < 3 {
             return ops
@@ -2081,7 +2223,7 @@ mod pool {
         }
         let n = ops.len();
         let batch = Arc::new(Batch {
-            ops: ops.into_iter().map(|op| (op, AtomicBool::new(false))).collect(),
+            ops: ops.into_iter().map(|op| (op, std::sync::atomic::AtomicU8::new(0))).collect(),
             next: AtomicUsize::new(0),
             left: AtomicUsize::new(n),
             over: Default::default(),
@@ -2104,8 +2246,13 @@ mod pool {
             .ops
             .iter()
             .map(|(op, done)| {
-                let op = Op { at: op.at, slice: op.slice.clone(), had: op.had, own: op.own };
-                (op, done.load(Ordering::Acquire))
+                let op = Op { at: op.at, slice: op.slice.clone(), had: op.had, own: op.own, old: op.old.clone() };
+                let outcome = match done.load(Ordering::Acquire) {
+                    x if x == Outcome::Done as u8 => Outcome::Done,
+                    x if x == Outcome::UnmapFailed as u8 => Outcome::UnmapFailed,
+                    _ => Outcome::MapFailed,
+                };
+                (op, outcome)
             })
             .collect()
     }
@@ -2121,8 +2268,20 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
 fn map_as(physical: &mut Physical, base: usize, len: usize, slice: Slice, quiet: bool) -> bool {
     let own = physical.holes.remove(&base) == Some(len) && lean();
     if !show_as(base, len, &slice, own, quiet) {
+        remember_hole(physical, base, len);
         return false;
     }
+    publish_view(physical, base, len, slice);
+    true
+}
+
+fn remember_hole(physical: &mut Physical, base: usize, len: usize) {
+    if one_placeholder_there(base, len) {
+        physical.holes.insert(base, len);
+    }
+}
+
+fn publish_view(physical: &mut Physical, base: usize, len: usize, slice: Slice) {
     // Noted before the GPU side is told: bytes DirectStorage put in earlier,
     // without notice at these addresses ([`WriteTarget::notify`]), are there by
     // the time the copies of them go.
@@ -2133,7 +2292,6 @@ fn map_as(physical: &mut Physical, base: usize, len: usize, slice: Slice, quiet:
     victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
     census::view(base, len, slice.section.flags);
     physical.views.insert(base, (len, slice));
-    true
 }
 
 /// Cuts `[base, base + len)` out of the placeholder it is in (which fails
@@ -2157,6 +2315,16 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
 
 /// [`show`]; `quiet`: a failure to map is not said.
 fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bool {
+    // Commit before replacing the placeholder. A failed commit must not
+    // leave an untracked host mapping if its cleanup unmap also fails.
+    // Section commitment is shared by all views of the same pages.
+    let n = len / PAGE;
+    if (!lean() || !slice.section.committed(slice.index, n))
+        && (if lean() { slice.section.window(slice.index, n).is_none() } else { true })
+        && View::map(slice, n).is_none()
+    {
+        return false;
+    }
     let map_view = || {
         // SAFETY: maps the section over a placeholder; acts only on one.
         counted(Call::Map, || unsafe {
@@ -2188,11 +2356,6 @@ fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bo
             error = %std::io::Error::last_os_error(),
             "mapping physical pages failed (not a placeholder?)"
         );
-        return false;
-    }
-    if !slice.section.commit_shown(slice.index, base, len) {
-        // SAFETY: the view just mapped, back to a placeholder.
-        unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
         return false;
     }
     true
@@ -2260,14 +2423,36 @@ fn commit_limit_message(
 
 /// Returns `[base, base + len)` to placeholders; views reaching past it
 /// are mapped again outside it.
-fn unmap(physical: &mut Physical, base: usize, len: usize) {
+fn unmap(physical: &mut Physical, base: usize, len: usize) -> bool {
+    unmap_with(physical, base, len, |at| {
+        // SAFETY: a view we mapped; it becomes a placeholder again.
+        counted(Call::Unmap, || unsafe {
+            UnmapViewOfFile2(
+                GetCurrentProcess(),
+                MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void },
+                MEM_PRESERVE_PLACEHOLDER,
+            )
+        }) != 0
+    })
+}
+
+fn unmap_with(physical: &mut Physical, base: usize, len: usize, host_unmap: impl FnMut(usize) -> bool) -> bool {
+    let before = physical.snapshot(base, len);
+    let ok = unmap_inner(physical, base, len, host_unmap);
+    if !ok {
+        restore_missing(physical, &before);
+    }
+    ok
+}
+
+fn unmap_inner(physical: &mut Physical, base: usize, len: usize, mut host_unmap: impl FnMut(usize) -> bool) -> bool {
     // No bytes: no view to return. The search below would still find the
     // view holding `base` and cut it in two there, and its range of views
     // starting inside would run backwards (which `BTreeMap` panics on).
     if len == 0 {
-        return;
+        return true;
     }
-    let end = base + len;
+    let Some(end) = base.checked_add(len) else { return false; };
     // Views do not overlap: the one holding `base`, then those starting
     // inside (the GPU's page mappings make one view per page).
     let first = physical
@@ -2299,36 +2484,35 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             if at >= base && at + size <= end {
                 physical.holes.insert(at, size);
             }
-            if at < base {
-                map_lazy(physical, at, base - at, slice.clone(), None);
-            }
-            if at + size > end {
+            let left = at >= base || map_lazy(physical, at, base - at, slice.clone(), None);
+            let right = if at + size > end {
                 let index = slice.index + (end - at) / PAGE;
-                map_lazy(physical, end, at + size - end, Slice { index, ..slice }, None);
+                map_lazy(physical, end, at + size - end, Slice { index, ..slice }, None)
+            } else { true };
+            if !left || !right {
+                return false;
             }
             continue;
         }
-        // SAFETY: a view we mapped; it becomes a placeholder again.
-        let gone = counted(Call::Unmap, || unsafe {
-            UnmapViewOfFile2(
-                GetCurrentProcess(),
-                MEMORY_MAPPED_VIEW_ADDRESS {
-                    Value: at as *mut c_void,
-                },
-                MEM_PRESERVE_PLACEHOLDER,
-            )
-        });
-        if gone != 0 && at >= base && at + size <= end {
-            physical.holes.insert(at, size);
+        if !host_unmap(at) {
+            // No host change occurred. Re-publish the old identity and
+            // reopen guards invalidated by the pre-unmap notification.
+            publish_view(physical, at, size, slice);
+            return false;
         }
-        if at < base {
-            map(physical, at, base - at, slice.clone());
-        }
-        if at + size > end {
+        physical.holes.insert(at, size);
+        let left = at >= base || map(physical, at, base - at, slice.clone());
+        let right = if at + size > end {
             let index = slice.index + (end - at) / PAGE;
-            map(physical, end, at + size - end, Slice { index, ..slice });
+            map(physical, end, at + size - end, Slice { index, ..slice })
+        } else { true };
+        if !left || !right {
+            // Do not claim the requested unmap succeeded if an untouched
+            // neighbour could not be restored. Keep only actual mappings.
+            return false;
         }
     }
+    true
 }
 
 /// Whether the title's own mapping calls (`XMemMapPhysicalPages`) map
@@ -2814,6 +2998,12 @@ fn materialize_for(at: usize, len: usize, touch: Touch) -> bool {
         };
         // Its own placeholder is there ([`map_lazy`]).
         let made = show(base, size, &slice, true);
+        if !made {
+            // The placeholder remains and the lazy view still owns its
+            // section. A later fault can retry; do not publish it as real.
+            all = false;
+            continue;
+        }
         unlazy(base);
         // Read-write, and there: the title writes through it from now on
         // with no fault. What the GPU side guarded of it in its books, and
@@ -3132,6 +3322,134 @@ mod tests {
         unsafe { at(3).cast::<u32>().write(7) };
         assert_eq!(XMemMapPhysicalPages(base, 4, std::ptr::null()), base);
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn xmem_transaction_failed_unmap_keeps_last_view_and_io_owner() {
+        let pages = allocate(1);
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!at.is_null());
+        assert_eq!(XMemMapPhysicalPages(at, 1, pages.as_ptr()), at);
+        let target = WriteTarget::new(&pages, 7, 3).unwrap();
+        let section = Arc::downgrade(&target.runs[0].0.section);
+        let (go, wait) = std::sync::mpsc::channel();
+        let io = std::thread::spawn(move || {
+            wait.recv().unwrap();
+            target.write_bytes(&[3, 4, 5]).unwrap();
+            target.notify();
+            target
+        });
+        assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
+        {
+            let _changing = victory_gpu::title_memory_remapping();
+            let mut physical = physical();
+            assert!(!unmap_with(&mut physical, at as usize, PAGE, |_| false));
+            assert!(physical.slice_at(at as usize).is_some());
+            assert!(!physical.holes.contains_key(&(at as usize)));
+        }
+        go.send(()).unwrap();
+        let target = io.join().unwrap();
+        assert_eq!(target.shown_written(), vec![(at as usize + 7, 3)]);
+        assert_eq!(unsafe { std::slice::from_raw_parts(at.cast::<u8>().add(7), 3) }, &[3, 4, 5]);
+        assert_eq!(XMemMapPhysicalPages(at, 1, std::ptr::null()), at);
+        assert!(target.shown_written().is_empty());
+        assert!(section.upgrade().is_some(), "I/O still owns the section");
+        drop(target);
+        assert!(section.upgrade().is_none(), "final owner releases the section");
+        assert_eq!(title_virtual_free(at, 0, MEM_RELEASE), 1);
+    }
+
+    #[test]
+    fn xmem_transaction_partial_unmap_failure_restores_earlier_view() {
+        let pages = allocate(2);
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let second = at.wrapping_byte_add(PAGE);
+        assert_eq!(XMemMapPhysicalPages(at, 1, pages.as_ptr()), at);
+        assert_eq!(XMemMapPhysicalPages(second, 1, pages[1..].as_ptr()), second);
+        let target = WriteTarget::new(&pages, 0, 2 * PAGE).unwrap();
+        target.write_bytes(&vec![0x5a; 2 * PAGE]).unwrap();
+        {
+            let _changing = victory_gpu::title_memory_remapping();
+            let mut physical = physical();
+            let mut calls = 0;
+            assert!(!unmap_with(&mut physical, at as usize, 2 * PAGE, |base| {
+                calls += 1;
+                if calls == 2 { return false; }
+                unsafe {
+                    UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }, MEM_PRESERVE_PLACEHOLDER) != 0
+                }
+            }));
+            assert_eq!(calls, 2);
+        }
+        assert_eq!(target.shown_written(), vec![(at as usize, 2 * PAGE)]);
+        assert_eq!(unsafe { at.cast::<u8>().read() }, 0x5a);
+        assert_eq!(unsafe { second.cast::<u8>().read() }, 0x5a);
+        assert_eq!(XMemMapPhysicalPages(at, 2, std::ptr::null()), at);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        assert_eq!(title_virtual_free(at, 0, MEM_RELEASE), 1);
+        assert_eq!(title_virtual_free(second, 0, MEM_RELEASE), 1);
+    }
+
+    #[test]
+    fn xmem_transaction_scatter_failure_restores_old_identity() {
+        let pages = allocate(2);
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert_eq!(XMemMapPhysicalPages(at, 1, pages.as_ptr()), at);
+        let old = WriteTarget::new(&pages[..1], 0, 1).unwrap();
+        let new = WriteTarget::new(&pages[1..], 0, 1).unwrap();
+        for failure in [Outcome::UnmapFailed, Outcome::MapFailed] {
+            let _changing = victory_gpu::title_memory_remapping();
+            let mut physical = physical();
+            let slice = new.runs[0].0.clone();
+            assert!(!change_with(&mut physical, vec![Op::new(at as usize, Some(slice))], |ops| {
+                ops.into_iter().map(|op| {
+                    if failure == Outcome::MapFailed {
+                        // Exercise the real host unmap, then inject a refused replacement.
+                        assert_ne!(unsafe {
+                            UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at }, MEM_PRESERVE_PLACEHOLDER)
+                        }, 0);
+                    }
+                    (op, failure)
+                }).collect()
+            }));
+            assert_eq!(old.shown_written(), vec![(at as usize, 1)]);
+            assert!(new.shown_written().is_empty());
+        }
+        assert_eq!(XMemMapPhysicalPages(at, 1, std::ptr::null()), at);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        assert_eq!(title_virtual_free(at, 0, MEM_RELEASE), 1);
+    }
+
+    #[test]
+    fn xmem_transaction_unknown_page_is_not_an_unmap() {
+        let pages = allocate(2);
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert_eq!(XMemMapPhysicalPages(at, 2, pages.as_ptr()), at);
+        let unknown = [pages[0], 0x10];
+        assert!(XMemMapPhysicalPages(at, 2, unknown.as_ptr()).is_null());
+        assert!(!scatter(&[(at as usize, 0x10), (at as usize + PAGE, pages[1])]));
+        let target = WriteTarget::new(&pages, 0, 2 * PAGE).unwrap();
+        assert_eq!(target.shown_written(), vec![(at as usize, 2 * PAGE)]);
+        assert_eq!(XMemMapPhysicalPages(at, 2, std::ptr::null()), at);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        assert_eq!(title_virtual_free(at, 0, MEM_RELEASE), 1);
+    }
+
+    #[test]
+    fn xmem_transaction_resolved_io_prevents_slice_rearrangement() {
+        let base = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, GRAPHICS | ADDRESS_32BIT, PAGE_NOACCESS);
+        assert!(!base.is_null());
+        let pages = allocate(2);
+        let target = WriteTarget::new(&pages[..1], 0, 1).unwrap();
+        arrange(base as usize + PAGE, &pages[..1]);
+        assert_eq!(page_table().pages.get(&pages[0]).unwrap().index, target.runs[0].0.index);
+        assert_eq!(XMemMapPhysicalPages(base, 2, pages.as_ptr()), base);
+        target.write_bytes(&[0x73]).unwrap();
+        assert_eq!(unsafe { base.cast::<u8>().read() }, 0x73);
+        assert_eq!(unsafe { base.cast::<u8>().add(PAGE).read() }, 0);
+        assert_eq!(XMemMapPhysicalPages(base, 2, std::ptr::null()), base);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        assert_eq!(title_virtual_free(base, 0, MEM_RELEASE), 1);
     }
 
     #[test]
