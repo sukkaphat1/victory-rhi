@@ -1075,21 +1075,26 @@ pub fn front<H: Host>(h: &mut H, ctx: usize, flag: u8, tex: usize, range: Range,
         fill(h, rec, base, r, state, epoch);
         return;
     }
-    // some known, some not: the unknown ones first (one subresource each), then every one through the tracker
+    // Some known, some not: record unknown entries on chain A first.
+    // Retain the previously known entries for the second pass; initializing
+    // an unknown entry must not turn this same call into a second use.
+    let mut known = Vec::new();
     rc.each(|s, m, i| {
         if h.r32(entry(h, rec, base, i) + 4) != epoch {
             let one = packed.one(s, m);
             first_use(h, ctx, flag, tex, one, u2);
             let r = range_select(h, tex, one);
             fill(h, rec, base, r, state, epoch);
+        } else {
+            known.push((s, m, i));
         }
     });
-    rc.each(|s, m, i| {
+    for (s, m, i) in known {
         if h.r32(entry(h, rec, base, i) + 4) == epoch {
             let one = packed.one(s, m);
             track(h, ctx, flag, tex, one, usage, 0);
         }
-    });
+    }
 }
 
 #[cfg(test)]

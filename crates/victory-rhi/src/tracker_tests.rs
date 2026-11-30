@@ -722,6 +722,69 @@ fn chain_b_is_recorded_in_mode_2_only() {
     assert_eq!(g.r64(rec + 0x28 + 8), 0, "mode 1 records nothing");
 }
 
+// A mixed first-use range should have the same first/last-state chains
+// and in-list barriers as recording the individual subresources, with
+// unknown entries first as in the documented front-end contract.
+fn compare_mixed_first_uses(usage: u16, flag: u8, mode: u8, thunk: usize, list: usize) {
+    let make = || {
+        let mut f = world(thunk);
+        f.put(CTX + CTX_MODE, &[mode]);
+        let (tex, rec) = texture(&mut f, 0, 4, 1, 5, 7);
+        let col = rec + 0x84 + 3 * 4 * 8;
+        f.put32(col + 8 + 4, 6);
+        f.put32(col + 24 + 4, 6);
+        f.put32(col + 16, 6);
+        (f, tex, rec)
+    };
+    let (mut expected, tex, rec) = make();
+    let one = |mip| Range { w0: mip, w1: 0x21, w2: 0x4001 };
+    for mip in [1, 3, 0, 2] {
+        front(&mut expected, CTX, flag, tex, one(mip), usage);
+    }
+    let (mut actual, tex, _) = make();
+    front(&mut actual, CTX, flag, tex, FULL, usage);
+    let l = CTX + list;
+    assert_eq!(column(&actual, rec, 4), column(&expected, rec, 4));
+    assert_eq!(actual.r32(l + L_TEX_COUNT), expected.r32(l + L_TEX_COUNT),
+        "only previously known mips may emit in-list barriers");
+    for i in 1..=expected.r32(l + L_TEX_COUNT) as usize {
+        let at = l + L_TEX_BARRIERS + i * 64;
+        for off in (0..60).step_by(4) {
+            assert_eq!(actual.r32(at + off), expected.r32(at + off), "barrier {i} field {off}");
+        }
+    }
+    let a = actual.r64(rec + 8) as usize;
+    let b = actual.r64(rec + 0x30) as usize;
+    assert_ne!(a, 0);
+    assert_eq!(actual.r64(a + 0x10) & 0xFF_FFFF_FFFF,
+        expected.r64(expected.r64(rec + 8) as usize + 0x10) & 0xFF_FFFF_FFFF);
+    assert_eq!(b != 0, expected.r64(rec + 0x30) != 0);
+    if b != 0 {
+        assert_eq!(actual.r64(b + 0x10) & 0xF_FFFF_FFFF,
+            expected.r64(expected.r64(rec + 0x30) as usize + 0x10) & 0xF_FFFF_FFFF);
+    }
+}
+
+#[test]
+fn mixed_first_use_forced_uav_is_not_a_second_use() {
+    for (thunk, list) in [(EMIT_GFX_THUNK, LIST_GFX), (EMIT_COMPUTE_THUNK, LIST_COMPUTE)] {
+        for mode in [1, 2] {
+            compare_mixed_first_uses(5, 1, mode, thunk, list);
+        }
+    }
+}
+
+#[test]
+fn mixed_first_use_forced_transition_does_not_publish_unknown_mips() {
+    compare_mixed_first_uses(6, 1, 2, EMIT_GFX_THUNK, LIST_GFX);
+}
+
+#[test]
+fn mixed_first_use_unforced_control() {
+    compare_mixed_first_uses(5, 0, 2, EMIT_GFX_THUNK, LIST_GFX);
+    compare_mixed_first_uses(6, 0, 2, EMIT_COMPUTE_THUNK, LIST_COMPUTE);
+}
+
 #[test]
 fn bits_are_packed_ten_and_nine_per_subresource() {
     let mut f = world(EMIT_GFX_THUNK);
