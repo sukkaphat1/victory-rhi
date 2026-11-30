@@ -1250,8 +1250,9 @@ struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
     index: std::collections::BTreeMap<View, u32>,
-    /// Entries naming each resource.
-    by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
+    /// Live entries naming each resource, once per entry even when a UAV
+    /// names the same object as its resource and counter.
+    by_resource: std::collections::BTreeMap<usize, std::collections::BTreeSet<u32>>,
     free: Vec<u32>,
     /// The shapes of views of placed memory, and where each is.
     shapes: Vec<Shape>,
@@ -1412,7 +1413,7 @@ impl Views {
                     }
                 };
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
-                    self.by_resource.entry(r).or_default().push(i);
+                    self.by_resource.entry(r).or_default().insert(i);
                 }
                 self.index.insert(view, i);
                 i
@@ -1657,16 +1658,23 @@ pub(crate) fn forget(resource: usize) {
     };
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
-        // Entries freed through a view's other resource may hold another
-        // view by now.
+        // Only live entries naming this resource are eligible for release.
         if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
             continue;
         }
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips.
+        // A UAV may also name a surviving resource or counter. Unlink
+        // this entry from that object before the slot can be reused.
+        for other in view.resources().into_iter().filter(|&r| r != 0 && r != resource) {
+            if let Some(links) = views.by_resource.get_mut(&other) {
+                links.remove(&i);
+                if links.is_empty() {
+                    views.by_resource.remove(&other);
+                }
+            }
+        }
         views.free.push(i);
     }
 }
@@ -2620,6 +2628,75 @@ mod tests {
         // SAFETY: both slots are in `slots`.
         let (old, new) = unsafe { (*(a as *const [u32; 3]), *(b as *const [u32; 3])) };
         assert_ne!(old, new, "a new generation");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resource_links_counter_churn_does_not_accumulate() {
+        let null = std::ptr::null();
+        let release = |r: This| assert_eq!(slot::<extern "system" fn(This) -> u32>(r, 0x10)(r), 0);
+        let buffer = crate::resource::test_buffer(256);
+        let mut slots = [[0u32; 8]; 3];
+        let at = slots.as_mut_ptr() as u64;
+        // The SRV is a permanent positive control alongside transient UAVs.
+        create_srv(null, buffer, null.cast(), at);
+        let baseline = views_read().by_resource[&(buffer as usize)].len();
+        for _ in 0..64 {
+            let counter = crate::resource::test_buffer(256);
+            create_uav(null, buffer, counter, null.cast(), at + 32);
+            copy_simple(null, 1, at + 64, at + 32, VIEWS_KIND);
+            assert_eq!(view(at + 64), Some(View::Unordered(buffer as usize, counter as usize, None)));
+            assert_eq!(views_read().by_resource[&(buffer as usize)].len(), baseline + 1);
+            release(counter);
+            assert_eq!(view(at + 32), None);
+            assert_eq!(view(at + 64), None);
+            assert_eq!(view(at), Some(View::Shader(buffer as usize, None)));
+            assert_eq!(views_read().by_resource[&(buffer as usize)].len(), baseline,
+                "counter release must unlink the dead UAV from the surviving buffer");
+        }
+        release(buffer);
+        assert_eq!(view(at), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resource_links_same_resource_is_indexed_once() {
+        let null = std::ptr::null();
+        let buffer = crate::resource::test_buffer(256);
+        let mut record = [0u32; 8];
+        let at = record.as_mut_ptr() as u64;
+        create_uav(null, buffer, buffer, null.cast(), at);
+        assert_eq!(view(at), Some(View::Unordered(buffer as usize, buffer as usize, None)));
+        assert_eq!(views_read().by_resource[&(buffer as usize)].len(), 1,
+            "the resource and its counter may name the same object");
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(buffer, 0x10)(buffer), 0);
+        assert_eq!(view(at), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resource_links_release_primary_preserves_other_views() {
+        let null = std::ptr::null();
+        let release = |r: This| assert_eq!(slot::<extern "system" fn(This) -> u32>(r, 0x10)(r), 0);
+        let a = crate::resource::test_buffer(256);
+        let b = crate::resource::test_buffer(256);
+        let c = crate::resource::test_buffer(256);
+        let mut slots = [[0u32; 8]; 3];
+        let at = slots.as_mut_ptr() as u64;
+        create_uav(null, a, b, null.cast(), at);
+        create_uav(null, c, b, null.cast(), at + 32);
+        release(a);
+        assert_eq!(view(at), None);
+        assert_eq!(view(at + 32), Some(View::Unordered(c as usize, b as usize, None)));
+        assert_eq!(views_read().by_resource[&(b as usize)].len(), 1,
+            "primary release must remove only its own reverse link");
+        create_srv(null, c, null.cast(), at + 64);
+        release(b);
+        assert_eq!(view(at + 32), None);
+        assert_eq!(view(at + 64), Some(View::Shader(c as usize, None)));
+        assert_eq!(views_read().by_resource[&(c as usize)].len(), 1);
+        release(c);
+        assert_eq!(view(at + 64), None);
     }
 
     /// The title places its shader-visible heap in its own memory
