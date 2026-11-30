@@ -199,6 +199,14 @@ unexpected device, increment or missing handle cases keep the original trampolin
 path; `srv_copy_replaced` and `uav_copy_replaced` count successful bypasses separately. This switch does not
 enable the raw table-copy replacement or the texture-view chooser.
 
+With `VICTORY_LAYER_DESCRIPTORS=1` and `VICTORY_LAYER_NULL_COPY=1` (default off), the null texture branch
+of the existing null-descriptor wrapper can bypass the original. Only the documented zero chooser field,
+five initialized null SRV dimensions and 32-byte out-of-line device copy are accepted. The existing layer
+flush runs after the copy with type 0, followed by the wrapper notification. The texture chooser, check
+mode, inline copies and unsupported dimensions/device/handles retain the original trampoline. The diagnostic
+`null_copy_replaced` count is separate from original calls. Scratch SRV creation remains unchanged: its
+thread initialization, scratch selection and placed-view creation require a separate lifetime contract.
+
 Not replaced in this step: ring allocation (`0x2484AA0`, `0x4D9F3E0` and the rest of rhi-map 11.2), the init and
 shutdown blocks (`0x2478440`, `0x248B570`), heap object creation. Writers outside the list are not notified:
 `0x4D9F200`, `0x4D9F510`, `0x4EECB40`, `0x4EECCB0` (ring copy plus a view, which go through device methods and are

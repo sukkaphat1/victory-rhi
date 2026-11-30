@@ -33,6 +33,8 @@ static CHECKING: AtomicBool = AtomicBool::new(false);
 static REPLACE_RAW_COPY: AtomicBool = AtomicBool::new(false);
 static RAW_COPY_REPLACED: AtomicU64 = AtomicU64::new(0);
 static REPLACE_VIEW_COPY: AtomicBool = AtomicBool::new(false);
+static REPLACE_NULL_COPY: AtomicBool = AtomicBool::new(false);
+static NULL_COPY_REPLACED: AtomicU64 = AtomicU64::new(0);
 static SRV_COPY_REPLACED: AtomicU64 = AtomicU64::new(0);
 static UAV_COPY_REPLACED: AtomicU64 = AtomicU64::new(0);
 /// Counts actual replacement entries, not the installer or scratch models.
@@ -68,7 +70,7 @@ pub(super) fn summary() -> Option<String> {
             format!("{}:{}", w.site.site.name, counts[w.slot])
         }).collect::<Vec<_>>().join(",");
         format!(
-            "layer 1 descriptors coverage (cumulative): mode={} replacement_sites={} wrapped_sites={}; main_pop={} rtv_pop={} dsv_pop={} empty_pop={} main_push={} rtv_push={} dsv_push={} flush_including_internal={} srv={} placed_srv={} uav={} sampler={}; wrapped_original_calls={} wrapped_used=[{}]; raw_copy_replacement_enabled={} raw_copy_replaced={}; view_copy_replacement_enabled={} srv_copy_replaced={} uav_copy_replaced={}; write_watch_check={}",
+            "layer 1 descriptors coverage (cumulative): mode={} replacement_sites={} wrapped_sites={}; main_pop={} rtv_pop={} dsv_pop={} empty_pop={} main_push={} rtv_push={} dsv_push={} flush_including_internal={} srv={} placed_srv={} uav={} sampler={}; wrapped_original_calls={} wrapped_used=[{}]; raw_copy_replacement_enabled={} raw_copy_replaced={}; view_copy_replacement_enabled={} srv_copy_replaced={} uav_copy_replaced={}; null_copy_replacement_enabled={} null_copy_replaced={}; write_watch_check={}",
             if CHECKING.load(Relaxed) { "check" } else { "1" },
             replaces().len(), wraps.len(),
             get(MAIN_POP), get(RTV_POP), get(DSV_POP), get(EMPTY_POP),
@@ -76,6 +78,7 @@ pub(super) fn summary() -> Option<String> {
             get(SRV), get(PLACED_SRV), get(UAV), get(SAMPLER), wrapped, used,
             REPLACE_RAW_COPY.load(Relaxed), RAW_COPY_REPLACED.load(Relaxed),
             REPLACE_VIEW_COPY.load(Relaxed), SRV_COPY_REPLACED.load(Relaxed), UAV_COPY_REPLACED.load(Relaxed),
+            REPLACE_NULL_COPY.load(Relaxed), NULL_COPY_REPLACED.load(Relaxed),
             CHECKING.load(Relaxed)
         )
     })
@@ -368,7 +371,13 @@ fn try_table_copy(heap: usize, packed: u32, source: impl FnOnce() -> usize) -> b
     }
     let (index, _) = batch2::table_slot(packed);
     let Some(dest) = heap.checked_add(index as usize * 32) else { return false };
-    if dest.checked_add(32).is_none() {
+    try_device_copy(dest, source)
+}
+
+/// The documented single-descriptor out-of-line copy, also used by the
+/// null texture path whose destination is already a descriptor handle.
+fn try_device_copy(dest: usize, source: impl FnOnce() -> usize) -> bool {
+    if dest == 0 || dest.checked_add(32).is_none() {
         return false;
     }
     let device = r64(gp(DEVICE));
@@ -400,6 +409,22 @@ fn try_table_copy(heap: usize, packed: u32, source: impl FnOnce() -> usize) -> b
 extern "win64" fn w_null_desc(obj: usize, edx: u32, r8d: u32) {
     // With `[obj + 8]` zero it copies a null descriptor to the view's handle; otherwise it is the texture chooser.
     let dest = (r32(obj + 8) == 0).then(|| r64(r64(obj + 0x28) + 0x18));
+    if let Some(dest) = dest
+        && REPLACE_NULL_COPY.load(Relaxed)
+        && !CHECKING.load(Relaxed)
+        && r32(gp(INCREMENT)) == 32
+    {
+        // Only the five initialized null SRV entries are documented.
+        let dim = usize::from(r8(obj + 0x3E));
+        if dim < 5 && try_device_copy(dest, || r64(gp(batch2::NULL_SRV_TABLE) + dim * 8)) {
+            // The shadow model records the copy followed by the type-zero
+            // flush. Layer 1 already owns that flush, including its notification.
+            flush(dest, 0);
+            NULL_COPY_REPLACED.fetch_add(1, Relaxed);
+            notify::written_at(5, dest, 32);
+            return;
+        }
+    }
     orig!(W_NULL_DESC, extern "win64" fn(usize, u32, u32))(obj, edx, r8d);
     if let Some(dest) = dest {
         notify::written_at(5, dest, 32);
@@ -675,6 +700,10 @@ pub(super) fn install(base: usize, size: usize) {
         mode == Mode::On && std::env::var_os("VICTORY_LAYER_VIEW_COPY").is_some_and(|v| v == "1"),
         Relaxed,
     );
+    REPLACE_NULL_COPY.store(
+        mode == Mode::On && std::env::var_os("VICTORY_LAYER_NULL_COPY").is_some_and(|v| v == "1"),
+        Relaxed,
+    );
     INSTALLED.store(true, Relaxed);
     eprintln!(
         "VIctory: VICTORY_LAYER_DESCRIPTORS={}: {} functions replaced and {} wrapped; {}",
@@ -704,6 +733,9 @@ mod tests {
         assert_eq!((count, kind), (1, 0));
         RAW_DEVICE.fetch_add(1, Relaxed);
         unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, 32) };
+        victory_gpu::calllog::push(victory_gpu::calllog::Call::new(
+            victory_gpu::calllog::COPY_SIMPLE, [1, dst, src, 0], 0, None,
+        ));
     }
 
     fn raw_copy_fixture(run: impl FnOnce(&mut [u8], &mut [usize; 4], usize, usize, &mut [u8; 128])) {
@@ -727,12 +759,105 @@ mod tests {
         let calls = WRAPPED_CALLS[W_TABLE_RAW].load(Relaxed);
         RAW_ORIGINAL.store(0, Relaxed);
         RAW_DEVICE.store(0, Relaxed);
-        run(&mut globals, &mut device, view.as_ptr() as usize, dest.as_mut_ptr() as usize, &mut dest);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(&mut globals, &mut device, view.as_ptr() as usize, dest.as_mut_ptr() as usize, &mut dest);
+        }));
         WRAPPED_CALLS[W_TABLE_RAW].store(calls, Relaxed);
         CHECKING.store(check, Relaxed);
         REPLACE_RAW_COPY.store(enabled, Relaxed);
         ORIG[W_TABLE_RAW].store(orig, Relaxed);
         BASE.store(base, Relaxed);
+        if let Err(e) = result { std::panic::resume_unwind(e); }
+    }
+
+    extern "win64" fn original_null(_: usize, edx: u32, r8d: u32) {
+        assert_eq!((edx, r8d), (0x1234, 0x5678));
+        RAW_ORIGINAL.fetch_add(1, Relaxed);
+    }
+
+    fn null_copy_fixture(run: impl FnOnce(&mut [u8], &mut [usize; 4], &mut [u8; 128])) {
+        raw_copy_fixture(|globals, device, _, _, dest| {
+            let orig = ORIG[W_NULL_DESC].swap(original_null as *const () as usize, Relaxed);
+            let calls = WRAPPED_CALLS[W_NULL_DESC].load(Relaxed);
+            let enabled = REPLACE_NULL_COPY.swap(true, Relaxed);
+            let any = victory_gpu::calllog::ANY.swap(true, Relaxed);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(globals, device, dest)));
+            victory_gpu::calllog::ANY.store(any, Relaxed);
+            REPLACE_NULL_COPY.store(enabled, Relaxed);
+            ORIG[W_NULL_DESC].store(orig, Relaxed);
+            WRAPPED_CALLS[W_NULL_DESC].store(calls, Relaxed);
+            if let Err(e) = result { std::panic::resume_unwind(e); }
+        });
+    }
+
+    #[test]
+    fn null_copy12_hook_copies_then_flushes() {
+        null_copy_fixture(|globals, _, dest| {
+            use victory_gpu::calllog;
+            let nulls = [[0x41u8; 32], [0x42; 32], [0x43; 32], [0x44; 32], [0x45; 32]];
+            for (i, n) in nulls.iter().enumerate() {
+                let off = 0x540 + i * 8;
+                globals[off..off+8].copy_from_slice(&(n.as_ptr() as usize).to_le_bytes());
+            }
+            let handle = dest[32..].as_mut_ptr() as usize;
+            let view = [0usize, 0, 0, handle];
+            let mut obj = [0u8; 64];
+            obj[0x28..0x30].copy_from_slice(&(view.as_ptr() as usize).to_le_bytes());
+            let before = STATS[FLUSH].load(Relaxed);
+            for (i, n) in nulls.iter().enumerate() {
+                obj[0x3E] = i as u8;
+                let (_, log) = calllog::scope(|| w_null_desc(obj.as_ptr() as usize, 0x1234, 0x5678));
+                assert_eq!(log.len(), 2);
+                assert_eq!(log[0].slot, calllog::COPY_SIMPLE);
+                assert_eq!(log[0].args, [1, handle as u64, n.as_ptr() as u64, 0]);
+                assert_eq!(log[1].slot, calllog::FLUSH);
+                assert_eq!(log[1].args, [0; 4]);
+                assert_eq!(log[1].handle, handle as u64);
+                assert_eq!(dest[32..64], *n);
+            }
+            assert_eq!(STATS[FLUSH].load(Relaxed) - before, 5);
+            assert_eq!(RAW_ORIGINAL.load(Relaxed), 0);
+            assert_eq!(RAW_DEVICE.load(Relaxed), 5);
+            assert_eq!(dest[..32], [0x77; 32]);
+            assert_eq!(dest[64..], [0x77; 64]);
+        });
+    }
+
+    #[test]
+    fn null_copy12_hook_keeps_chooser_and_uncertain_cases_original() {
+        null_copy_fixture(|globals, device, dest| {
+            let src = [0x44u8; 32];
+            globals[0x540..0x548].copy_from_slice(&(src.as_ptr() as usize).to_le_bytes());
+            let view = [0usize, 0, 0, dest.as_mut_ptr() as usize];
+            let mut obj = [0u8; 64];
+            obj[0x28..0x30].copy_from_slice(&(view.as_ptr() as usize).to_le_bytes());
+            let call = |obj: &[u8;64]| w_null_desc(obj.as_ptr() as usize, 0x1234, 0x5678);
+            let before = STATS[FLUSH].load(Relaxed);
+            REPLACE_NULL_COPY.store(false, Relaxed);
+            call(&obj);
+            REPLACE_NULL_COPY.store(true, Relaxed);
+            CHECKING.store(true, Relaxed);
+            call(&obj);
+            CHECKING.store(false, Relaxed);
+            obj[8] = 1;
+            call(&obj);
+            obj[8] = 0;
+            obj[0x3E] = 5;
+            call(&obj);
+            obj[0x3E] = 0;
+            device[3] = 0;
+            call(&obj);
+            device[3] = 1;
+            globals[..4].copy_from_slice(&16u32.to_le_bytes());
+            call(&obj);
+            globals[..4].copy_from_slice(&32u32.to_le_bytes());
+            globals[0x540..0x548].fill(0);
+            call(&obj);
+            assert_eq!(RAW_ORIGINAL.load(Relaxed), 7);
+            assert_eq!(RAW_DEVICE.load(Relaxed), 0);
+            assert_eq!(STATS[FLUSH].load(Relaxed), before);
+            assert_eq!(*dest, [0x77;128]);
+        });
     }
 
     #[test]
