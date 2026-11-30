@@ -189,6 +189,9 @@ pub(crate) fn gone(window: bool, bytes: u64) {
 /// the runtime to call before the title's own `VirtualFree` once it takes
 /// that call over.
 pub fn title_memory_freeing(at: usize, len: usize) {
+    if at == at.saturating_add(len) {
+        return;
+    }
     // Renderer port 1's regions there: no longer what the title shows.
     crate::port::forget(at, len);
     if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
@@ -358,11 +361,14 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
+    let end = at.saturating_add(len);
+    if at >= end {
+        return;
+    }
     let mut v = views_mut();
     if v.views.is_empty() {
         return;
     }
-    let end = at.saturating_add(len);
     let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
     let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
     for base in gone {
@@ -504,7 +510,7 @@ pub(crate) fn shown_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
 pub(crate) enum Cover {
     /// No view holds its first byte.
     None,
-    /// Views hold a part of it only.
+    /// Views hold a part of it only, or the range has no representable end.
     Holes,
     /// Views hold all of it, from more than one place.
     Scattered,
@@ -514,7 +520,11 @@ pub(crate) enum Cover {
 }
 
 fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize) -> Cover {
-    let end = at + len.max(1);
+    // An overflowing range must never be mistaken for a small contiguous
+    // run in release builds (nor panic in debug builds).
+    let Some(end) = at.checked_add(len.max(1)) else {
+        return Cover::Holes;
+    };
     let Some((&base, &(bytes, section, offset))) = views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at) else {
         return Cover::None;
     };
@@ -1361,6 +1371,31 @@ pub(crate) mod tests {
         assert_eq!(cover_in(&views, at + 6 * K64, 3 * K64), Cover::Holes);
         assert_eq!(cover_in(&views, at + 7 * K64, K64), Cover::None);
         assert_eq!(cover_in(&views, at - K64, 2 * K64), Cover::None);
+    }
+
+    #[test]
+    fn mapping_boundary_overflow_is_not_a_contiguous_run() {
+        let mut views = BTreeMap::new();
+        let at = 0x7_0000_0000usize;
+        views.insert(at, (2 * K64, 9, 0));
+        assert_eq!(cover_in(&views, at + K64, K64), Cover::Run(9, K64 as u64));
+        assert_eq!(stretch_in(&views, at + K64, K64), Some((at, 2 * K64, 9, 0)));
+        assert_eq!(cover_in(&views, at, usize::MAX), Cover::Holes);
+        assert_eq!(stretch_in(&views, at, usize::MAX), None);
+    }
+
+    #[test]
+    fn mapping_boundary_empty_remap_leaves_the_view_intact() {
+        // Synthetic record only; neither a host resource nor memory is mapped.
+        let at = 0x7_5000_0000usize;
+        title_memory_view(at, 2 * K64, 79, 0);
+        let outcome = std::panic::catch_unwind(|| views_gone(at + K64, 0));
+        let before = cover(at, 2 * K64);
+        // A nonempty remap still forgets the overlapping view.
+        views_gone(at + K64, K64);
+        assert_eq!(cover(at, K64), Cover::None);
+        assert!(outcome.is_ok(), "empty remap must not panic");
+        assert_eq!(before, Cover::Run(79, 0));
     }
 
     /// The stretch around a run: views on both sides that follow in memory
