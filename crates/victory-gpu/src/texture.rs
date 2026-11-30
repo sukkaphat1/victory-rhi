@@ -847,13 +847,13 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         let pitch = footprint.RowPitch as usize;
         let bytes = pitch * staging.rows[0] as usize;
         let plane = staging.clone();
-        let Some(source) = list.plane_upload(bytes as u64, (at, len), move |dst| {
+        let Some((source, base)) = list.plane_upload(bytes as u64, (at, len), move |dst| {
             fill_plane(&plane.layout, at, len, dst, bytes, pitch);
         }) else {
             once!("no upload buffer for a CPU-written movie plane");
             return;
         };
-        record_upload(list, resource, texture, &staging, &source, 0);
+        record_upload(list, resource, texture, &staging, &source, base);
         staging.uploaded.store(true, Relaxed);
         return;
     }

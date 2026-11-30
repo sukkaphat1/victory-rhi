@@ -1090,6 +1090,116 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// Same production deferred plane-upload path in both modes. Two lists
+    /// prepare different images before either executes, then copy from the
+    /// returned buffer and offset into actual native textures.
+    #[test]
+    #[ignore = "requires a real D3D12 device"]
+    fn plane_upload_preserves_offsets_and_recording_ownership() {
+        use super::*;
+        let pooled = std::env::var_os("VICTORY_PLANE_POOL").is_some_and(|v| v == "1")
+            && crate::pool::on();
+        let host = host().expect("D3D12 required");
+        let a = host.new_list().unwrap();
+        let b = host.new_list().unwrap();
+        let pattern = |v| {
+            let mut bytes = vec![0u8; 1024];
+            for row in 0..4 {
+                bytes[row * 256..row * 256 + 16].fill(v + row as u8);
+            }
+            bytes
+        };
+        let expected_a = pattern(17);
+        let expected_b = pattern(91);
+        let source = |list: &HostList, bytes: Vec<u8>| {
+            let at = bytes.as_ptr() as usize;
+            let len = bytes.len();
+            list.plane_upload(len as u64, (at, len), move |dst| {
+                // SAFETY: the list retains the exclusive upload range;
+                // this closure owns the input bytes.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, len) };
+            }).unwrap()
+        };
+        let (src_a, off_a) = source(&a, expected_a.clone());
+        let (src_b, off_b) = source(&b, expected_b.clone());
+        assert!(off_a.is_multiple_of(512) && off_b.is_multiple_of(512));
+        if pooled {
+            assert_eq!(src_a, src_b, "same native pool buffer");
+            assert_ne!(off_a, off_b);
+            assert_eq!(a.deferred().plane_pieces.len(), 1);
+            assert_eq!(b.deferred().plane_pieces.len(), 1);
+        } else {
+            assert_ne!(src_a, src_b);
+            assert_eq!((off_a, off_b), (0, 0));
+            assert_eq!(a.deferred().plane_uploads.len(), 1);
+        }
+        let record = |list: &HostList, src: &ID3D12Resource, offset: u64| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 4, Height: 4,
+                DepthOrArraySize: 1, MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut texture: Option<ID3D12Resource> = None;
+            // SAFETY: valid 4x4 texture and an output for the device.
+            unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture).unwrap(); }
+            let texture = texture.unwrap();
+            let read = host.read_back_buffer(1024).unwrap();
+            let sub = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: borrowed pointer, location never releases it.
+                pResource: unsafe { std::mem::transmute_copy(&texture) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let rows = |buffer: &ID3D12Resource, at| D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: same borrowed pointer contract.
+                pResource: unsafe { std::mem::transmute_copy(buffer) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: at,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: 4, Height: 4, Depth: 1, RowPitch: 256 },
+                    },
+                },
+            };
+            // SAFETY: valid copy locations and a live open list. Keep both
+            // resources through the execution in the returned tuple.
+            unsafe {
+                list.list.CopyTextureRegion(&sub, 0, 0, 0, &rows(src, offset), None);
+                list.list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyTextureRegion(&rows(&read, 0), 0, 0, 0, &sub, None);
+            }
+            list.close();
+            (texture, read)
+        };
+        let (_ta, ra) = record(&a, &src_a, off_a);
+        let (_tb, rb) = record(&b, &src_b, off_b);
+        // Submit in reverse recording order.
+        host.execute_sync_internal(&b);
+        host.execute_sync_internal(&a);
+        for (buffer, expected) in [(ra, expected_a), (rb, expected_b)] {
+            // SAFETY: both GPU copies finished, readback is 1024 bytes.
+            unsafe {
+                let mut data = std::ptr::null_mut();
+                buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 1024 }), Some(&mut data)).unwrap();
+                let actual = std::slice::from_raw_parts(data.cast::<u8>(), 1024);
+                for row in 0..4 {
+                    assert_eq!(actual[row * 256..row * 256 + 16], expected[row * 256..row * 256 + 16]);
+                }
+                buffer.Unmap(0, None);
+            }
+        }
+        a.reset();
+        b.reset();
+        assert!(a.deferred().plane_pieces.is_empty() && b.deferred().plane_pieces.is_empty());
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        eprintln!("pooled={pooled}, offsets {off_a}, {off_b}; 128 texel bytes matched");
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -2420,6 +2530,8 @@ struct Deferred {
     uploads: Vec<ID3D12Resource>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     plane_uploads: Vec<(Chunk, u64)>,
+    /// Suballocated native upload ranges, owned until this list is reset.
+    plane_pieces: Vec<crate::pool::StagingPiece>,
     /// Title textures whose upload the list's prelude records if the check at
     /// submission finds it due (`crate::texture::prelude_uploads`).
     prelude_uploads: Vec<crate::texture::PreludeUpload>,
@@ -7763,14 +7875,24 @@ impl HostList {
         size: u64,
         read: (usize, usize),
         fill: impl Fn(usize) + Send + 'static,
-    ) -> Option<ID3D12Resource> {
+    ) -> Option<(ID3D12Resource, u64)> {
+        static POOLED: OnceLock<bool> = OnceLock::new();
+        if *POOLED.get_or_init(|| std::env::var_os("VICTORY_PLANE_POOL").is_some_and(|v| v == "1"))
+            && let Some((piece, source, base, data)) = crate::pool::staging(host()?, size)
+        {
+            let destination = data as usize;
+            let mut deferred = self.deferred();
+            deferred.plane_pieces.push(piece);
+            deferred.copies.push(Step::Plane(read, Box::new(move || fill(destination))));
+            return Some((source, base));
+        }
         let chunk = take_chunk(host()?, size)?;
         let source = chunk.buffer.clone();
         let destination = chunk.data;
         let mut deferred = self.deferred();
         deferred.plane_uploads.push((chunk, size));
         deferred.copies.push(Step::Plane(read, Box::new(move || fill(destination))));
-        Some(source)
+        Some((source, 0))
     }
 
     /// Runs the list's submission-time steps; refreshes go into `batch`
