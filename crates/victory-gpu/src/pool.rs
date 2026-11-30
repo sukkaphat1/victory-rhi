@@ -314,6 +314,26 @@ impl<B: Clone> Pool<B> {
         Some((Piece { block: i, start, len }, b.memory.clone(), false))
     }
 
+    /// A cheap lower-bound admission check before asking the driver for the
+    /// exact footprint. Released holes cannot be used in a live native heap.
+    fn may_take_fresh(&mut self, width: u64, now: u64, limit: usize) -> bool {
+        if width == 0 || width > BLOCK / 2 { return false; }
+        let room = |p: &Self| {
+            p.blocks.iter().flatten().any(|b| BLOCK.saturating_sub(b.used_to) >= width)
+                || (p.blocks() < limit && now >= p.retry_growth_at)
+        };
+        if room(self) { return true; }
+        self.reclaim(now, 0, true);
+        room(self)
+    }
+
+    #[cfg(test)]
+    fn take_fresh_query(&mut self, width: u64, now: u64, limit: usize, query: impl FnOnce() -> Option<(u64, u64)>, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
+        if !self.may_take_fresh(width, now, limit) { return None; }
+        let (len, align) = query()?;
+        self.take_fresh(len, align, now, limit, make)
+    }
+
     /// The same from a block that is ripe, if one has room; `make` makes one
     /// ahead too, when few are empty.
     fn take_ripe(
@@ -508,7 +528,60 @@ enum NativeKind {
     Local,
 }
 
+// Cumulative actual-use counters. The existing host report reads these
+// without taking a pool lock or adding per-allocation logging.
+const PLACED: usize = 0;
+const PLACED_BYTES: usize = 1;
+const COMMITTED: usize = 2;
+const COMMITTED_BYTES: usize = 3;
+const FAILED: usize = 4;
+const QUERIES: usize = 5;
+const SKIPPED: usize = 6;
+const HEAPS: usize = 7;
+const MAP_WAITS: usize = 8;
+static NATIVE_STATS: [[AtomicU64; 9]; 2] = [const { [const { AtomicU64::new(0) }; 9] }; 2];
+
+pub(crate) fn native_committed(local: bool, width: u64, success: bool) {
+    let kind = if local { NativeKind::Local } else { NativeKind::Upload };
+    if success {
+        kind.count(COMMITTED, 1);
+        kind.count(COMMITTED_BYTES, width);
+    } else {
+        kind.count(FAILED, 1);
+    }
+}
+
+pub(crate) fn native_report() {
+    for (name, kind, enabled) in [
+        ("upload", NativeKind::Upload, native_uploads_on()),
+        ("list-local", NativeKind::Local, native_locals_on()),
+    ] {
+        let [placed, placed_bytes, committed, committed_bytes, failed, queries, skipped, heaps, mapping_waits] = kind.snapshot();
+        if placed == 0 && committed == 0 && failed == 0 && queries == 0 && skipped == 0 { continue; }
+        tracing::info!(
+            "native buffer pool {name} since the start (enabled {enabled}): {placed} placed successes ({placed_bytes} bytes), {committed} committed fallback successes ({committed_bytes} bytes), {failed} failed requests; {queries} native allocation-info queries, {skipped} skipped by capacity/backoff, {heaps} native heaps created, {mapping_waits} placed-resource mapping-wait requests"
+        );
+    }
+}
+
 impl NativeKind {
+    fn stats(self) -> &'static [AtomicU64; 9] {
+        &NATIVE_STATS[match self { Self::Upload => 0, Self::Local => 1 }]
+    }
+
+    fn count(self, index: usize, n: u64) {
+        self.stats()[index].fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn snapshot(self) -> [u64; 9] {
+        self.stats().each_ref().map(|n| n.load(Ordering::Relaxed))
+    }
+
+    fn placed(self, width: u64) {
+        self.count(PLACED, 1);
+        self.count(PLACED_BYTES, width);
+    }
+
     fn pool(self) -> &'static Mutex<Pool<ID3D12Heap>> {
         match self {
             Self::Upload => &NATIVE_UPLOADS,
@@ -830,7 +903,7 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
 /// No resource aliasing in a live block; unsupported or failed placements
 /// return None so Host::upload_buffer retains its committed fallback.
 pub(crate) fn native_upload(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Resource, *mut u8)> {
-    if !native_uploads_on() || crate::residency::critical_commit() || desc.Width > BLOCK / 2 {
+    if !native_uploads_on() || desc.Width > BLOCK / 2 || crate::residency::critical_commit() {
         return None;
     }
     let buffer = native_placed(device, desc, NativeKind::Upload)?;
@@ -843,6 +916,7 @@ pub(crate) fn native_upload(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -
     unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0, desc.Width as usize) };
     #[cfg(feature = "diagnostics")]
     crate::book::made(&buffer, || "a native upload buffer in a block".into());
+    NativeKind::Upload.placed(desc.Width);
     Some((buffer, data.cast()))
 }
 
@@ -850,21 +924,31 @@ pub(crate) fn native_upload(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -
 /// in. Other device-local callers keep their committed allocation path.
 pub(crate) fn native_local(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, list_owned: bool) -> Option<ID3D12Resource> {
     if !list_owned || !native_locals_on()
-        || !local_eligible(desc, true, true, crate::residency::pressured() || crate::residency::critical_commit())
+        || !local_eligible(desc, true, true, false)
+        || crate::residency::pressured() || crate::residency::critical_commit()
     {
         return None;
     }
     let buffer = native_placed(device, desc, NativeKind::Local)?;
     // Preserve the committed UAV path's wait for the GPU mapping.
+    NativeKind::Local.count(MAP_WAITS, 1);
     crate::host::mapped(device).ok()?;
     #[cfg(feature = "diagnostics")]
     crate::book::made(&buffer, || "a native local buffer in a block".into());
+    NativeKind::Local.placed(desc.Width);
     Some(buffer)
 }
 
 /// Common allocation and native final-release path for both heap classes.
 /// Fresh, disjoint physical ranges never alias earlier resources in a heap.
 fn native_placed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, kind: NativeKind) -> Option<ID3D12Resource> {
+    // Do not hold the pool lock across the driver query. The actual take
+    // rechecks capacity and exact size/alignment after a racing allocation.
+    if !lock(kind.pool()).may_take_fresh(desc.Width, now(), NATIVE_BUFFER_BLOCKS) {
+        kind.count(SKIPPED, 1);
+        return None;
+    }
+    kind.count(QUERIES, 1);
     let info = unsafe { device.GetResourceAllocationInfo(0, &[*desc]) };
     if info.SizeInBytes == u64::MAX || info.SizeInBytes < desc.Width {
         return None;
@@ -879,6 +963,7 @@ fn native_placed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, kind: Native
         let mut heap: Option<ID3D12Heap> = None;
         unsafe { device.CreateHeap(&heap_desc, &mut heap) }.ok()?;
         let heap = heap?;
+        kind.count(HEAPS, 1);
         crate::host::resident(device, &heap).ok()?;
         Some(heap)
     })?;
@@ -995,6 +1080,80 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_churn_skips_driver_query_when_no_fresh_capacity() {
+        let mut pool = Pool::new(0);
+        let (a, _, _) = pool.take_fresh(BLOCK / 2, 65536, 0, 1, || Some(1)).unwrap();
+        let (b, _, _) = pool.take_fresh(BLOCK / 2, 65536, 0, 1, || Some(1)).unwrap();
+        pool.give_after(a, 0, 0);
+        let queries = std::cell::Cell::new(0);
+        let query = || { queries.set(queries.get() + 1); Some((65536, 65536)) };
+        assert!(pool.take_fresh_query(4096, REST, 1, query, || panic!("at cap")).is_none());
+        assert_eq!(queries.get(), 0, "released hole cannot be placed again in live heap");
+        pool.give_after(b, REST, 0);
+        assert!(pool.take_fresh_query(4096, REST * 2, 1, query, || Some(2)).is_some());
+        assert_eq!(queries.get(), 1, "whole heap retirement allows new allocation");
+    }
+
+    #[test]
+    fn native_churn_skips_query_during_growth_backoff() {
+        let mut pool: Pool<u32> = Pool::new(0);
+        assert!(pool.take_fresh(65536, 65536, 0, 2, || None).is_none());
+        let queries = std::cell::Cell::new(0);
+        let query = || { queries.set(queries.get() + 1); Some((65536, 65536)) };
+        assert!(pool.take_fresh_query(4096, 499, 2, query, || panic!("backoff")).is_none());
+        assert_eq!(queries.get(), 0);
+        assert!(pool.take_fresh_query(4096, 500, 2, query, || Some(1)).is_some());
+        assert_eq!(queries.get(), 1);
+    }
+
+    #[test]
+    #[ignore = "native heap saturation, GPU copy/readback; run alone on the card"]
+    fn native_churn_gpu_saturated_upload_falls_back_without_query() {
+        assert!(native_uploads_on(), "set VICTORY_NATIVE_UPLOAD_POOL=1 and VICTORY_POOL_FENCED_RECLAIM=1");
+        let host = crate::host::host().expect("native device");
+        let kind = NativeKind::Upload;
+        let before = kind.snapshot();
+        let uploads: Vec<_> = (0..4).map(|_| host.upload_buffer(BLOCK / 2).expect("native upload")).collect();
+        let saturated = kind.snapshot();
+        assert_eq!(saturated[PLACED] - before[PLACED], 4, "all four must actually be placed");
+        assert_eq!(saturated[PLACED_BYTES] - before[PLACED_BYTES], 2 * BLOCK);
+        assert_eq!(saturated[HEAPS] - before[HEAPS], 2);
+        assert_eq!(saturated[QUERIES] - before[QUERIES], 4);
+        let bytes = 4096;
+        let (fallback, data) = host.upload_buffer(bytes).expect("committed fallback");
+        let after = kind.snapshot();
+        assert_eq!(after[PLACED], saturated[PLACED]);
+        assert_eq!(after[QUERIES], saturated[QUERIES]);
+        assert_eq!(after[SKIPPED] - saturated[SKIPPED], 1);
+        assert_eq!(after[COMMITTED] - saturated[COMMITTED], 1);
+        assert_eq!(after[COMMITTED_BYTES] - saturated[COMMITTED_BYTES], bytes);
+        assert_eq!(after[HEAPS], saturated[HEAPS]);
+        let (pooled, pooled_data) = &uploads[3];
+        unsafe {
+            std::ptr::write_bytes(*pooled_data, 0xA5, bytes as usize);
+            std::ptr::write_bytes(data, 0x3C, bytes as usize);
+        }
+        let readback = host.read_back_buffer(bytes * 2).expect("readback");
+        let list = host.new_list().expect("list");
+        unsafe {
+            list.list.CopyBufferRegion(&readback, 0, pooled, 0, bytes);
+            list.list.CopyBufferRegion(&readback, bytes, &fallback, 0, bytes);
+        }
+        list.close();
+        host.execute_sync_internal(&list);
+        let mut mapped = std::ptr::null_mut();
+        unsafe {
+            readback.Map(0, None, Some(&mut mapped)).expect("readback map");
+            let read = std::slice::from_raw_parts(mapped.cast::<u8>(), (bytes * 2) as usize);
+            assert!(read[..bytes as usize].iter().all(|&b| b == 0xA5));
+            assert!(read[bytes as usize..].iter().all(|&b| b == 0x3C));
+            readback.Unmap(0, None);
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+        }
+        eprintln!("native saturated upload fallback passed: four placements, two heaps, one skipped query, one committed fallback");
+    }
 
     fn local_desc(width: u64) -> D3D12_RESOURCE_DESC {
         D3D12_RESOURCE_DESC {

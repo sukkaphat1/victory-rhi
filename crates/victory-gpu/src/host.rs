@@ -9424,6 +9424,7 @@ impl Host {
         {
             crate::book::made(b, || "an upload buffer".into());
         }
+        crate::pool::native_committed(false, desc.Width, made.is_ok() && buffer.is_some());
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
@@ -9806,6 +9807,7 @@ impl Meter {
                     );
                 }
             }
+            crate::pool::native_report();
             if crate::resource::held_only() {
                 let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
                 let [flipped, missed] = [0, 1].map(|i| crate::descriptor::host::FLIPPED[i].load(Ordering::Relaxed));
@@ -10690,6 +10692,9 @@ impl Host {
             crate::book::made(b, || "an unordered access buffer".into());
         }
         let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+        if list_owned {
+            crate::pool::native_committed(true, desc.Width, made.is_ok() && buffer.is_some());
+        }
         match made {
             Ok(()) => buffer,
             Err(e) => {
