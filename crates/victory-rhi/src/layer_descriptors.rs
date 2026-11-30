@@ -35,6 +35,9 @@ static RAW_COPY_REPLACED: AtomicU64 = AtomicU64::new(0);
 static REPLACE_VIEW_COPY: AtomicBool = AtomicBool::new(false);
 static REPLACE_NULL_COPY: AtomicBool = AtomicBool::new(false);
 static REPLACE_CBV_RECORD: AtomicBool = AtomicBool::new(false);
+static REPLACE_PLACED_BUF: AtomicBool = AtomicBool::new(false);
+static PLACED_G_REPLACED: AtomicU64 = AtomicU64::new(0);
+static PLACED_C_REPLACED: AtomicU64 = AtomicU64::new(0);
 static CBV_G_REPLACED: AtomicU64 = AtomicU64::new(0);
 static CBV_C_REPLACED: AtomicU64 = AtomicU64::new(0);
 static NULL_COPY_REPLACED: AtomicU64 = AtomicU64::new(0);
@@ -73,7 +76,7 @@ pub(super) fn summary() -> Option<String> {
             format!("{}:{}", w.site.site.name, counts[w.slot])
         }).collect::<Vec<_>>().join(",");
         format!(
-            "layer 1 descriptors coverage (cumulative): mode={} replacement_sites={} wrapped_sites={}; main_pop={} rtv_pop={} dsv_pop={} empty_pop={} main_push={} rtv_push={} dsv_push={} flush_including_internal={} srv={} placed_srv={} uav={} sampler={}; wrapped_original_calls={} wrapped_used=[{}]; raw_copy_replacement_enabled={} raw_copy_replaced={}; view_copy_replacement_enabled={} srv_copy_replaced={} uav_copy_replaced={}; null_copy_replacement_enabled={} null_copy_replaced={}; cbv_record_replacement_enabled={} cbv_g_replaced={} cbv_c_replaced={}; write_watch_check={}",
+            "layer 1 descriptors coverage (cumulative): mode={} replacement_sites={} wrapped_sites={}; main_pop={} rtv_pop={} dsv_pop={} empty_pop={} main_push={} rtv_push={} dsv_push={} flush_including_internal={} srv={} placed_srv={} uav={} sampler={}; wrapped_original_calls={} wrapped_used=[{}]; raw_copy_replacement_enabled={} raw_copy_replaced={}; view_copy_replacement_enabled={} srv_copy_replaced={} uav_copy_replaced={}; null_copy_replacement_enabled={} null_copy_replaced={}; cbv_record_replacement_enabled={} cbv_g_replaced={} cbv_c_replaced={}; placed_buf_replacement_enabled={} placed_g_replaced={} placed_c_replaced={}; write_watch_check={}",
             if CHECKING.load(Relaxed) { "check" } else { "1" },
             replaces().len(), wraps.len(),
             get(MAIN_POP), get(RTV_POP), get(DSV_POP), get(EMPTY_POP),
@@ -83,6 +86,7 @@ pub(super) fn summary() -> Option<String> {
             REPLACE_VIEW_COPY.load(Relaxed), SRV_COPY_REPLACED.load(Relaxed), UAV_COPY_REPLACED.load(Relaxed),
             REPLACE_NULL_COPY.load(Relaxed), NULL_COPY_REPLACED.load(Relaxed),
             REPLACE_CBV_RECORD.load(Relaxed), CBV_G_REPLACED.load(Relaxed), CBV_C_REPLACED.load(Relaxed),
+            REPLACE_PLACED_BUF.load(Relaxed), PLACED_G_REPLACED.load(Relaxed), PLACED_C_REPLACED.load(Relaxed),
             CHECKING.load(Relaxed)
         )
     })
@@ -442,12 +446,93 @@ extern "win64" fn w_scratch(owner: usize, packed_ptr: usize, ptr: usize) {
 }
 type Buf = extern "win64" fn(usize, u32, usize, u64, u64, u8);
 extern "win64" fn w_placed_buf(l: usize, slot: u32, ptr: usize, size: u64, stride: u64, fmt: u8) {
-    orig!(W_PLACED_BUF, Buf)(l, slot, ptr, size, stride, fmt);
+    if try_placed_buf(l, slot, ptr, size, stride, fmt, 0x12740, 0x12760) {
+        PLACED_G_REPLACED.fetch_add(1, Relaxed);
+    } else {
+        orig!(W_PLACED_BUF, Buf)(l, slot, ptr, size, stride, fmt);
+    }
     placed_buf_written(l, slot);
 }
 extern "win64" fn w_placed_buf_c(l: usize, slot: u32, ptr: usize, size: u64, stride: u64, fmt: u8) {
-    orig!(W_PLACED_BUF_C, Buf)(l, slot, ptr, size, stride, fmt);
+    if try_placed_buf(l, slot, ptr, size, stride, fmt, 0x122C0, 0x122E0) {
+        PLACED_C_REPLACED.fetch_add(1, Relaxed);
+    } else {
+        orig!(W_PLACED_BUF_C, Buf)(l, slot, ptr, size, stride, fmt);
+    }
     placed_buf_written(l, slot);
+}
+
+/// Only replace representable, nonempty views entirely inside or outside the
+/// documented remap window. All guards precede the first context write.
+#[allow(clippy::too_many_arguments)]
+fn try_placed_buf(l: usize, slot: u32, ptr: usize, size: u64, stride: u64, fmt: u8, table_off: usize, dirty_off: usize) -> bool {
+    if !REPLACE_PLACED_BUF.load(Relaxed) || CHECKING.load(Relaxed)
+        || ptr == 0 || size == 0 || stride > u32::MAX as u64 || fmt > 0x7F
+        || r32(gp(INCREMENT)) != 32
+    {
+        return false;
+    }
+    let Some(end) = usize::try_from(size).ok().and_then(|n| ptr.checked_add(n)) else { return false };
+    let cpu = r64(gp(batch3::REMAP_CPU));
+    let span = r64(gp(batch3::REMAP_SIZE));
+    let gpu = r64(gp(batch3::REMAP_GPU));
+    let Some(cpu_end) = cpu.checked_add(span) else { return false };
+    if span != 0 && (cpu == 0 || gpu == 0 || gpu.checked_add(span).is_none()) {
+        return false;
+    }
+    if span != 0 && ptr < cpu_end && end > cpu && (ptr < cpu || end > cpu_end) {
+        return false;
+    }
+    let address = super::batch::remap(ptr, cpu, span, gpu);
+    if address == 0 || address.checked_add(size as usize).is_none() {
+        return false;
+    }
+    let bits = batch3::format_elem(fmt, |i| r32(gp(batch3::FORMAT_ELEMS) + i * 4));
+    let layout_bits = batch3::format_elem(fmt, |i| r32(gp(batch3::FORMAT_SIZES) + i * 4));
+    let raw = u32::from(stride == 0 && fmt == 0x27);
+    if stride == 0 && (layout_bits < 8 || (raw != 0 && layout_bits != 32)) {
+        return false;
+    }
+    let element = if stride != 0 { stride } else { u64::from(layout_bits >> 3) };
+    if size / element == 0 || size / element > u32::MAX as u64 {
+        return false;
+    }
+    let idx = usize::from((slot as u16) >> 2);
+    let Some(rec) = l.checked_add(idx * 32).and_then(|a| a.checked_add(0x1FA20)) else { return false };
+    let Some(table) = l.checked_add(idx * 8).and_then(|a| a.checked_sub(table_off)) else { return false };
+    let Some(dirty) = l.checked_sub(dirty_off) else { return false };
+    if rec == 0 || table == 0 || dirty == 0 || rec.checked_add(32).is_none()
+        || table.checked_add(8).is_none() || dirty.checked_add(8).is_none()
+    {
+        return false;
+    }
+    let device = r64(gp(DEVICE));
+    if device == 0 || r8(device + 0x18) == 0 {
+        return false;
+    }
+    let vtable = r64(device);
+    if vtable == 0 {
+        return false;
+    }
+    let create = r64(vtable + 0x230);
+    let handle = r64(rec + 0x18);
+    if create == 0 || handle == 0 || handle.checked_add(32).is_none() {
+        return false;
+    }
+    let (resource, view) = batch3::buffer_srv_words(
+        batch3::buffer_elements(size, stride, layout_bits), stride as u32, raw,
+        u32::from(fmt), address as u64, bits, r64(gp(batch3::FORMAT_PAIR)) as u64, size, 0,
+    );
+    // SAFETY: the original's live context, initialized slot and device ABI.
+    // The remapped address is passed as a number, not dereferenced here.
+    unsafe {
+        (table as *mut usize).write_unaligned(rec);
+        std::mem::transmute::<usize, extern "win64" fn(usize, *const [u32; 14], *const [u32; 16], u64)>(create)(
+            device, &resource, &view, handle as u64,
+        );
+        (dirty as *mut u64).write_unaligned(r64(dirty) as u64 | (1u64 << (slot & 3)));
+    }
+    true
 }
 /// The slot record is `L + idx * 32 + 0x1FA20` (idx = (slot as word) >> 2); its handle is at `+0x18`.
 fn placed_buf_written(l: usize, slot: u32) {
@@ -772,6 +857,10 @@ pub(super) fn install(base: usize, size: usize) {
         mode == Mode::On && std::env::var_os("VICTORY_LAYER_CBV_RECORD").is_some_and(|v| v == "1"),
         Relaxed,
     );
+    REPLACE_PLACED_BUF.store(
+        mode == Mode::On && std::env::var_os("VICTORY_LAYER_PLACED_BUF").is_some_and(|v| v == "1"),
+        Relaxed,
+    );
     INSTALLED.store(true, Relaxed);
     eprintln!(
         "VIctory: VICTORY_LAYER_DESCRIPTORS={}: {} functions replaced and {} wrapped; {}",
@@ -789,6 +878,144 @@ fn site_of_site(s: &Site) -> Site {
 #[cfg(test)]
 mod tests {
     use super::*;
+    static PLACED_TEST_DIRTY: AtomicUsize = AtomicUsize::new(0);
+    static PLACED_TEST_TABLE: AtomicUsize = AtomicUsize::new(0);
+
+    extern "win64" fn original_placed(_: usize, _: u32, _: usize, _: u64, _: u64, _: u8) {
+        RAW_ORIGINAL.fetch_add(1, Relaxed);
+    }
+
+    extern "win64" fn device_placed(_: usize, resource: *const [u32; 14], desc: *const [u32; 16], handle: u64) {
+        RAW_DEVICE.fetch_add(1, Relaxed);
+        let mut bytes = Vec::new();
+        for w in unsafe { resource.read_unaligned() }.into_iter().chain(unsafe { desc.read_unaligned() }) {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        victory_gpu::calllog::push(victory_gpu::calllog::Call::new(
+            victory_gpu::calllog::PLACED_SRV,
+            [r64(PLACED_TEST_TABLE.load(Relaxed)) as u64, r64(PLACED_TEST_DIRTY.load(Relaxed)) as u64, 0, 56],
+            handle, Some(&bytes),
+        ));
+    }
+
+    fn placed_fixture(run: impl FnOnce(&mut [u8], &mut [usize; 4], &mut [usize; 71], &mut [u8], usize)) {
+        let _lock = LIVE_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+        const FIRST: usize = 0x615_C080;
+        let mut globals = vec![0u8; 0x9E1_DAD8 - FIRST];
+        let mut vtable = [0usize; 71];
+        vtable[70] = device_placed as *const () as usize;
+        let mut device = [vtable.as_ptr() as usize, 0, 0, 1];
+        let mut put = |off: usize, bytes: &[u8]| globals[off-FIRST..off-FIRST+bytes.len()].copy_from_slice(bytes);
+        put(DEVICE, &(device.as_ptr() as usize).to_le_bytes());
+        put(INCREMENT, &32u32.to_le_bytes());
+        put(FIRST, &(1u64 << 32).to_le_bytes());
+        put(0x9E1_DAC0, &0x8000_0000usize.to_le_bytes());
+        put(0x9E1_DAC8, &0x1000usize.to_le_bytes());
+        put(0x9E1_DAD0, &0xC000_0000usize.to_le_bytes());
+        put(0x61E_D5B8 + 0x26 * 4, &32u32.to_le_bytes());
+        put(0x61E_D5B8 + 0x1B * 4, &32u32.to_le_bytes());
+        put(0x61E_DB9C + 0x26 * 4, &0x55u32.to_le_bytes());
+        put(0x61E_DB9C + 0x1B * 4, &0x66u32.to_le_bytes());
+        let base = BASE.swap(globals.as_ptr() as usize - FIRST, Relaxed);
+        let g = ORIG[W_PLACED_BUF].swap(original_placed as *const () as usize, Relaxed);
+        let c = ORIG[W_PLACED_BUF_C].swap(original_placed as *const () as usize, Relaxed);
+        let gc = WRAPPED_CALLS[W_PLACED_BUF].load(Relaxed);
+        let cc = WRAPPED_CALLS[W_PLACED_BUF_C].load(Relaxed);
+        let enabled = REPLACE_PLACED_BUF.swap(true, Relaxed);
+        let checking = CHECKING.swap(false, Relaxed);
+        RAW_ORIGINAL.store(0, Relaxed);
+        RAW_DEVICE.store(0, Relaxed);
+        let mut mem = vec![0u8; 0x33000];
+        let l = mem.as_mut_ptr() as usize + 0x12800;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut globals, &mut device, &mut vtable, &mut mem, l)));
+        BASE.store(base, Relaxed);
+        REPLACE_PLACED_BUF.store(enabled, Relaxed);
+        CHECKING.store(checking, Relaxed);
+        ORIG[W_PLACED_BUF].store(g, Relaxed);
+        ORIG[W_PLACED_BUF_C].store(c, Relaxed);
+        WRAPPED_CALLS[W_PLACED_BUF].store(gc, Relaxed);
+        WRAPPED_CALLS[W_PLACED_BUF_C].store(cc, Relaxed);
+        if let Err(e) = result { std::panic::resume_unwind(e); }
+    }
+
+    #[test]
+    fn placed_buffer15_hooks_reproduce_both_record_families() {
+        placed_fixture(|_, _, _, mem, l| {
+            for (entry, table_off, dirty_off) in [(w_placed_buf as Buf, 0x12740, 0x12760), (w_placed_buf_c as Buf, 0x122C0, 0x122E0)] {
+                for (bit, ptr, stride, fmt, gpu, count, raw, bits) in [
+                    (0, 0x8000_0100usize, 16u64, 0x1Cu8, 0xC000_0100u64, 16u32, 0u32, 0x66u32),
+                    (1, 0x9000_0000, 0, 0x27, 0x9000_0000, 64, 1, 0x55),
+                    (2, 0x8000_0F00, 0, 0x1C, 0xC000_0F00, 64, 0, 0x66),
+                    (3, 0x8000_1000, 32, 0, 0x8000_1000, 8, 0, 0),
+                ] {
+                    mem.fill(0xA5);
+                    let rec = l + 6 * 32 + 0x1FA20;
+                    let table = l + 6 * 8 - table_off;
+                    let dirty = l - dirty_off;
+                    let start = mem.as_ptr() as usize;
+                    let handle = 0x10000usize;
+                    mem[rec+0x18-start..rec+0x20-start].copy_from_slice(&handle.to_le_bytes());
+                    mem[table-start..table-start+8].fill(0);
+                    mem[dirty-start..dirty-start+8].copy_from_slice(&0x100u64.to_le_bytes());
+                    PLACED_TEST_TABLE.store(table, Relaxed);
+                    PLACED_TEST_DIRTY.store(dirty, Relaxed);
+                    let mut expected = mem.to_vec();
+                    expected[table-start..table-start+8].copy_from_slice(&rec.to_le_bytes());
+                    expected[dirty-start..dirty-start+8].copy_from_slice(&(0x100u64 | (1 << bit)).to_le_bytes());
+                    let (_, log) = victory_gpu::calllog::scope(|| entry(l, 0xABCD_0018 | bit, ptr, 0x100, stride, fmt));
+                    assert_eq!(log.len(), 1);
+                    assert_eq!(log[0].slot, victory_gpu::calllog::PLACED_SRV);
+                    assert_eq!(log[0].handle, handle as u64);
+                    assert_eq!(log[0].args, [rec as u64, 0x100, 0, 56], "pointer table before call, dirty bit after");
+                    let resource = [1u32, 0, 0, 0, 0x100, 0, 1, 0x0001_0001, 0, 1, 0, 1, 0, 0];
+                    let desc = [fmt as u32, 1, 0x1688, 0, 0, 0, count, stride as u32, raw, 0, gpu as u32, (gpu >> 32) as u32, bits, 0, 0, 0];
+                    let bytes: Vec<_> = resource.into_iter().chain(desc).flat_map(u32::to_le_bytes).collect();
+                    assert_eq!(log[0].desc.as_deref(), Some(bytes.as_slice()));
+                    assert_eq!(mem, expected.as_slice());
+                }
+            }
+            assert_eq!(RAW_ORIGINAL.load(Relaxed), 0);
+            assert_eq!(RAW_DEVICE.load(Relaxed), 8);
+        });
+    }
+
+    #[test]
+    fn placed_buffer15_hooks_fall_back_before_context_writes() {
+        placed_fixture(|_, device, vtable, mem, l| {
+            for entry in [w_placed_buf as Buf, w_placed_buf_c as Buf] {
+                let start = mem.as_ptr() as usize;
+                let rec = l + 0x1FA20;
+                mem[rec+0x18-start..rec+0x20-start].copy_from_slice(&0x10000usize.to_le_bytes());
+                let expected = mem.to_vec();
+                let call = || entry(l, 0, 0x8000_0100, 0x100, 16, 0x1C);
+                REPLACE_PLACED_BUF.store(false, Relaxed);
+                call();
+                REPLACE_PLACED_BUF.store(true, Relaxed);
+                CHECKING.store(true, Relaxed);
+                call();
+                CHECKING.store(false, Relaxed);
+                device[3] = 0;
+                call();
+                device[3] = 1;
+                vtable[70] = 0;
+                call();
+                vtable[70] = device_placed as *const () as usize;
+                entry(l, 0, 0x8000_0F80, 0x100, 16, 0x1C);
+                entry(l, 0, 0x7FFF_FF80, 0x100, 16, 0x1C);
+                entry(l, 0, usize::MAX, 0x100, 16, 0x1C);
+                entry(l, 0, 0x9000_0000, 0x100, u64::MAX, 0x1C);
+                entry(l, 0, 0x9000_0000, 0x100, 0, 0x80);
+                entry(l, 0, 0x9000_0000, 0, 16, 0x1C);
+                assert_eq!(mem, expected.as_slice());
+                mem[rec+0x18-start..rec+0x20-start].fill(0);
+                let expected = mem.to_vec();
+                call();
+                assert_eq!(mem, expected.as_slice());
+            }
+            assert_eq!(RAW_ORIGINAL.load(Relaxed), 22);
+            assert_eq!(RAW_DEVICE.load(Relaxed), 0);
+        });
+    }
     static CBV_TEST_REC: AtomicUsize = AtomicUsize::new(0);
     static CBV_TEST_DIRTY: AtomicUsize = AtomicUsize::new(0);
     static CBV_TEST_TABLE: AtomicUsize = AtomicUsize::new(0);

@@ -46,12 +46,12 @@ static FLUSH_FALLBACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 const INCREMENT: usize = 0x75E_7000; // u32: bytes per CBV/SRV/UAV descriptor
 const DEVICE: usize = 0x875_9D00; // the runtime device object; byte `+0x18` is the flag the layer sets
-const REMAP_CPU: usize = 0x9E1_DAC0;
-const REMAP_SIZE: usize = 0x9E1_DAC8;
-const REMAP_GPU: usize = 0x9E1_DAD0;
-const FORMAT_ELEMS: usize = 0x61E_DB9C; // dwords by format code (1-based), the table of `0x4D9DEB0`
-const FORMAT_SIZES: usize = 0x61E_D5B8; // dwords by format code (1-based): the element bits, the table of `0x4D9F3C0`
-const FORMAT_PAIR: usize = 0x615_C080; // a qword the placed buffer descriptions repeat in two lanes
+pub(super) const REMAP_CPU: usize = 0x9E1_DAC0;
+pub(super) const REMAP_SIZE: usize = 0x9E1_DAC8;
+pub(super) const REMAP_GPU: usize = 0x9E1_DAD0;
+pub(super) const FORMAT_ELEMS: usize = 0x61E_DB9C; // dwords by format code (1-based), the table of `0x4D9DEB0`
+pub(super) const FORMAT_SIZES: usize = 0x61E_D5B8; // dwords by format code (1-based): the element bits, the table of `0x4D9F3C0`
+pub(super) const FORMAT_PAIR: usize = 0x615_C080; // a qword the placed buffer descriptions repeat in two lanes
 const TLS_INDEX: usize = 0x6E0_8B2C; // dword: the title's TLS slot
 const SCRATCH_SLOTS: usize = 0x75E_75A0; // handles of the per-thread scratch SRV slots
 const DIRTY_MASKS: usize = 0x615_C3A0; // 16 bytes: the two lanes the indirect wrappers AND the dirty bits with
@@ -472,26 +472,27 @@ pub fn buffer_srv_call(
     width_field: u64,
     first_element: u64,
 ) -> Call {
-    let mut d = vec![0u8; 120];
-    let put32 = |d: &mut Vec<u8>, at: usize, v: u32| d[at..at + 4].copy_from_slice(&v.to_le_bytes());
-    let put64 = |d: &mut Vec<u8>, at: usize, v: u64| d[at..at + 8].copy_from_slice(&v.to_le_bytes());
-    // resource description (ResourceDesc): buffer, no alignment, width, 1 x 1 x 1, the format pair twice, no flags
-    put32(&mut d, 0, 1);
-    put64(&mut d, 16, width_field);
-    put64(&mut d, 24, 0x0001_0001_0000_0001);
-    put64(&mut d, 32, pair);
-    put64(&mut d, 40, pair);
-    // view description (at 56): format, buffer view, component mapping, first element, count, stride, raw flag
-    put32(&mut d, 56, format);
-    put32(&mut d, 56 + 4, 1);
-    put32(&mut d, 56 + 8, 0x1688);
-    put64(&mut d, 56 + 16, first_element);
-    put32(&mut d, 56 + 24, numel);
-    put32(&mut d, 56 + 28, stride);
-    put32(&mut d, 56 + 32, raw);
-    put64(&mut d, 56 + 40, gpu);
-    put32(&mut d, 56 + 48, elem_bits);
+    let (resource, view) = buffer_srv_words(numel, stride, raw, format, gpu, elem_bits, pair, width_field, first_element);
+    let d: Vec<u8> = resource.into_iter().chain(view).flat_map(u32::to_le_bytes).collect();
     Call::new(calllog::PLACED_SRV, [0, 0, 0, 56], handle, Some(&d)).ignoring(&[4..8, 52..56, 56 + 12..56 + 16, 56 + 36..56 + 40])
+}
+
+/// The same two ABI descriptions as the public shadow model, without allocating.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn buffer_srv_words(
+    numel: u32, stride: u32, raw: u32, format: u32, gpu: u64,
+    elem_bits: u32, pair: u64, width_field: u64, first_element: u64,
+) -> ([u32; 14], [u32; 16]) {
+    let resource = [
+        1, 0, 0, 0, width_field as u32, (width_field >> 32) as u32,
+        1, 0x0001_0001, pair as u32, (pair >> 32) as u32,
+        pair as u32, (pair >> 32) as u32, 0, 0,
+    ];
+    let view = [
+        format, 1, 0x1688, 0, first_element as u32, (first_element >> 32) as u32,
+        numel, stride, raw, 0, gpu as u32, (gpu >> 32) as u32, elem_bits, 0, 0, 0,
+    ];
+    (resource, view)
 }
 
 /// The element count of a placed buffer view: `size / stride`, or with no stride `size / (bits / 8)` of the format

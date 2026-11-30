@@ -216,6 +216,16 @@ unsupported device/handle and overflowing arithmetic retain the original trampol
 write. The original caller must still provide a live context and initialized slot; arbitrary slot bounds
 and mappings are not inferred. The summary counts `cbv_g_replaced` and `cbv_c_replaced` separately.
 
+With `VICTORY_LAYER_DESCRIPTORS=1` and `VICTORY_LAYER_PLACED_BUF=1` (default off), both placed-buffer SRV
+writers can bypass their originals for representable nonempty buffer views. They use batch3's two distinct
+format tables, resource/view descriptions and CPU-to-GPU range remap; the pointer table is updated before
+the device's existing placed-SRV method, and the dirty mask and notification follow it. The replacement
+uses stack descriptions of the same ABI size and does not dereference the source buffer address.
+Check mode, disabled or unsupported device/handle/increment, negative format codes, unrepresentable
+stride/count, zero/sub-byte unstrided element sizes and remap crossings/overflow keep the original before
+any replacement writes. The original live context and initialized record-slot contract remains; actual
+backing mappings and slot bounds are not inferred. Counts `placed_g_replaced` and `placed_c_replaced` are separate.
+
 Not replaced in this step: ring allocation (`0x2484AA0`, `0x4D9F3E0` and the rest of rhi-map 11.2), the init and
 shutdown blocks (`0x2478440`, `0x248B570`), heap object creation. Writers outside the list are not notified:
 `0x4D9F200`, `0x4D9F510`, `0x4EECB40`, `0x4EECCB0` (ring copy plus a view, which go through device methods and are
