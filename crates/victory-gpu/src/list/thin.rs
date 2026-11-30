@@ -1086,6 +1086,58 @@ mod tests {
     }
 
     #[test]
+    fn recording17_barrier_order_and_reset_use_real_thin_table() {
+        let mut list = command_replay_list(&super::super::NEWER_THIN_FUNCTIONS);
+        let this = std::ptr::addr_of_mut!(list).cast::<Object>().cast_const();
+        let null = std::ptr::null();
+        let allocator = std::ptr::NonNull::<Object>::dangling().as_ptr().cast_const();
+        let reset = object::slot::<extern "system" fn(This, This, This) -> HRESULT>(this, 0x50);
+        let close = object::slot::<extern "system" fn(This) -> HRESULT>(this, 0x48);
+        let groups = object::slot::<extern "system" fn(This, u32, *const u8)>(this, 0x490);
+        let draw = object::slot::<extern "system" fn(This, u32, u32, u32, u32)>(this, 0x60);
+        let dispatch = object::slot::<extern "system" fn(This, u32, u32, u32)>(this, 0x70);
+        assert_eq!(reset(this, allocator, null), S_OK);
+        let old = list.thin.recording.clone().unwrap();
+        // Simulate an already scheduled translator without starting any
+        // worker. Close still transfers the exact stream to the recording.
+        held(&old.inner).scheduled = true;
+        let mut source = [0u64; 4];
+        draw(this, 3, 1, 0, 0);
+        groups(this, 2, source.as_ptr().cast());
+        source.fill(u64::MAX);
+        dispatch(this, 4, 5, 6);
+        groups(this, 0, null.cast());
+        assert_eq!(close(this), S_OK);
+        // A closed front does not accept another draw or group.
+        draw(this, 99, 1, 0, 0);
+        groups(this, 1, source.as_ptr().cast());
+        let expected = [
+            RESET | 1 << 16, 0,
+            Plain::DRAW as u64 | 4 << 16, 3, 1, 0, 0,
+            BARRIER_GROUPS | 1 << 16, 2,
+            Plain::DISPATCH as u64 | 3 << 16, 4, 5, 6,
+            BARRIER_GROUPS | 1 << 16, 0,
+            CLOSE,
+        ];
+        assert_eq!(held(&old.inner).chunks.front().unwrap(), &expected);
+        // The group's temporary address was not retained. The supported
+        // host operation is the existing count-only ordering barrier.
+        let queued = submitted(&[this]);
+        assert!(Arc::ptr_eq(&queued[0], &old));
+        assert_eq!(reset(this, allocator, null), S_OK);
+        assert!(!old.abandoned.load(Acquire));
+        assert_eq!(held(&queued[0].inner).chunks.front().unwrap(), &expected);
+        assert_eq!(list.thin.words, [RESET | 1 << 16, 0]);
+        // Reset without submission discards that recording instead.
+        let abandoned = list.thin.recording.clone().unwrap();
+        groups(this, 1, null.cast());
+        assert_eq!(reset(this, allocator, null), S_OK);
+        assert!(abandoned.abandoned.load(Acquire));
+        assert_eq!(list.thin.words, [RESET | 1 << 16, 0]);
+        assert_eq!(list.put, [0; 5]);
+    }
+
+    #[test]
     fn command_replay_uses_the_real_thin_table_and_keeps_views() {
         use super::super::fixed;
         let mut list = command_replay_list(&super::super::THIN_FUNCTIONS);

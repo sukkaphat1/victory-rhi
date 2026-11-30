@@ -115,6 +115,14 @@ original before it is trusted. Nothing is rewritten in one go; at every step the
   recording API, not a title hook: packet provenance, exact missing arguments, input-layout/index-data validity,
   resource lifetime and the safe boundary with raw pipeline/root words still have to be established by a caller.
   The layer still gives the put pointer no room.
+- The existing buffer-barrier builder and barrier flush can now run as typed, default-off replacements:
+  `VICTORY_HOOK_BARRIER_ADD=1` (`0x95E0`) appends a documented 40-byte buffer record to the title's own
+  bounded group/record arrays, and `VICTORY_HOOK_BARRIER_FLUSH=1` (`0x320E0`) sends the original group
+  pointer/count through the list's `0x490` method before clearing its 24 counter bytes. Full arrays, missing
+  list/method, and unsupported append layouts go to the original before any write. The existing compute
+  flush uses the same checked send/reset operation. The normal and thin list paths keep their existing
+  conservative ordering barrier; ring allocation, tracker resolution, close, submission and resource
+  lifetime remain under their existing owners. This does not enable the unknown mixed inline packet stream.
 - Further up: the draw wrappers (`0x248CA90`, `0x248CE00`, `0x248CD20`) and the state flush (`0x248C2A0`,
   `0x248C6B0`) replaced by ours, recording host D3D12 directly with what the title meant.
 

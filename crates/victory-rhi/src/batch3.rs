@@ -44,6 +44,15 @@ static FLUSH_FALLBACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static REPLACE_INDIRECT: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
 static INDIRECT_REPLACED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static INDIRECT_FALLBACK: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static REPLACE_BARRIER: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+static BARRIER_REPLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static BARRIER_FALLBACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[path = "barrier_recording.rs"]
+mod barrier_recording;
+#[cfg(test)]
+#[path = "barrier_recording_test.rs"]
+mod barrier_recording_test;
 
 // ---- the title's globals (offsets in the image) ----
 
@@ -390,7 +399,11 @@ fn indirect_index(name: &str) -> Option<usize> {
     match name { "INDIRECT_G" => Some(0), "INDIRECT_G_RING" => Some(1), "INDIRECT_MESH" => Some(2), _ => None }
 }
 
-/// Installs check wrappers and optional typed dispatch replacements. Called once, before the title runs.
+fn barrier_index(name: &str) -> Option<usize> {
+    match name { "BARRIER_ADD" => Some(0), "BARRIER_FLUSH" => Some(1), _ => None }
+}
+
+/// Installs check wrappers and optional typed recording replacements. Called once, before the title runs.
 pub(super) fn install(base: usize, size: usize) {
     shadow::BASE.store(base, Relaxed);
     for (s, wrapper) in all() {
@@ -399,13 +412,17 @@ pub(super) fn install(base: usize, size: usize) {
             "COMPUTE_FLUSH_L" => Some(1),
             _ => None,
         };
-        let replace = (s.name == DISPATCH_C.name || s.name == DISPATCH_G.name || flush_index.is_some() || indirect_index(s.name).is_some()) && super::Mode::of(s.name) == super::Mode::On;
+        let replace = (s.name == DISPATCH_C.name || s.name == DISPATCH_G.name || flush_index.is_some()
+            || indirect_index(s.name).is_some() || barrier_index(s.name).is_some())
+            && super::Mode::of(s.name) == super::Mode::On;
         if !replace && !shadow::wanted(s.name) {
             continue;
         }
         if shadow::install(base, size, s, wrapper).is_ok() {
             if replace {
-                if let Some(i) = flush_index {
+                if let Some(i) = barrier_index(s.name) {
+                    REPLACE_BARRIER[i].store(true, Relaxed);
+                } else if let Some(i) = flush_index {
                     REPLACE_FLUSH[i].store(true, Relaxed);
                 } else if let Some(i) = indirect_index(s.name) {
                     REPLACE_INDIRECT[i].store(true, Relaxed);
@@ -434,6 +451,9 @@ pub(super) fn summary() -> Option<String> {
             } else if let Some(i) = indirect_index(s.name) && REPLACE_INDIRECT[i].load(Relaxed) {
                 format!("{} {} replaced, {} original fallback", s.name,
                     INDIRECT_REPLACED[i].load(Relaxed), INDIRECT_FALLBACK[i].load(Relaxed))
+            } else if let Some(i) = barrier_index(s.name) && REPLACE_BARRIER[i].load(Relaxed) {
+                format!("{} {} replaced, {} original fallback", s.name,
+                    BARRIER_REPLACED[i].load(Relaxed), BARRIER_FALLBACK[i].load(Relaxed))
             } else if let Some(i) = match s.name {
                 "COMPUTE_FLUSH" => Some(0),
                 "COMPUTE_FLUSH_L" => Some(1),
@@ -744,6 +764,9 @@ extern "win64" fn cbv_c_w(l: usize, slot: u32, base_addr: u64, offset: u32, size
 
 /// Where `BARRIER_ADD` puts the barrier: `(group entry, its address, barrier index)`, or none when an array is full.
 pub fn barrier_slot(groups: u32, last_type: u32, barriers: u32) -> Option<(u32, bool, u32)> {
+    if groups > 0x100 || barriers >= 0x400 {
+        return None;
+    }
     let (group, fresh) = if groups != 0 && last_type == 2 {
         (groups, false)
     } else {
@@ -753,17 +776,15 @@ pub fn barrier_slot(groups: u32, last_type: u32, barriers: u32) -> Option<(u32, 
         }
         (g.max(1), true)
     };
-    let n = barriers.wrapping_add(1);
-    if n >= 0x401 {
-        return None;
-    }
+    let n = barriers + 1;
     Some((group, fresh, n))
 }
 
 fn barrier_plan(probe: &Mem, obj: usize) -> Option<(Plan, usize, usize, bool)> {
     let groups = probe.rd(obj + 0x1B1A0, 4) as u32;
-    let last = if groups != 0 { probe.rd(obj + 0xA0 + (groups as usize - 1) * 16, 4) as u32 } else { 0 };
     let n = probe.rd(obj + 0x1B1AC, 4) as u32;
+    if groups > 0x100 || n >= 0x400 { return None; }
+    let last = if groups != 0 { probe.rd(obj + 0xA0 + (groups as usize - 1) * 16, 4) as u32 } else { 0 };
     let (group, fresh, bn) = barrier_slot(groups, last, n)?;
     let group_at = obj + 0xA0 + (group as usize - 1) * 16;
     let rec = obj + 0x11178 + bn as usize * 40;
@@ -815,6 +836,16 @@ fn model_barrier_add(m: &mut Mem, obj: usize, desc_ptr: usize, group_at: usize, 
 extern "win64" fn barrier_add_w(obj: usize, desc_ptr: usize) {
     // SAFETY: the stub is the title's function with this signature.
     let orig: extern "win64" fn(usize, usize) = unsafe { std::mem::transmute(BARRIER_ADD.original()) };
+    if REPLACE_BARRIER[0].load(Relaxed) {
+        // SAFETY: the original's live context and descriptor argument contract.
+        if unsafe { barrier_recording::append(obj, desc_ptr) } {
+            BARRIER_REPLACED[0].fetch_add(1, Relaxed);
+        } else {
+            BARRIER_FALLBACK[0].fetch_add(1, Relaxed);
+            orig(obj, desc_ptr);
+        }
+        return;
+    }
     let Some((plan, group_at, rec, fresh)) = barrier_plan(&probe(), obj) else {
         // An array is full: the original flushes first, which ours leaves out.
         BARRIER_ADD.stats.calls.fetch_add(1, Relaxed);
@@ -852,6 +883,17 @@ fn barrier_flush_plan(p: &mut Plan, obj: usize) {
 extern "win64" fn barrier_flush_w(obj: usize) {
     // SAFETY: the stub is the title's function with this signature.
     let orig: extern "win64" fn(usize) = unsafe { std::mem::transmute(BARRIER_FLUSH.original()) };
+    if REPLACE_BARRIER[1].load(Relaxed) {
+        // SAFETY: the original's live, single-threaded list-object contract.
+        if let Some(plan) = unsafe { barrier_recording::prepare_flush(obj) } {
+            unsafe { barrier_recording::execute_flush(plan) };
+            BARRIER_REPLACED[1].fetch_add(1, Relaxed);
+        } else {
+            BARRIER_FALLBACK[1].fetch_add(1, Relaxed);
+            orig(obj);
+        }
+        return;
+    }
     let mut plan = Plan::default();
     barrier_flush_plan(&mut plan, obj);
     run(&BARRIER_FLUSH, plan, || orig(obj), |m, log| model_barrier_flush(m, log, obj), args!(obj));
@@ -1026,7 +1068,7 @@ enum FlushOp {
     Write(usize, u64),
     Pipeline(usize, usize, usize),
     Signature(usize, usize),
-    Barriers(usize, usize, u32, usize),
+    Barriers(barrier_recording::Flush),
     Root(usize, u32, u64),
     Constants(usize, u32, u32, usize),
 }
@@ -1090,8 +1132,9 @@ fn prepare_flush(ctx: usize, f: Flavor, merged_mask: Option<u64>) -> Option<Flus
         if count != 0 {
             // The model describes 256 entries. Require the already-created
             // list to match, rather than guessing a lazy creation contract.
-            if count > 256 || q(obj + 0x48) as usize != list { return None; }
-            ops.push(FlushOp::Barriers(method(ls::BARRIER_GROUPS)?, obj, count, obj + 0xA0));
+            let barriers = barrier_recording::prepare_flush(obj)?;
+            if barriers.list != list { return None; }
+            ops.push(FlushOp::Barriers(barriers));
         }
         for i in 0..4usize {
             let param = b(state + 0x108 + i);
@@ -1151,11 +1194,7 @@ fn execute_flush(list: usize, ops: FlushPlan) {
                     let call: extern "win64" fn(usize, usize) = std::mem::transmute(entry);
                     call(list, rs);
                 }
-                FlushOp::Barriers(entry, obj, n, groups) => {
-                    let call: extern "win64" fn(usize, u32, usize) = std::mem::transmute(entry);
-                    call(list, n, groups);
-                    std::ptr::write_bytes((obj + 0x1B1A0) as *mut u8, 0, 24);
-                }
+                FlushOp::Barriers(plan) => barrier_recording::execute_flush(plan),
                 FlushOp::Root(entry, param, address) => {
                     let call: extern "win64" fn(usize, u32, u64) = std::mem::transmute(entry);
                     call(list, param, address);
