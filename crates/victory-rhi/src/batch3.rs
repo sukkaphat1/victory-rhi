@@ -41,6 +41,9 @@ static DISPATCH_G_FALLBACK: AtomicU64 = AtomicU64::new(0);
 static REPLACE_FLUSH: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
 static FLUSH_REPLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static FLUSH_FALLBACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static REPLACE_INDIRECT: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+static INDIRECT_REPLACED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static INDIRECT_FALLBACK: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 // ---- the title's globals (offsets in the image) ----
 
@@ -59,6 +62,8 @@ const SIG_DISPATCH: usize = 0x75E_75F0; // the DISPATCH ExecuteIndirect signatur
 const SIG_MESH: usize = 0x75E_75E8; // the Xbox mesh dispatch signature
 const RING_CURSOR_BASE: usize = 0x75D_F140; // the ring's CPU base (pointer to ring offset)
 const RING_RESOURCE: usize = 0x75D_F108; // the ring's resource
+const RING_SIZE: usize = 0x75D_F1D0; // total size, not the resource's adjacent regions
+const RING_BLOCK_BASE: usize = 0x75D_F1B8; // base used by the existing ring-membership check
 
 // ---- a view of the title's memory with the snapshot laid over it ----
 
@@ -381,7 +386,11 @@ fn all() -> [(&'static Shadow, usize); 15] {
     ]
 }
 
-/// Installs check wrappers and the optional bounded DISPATCH_C replacement. Called once, before the title runs.
+fn indirect_index(name: &str) -> Option<usize> {
+    match name { "INDIRECT_G" => Some(0), "INDIRECT_G_RING" => Some(1), "INDIRECT_MESH" => Some(2), _ => None }
+}
+
+/// Installs check wrappers and optional typed dispatch replacements. Called once, before the title runs.
 pub(super) fn install(base: usize, size: usize) {
     shadow::BASE.store(base, Relaxed);
     for (s, wrapper) in all() {
@@ -390,7 +399,7 @@ pub(super) fn install(base: usize, size: usize) {
             "COMPUTE_FLUSH_L" => Some(1),
             _ => None,
         };
-        let replace = (s.name == DISPATCH_C.name || s.name == DISPATCH_G.name || flush_index.is_some()) && super::Mode::of(s.name) == super::Mode::On;
+        let replace = (s.name == DISPATCH_C.name || s.name == DISPATCH_G.name || flush_index.is_some() || indirect_index(s.name).is_some()) && super::Mode::of(s.name) == super::Mode::On;
         if !replace && !shadow::wanted(s.name) {
             continue;
         }
@@ -398,6 +407,8 @@ pub(super) fn install(base: usize, size: usize) {
             if replace {
                 if let Some(i) = flush_index {
                     REPLACE_FLUSH[i].store(true, Relaxed);
+                } else if let Some(i) = indirect_index(s.name) {
+                    REPLACE_INDIRECT[i].store(true, Relaxed);
                 } else if s.name == DISPATCH_G.name {
                     REPLACE_DISPATCH_G.store(true, Relaxed);
                 } else {
@@ -420,6 +431,9 @@ pub(super) fn summary() -> Option<String> {
             } else if s.name == DISPATCH_G.name && REPLACE_DISPATCH_G.load(Relaxed) {
                 format!("DISPATCH_G {} replaced, {} original fallback",
                     DISPATCH_G_REPLACED.load(Relaxed), DISPATCH_G_FALLBACK.load(Relaxed))
+            } else if let Some(i) = indirect_index(s.name) && REPLACE_INDIRECT[i].load(Relaxed) {
+                format!("{} {} replaced, {} original fallback", s.name,
+                    INDIRECT_REPLACED[i].load(Relaxed), INDIRECT_FALLBACK[i].load(Relaxed))
             } else if let Some(i) = match s.name {
                 "COMPUTE_FLUSH" => Some(0),
                 "COMPUTE_FLUSH_L" => Some(1),
@@ -1331,47 +1345,71 @@ extern "win64" fn dispatch_g_w(ctx: usize, x: u32, y: u32, z: u32) {
 /// The no-inline-room path of both documented dispatch models, including
 /// supported dirty-state flushes when that replacement is also enabled.
 /// Preflight the entire call before changing the pending mask or issuing work.
-fn replace_dispatch(ctx: usize, f: Flavor, x: u32, y: u32, z: u32, allow_flush: bool) -> bool {
-    if ctx == 0 { return false; }
+struct DispatchPlan {
+    list: usize,
+    entry: usize,
+    lane0: u64,
+    mask: u64,
+    flush: Option<FlushPlan>,
+}
+
+fn prepare_dispatch(ctx: usize, f: Flavor, slot: u16, allow_flush: bool) -> Option<DispatchPlan> {
+    if ctx == 0 { return None; }
     // SAFETY: live title context and list at the documented offsets; the
     // same ownership and synchronization contract as the original wrapper.
     unsafe {
         let read = |p: usize, offset: usize| (p.wrapping_add(offset) as *const usize).read_unaligned();
         let pending = read(ctx, 0x20) as u64;
         let list = read(ctx, f.list_at);
-        if list == 0 || read(list, 0x18) < read(list, 0x28) { return false; }
+        if list == 0 || read(list, 0x18) < read(list, 0x28) { return None; }
         let table = read(list, 0);
-        if table == 0 { return false; }
-        let entry = read(table, 0x70);
-        if entry == 0 { return false; }
+        if table == 0 { return None; }
+        let entry = read(table, usize::from(slot));
+        if entry == 0 { return None; }
         let (lane0, mask) = if f.main {
             // A clean pending word does not need to read the image's masks.
             let (c0, c1) = if pending == 0 { (0, 0) } else {
-                if base() == 0 { return false; }
+                if base() == 0 { return None; }
                 (read(base(), DIRTY_MASKS) as u64, read(base(), DIRTY_MASKS + 8) as u64)
             };
             ((pending & c0) | read(ctx, 0x12520) as u64,
              (pending & c1) | read(ctx, 0x12528) as u64)
         } else { (0, pending) };
-        if mask & CALLBACK_BITS != 0 && read(ctx, 0x122C0) != 0 { return false; }
+        if mask & CALLBACK_BITS != 0 && read(ctx, 0x122C0) != 0 { return None; }
         let ops = if mask != 0 {
-            if !allow_flush { return false; }
-            let Some(ops) = prepare_flush(ctx, f, Some(mask)) else { return false; };
+            if !allow_flush { return None; }
+            let ops = prepare_flush(ctx, f, Some(mask))?;
             Some(ops)
         } else { None };
+        Some(DispatchPlan { list, entry, lane0, mask, flush: ops })
+    }
+}
+
+fn execute_dispatch_prologue(ctx: usize, f: Flavor, plan: DispatchPlan) -> (usize, usize) {
+    let DispatchPlan { list, entry, lane0, mask, flush } = plan;
+    // SAFETY: entire plan preflighted against live recording-thread objects.
+    unsafe {
         let write = |at: usize, v: u64| (at as *mut u64).write_unaligned(v);
         if f.main {
             write(ctx + 0x12520, lane0);
             write(ctx + 0x12528, mask);
             write(ctx + 0x20, 0);
         }
-        if let Some(ops) = ops {
+        if let Some(ops) = flush {
             execute_flush(list, ops);
             FLUSH_REPLACED[usize::from(!f.main)].fetch_add(1, Relaxed);
         }
         if f.main && mask & LANE0_BITS != 0 {
-            write(ctx + 0x12520, read(ctx, 0x12520) as u64 | LANE0_BITS);
+            write(ctx + 0x12520, ((ctx + 0x12520) as *const u64).read_unaligned() | LANE0_BITS);
         }
+        (list, entry)
+    }
+}
+
+fn replace_dispatch(ctx: usize, f: Flavor, x: u32, y: u32, z: u32, allow_flush: bool) -> bool {
+    let Some(plan) = prepare_dispatch(ctx, f, ls::DISPATCH, allow_flush) else { return false; };
+    let (list, entry) = execute_dispatch_prologue(ctx, f, plan);
+    unsafe {
         let dispatch: extern "win64" fn(usize, u32, u32, u32) = std::mem::transmute(entry);
         dispatch(list, x, y, z);
         true
@@ -1434,9 +1472,57 @@ pub fn model_indirect_mesh(m: &mut Mem, log: &mut Vec<Call>, ctx: usize, ptr: us
     Out::Done
 }
 
+/// Compute only checked offsets; do not dereference ring argument data here.
+fn indirect_arguments(image: usize, kind: usize, arg: usize, offset: u32) -> Option<(usize, usize, u64)> {
+    if image == 0 || arg == 0 { return None; }
+    unsafe {
+        let g = |o: usize| ((image + o) as *const usize).read_unaligned();
+        let signature = g(if kind == 2 { SIG_MESH } else { SIG_DISPATCH });
+        let (resource, at) = if kind == 0 {
+            let flags = ((arg + 0x10) as *const u16).read_unaligned();
+            let extra = if flags & 0x2040 != 0 { ((arg + 0x14) as *const u32).read_unaligned() } else { 0 };
+            (((arg + 0x20) as *const usize).read_unaligned(), u64::from(extra.checked_add(offset)?))
+        } else {
+            let cpu = g(RING_CURSOR_BASE);
+            let size = g(RING_SIZE);
+            if cpu == 0 || g(RING_BLOCK_BASE) != cpu || cpu.checked_add(size).is_none() { return None; }
+            let relative = arg.checked_sub(cpu)?;
+            let at = relative.checked_add(offset as usize)?;
+            if at.checked_add(12)? > size { return None; }
+            (g(RING_RESOURCE), at as u64)
+        };
+        (signature != 0 && resource != 0 && at & 3 == 0).then_some((signature, resource, at))
+    }
+}
+
+fn replace_indirect(ctx: usize, kind: usize, arg: usize, offset: u32, allow_flush: bool) -> bool {
+    let Some((signature, resource, at)) = indirect_arguments(base(), kind, arg, offset) else { return false; };
+    // SAFETY: live argument/signature objects are required by the original call.
+    if !unsafe { victory_gpu::list::single_dispatch_arguments_fit(signature, resource, at, kind == 2) } {
+        return false;
+    }
+    let f = if kind == 2 { FLAVOR_LIST } else { FLAVOR_MAIN };
+    let Some(plan) = prepare_dispatch(ctx, f, ls::EXECUTE_INDIRECT, allow_flush) else { return false; };
+    let (list, entry) = execute_dispatch_prologue(ctx, f, plan);
+    unsafe {
+        let call: extern "win64" fn(usize, usize, u32, usize, u64, usize, u64) = std::mem::transmute(entry);
+        call(list, signature, 1, resource, at, 0, 0);
+    }
+    true
+}
+
 extern "win64" fn indirect_g_w(ctx: usize, arg: usize, offset: u32) {
     // SAFETY: the stub is the title's function with this signature.
     let orig: extern "win64" fn(usize, usize, u32) = unsafe { std::mem::transmute(INDIRECT_G.original()) };
+    if REPLACE_INDIRECT[0].load(Relaxed) {
+        if replace_indirect(ctx, 0, arg, offset, REPLACE_FLUSH[0].load(Relaxed)) {
+            INDIRECT_REPLACED[0].fetch_add(1, Relaxed);
+        } else {
+            INDIRECT_FALLBACK[0].fetch_add(1, Relaxed);
+            orig(ctx, arg, offset);
+        }
+        return;
+    }
     let Some(plan) = main_plan(&probe(), ctx) else {
         return left_out(&INDIRECT_G, || orig(ctx, arg, offset));
     };
@@ -1446,6 +1532,15 @@ extern "win64" fn indirect_g_w(ctx: usize, arg: usize, offset: u32) {
 extern "win64" fn indirect_ring_w(ctx: usize, ptr: usize, offset: u32) {
     // SAFETY: as `indirect_g_w`.
     let orig: extern "win64" fn(usize, usize, u32) = unsafe { std::mem::transmute(INDIRECT_G_RING.original()) };
+    if REPLACE_INDIRECT[1].load(Relaxed) {
+        if replace_indirect(ctx, 1, ptr, offset, REPLACE_FLUSH[0].load(Relaxed)) {
+            INDIRECT_REPLACED[1].fetch_add(1, Relaxed);
+        } else {
+            INDIRECT_FALLBACK[1].fetch_add(1, Relaxed);
+            orig(ctx, ptr, offset);
+        }
+        return;
+    }
     let Some(plan) = main_plan(&probe(), ctx) else {
         return left_out(&INDIRECT_G_RING, || orig(ctx, ptr, offset));
     };
@@ -1461,6 +1556,15 @@ extern "win64" fn indirect_ring_w(ctx: usize, ptr: usize, offset: u32) {
 extern "win64" fn indirect_mesh_w(ctx: usize, ptr: usize) {
     // SAFETY: as `indirect_g_w`.
     let orig: extern "win64" fn(usize, usize) = unsafe { std::mem::transmute(INDIRECT_MESH.original()) };
+    if REPLACE_INDIRECT[2].load(Relaxed) {
+        if replace_indirect(ctx, 2, ptr, 0, REPLACE_FLUSH[1].load(Relaxed)) {
+            INDIRECT_REPLACED[2].fetch_add(1, Relaxed);
+        } else {
+            INDIRECT_FALLBACK[2].fetch_add(1, Relaxed);
+            orig(ctx, ptr);
+        }
+        return;
+    }
     let Some(plan) = list_plan(&probe(), ctx) else {
         return left_out(&INDIRECT_MESH, || orig(ctx, ptr));
     };
@@ -1470,6 +1574,10 @@ extern "win64" fn indirect_mesh_w(ctx: usize, ptr: usize) {
 #[cfg(test)]
 #[path = "compute_flush_gpu_test.rs"]
 mod compute_flush_gpu_test;
+
+#[cfg(test)]
+#[path = "compute_indirect_test.rs"]
+mod compute_indirect_test;
 
 #[cfg(test)]
 mod tests {

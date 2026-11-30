@@ -2129,6 +2129,26 @@ extern "system" fn execute_indirect(
     }
 }
 
+/// Preflight the known single-dispatch argument path for the RHI wrapper.
+/// No resource is created, mapped, copied or retained by this query.
+///
+/// # Safety
+/// The recording thread must own live references to both console objects
+/// until its list method has consumed them, as for ExecuteIndirect itself.
+#[cfg(windows)]
+pub unsafe fn single_dispatch_arguments_fit(signature: usize, buffer: usize, offset: u64, mesh: bool) -> bool {
+    let signature = signature as This;
+    let buffer = buffer as This;
+    if offset & 3 != 0 || !crate::signature::is_signature(signature) || !crate::resource::is_resource(buffer) {
+        return false;
+    }
+    let Some((12, [[kind, ..]])) = crate::signature::layout(signature) else { return false; };
+    if *kind != if mesh { 0x69 } else { 2 } { return false; }
+    let Some((data, len)) = crate::resource::buffer_bytes(buffer) else { return false; };
+    !data.is_null() && offset.checked_add(12).is_some_and(|end| end <= len &&
+        (data as usize as u64).checked_add(end).is_some())
+}
+
 /// Indirect executions dropped since the last call.
 pub(crate) fn take_indirect() -> u64 {
     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)

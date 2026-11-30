@@ -11,6 +11,7 @@ struct Native {
     list: ID3D12GraphicsCommandList,
     root: ID3D12RootSignature,
     pipeline: ID3D12PipelineState,
+    indirect: Option<(ID3D12CommandSignature, ID3D12Resource)>,
 }
 thread_local! { static NATIVE: RefCell<Option<Native>> = const { RefCell::new(None) }; }
 fn native(f: impl FnOnce(&Native)) { NATIVE.with(|n| f(n.borrow().as_ref().unwrap())); }
@@ -29,10 +30,26 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
 }
 extern "win64" fn barriers(_: usize, _: u32, _: usize) { native(|n| uav_barrier(&n.list)); }
 extern "win64" fn dispatch(_: usize, x: u32, y: u32, z: u32) { native(|n| unsafe { n.list.Dispatch(x,y,z) }); }
+extern "win64" fn dispatch_indirect(_:usize,_:usize,count:u32,_:usize,offset:u64,_:usize,_:u64) {
+    native(|n| unsafe {
+        let (signature,buffer)=n.indirect.as_ref().unwrap();
+        n.list.ExecuteIndirect(signature,count,buffer,offset,None,0);
+    });
+}
 
 #[test]
 #[ignore = "physical RTX 3060 required; hold the exclusive GPU lock"]
 fn compute_flush12_physical_ordered_dispatches() {
+    physical_ordered_dispatches(false);
+}
+
+#[test]
+#[ignore = "physical RTX 3060 required; hold the exclusive GPU lock"]
+fn compute_indirect16_physical_ordered_dispatches() {
+    physical_ordered_dispatches(true);
+}
+
+fn physical_ordered_dispatches(use_indirect:bool) {
     const SOURCE: &str = "#define RS \"RootConstants(num32BitConstants=2,b0),UAV(u0)\"\ncbuffer C:register(b0){uint index;uint value;}\nRWByteAddressBuffer result:register(u0);\n[RootSignature(RS)] [numthreads(1,1,1)] void main(){uint v=value;if(index!=0)v+=result.Load((index-1)*4);result.Store(index*4,v);}";
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
@@ -72,6 +89,28 @@ fn compute_flush12_physical_ordered_dispatches() {
         };
         let output = make(D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         let readback = make(D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_FLAG_NONE);
+        let poison=make(D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ,D3D12_RESOURCE_FLAG_NONE);
+        let mut mapped=std::ptr::null_mut();
+        poison.Map(0,None,Some(&mut mapped)).unwrap();
+        mapped.cast::<u8>().write_bytes(0xA5,256);
+        poison.Unmap(0,None);
+        // Deliberately spaced nonzero records; nearby words are zero.
+        let indirect_fixture=use_indirect.then(super::compute_indirect_test::IndirectFixture::new);
+        let native_indirect=if use_indirect {
+            let arguments=make(D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ,D3D12_RESOURCE_FLAG_NONE);
+            let arg=D3D12_INDIRECT_ARGUMENT_DESC { Type:D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,..Default::default() };
+            let desc=D3D12_COMMAND_SIGNATURE_DESC { ByteStride:12,NumArgumentDescs:1,pArgumentDescs:&arg,NodeMask:0 };
+            let mut sig:Option<ID3D12CommandSignature>=None;
+            device.CreateCommandSignature(&desc,None::<&ID3D12RootSignature>,&mut sig).unwrap();
+            let mut mapped=std::ptr::null_mut();
+            arguments.Map(0,None,Some(&mut mapped)).unwrap();
+            mapped.cast::<u8>().write_bytes(0,256);
+            for at in [20usize,48,76] {
+                std::ptr::copy_nonoverlapping([1u32,1,1].as_ptr(),mapped.cast::<u8>().add(at).cast::<u32>(),3);
+            }
+            arguments.Unmap(0,None);
+            Some((sig.unwrap(),arguments))
+        } else {None};
         let transition = |before, after| D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE, Anonymous: D3D12_RESOURCE_BARRIER_0 {
                 Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
@@ -80,11 +119,12 @@ fn compute_flush12_physical_ordered_dispatches() {
                     StateBefore: before, StateAfter: after,
                 })
             }};
-        NATIVE.with(|n| *n.borrow_mut()=Some(Native {list:list.clone(),root:root.clone(),pipeline:pso.clone()}));
+        NATIVE.with(|n| *n.borrow_mut()=Some(Native {list:list.clone(),root:root.clone(),pipeline:pso.clone(),indirect:native_indirect}));
         let mut vt=vec![0usize;0x498/8];
         for (slot, entry) in [(ls::SET_PIPELINE,pipeline as *const () as usize),(ls::COMPUTE_ROOT_SIGNATURE,signature as *const () as usize),
             (ls::COMPUTE_UAV,uav as *const () as usize),(ls::COMPUTE_CONSTANTS,constants as *const () as usize),
-            (ls::BARRIER_GROUPS,barriers as *const () as usize),(ls::DISPATCH,dispatch as *const () as usize)] {
+            (ls::BARRIER_GROUPS,barriers as *const () as usize),(ls::DISPATCH,dispatch as *const () as usize),
+            (ls::EXECUTE_INDIRECT,dispatch_indirect as *const () as usize)] {
             vt[usize::from(slot)/8]=entry;
         }
         let mut token=0;
@@ -93,6 +133,13 @@ fn compute_flush12_physical_ordered_dispatches() {
             for mode in 0..3 {
                 allocator.Reset().unwrap();
                 list.Reset(&allocator,None).unwrap();
+                // Every submission must write its own output. A missing
+                // indirect call cannot pass by reading the previous result.
+                let to_dest=transition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_DEST);
+                list.ResourceBarrier(std::slice::from_ref(&to_dest));
+                list.CopyBufferRegion(&output,0,&poison,0,256);
+                let to_write=transition(D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                list.ResourceBarrier(std::slice::from_ref(&to_write));
                 if mode==0 {
                     list.SetPipelineState(&pso);list.SetComputeRootSignature(&root);
                     list.SetComputeRootUnorderedAccessView(1,output.GetGPUVirtualAddress());
@@ -103,7 +150,7 @@ fn compute_flush12_physical_ordered_dispatches() {
                         list.Dispatch(1,1,1);
                     }
                 } else {
-                    let f=if mode==1 {FLAVOR_MAIN}else{FLAVOR_LIST};
+                    let f=if mode==1 || use_indirect {FLAVOR_MAIN}else{FLAVOR_LIST};
                     let mut fake_list=vec![0usize;0x600/8];
                     fake_list[0]=vt.as_ptr() as usize;
                     let fake_pso=[0usize;8];
@@ -120,7 +167,17 @@ fn compute_flush12_physical_ordered_dispatches() {
                         ctx[f.mask_at/8]=((1u64<<37)|(1u64<<38)) as usize;
                         ctx[f.consts_at/8]=((value as u64)<<32 | index as u64) as usize;
                         if index!=0 {ctx[(f.obj_at+0x1B1A0)/8]=1;}
-                        assert!(replace_dispatch(ctx.as_mut_ptr() as usize,f,1,1,1,true));
+                        if let Some(fixture)=&indirect_fixture {
+                            let at=20+index*28;
+                            let arg=fixture.argument(0x2040,16);
+                            if mode==1 {
+                                assert!(replace_indirect(ctx.as_mut_ptr() as usize,0,arg.as_ptr() as usize,(at-16) as u32,true));
+                            } else {
+                                assert!(replace_indirect(ctx.as_mut_ptr() as usize,1,fixture.ring+at-4,4,true));
+                            }
+                        } else {
+                            assert!(replace_dispatch(ctx.as_mut_ptr() as usize,f,1,1,1,true));
+                        }
                         assert_eq!(ctx[f.mask_at/8],0);
                     }
                 }
@@ -144,6 +201,7 @@ fn compute_flush12_physical_ordered_dispatches() {
         }
         NATIVE.with(|n| n.borrow_mut().take());
         let _=windows::Win32::Foundation::CloseHandle(event);
-        eprintln!("direct and both replacement paths: 18 ordered shader words matched over six submissions");
+        eprintln!("direct and both {} replacement paths: 18 ordered shader words matched over six submissions",
+            if use_indirect {"indirect"}else{"direct"});
     }
 }

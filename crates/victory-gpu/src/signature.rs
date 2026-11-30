@@ -85,6 +85,14 @@ pub(crate) fn test_recording_signature() -> This {
     out
 }
 
+/// The table check is only for a live object, not a stale-pointer recovery.
+#[cfg(windows)]
+pub(crate) fn is_signature(this: This) -> bool {
+    let mut table = [0; size_of::<usize>()];
+    crate::host::read_into(this.cast(), &mut table)
+        && usize::from_ne_bytes(table) == FUNCTIONS.0.as_ptr() as usize
+}
+
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let found = object::is(iid, &SIGNATURE_IIDS).then_some(this);
     object::answer(COMMAND_SIGNATURE, iid, found, out)
