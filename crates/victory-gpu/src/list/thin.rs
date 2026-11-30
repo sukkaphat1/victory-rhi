@@ -83,6 +83,9 @@ impl Front {
         {
             recording.abandoned.store(true, Release);
         }
+        // These words have never been handed over; their owned arguments
+        // have not been taken by a translator.
+        discard_pending(&self.words);
         self.words.clear();
     }
 
@@ -265,6 +268,12 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        // Only queued chunks still own their UPLOAD and EXTERNAL arguments.
+        // Kept chunks have been translated and contain the old addresses,
+        // not ownership. Do not consume those addresses a second time.
+        for chunk in &inner.chunks {
+            discard_pending(chunk);
+        }
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
             if !inner.closed {
@@ -471,6 +480,41 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 /// Work of ours (`super::external`), boxed.
 const EXTERNAL: u64 = after(17);
+
+/// The owned arguments of the two commands that transfer a Box rather than
+/// copy plain words. Both replay and discard take exactly the same ownership.
+enum Owned {
+    Upload(Upload),
+    External(super::External),
+}
+
+/// Take an owned argument once, from a command that has not been translated.
+///
+/// # Safety
+/// For an owned opcode the payload must contain its unique, still-live
+/// Box::into_raw address, produced by allocate_upload or put_external.
+unsafe fn take_owned(op: u64, w: &[u64]) -> Option<Owned> {
+    match op {
+        UPLOAD => Some(Owned::Upload(*unsafe { Box::from_raw(w[0] as *mut Upload) })),
+        EXTERNAL => Some(Owned::External(*unsafe { Box::from_raw(w[0] as *mut super::External) })),
+        _ => None,
+    }
+}
+
+/// Release owned arguments in an unhanded or queued stream, without running
+/// any commands. These streams are assembled by Front, not external bytes.
+/// Advance by whole packets, so payload words that look like opcodes are
+/// never interpreted as another owner.
+fn discard_pending(mut stream: &[u64]) {
+    while let Some(&header) = stream.first() {
+        let len = (header >> 16) as usize;
+        let (packet, rest) = stream.split_at(1 + len);
+        // SAFETY: callers pass only unconsumed streams, and each owned
+        // command is named once. Kept (translated) streams never enter here.
+        drop(unsafe { take_owned(header & 0xffff, &packet[1..]) });
+        stream = rest;
+    }
+}
 
 /// Writes down work of ours at this place of a title list's stream
 /// ([`super::external`]); gives it back if the list is not written down.
@@ -707,20 +751,21 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if calls % 64 == 0 {
             skip = left();
         }
-        if op == UPLOAD {
-            // SAFETY: made by `allocate_upload`, named once.
-            let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
-            // SAFETY: a list of ours.
-            let uploads = unsafe { &(*list.cast::<List>()).uploads };
-            held(uploads).push(block);
-            continue;
-        }
-        if op == EXTERNAL {
-            // SAFETY: made by `put_external`, named once.
-            let work = *unsafe { Box::from_raw(w[0] as *mut super::External) };
-            // (A recording let go of drops it unrun.)
-            if !skip {
-                super::run_external(list, work);
+        // SAFETY: translate consumes each queued command exactly once.
+        if let Some(owned) = unsafe { take_owned(op, w) } {
+            match owned {
+                Owned::Upload(block) => {
+                    // SAFETY: a list of ours. Keep uploads with the back
+                    // list even when abandoning, as before.
+                    let uploads = unsafe { &(*list.cast::<List>()).uploads };
+                    held(uploads).push(block);
+                }
+                Owned::External(work) => {
+                    // A recording let go of drops it unrun.
+                    if !skip {
+                        super::run_external(list, work);
+                    }
+                }
             }
             continue;
         }
@@ -1056,6 +1101,80 @@ mod tests {
         assert_eq!(translate(std::ptr::null(), &s, || false), (1, false));
         assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 3));
         f.recording = None;
+    }
+
+    fn counted_work(dropped: &Arc<std::sync::atomic::AtomicUsize>) -> super::super::External {
+        struct Guard(Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Relaxed);
+            }
+        }
+        let guard = Guard(dropped.clone());
+        Box::new(move |_| {
+            let _kept = &guard;
+            panic!("abandoned work must not run")
+        })
+    }
+
+    #[test]
+    fn recording_lifetime_reset_and_release_discard_unhanded_work() {
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut f = Front::default();
+        f.begin(0, std::ptr::null());
+        let previous = f.recording.clone().unwrap();
+        f.put(EXTERNAL, &[Box::into_raw(Box::new(counted_work(&dropped))) as u64]);
+        f.put(Plain::TOPOLOGY as u64, &[4]);
+        f.begin(0, std::ptr::null());
+        assert!(previous.abandoned.load(Acquire));
+        assert_eq!(dropped.load(Relaxed), 1, "reset releases the unhanded owner");
+        f.put(EXTERNAL, &[Box::into_raw(Box::new(counted_work(&dropped))) as u64]);
+        drop(f);
+        assert_eq!(dropped.load(Relaxed), 2, "release releases the new owner");
+    }
+
+    #[test]
+    fn recording_lifetime_queued_owners_drop_but_translated_ones_do_not_repeat() {
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut f = Front::default();
+        let recording = Arc::new(Recording::new(0));
+        f.recording = Some(recording.clone());
+        f.put(EXTERNAL, &[Box::into_raw(Box::new(counted_work(&dropped))) as u64]);
+        let translated = std::mem::take(&mut f.words);
+        assert_eq!(translate(std::ptr::null(), &translated, || true), (1, false));
+        assert_eq!(dropped.load(Relaxed), 1);
+        // A translated chunk still contains the old raw address, but no owner.
+        held(&recording.inner).kept.push(translated);
+        f.put(EXTERNAL, &[Box::into_raw(Box::new(counted_work(&dropped))) as u64]);
+        f.put(Plain::TOPOLOGY as u64, &[4]);
+        // Simulate the actual handover queue without scheduling a GPU worker.
+        held(&recording.inner).chunks.push_back(std::mem::take(&mut f.words));
+        f.put(EXTERNAL, &[Box::into_raw(Box::new(counted_work(&dropped))) as u64]);
+        drop(f);
+        assert_eq!(dropped.load(Relaxed), 2, "front releases only its unhanded owner");
+        drop(recording);
+        assert_eq!(dropped.load(Relaxed), 3, "queued owner released exactly once");
+    }
+
+    #[test]
+    fn recording_lifetime_abandoned_upload_returns_its_cpu_blocks() {
+        let mut f = Front::default();
+        f.begin(0, std::ptr::null());
+        let recording = f.recording.clone().unwrap();
+        let mut upload = Upload::new(128).unwrap();
+        let a = upload.start() as usize;
+        assert!(crate::upload::block(a).is_some(), "run with VICTORY_UPLOAD_LOW=1");
+        f.put(UPLOAD, &[Box::into_raw(Box::new(upload)) as u64]);
+        held(&recording.inner).chunks.push_back(std::mem::take(&mut f.words));
+        let mut upload = Upload::new(128).unwrap();
+        let b = upload.start() as usize;
+        assert_ne!(a, b);
+        f.put(UPLOAD, &[Box::into_raw(Box::new(upload)) as u64]);
+        drop(f);
+        assert!(crate::upload::block(b).is_none(), "unhanded upload returned");
+        assert!(crate::upload::block(a).is_some(), "queued upload remains owned");
+        drop(recording);
+        assert!(crate::upload::block(a).is_none(), "queued upload returned");
     }
 
     /// A view's record is the one at the call, also if its slot is written
