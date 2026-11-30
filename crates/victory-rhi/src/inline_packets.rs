@@ -155,6 +155,13 @@ pub fn decode(words: &[u32]) -> Result<Vec<Packet>, DecodeError> {
     Ok(result)
 }
 
+/// Exact fallback arguments supplied by the caller for each decoded packet.
+/// A packet alone cannot establish view sizes or the console topology.
+pub mod replay;
+
+#[cfg(test)]
+mod replay_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

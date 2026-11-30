@@ -126,18 +126,18 @@ enum Root {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub(crate) struct VertexView {
-    address: u64,
-    size: u32,
-    stride: u32,
+pub struct VertexView {
+    pub address: u64,
+    pub size: u32,
+    pub stride: u32,
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub(crate) struct IndexView {
-    address: u64,
-    size: u32,
-    format: u32,
+pub struct IndexView {
+    pub address: u64,
+    pub size: u32,
+    pub format: u32,
 }
 
 /// Host states of a depth target, and of a texture shaders read.

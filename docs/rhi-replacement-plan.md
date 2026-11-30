@@ -107,7 +107,14 @@ original before it is trusted. Nothing is rewritten in one go; at every step the
   The offline `victory-rhi/src/inline_packets.rs` decoder covers the fixed draw, topology, stencil and buffer
   packets documented in rhi-map 8.1. It is for word ranges already known to contain only these packet kinds.
   Root arguments and raw pipeline copies need recording context; buffer lengths must also be supplied before
-  binding. The layer still gives the put pointer no room.
+  binding. The explicit `inline_packets::replay::record` API preflights up to 4,096 dwords of that known subset,
+  with exact fallback topology and buffer-view arguments supplied by the caller. It records through the existing
+  list table (including thin recording), preserving surrounding fallback calls. Rejected batches do not record
+  anything. Only the two documented nonidentity topology mappings (6 and 0x13 to 4) are accepted; draws require
+  caller-certified existing state and index bounds are checked against the supplied view. This is an explicit
+  recording API, not a title hook: packet provenance, exact missing arguments, input-layout/index-data validity,
+  resource lifetime and the safe boundary with raw pipeline/root words still have to be established by a caller.
+  The layer still gives the put pointer no room.
 - Further up: the draw wrappers (`0x248CA90`, `0x248CE00`, `0x248CD20`) and the state flush (`0x248C2A0`,
   `0x248C6B0`) replaced by ours, recording host D3D12 directly with what the title meant.
 

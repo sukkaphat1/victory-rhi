@@ -384,12 +384,20 @@ pub(crate) const fn missing_table<const KIND: usize, const N: usize>() -> [*cons
     table
 }
 
+/// Read a typed method from our object's current table.
+///
+/// # Safety
+/// The object must be live, the table must contain the aligned byte offset,
+/// and F must be the precise function-pointer type of that method.
+pub(crate) unsafe fn method<F: Copy>(object: This, offset: usize) -> F {
+    let f = unsafe { *(*object).functions.load(Ordering::Acquire).add(offset / 8) };
+    unsafe { std::mem::transmute_copy(&f) }
+}
+
 #[cfg(test)]
 pub(crate) fn slot<F: Copy>(object: This, offset: usize) -> F {
-    // SAFETY: `object` is ours and its table has the slot.
-    let f = unsafe { *(*object).functions.load(Ordering::Relaxed).add(offset / 8) };
-    // SAFETY: the caller names the slot's signature.
-    unsafe { std::mem::transmute_copy(&f) }
+    // SAFETY: the tests use their own objects and known slot signatures.
+    unsafe { method(object, offset) }
 }
 
 #[cfg(test)]

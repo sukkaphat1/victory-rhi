@@ -884,6 +884,99 @@ const MINE: [(usize, *const ()); 50] = [
 mod tests {
     use super::*;
 
+    fn command_replay_list(table: &'static Table<160>) -> List {
+        // Construct a recording without boxed(), which would ask for a
+        // host adapter. No worker is scheduled: this stream is below CHUNK.
+        List {
+            object: Object::new(table),
+            kind: 0,
+            put: [0; 5],
+            reserved: [0; 64],
+            graphics_root_headers: [0; 128],
+            compute_root_headers: [0; 128],
+            pipeline_shadow: [0; 8],
+            newer: [0; 256],
+            uploads: Default::default(),
+            host: None,
+            state: Default::default(),
+            earlier: Vec::new(),
+            gate: Vec::new(),
+            thin: Front::default(),
+        }
+    }
+
+    fn command_replay_commands() -> Vec<super::super::fixed::Command> {
+        use super::super::fixed::Command;
+        let index = IndexView { address: 0x1000, size: 40, format: 0x39 };
+        let vertex = VertexView { address: 0x2000, size: 128, stride: 16 };
+        vec![
+            Command::Topology(6), Command::Stencil(0x12), Command::Index(index),
+            Command::Vertices(vec![vertex]),
+            Command::Draw { vertices: 3, instances: 2, first: 1 },
+            Command::DrawIndexed { indices: 4, instances: 3, first: 2, base: -7 },
+        ]
+    }
+
+    #[test]
+    fn command_replay_uses_the_real_thin_table_and_keeps_views() {
+        use super::super::fixed;
+        let mut list = command_replay_list(&super::super::THIN_FUNCTIONS);
+        list.thin.begin(0, std::ptr::null());
+        let this = std::ptr::addr_of_mut!(list).cast::<Object>().cast_const();
+        let commands = command_replay_commands();
+        stencil_ref(this, 0x55);
+        // SAFETY: synthetic live list with the actual thin table and no host.
+        // The list only copies the view descriptors and scalar arguments.
+        unsafe { fixed::record(this, &commands) };
+        drop(commands);
+        stencil_ref(this, 0x66);
+        let words = &list.thin.words;
+        let expected = [
+            RESET | 1 << 16, 0,
+            Plain::STENCIL_REF as u64 | 1 << 16, 0x55,
+            Plain::TOPOLOGY as u64 | 1 << 16, 6,
+            Plain::STENCIL_REF as u64 | 1 << 16, 0x12,
+            INDEX_BUFFER | 3 << 16, 1, 0x1000, 40 | (0x39 << 32),
+            VERTEX_BUFFERS | 4 << 16, 1 << 32, 1, 0x2000, 128 | (16 << 32),
+            Plain::DRAW as u64 | 4 << 16, 3, 2, 1, 0,
+            Plain::DRAW_INDEXED as u64 | 5 << 16, 4, 3, 2, (-7i32) as u64, 0,
+            Plain::STENCIL_REF as u64 | 1 << 16, 0x66,
+        ];
+        assert_eq!(words, &expected);
+        assert_eq!(list.put, [0; 5]);
+    }
+
+    #[test]
+    fn command_replay_uses_the_real_immediate_table_in_order() {
+        use super::super::fixed;
+        use crate::calllog::{ANY, ls, list_call, scope};
+        let mut list = command_replay_list(&super::super::NEWER_LIST_FUNCTIONS);
+        let this = std::ptr::addr_of_mut!(list).cast::<Object>().cast_const();
+        ANY.store(true, Relaxed);
+        // SAFETY: a synthetic live list with the real immediate table;
+        // host=None keeps all work on the CPU, including draws.
+        let (_, calls) = scope(|| {
+            state::stencil_ref(this, 0x55);
+            unsafe { fixed::record(this, &command_replay_commands()) };
+            state::stencil_ref(this, 0x66);
+        });
+        let id = this as u64;
+        let bytes = |address: u64, size: u32, extra: u32| {
+            [address.to_le_bytes().as_slice(), size.to_le_bytes().as_slice(), extra.to_le_bytes().as_slice()].concat()
+        };
+        assert_eq!(calls, vec![
+            list_call(ls::STENCIL_REF, id, &[0x55], &[]),
+            list_call(ls::TOPOLOGY, id, &[6], &[]),
+            list_call(ls::STENCIL_REF, id, &[0x12], &[]),
+            list_call(ls::INDEX_BUFFER, id, &[], &bytes(0x1000, 40, 0x39)),
+            list_call(ls::VERTEX_BUFFERS, id, &[0, 1], &bytes(0x2000, 128, 16)),
+            list_call(ls::DRAW, id, &[3, 2, 1, 0], &[]),
+            list_call(ls::DRAW_INDEXED, id, &[4, 3, 2, (-7i32) as u64, 0], &[]),
+            list_call(ls::STENCIL_REF, id, &[0x66], &[]),
+        ]);
+        assert_eq!(list.put, [0; 5]);
+    }
+
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.
     #[test]
