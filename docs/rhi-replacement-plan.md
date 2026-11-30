@@ -207,6 +207,15 @@ mode, inline copies and unsupported dimensions/device/handles retain the origina
 `null_copy_replaced` count is separate from original calls. Scratch SRV creation remains unchanged: its
 thread initialization, scratch selection and placed-view creation require a separate lifetime contract.
 
+With `VICTORY_LAYER_DESCRIPTORS=1` and `VICTORY_LAYER_CBV_RECORD=1` (default off), both graphics and compute
+raw CBV record writers can bypass their original out-of-line branch. They share batch3's documented record,
+dirty-mask and pointer-table offsets. The record fields are written first, the device creates the CBV with
+the address and size rounded to 16 bytes, then the dirty bit and pointer table are updated, followed by the
+existing notification. This does not relocate or allocate constant-ring storage. Check mode, inline copies,
+unsupported device/handle and overflowing arithmetic retain the original trampoline before any replacement
+write. The original caller must still provide a live context and initialized slot; arbitrary slot bounds
+and mappings are not inferred. The summary counts `cbv_g_replaced` and `cbv_c_replaced` separately.
+
 Not replaced in this step: ring allocation (`0x2484AA0`, `0x4D9F3E0` and the rest of rhi-map 11.2), the init and
 shutdown blocks (`0x2478440`, `0x248B570`), heap object creation. Writers outside the list are not notified:
 `0x4D9F200`, `0x4D9F510`, `0x4EECB40`, `0x4EECCB0` (ring copy plus a view, which go through device methods and are

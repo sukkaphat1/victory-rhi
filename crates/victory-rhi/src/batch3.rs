@@ -671,8 +671,8 @@ fn cbv_plan(probe: &Mem, l: usize, slot: u32, (rec_off, dirty_off, table_off): (
     p
 }
 
-const CBV_G: (usize, usize, usize) = (0xB340, 0x12760, 0xD240);
-const CBV_C: (usize, usize, usize) = (0xAEC0, 0x122E0, 0xCDC0);
+pub(super) const CBV_G: (usize, usize, usize) = (0xB340, 0x12760, 0xD240);
+pub(super) const CBV_C: (usize, usize, usize) = (0xAEC0, 0x122E0, 0xCDC0);
 
 extern "win64" fn cbv_w(l: usize, slot: u32, base_addr: u64, offset: u32, size: u64) {
     // SAFETY: the stub is the title's function with this signature (the fifth argument is on the stack).

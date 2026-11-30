@@ -34,6 +34,9 @@ static REPLACE_RAW_COPY: AtomicBool = AtomicBool::new(false);
 static RAW_COPY_REPLACED: AtomicU64 = AtomicU64::new(0);
 static REPLACE_VIEW_COPY: AtomicBool = AtomicBool::new(false);
 static REPLACE_NULL_COPY: AtomicBool = AtomicBool::new(false);
+static REPLACE_CBV_RECORD: AtomicBool = AtomicBool::new(false);
+static CBV_G_REPLACED: AtomicU64 = AtomicU64::new(0);
+static CBV_C_REPLACED: AtomicU64 = AtomicU64::new(0);
 static NULL_COPY_REPLACED: AtomicU64 = AtomicU64::new(0);
 static SRV_COPY_REPLACED: AtomicU64 = AtomicU64::new(0);
 static UAV_COPY_REPLACED: AtomicU64 = AtomicU64::new(0);
@@ -70,7 +73,7 @@ pub(super) fn summary() -> Option<String> {
             format!("{}:{}", w.site.site.name, counts[w.slot])
         }).collect::<Vec<_>>().join(",");
         format!(
-            "layer 1 descriptors coverage (cumulative): mode={} replacement_sites={} wrapped_sites={}; main_pop={} rtv_pop={} dsv_pop={} empty_pop={} main_push={} rtv_push={} dsv_push={} flush_including_internal={} srv={} placed_srv={} uav={} sampler={}; wrapped_original_calls={} wrapped_used=[{}]; raw_copy_replacement_enabled={} raw_copy_replaced={}; view_copy_replacement_enabled={} srv_copy_replaced={} uav_copy_replaced={}; null_copy_replacement_enabled={} null_copy_replaced={}; write_watch_check={}",
+            "layer 1 descriptors coverage (cumulative): mode={} replacement_sites={} wrapped_sites={}; main_pop={} rtv_pop={} dsv_pop={} empty_pop={} main_push={} rtv_push={} dsv_push={} flush_including_internal={} srv={} placed_srv={} uav={} sampler={}; wrapped_original_calls={} wrapped_used=[{}]; raw_copy_replacement_enabled={} raw_copy_replaced={}; view_copy_replacement_enabled={} srv_copy_replaced={} uav_copy_replaced={}; null_copy_replacement_enabled={} null_copy_replaced={}; cbv_record_replacement_enabled={} cbv_g_replaced={} cbv_c_replaced={}; write_watch_check={}",
             if CHECKING.load(Relaxed) { "check" } else { "1" },
             replaces().len(), wraps.len(),
             get(MAIN_POP), get(RTV_POP), get(DSV_POP), get(EMPTY_POP),
@@ -79,6 +82,7 @@ pub(super) fn summary() -> Option<String> {
             REPLACE_RAW_COPY.load(Relaxed), RAW_COPY_REPLACED.load(Relaxed),
             REPLACE_VIEW_COPY.load(Relaxed), SRV_COPY_REPLACED.load(Relaxed), UAV_COPY_REPLACED.load(Relaxed),
             REPLACE_NULL_COPY.load(Relaxed), NULL_COPY_REPLACED.load(Relaxed),
+            REPLACE_CBV_RECORD.load(Relaxed), CBV_G_REPLACED.load(Relaxed), CBV_C_REPLACED.load(Relaxed),
             CHECKING.load(Relaxed)
         )
     })
@@ -453,12 +457,72 @@ fn placed_buf_written(l: usize, slot: u32) {
 }
 type Cbv = extern "win64" fn(usize, u32, u64, u32, u64);
 extern "win64" fn w_cbv(l: usize, slot: u32, base_addr: u64, offset: u32, size: u64) {
-    orig!(W_CBV, Cbv)(l, slot, base_addr, offset, size);
-    cbv_written(l, slot, 0xB340);
+    if try_cbv_record(l, slot, base_addr, offset, size, batch3::CBV_G) {
+        CBV_G_REPLACED.fetch_add(1, Relaxed);
+    } else {
+        orig!(W_CBV, Cbv)(l, slot, base_addr, offset, size);
+    }
+    cbv_written(l, slot, batch3::CBV_G.0);
 }
 extern "win64" fn w_cbv_c(l: usize, slot: u32, base_addr: u64, offset: u32, size: u64) {
-    orig!(W_CBV_C, Cbv)(l, slot, base_addr, offset, size);
-    cbv_written(l, slot, 0xAEC0);
+    if try_cbv_record(l, slot, base_addr, offset, size, batch3::CBV_C) {
+        CBV_C_REPLACED.fetch_add(1, Relaxed);
+    } else {
+        orig!(W_CBV_C, Cbv)(l, slot, base_addr, offset, size);
+    }
+    cbv_written(l, slot, batch3::CBV_C.0);
+}
+
+/// The graphics and compute record writers' documented out-of-line branch.
+/// Validate arithmetic and the device call before changing any record fields.
+/// The caller still owns a live context, initialized slot and descriptor,
+/// as required by the original (not a validation of arbitrary pointers).
+fn try_cbv_record(
+    l: usize, slot: u32, base_addr: u64, offset: u32, size: u64,
+    (rec_off, dirty_off, table_off): (usize, usize, usize),
+) -> bool {
+    if !REPLACE_CBV_RECORD.load(Relaxed) || CHECKING.load(Relaxed) {
+        return false;
+    }
+    let Some(addr) = base_addr.checked_add(u64::from(offset)) else { return false };
+    let Some(rounded) = u32::try_from(size).ok().and_then(|s| s.checked_add(15)) else { return false };
+    let idx = usize::from((slot as u16) >> 2);
+    let Some(rec) = l.checked_add(idx * 64).and_then(|a| a.checked_sub(rec_off)) else { return false };
+    let Some(dirty) = l.checked_sub(dirty_off) else { return false };
+    let Some(table) = l.checked_add(idx * 8).and_then(|a| a.checked_sub(table_off)) else { return false };
+    if rec == 0 || dirty == 0 || table == 0
+        || rec.checked_add(64).is_none() || dirty.checked_add(8).is_none() || table.checked_add(8).is_none()
+    {
+        return false;
+    }
+    let device = r64(gp(DEVICE));
+    if device == 0 || r8(device + 0x18) == 0 {
+        return false;
+    }
+    let vtable = r64(device);
+    if vtable == 0 {
+        return false;
+    }
+    let create = r64(vtable + 0x88);
+    let handle = r64(rec + 0x38);
+    if create == 0 || handle == 0 || handle.checked_add(16).is_none() {
+        return false;
+    }
+    let desc = [addr as u32, (addr >> 32) as u32, rounded & !15, 0];
+    // SAFETY: these are the original's live context fields and existing
+    // device slot. The documented ordering is record, device, dirty, table.
+    unsafe {
+        ((rec + 8) as *mut u32).write_unaligned((size >> 4) as u32);
+        ((rec + 0xC) as *mut u16).write_unaligned((r16(rec + 0xC) & 0xF000) | 0x10);
+        ((rec + 0x14) as *mut u32).write_unaligned(offset);
+        ((rec + 0x20) as *mut u64).write_unaligned(0);
+        std::mem::transmute::<usize, extern "win64" fn(usize, *const [u32; 4], u64)>(create)(
+            device, &desc, handle as u64,
+        );
+        (dirty as *mut u64).write_unaligned(r64(dirty) as u64 | (0x1000u64 << (slot & 3)));
+        (table as *mut usize).write_unaligned(rec);
+    }
+    true
 }
 /// The record is `L + idx * 64 - rec_off`; the CBV is written at the handle `[rec + 0x38]`.
 fn cbv_written(l: usize, slot: u32, rec_off: usize) {
@@ -704,6 +768,10 @@ pub(super) fn install(base: usize, size: usize) {
         mode == Mode::On && std::env::var_os("VICTORY_LAYER_NULL_COPY").is_some_and(|v| v == "1"),
         Relaxed,
     );
+    REPLACE_CBV_RECORD.store(
+        mode == Mode::On && std::env::var_os("VICTORY_LAYER_CBV_RECORD").is_some_and(|v| v == "1"),
+        Relaxed,
+    );
     INSTALLED.store(true, Relaxed);
     eprintln!(
         "VIctory: VICTORY_LAYER_DESCRIPTORS={}: {} functions replaced and {} wrapped; {}",
@@ -721,6 +789,131 @@ fn site_of_site(s: &Site) -> Site {
 #[cfg(test)]
 mod tests {
     use super::*;
+    static CBV_TEST_REC: AtomicUsize = AtomicUsize::new(0);
+    static CBV_TEST_DIRTY: AtomicUsize = AtomicUsize::new(0);
+    static CBV_TEST_TABLE: AtomicUsize = AtomicUsize::new(0);
+
+    extern "win64" fn original_cbv(_: usize, _: u32, _: u64, _: u32, _: u64) {
+        RAW_ORIGINAL.fetch_add(1, Relaxed);
+    }
+
+    extern "win64" fn device_cbv(_: usize, desc: *const [u32; 4], handle: u64) {
+        RAW_DEVICE.fetch_add(1, Relaxed);
+        let words = unsafe { desc.read_unaligned() };
+        let rec = CBV_TEST_REC.load(Relaxed);
+        // Capture the record and dirty/table state at the actual device call.
+        victory_gpu::calllog::push(victory_gpu::calllog::Call::new(
+            victory_gpu::calllog::CREATE_CBV,
+            [r32(rec + 8) as u64, r16(rec + 0xC) as u64,
+             r64(CBV_TEST_DIRTY.load(Relaxed)) as u64, r64(CBV_TEST_TABLE.load(Relaxed)) as u64],
+            handle,
+            Some(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), 16) }),
+        ));
+    }
+
+    fn cbv_fixture(run: impl FnOnce(&mut [usize; 4], &mut [u8], usize)) {
+        raw_copy_fixture(|_, device, _, _, _| {
+            let mut vtable = [0usize; 25];
+            vtable[17] = device_cbv as *const () as usize;
+            let old_table = std::mem::replace(&mut device[0], vtable.as_ptr() as usize);
+            let g = ORIG[W_CBV].swap(original_cbv as *const () as usize, Relaxed);
+            let c = ORIG[W_CBV_C].swap(original_cbv as *const () as usize, Relaxed);
+            let g_calls = WRAPPED_CALLS[W_CBV].load(Relaxed);
+            let c_calls = WRAPPED_CALLS[W_CBV_C].load(Relaxed);
+            let enabled = REPLACE_CBV_RECORD.swap(true, Relaxed);
+            let mut mem = vec![0u8; 0x13000];
+            let l = mem.as_mut_ptr() as usize + 0x12800;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(device, &mut mem, l)));
+            device[0] = old_table;
+            REPLACE_CBV_RECORD.store(enabled, Relaxed);
+            ORIG[W_CBV].store(g, Relaxed);
+            ORIG[W_CBV_C].store(c, Relaxed);
+            WRAPPED_CALLS[W_CBV].store(g_calls, Relaxed);
+            WRAPPED_CALLS[W_CBV_C].store(c_calls, Relaxed);
+            if let Err(e) = result { std::panic::resume_unwind(e); }
+        });
+    }
+
+    #[test]
+    fn cbv_record13_hooks_reproduce_graphics_and_compute_records() {
+        cbv_fixture(|_, mem, l| {
+            for (entry, rec_off, dirty_off, table_off) in [
+                (w_cbv as Cbv, 0xB340, 0x12760, 0xD240),
+                (w_cbv_c as Cbv, 0xAEC0, 0x122E0, 0xCDC0),
+            ] {
+                for bit in 0..4 {
+                    mem.fill(0xA5);
+                    let slot = 0xABCD_000C | bit;
+                    let rec = l + 3 * 64 - rec_off;
+                    let dirty = l - dirty_off;
+                    let table = l + 3 * 8 - table_off;
+                    let handle = 0x10000usize;
+                    let start = mem.as_ptr() as usize;
+                    let mut put = |at: usize, bytes: &[u8]| mem[at-start..at-start+bytes.len()].copy_from_slice(bytes);
+                    put(rec + 0x38, &handle.to_le_bytes());
+                    put(rec + 0xC, &0xE123u16.to_le_bytes());
+                    put(dirty, &1u64.to_le_bytes());
+                    put(table, &0u64.to_le_bytes());
+                    CBV_TEST_REC.store(rec, Relaxed);
+                    CBV_TEST_DIRTY.store(dirty, Relaxed);
+                    CBV_TEST_TABLE.store(table, Relaxed);
+                    let mut expected = mem.to_vec();
+                    for (at, bytes) in [
+                        (rec + 8, (0x12u32).to_le_bytes().to_vec()),
+                        (rec + 0xC, (0xE010u16).to_le_bytes().to_vec()),
+                        (rec + 0x14, (0x40u32).to_le_bytes().to_vec()),
+                        (rec + 0x20, (0u64).to_le_bytes().to_vec()),
+                        (dirty, (1u64 | (0x1000 << bit)).to_le_bytes().to_vec()),
+                        (table, rec.to_le_bytes().to_vec()),
+                    ] {
+                        expected[at-start..at-start+bytes.len()].copy_from_slice(&bytes);
+                    }
+                    let (_, log) = victory_gpu::calllog::scope(|| entry(l, slot, 0x1A000_0000, 0x40, 0x123));
+                    assert_eq!(log.len(), 1);
+                    assert_eq!(log[0].slot, victory_gpu::calllog::CREATE_CBV);
+                    assert_eq!(log[0].args, [0x12, 0xE010, 1, 0], "record written before device, dirty/table after");
+                    assert_eq!(log[0].handle, handle as u64);
+                    let mut desc = [0u8;16];
+                    desc[..8].copy_from_slice(&0x1A000_0040u64.to_le_bytes());
+                    desc[8..12].copy_from_slice(&0x130u32.to_le_bytes());
+                    assert_eq!(log[0].desc.as_deref(), Some(desc.as_slice()));
+                    assert_eq!(mem, expected.as_slice(), "only documented record fields change");
+                }
+            }
+            assert_eq!(RAW_ORIGINAL.load(Relaxed), 0);
+            assert_eq!(RAW_DEVICE.load(Relaxed), 8);
+        });
+    }
+
+    #[test]
+    fn cbv_record13_hooks_preserve_original_fallback() {
+        cbv_fixture(|device, mem, l| {
+            for (entry, rec_off) in [(w_cbv as Cbv, 0xB340), (w_cbv_c as Cbv, 0xAEC0)] {
+                let rec = l - rec_off;
+                let start = mem.as_ptr() as usize;
+                mem[rec+0x38-start..rec+0x40-start].copy_from_slice(&0x10000usize.to_le_bytes());
+                let expected = mem.to_vec();
+                REPLACE_CBV_RECORD.store(false, Relaxed);
+                entry(l, 0, 0x1000, 0, 32);
+                REPLACE_CBV_RECORD.store(true, Relaxed);
+                CHECKING.store(true, Relaxed);
+                entry(l, 0, 0x1000, 0, 32);
+                CHECKING.store(false, Relaxed);
+                device[3] = 0;
+                entry(l, 0, 0x1000, 0, 32);
+                device[3] = 1;
+                entry(l, 0, u64::MAX, 1, 32);
+                entry(l, 0, 0x1000, 0, u32::MAX as u64);
+                assert_eq!(mem, expected.as_slice());
+                mem[rec+0x38-start..rec+0x40-start].fill(0);
+                let expected = mem.to_vec();
+                entry(l, 0, 0x1000, 0, 32);
+                assert_eq!(mem, expected.as_slice());
+            }
+            assert_eq!(RAW_ORIGINAL.load(Relaxed), 12);
+            assert_eq!(RAW_DEVICE.load(Relaxed), 0);
+        });
+    }
     static LIVE_FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static RAW_ORIGINAL: AtomicU64 = AtomicU64::new(0);
     static RAW_DEVICE: AtomicU64 = AtomicU64::new(0);
