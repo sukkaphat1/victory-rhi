@@ -191,6 +191,14 @@ missing device or handles. Notification remains after either path. The original 
 still applies. The diagnostic summary counts successful bypasses separately as `raw_copy_replaced`; the site
 still counts as a wrapped site because it can fall back.
 
+The SRV and UAV table-copy writers can independently opt into the same bounded out-of-line replacement with
+`VICTORY_LAYER_DESCRIPTORS=1` and `VICTORY_LAYER_VIEW_COPY=1` (default off). They use the context table at
+`+0x10`, the packed index and view handle at `+0x18` or the respective null table indexed by the existing
+batch2 dimension decoder. Only the supported 32-byte device-copy branch is replaced. Disabled/check/inline or
+unexpected device, increment or missing handle cases keep the original trampoline. Notifications follow either
+path; `srv_copy_replaced` and `uav_copy_replaced` count successful bypasses separately. This switch does not
+enable the raw table-copy replacement or the texture-view chooser.
+
 Not replaced in this step: ring allocation (`0x2484AA0`, `0x4D9F3E0` and the rest of rhi-map 11.2), the init and
 shutdown blocks (`0x2478440`, `0x248B570`), heap object creation. Writers outside the list are not notified:
 `0x4D9F200`, `0x4D9F510`, `0x4EECB40`, `0x4EECCB0` (ring copy plus a view, which go through device methods and are
