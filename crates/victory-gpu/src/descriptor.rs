@@ -971,8 +971,8 @@ impl Drop for Heap {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
-        if self.notes.is_some() {
-            notify::unregister(self.start as usize);
+        if let Some(notes) = self.notes {
+            notify::unregister(notes);
         }
     }
 }
@@ -1834,6 +1834,14 @@ pub(crate) extern "system" fn create_heap(
         }
     };
     let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    #[cfg(windows)]
+    let notes = (placed && visible && notify::active()).then(|| {
+        notify::Notes::new(
+            start as usize,
+            increment(desc.kind).unwrap_or(32) as usize,
+            desc.count as usize,
+        )
+    });
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
@@ -1854,18 +1862,37 @@ pub(crate) extern "system" fn create_heap(
             written
         },
         #[cfg(windows)]
-        notes: (placed && visible && notify::active()).then(|| {
-            notify::Notes::leak(start as usize, increment(desc.kind).unwrap_or(32) as usize, desc.count as usize)
-        }),
+        notes: None,
     });
+    #[cfg(windows)]
+    let mut heap = heap;
     #[cfg(windows)]
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-        heaps.push((start, start + size, at));
-        if let Some(notes) = heap.notes {
-            notify::register(start as usize, (start + size) as usize, notes);
+        let requested = notes.is_some();
+        heap.notes = notes.and_then(notify::register);
+        if requested && heap.notes.is_none() {
+            // No writer can find this map. Keep the old watch for this heap,
+            // including the ring, and do not compare against an empty map.
+            if heap.written.get().is_none() {
+                let Some(t) = crate::watch::track(start as usize, size as usize, true) else {
+                    tracing::warn!(
+                        start,
+                        size,
+                        "descriptor notification registry full and heap cannot be write-watched"
+                    );
+                    return crate::object::E_OUTOFMEMORY;
+                };
+                let _ = heap.written.set(t);
+            }
+            tracing::warn!(
+                start,
+                size,
+                "descriptor notification registry full; keeping heap write-watched"
+            );
         }
+        heaps.push((start, start + size, at));
     }
     #[cfg(not(windows))]
     let _ = visible;
@@ -1915,6 +1942,121 @@ mod tests {
     fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
         let extended = Extended(desc, placement);
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn descriptor_registry_full_keeps_write_watch() {
+        // The mode and registry are process-wide. Run this fixture in a separate
+        // test process so it cannot change the settings of parallel unit tests.
+        const CHILD: &str = "VICTORY_TEST_DESCRIPTOR_REGISTRY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "descriptor::tests::descriptor_registry_full_keeps_write_watch",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        registry_full_fixture(1);
+        registry_full_fixture(2);
+    }
+
+    #[cfg(windows)]
+    fn registry_full_fixture(mode: u8) {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let old = notify::MODE.swap(mode, std::sync::atomic::Ordering::SeqCst);
+        let desc = HeapDesc {
+            kind: SAMPLERS,
+            count: 64,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let mut allocations = Vec::new();
+        let mut heaps = Vec::new();
+        for _ in 0..5 {
+            // SAFETY: ordinary test allocation with kernel write watching.
+            let p = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    crate::watch::PAGE,
+                    MEM_RESERVE | MEM_COMMIT | 0x20_0000,
+                    PAGE_READWRITE,
+                )
+            };
+            assert!(!p.is_null());
+            allocations.push(p);
+            let mut h = std::ptr::null();
+            assert_eq!(
+                create(desc, Placement { address: p as u64, size: 64 * 16 }, &mut h),
+                S_OK
+            );
+            heaps.push(h);
+        }
+        let first_registered = heaps[..4].iter().all(|&h| {
+            heap(h).notes.is_some() && heap(h).written.get().is_some() == (mode == 2)
+        });
+        let last_fallback =
+            heap(heaps[4]).notes.is_none() && heap(heaps[4]).written.get().is_some();
+        let watched = heap(heaps[4]).written.get();
+        let start = allocations[4] as usize;
+        let end = start + 64 * 16;
+        // A direct byte write to the fallback heap must reach the consumer's
+        // ordinary watched range, even if no writer notification was received.
+        let raw_write_found = watched.is_some_and(|w| {
+            let _ = w.take(start, end);
+            // SAFETY: the test owns the allocated writable memory.
+            unsafe { (start as *mut u8).add(5 * 16).write(42) };
+            w.take(start, end)
+                .iter()
+                .any(|&(from, to)| from <= start + 5 * 16 && start + 5 * 16 < to)
+        });
+        // Ordinary private memory (not a write-watch allocation or mapped
+        // view) cannot provide the fallback. Do not publish an untracked heap.
+        let plain = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                crate::watch::PAGE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!plain.is_null());
+        let mut untracked = std::ptr::null();
+        let refused = create(
+            desc,
+            Placement { address: plain as u64, size: 64 * 16 },
+            &mut untracked,
+        );
+        if !untracked.is_null() {
+            slot::<extern "system" fn(This) -> u32>(untracked, 0x10)(untracked);
+        }
+        unsafe { VirtualFree(plain, 0, MEM_RELEASE) };
+        for h in heaps {
+            slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        }
+        for p in allocations {
+            // SAFETY: test owns these allocations and the heaps were released.
+            unsafe { VirtualFree(p, 0, MEM_RELEASE) };
+        }
+        notify::MODE.store(old, std::sync::atomic::Ordering::SeqCst);
+        assert!(first_registered, "registered heaps use notifications");
+        assert!(last_fallback, "unregistered heap must retain the write watch");
+        assert!(raw_write_found, "the fallback watch detects a raw descriptor write");
+        assert_eq!(refused, crate::object::E_OUTOFMEMORY, "no usable tracking path");
     }
 
     #[cfg(windows)]

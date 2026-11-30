@@ -119,27 +119,21 @@ pub(crate) struct Notes {
 }
 
 impl Notes {
-    /// Made for the life of the process (a heap's map is read by writers racing with the heap's removal).
-    pub(crate) fn leak(start: usize, step: usize, count: usize) -> &'static Notes {
+    pub(crate) fn new(start: usize, step: usize, count: usize) -> Box<Notes> {
         let dev_count = if checking() { count } else { 0 };
-        Box::leak(Box::new(Notes {
+        Box::new(Notes {
             hook: NotifyMap::new(start, step, count),
             dev: NotifyMap::new(start, step, dev_count),
             check: Mutex::new(CheckState::default()),
-        }))
+        })
     }
 }
 
-struct Region {
-    start: AtomicUsize,
-    end: AtomicUsize,
-    notes: AtomicPtr<Notes>,
-}
-
 const REGION_COUNT: usize = 4;
-static REGIONS: [Region; REGION_COUNT] = [const {
-    Region { start: AtomicUsize::new(0), end: AtomicUsize::new(0), notes: AtomicPtr::new(std::ptr::null_mut()) }
-}; REGION_COUNT];
+// Publish the immutable heap bounds and its map together, in one pointer.
+// A reader racing with removal can still use the old (leaked) map, but cannot
+// combine one heap's bounds with another heap's map when a slot is reused.
+static REGIONS: [AtomicPtr<Notes>; REGION_COUNT] = [const { AtomicPtr::new(std::ptr::null_mut()) }; REGION_COUNT];
 
 /// Counters since the last frame line: notifications, those outside every registered heap, records the sync took from
 /// notifications, and (check) changes found of which: notified, written by a device method, escaped.
@@ -159,35 +153,38 @@ static DEVICE_TOTAL: AtomicU64 = AtomicU64::new(0);
 static PRINTED: AtomicU64 = AtomicU64::new(0);
 const PRINT_LIMIT: u64 = 24;
 
-/// Makes `[start, end)` a region that [`written`] finds.
-pub(crate) fn register(start: usize, end: usize, notes: &'static Notes) -> bool {
+/// Makes this heap a region that [`written`] finds. None when all slots are in use.
+/// A published map stays alive for the process (writers can race with removal).
+pub(crate) fn register(notes: Box<Notes>) -> Option<&'static Notes> {
+    let p = Box::into_raw(notes);
     for r in &REGIONS {
-        if r.start.compare_exchange(0, start, AcqRel, Relaxed).is_ok() {
-            r.notes.store(std::ptr::from_ref(notes).cast_mut(), Release);
-            r.end.store(end, Release);
-            return true;
+        if r.compare_exchange(std::ptr::null_mut(), p, AcqRel, Relaxed).is_ok() {
+            // SAFETY: the published allocation is never freed.
+            return Some(unsafe { &*p });
         }
     }
-    false
+    // SAFETY: no slot ever published this pointer.
+    drop(unsafe { Box::from_raw(p) });
+    None
 }
 
-pub(crate) fn unregister(start: usize) {
+pub(crate) fn unregister(notes: &'static Notes) {
+    let p = std::ptr::from_ref(notes).cast_mut();
     for r in &REGIONS {
-        if r.start.load(Acquire) == start {
-            r.end.store(0, Release);
-            r.notes.store(std::ptr::null_mut(), Release);
-            r.start.store(0, Release);
+        if r.compare_exchange(p, std::ptr::null_mut(), AcqRel, Relaxed).is_ok() {
+            return;
         }
     }
 }
 
 fn find(addr: usize) -> Option<&'static Notes> {
     for r in &REGIONS {
-        let end = r.end.load(Acquire);
-        if end != 0 && addr >= r.start.load(Acquire) && addr < end {
-            let p = r.notes.load(Acquire);
-            // SAFETY: leaked, never freed.
-            return unsafe { p.as_ref() };
+        let p = r.load(Acquire);
+        // SAFETY: published maps are leaked, never freed.
+        if let Some(n) = unsafe { p.as_ref() }
+            && addr.checked_sub(n.hook.start).is_some_and(|off| off < n.hook.count.max(1) * n.hook.step)
+        {
+            return Some(n);
         }
     }
     None
@@ -457,27 +454,35 @@ mod tests {
 
     #[test]
     fn written_finds_its_heap_and_counts_the_rest() {
-        let notes = Notes::leak(0x4000_0000, 32, 1000);
-        assert!(register(0x4000_0000, 0x4000_0000 + 32 * 1000, notes));
+        let notes = register(Notes::new(0x4000_0000, 32, 1000)).unwrap();
         written(0x4000_0000 + 64, 32);
         written(0x5000_0000, 32);
         assert_eq!(notes.hook.take(), vec![2]);
-        unregister(0x4000_0000);
+        unregister(notes);
         written(0x4000_0000 + 64, 32);
         assert!(notes.hook.take().is_empty());
+        // Reuse a slot and address. Removing an old map must not unregister
+        // the new map, and its smaller bounds must be used for lookups.
+        let next = register(Notes::new(0x4000_0000, 32, 4)).unwrap();
+        unregister(notes);
+        written(0x4000_0000 + 64, 32);
+        written(0x4000_0000 + 4 * 32, 32);
+        assert_eq!(next.hook.take(), vec![2]);
+        assert!(find(0x4000_0000 + 4 * 32).is_none());
+        unregister(next);
     }
 
     #[test]
     fn the_check_judges_a_round_late() {
-        let notes = Notes::leak(0, 32, 100);
+        let notes = Notes::new(0, 32, 100);
         // round 1: record 5 changed, not yet notified; record 6 changed and notified
-        check_round(notes, &[6], &[], &[5, 6], 0, 32, "t");
+        check_round(&notes, &[6], &[], &[5, 6], 0, 32, "t");
         {
             let st = notes.check.lock().unwrap();
             assert_eq!(st.cands, vec![5]);
         }
         // round 2: record 5's notification arrives; record 9 changed with nothing
-        check_round(notes, &[5], &[], &[9], 0, 32, "t");
+        check_round(&notes, &[5], &[], &[9], 0, 32, "t");
         let st = notes.check.lock().unwrap();
         assert_eq!(st.cands, vec![9], "5 was covered one round late");
     }
