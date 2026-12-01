@@ -20,6 +20,7 @@ pub mod layer_descriptors;
 pub mod layer_tracker;
 mod ring_outer;
 mod ring_handout;
+mod ring_block;
 pub mod shadow;
 pub mod snap;
 pub mod tracker_model;
@@ -193,6 +194,7 @@ pub fn install_hooks(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
     }
     batch::install(base, size);
     ring_outer::install(base, size);
+    ring_block::install(base, size);
     ring_handout::install(base, size);
     batch2::install(base, size);
     batch3::install(base, size, tls);
@@ -244,6 +246,9 @@ fn log_summary() {
     }
     if let Some(line) = ring_handout::summary() {
         tracing::info!("title ring hand-out, since the start: {line}");
+    }
+    if let Some(line) = ring_block::summary() {
+        tracing::info!("title ring block chain hand-out, since the start: {line}");
     }
     if let Some(line) = batch2::address_summary() {
         tracing::info!("title context address and allocator query replacements, since the start: {line}");

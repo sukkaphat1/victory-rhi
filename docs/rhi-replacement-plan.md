@@ -139,6 +139,14 @@ wait on that chain and perform the remaining hand-out and credit transitions.
 Unrecognized layouts fall back after releasing the lock, before polling or
 node mutation. This does not authorize independent native backing reuse.
 
+The graphics/compute block hand-out cores 0x4E9B480 and 0x50B8970 have
+independent default-off VICTORY_HOOK_RING_BLOCK_G/C=1 replacements. They
+capture the active allocator before selecting the node, wait each old
+allocator/serial pair through original 0x4E9B530 before writing the new
+tail record, and publish exactly the original base, chain and room.
+Zero selection leaves outputs unchanged. The original wait and credit
+protocols remain authoritative; this is not proof of native byte reuse.
+
 - The mapping at `0x1E86440` and sizing at `0x5C5FF00` share one reservation
   across A, B, C and the trailing regions. The mapped allocation interface,
   resource `[0x75DF108]`, trailing regions `[0x75DF148]`/`[0x75DF150]` and
