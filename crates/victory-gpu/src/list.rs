@@ -2630,7 +2630,20 @@ fn xbox_mesh_indirect_enabled() -> bool {
 }
 
 const fn indirect_kind_allowed(raw: u32, xbox_mesh_enabled: bool) -> bool {
-    raw != 0x69 || xbox_mesh_enabled
+    // Only argument-only consumers are translated. In particular no
+    // root-descriptor-changing or ray-dispatch signature may reach the
+    // host list and rely on the preceding descriptor binding.
+    indirect_host_kind(raw).is_some() && (raw != 0x69 || xbox_mesh_enabled)
+}
+
+#[test]
+fn cpu_indirect74_unknown_and_ray_consumers_refused_before_binding() {
+    for kind in [0, 1, 2, 10] { assert!(indirect_kind_allowed(kind, false)); }
+    assert!(indirect_kind_allowed(105, true));
+    assert!(!indirect_kind_allowed(105, false));
+    for kind in [3, 4, 5, 6, 7, 8, 9, 11, u32::MAX] {
+        assert!(!indirect_kind_allowed(kind, true));
+    }
 }
 
 fn indirect_record_bytes(kind: u32, stride: u32, max: u32) -> Option<u64> {

@@ -606,7 +606,7 @@ pub(crate) struct State {
     native_table_snapshots: bool,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
-    dynamic: Vec<(usize, u64, u32, u32)>,
+    dynamic: Vec<(usize, u64, u32, u32, Option<u64>)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none, optional allocation identity) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -625,8 +625,8 @@ pub(crate) struct State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, id, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, id, first, n);
+        for &(heap, id, first, n, version) in &self.dynamic {
+            crate::descriptor::release_dynamic(heap, id, first, n, version);
         }
     }
 }
@@ -639,7 +639,7 @@ impl State {
     }
     #[cfg(test)]
     pub(crate) fn test_hold_table(&mut self, heap: usize, id: u64, first: u32) {
-        self.dynamic.push((heap, id, first, 1));
+        self.dynamic.push((heap, id, first, 1, None));
     }
     #[cfg(test)]
     pub(crate) fn test_has_table(&self) -> bool {
@@ -657,8 +657,8 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
-        for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n);
+        for (heap, id, first, n, version) in self.dynamic.drain(..) {
+            crate::descriptor::release_dynamic(heap, id, first, n, version);
         }
         self.fresh_tables.clear();
         self.native_table_snapshots = false;
@@ -674,7 +674,7 @@ fn cpu_copy73_synchronous_dynamic_tables_survive_first_submission() {
     let mut state = State::default();
     assert!(!state.retains_native_tables());
     // Synthetic slot identity only; release it without entering a heap.
-    state.dynamic.push((0, 71, 10, 2));
+    state.dynamic.push((0, 71, 10, 2, None));
     assert!(state.retains_native_tables());
     state.dynamic.clear();
     assert!(!state.retains_native_tables());
@@ -832,7 +832,7 @@ pub(crate) fn take_dropped() -> u64 {
     DROPPED.swap(0, Ordering::Relaxed)
 }
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
-type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
+type RootSlot = (u32, u64, Option<std::sync::Arc<crate::shadow::Shadow>>);
 
 /// Buffer views of the heap whose slot showed another host buffer than
 /// the copy the pass brought up to date for them, since the start
@@ -2074,7 +2074,14 @@ impl State {
     /// descriptors its tables hold.
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
+    fn ordinary_heap_ready(&self) -> bool {
+        if self.heaps[0] == 0 || !crate::tiles::requested() { return true; }
+        let heap = crate::descriptor::heap(self.heaps[0] as This);
+        heap.host().map_or(!crate::tiles::sparse_policy_enabled(), |host| host.ordinary_static_ready(heap))
+    }
+
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        if !self.ordinary_heap_ready() { return false; }
         list.begin_native_binding();
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
@@ -2104,6 +2111,7 @@ impl State {
         let host_heaps = self.heaps.map(|h| {
             if h == 0 { None } else { crate::descriptor::heap(h as This).host() }
         });
+        if !self.ordinary_heap_ready() { return false; }
         let identities = host_heaps.map(|h| h.map_or(0, |h| h.id()));
         if !self.host_heaps_set || self.host_heaps != identities {
             let mut view_heap: Option<ID3D12DescriptorHeap> = None;
@@ -2386,6 +2394,7 @@ impl State {
                 }
             }
         }
+        if !self.ordinary_heap_ready() { return false; }
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
         list.twins_written();
@@ -2469,7 +2478,10 @@ impl State {
         };
         let key = (std::ptr::from_ref(heap) as usize, host.id(), address.unwrap_or(0), owner);
         let (index, shadow) = match self.root_uav_slots.get(&key) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
+            Some((index, version, shadow)) => {
+                if !host.private_span_current(*index, 1, *version) { return false; }
+                (*index, address.zip(shadow.clone()))
+            }
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1).or_else(|| {
@@ -2478,7 +2490,7 @@ impl State {
                 }) else {
                     return false;
                 };
-                self.dynamic.push((key.0, host.id(), index, 1));
+                self.dynamic.push((key.0, host.id(), index, 1, None));
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -2494,8 +2506,10 @@ impl State {
                 if shadow.is_none() {
                     host.null_raw_uav_at(index);
                 }
+                let Some(version) = host.seal_private_span(index, 1) else { return false; };
+                self.dynamic.last_mut().unwrap().4 = Some(version);
                 self.root_uav_slots
-                    .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
+                    .insert(key, (index, version, shadow.as_ref().map(|(_, s)| s.clone())));
                 (index, shadow)
             }
         };
@@ -2546,7 +2560,10 @@ impl State {
             owner,
         );
         let (index, shadow) = match self.root_srv_slots.get(&key) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
+            Some((index, version, shadow)) => {
+                if !host.private_span_current(*index, 1, *version) { return false; }
+                (*index, address.zip(shadow.clone()))
+            }
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find_bound(owner, a, 1, false).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1).or_else(|| {
@@ -2555,9 +2572,7 @@ impl State {
                 }) else {
                     return false;
                 };
-                self.dynamic.push((key.0, host.id(), index, 1));
-                self.root_srv_slots
-                    .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
+                self.dynamic.push((key.0, host.id(), index, 1, None));
                 match &shadow {
                     Some((a, s)) => {
                         // SAFETY: a live buffer.
@@ -2582,6 +2597,10 @@ impl State {
                     }
                     None => host.null_raw_at(index),
                 }
+                let Some(version) = host.seal_private_span(index, 1) else { return false; };
+                self.dynamic.last_mut().unwrap().4 = Some(version);
+                self.root_srv_slots
+                    .insert(key, (index, version, shadow.as_ref().map(|(_, s)| s.clone())));
                 (index, shadow)
             }
         };
@@ -5052,6 +5071,8 @@ impl State {
             return true;
         };
         let record = crate::descriptor::record_at(handle);
+        if crate::descriptor::view(handle).as_ref().is_some_and(|view|
+            !crate::descriptor::host::ordinary_view_available(view)) { return false; }
         if let Some(view) = host.mirror(index, handle, true) {
             if crate::descriptor::host::reserved_view_refused(&view) {
                 return false;
@@ -5244,7 +5265,7 @@ impl State {
                     };
                     if let Some(view) = &view {
                         strict |= crate::descriptor::host::requires_texture_snapshot(view);
-                        reserved_refused |= crate::descriptor::host::reserved_view_refused(view);
+                        reserved_refused |= !crate::descriptor::host::ordinary_view_available(view);
                     }
                     current_serials.push(view.as_ref().and_then(crate::descriptor::host::descriptor_serial));
                 }
@@ -5266,6 +5287,7 @@ impl State {
             // copy may also change while the guest record stays identical.
             if self.fresh_tables.get(&key).is_some_and(|known| {
                 known.heap != host.id()
+                    || known.version.is_some_and(|version| !host.private_span_current(known.first, n, version))
                     || !table_identity_matches(&known.records, &known.serials, &records, &current_serials)
                     || records.iter().enumerate().any(|(k, &words)| {
                         !host.cached_slot_current(known.first + k as u32, words)
@@ -5363,7 +5385,8 @@ impl State {
                 self.native_table_snapshots = true;
             }
             self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
+                .push((std::ptr::from_ref(heap) as usize, host.id(), first, n, None));
+            let allocation = self.dynamic.len() - 1;
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -5540,7 +5563,10 @@ impl State {
                             reserved_refused = true;
                             break;
                         }
-                        let descriptor_serial = host.make_at(index, &view);
+                        let Ok(descriptor_serial) = host.make_at(index, &view) else {
+                            complete = false;
+                            break;
+                        };
                         made_serials[k as usize] = descriptor_serial;
                         let requires_preparation = crate::descriptor::host::strict_ahead_view(&view);
                         let recovering = crate::descriptor::host::deferred_ahead_view(&view);
@@ -5592,11 +5618,24 @@ impl State {
                     }
                 }
             }
+            // Submission-patched CBV descriptors are deliberately mutable;
+            // never describe a span containing one as immutable.
+            let version = if complete && !group.has_cbv && !records.iter().any(|&words|
+                matches!(crate::descriptor::view_record(words), Some(View::Constant(..))) ||
+                crate::descriptor::native_record_words(words)) {
+                match host.seal_private_span(first, n) {
+                    Some(version) => {
+                        self.dynamic[allocation].4 = Some(version);
+                        Some(version)
+                    },
+                    None => { complete = false; None }
+                }
+            } else { None };
             if strict || reserved_refused || !complete {
                 self.fresh_tables.remove(&key);
             } else if !native_snapshot {
                 self.fresh_tables.insert(key, FreshTable {
-                    heap: host.id(), first, epoch: 0, ready: Vec::new(), records, serials: made_serials,
+                    heap: host.id(), first, version, epoch: 0, ready: Vec::new(), records, serials: made_serials,
                 });
             }
             made.push((slot, if complete { first * 32 } else { u32::MAX }));
@@ -5990,6 +6029,7 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        if !self.ordinary_heap_ready() { return false; }
         list.begin_native_binding();
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
@@ -6200,7 +6240,9 @@ impl State {
             at,
             step,
         };
-        let joining = merge::on();
+        // A future sparse policy requires a fresh consumer preflight; do
+        // not extend an earlier held run based only on root rebinding.
+        let joining = merge::on() && !crate::tiles::sparse_policy_enabled();
         let verdict;
         let joined = {
             let mut run = list.indirect_run();
@@ -6487,6 +6529,7 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
 struct FreshTable {
     heap: u64,
     first: u32,
+    version: Option<u64>,
     records: Vec<[u32; 3]>,
     serials: Vec<Option<u64>>,
     /// The list's epoch ([`HostList::epoch`]) at which all its entries that

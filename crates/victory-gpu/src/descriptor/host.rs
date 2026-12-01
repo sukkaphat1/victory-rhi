@@ -136,6 +136,78 @@ struct SlotOwner {
     texture: Option<std::sync::Arc<TextureDescriptorPin>>,
 }
 
+/// A private descriptor span acquires an immutable version only after
+/// construction completes. Its reservation belongs to the recording;
+/// releasing a different or partial span cannot unseal it.
+#[derive(Default)]
+struct PrivateVersions {
+    next: u64,
+    spans: std::collections::BTreeMap<u32, (u32, u64)>,
+}
+
+impl PrivateVersions {
+    fn overlaps(&self, first: u32, end: u32) -> bool {
+        self.spans.range(..end).next_back().is_some_and(|(_, &(stop, _))| stop > first)
+    }
+
+    fn seal(&mut self, first: u32, count: u32) -> Option<u64> {
+        let end = first.checked_add(count)?;
+        if count == 0 || self.overlaps(first, end) { return None; }
+        self.next = self.next.checked_add(1)?;
+        self.spans.insert(first, (end, self.next));
+        Some(self.next)
+    }
+
+    fn current(&self, first: u32, count: u32, version: u64) -> bool {
+        first.checked_add(count).is_some_and(|end| self.spans.get(&first) == Some(&(end, version)))
+    }
+
+    fn release(&mut self, first: u32, count: u32, version: Option<u64>) -> bool {
+        let Some(end) = first.checked_add(count) else { return false; };
+        if !self.overlaps(first, end) { return version.is_none(); }
+        if !version.is_some_and(|version| self.current(first, count, version)) { return false; }
+        self.spans.remove(&first);
+        true
+    }
+}
+
+#[cfg(test)]
+mod private_version74_tests {
+    use super::PrivateVersions;
+
+    #[test]
+    fn cpu_private74_seal_is_exact_and_reuse_changes_version() {
+        let mut v = PrivateVersions::default();
+        let a = v.seal(20, 4).unwrap();
+        assert!(v.current(20, 4, a));
+        assert!(v.overlaps(21, 22));
+        assert!(!v.overlaps(24, 25));
+        assert!(v.seal(21, 1).is_none());
+        assert!(!v.release(20, 3, Some(a)));
+        assert!(!v.release(19, 6, Some(a)));
+        assert!(!v.release(20, 4, None));
+        assert!(v.current(20, 4, a));
+        assert!(v.release(20, 4, Some(a)));
+        let b = v.seal(20, 4).unwrap();
+        assert_ne!(a, b);
+        assert!(!v.release(20, 4, Some(a)));
+        assert!(!v.current(20, 4, a));
+        assert!(v.current(20, 4, b));
+    }
+
+    #[test]
+    fn cpu_private74_invalid_spans_do_not_publish_versions() {
+        let mut v = PrivateVersions::default();
+        assert!(v.seal(0, 0).is_none());
+        assert!(v.seal(u32::MAX, 1).is_none());
+        assert_eq!(v.seal(0, 2), Some(1));
+        assert_eq!(v.seal(2, 2), Some(2));
+        assert!(!v.release(0, 4, Some(1)));
+        assert!(v.current(0, 2, 1));
+        assert!(v.current(2, 2, 2));
+    }
+}
+
 /// A shared descriptor may be read by index, including a value not known
 /// until the GPU executes. Retain every displaced owner that a recording
 /// could have observed, even if the recording has not been submitted.
@@ -366,6 +438,11 @@ pub(crate) struct HostHeap {
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<SlotOwner>]>,
     shared_uses: std::sync::Arc<SharedUses<SharedSlotOwner>>,
+    private_versions: Mutex<PrivateVersions>,
+    /// A static slot whose reserved source could not be exposed as an
+    /// ordinary descriptor. Do not bind this heap to a new consumer until
+    /// its exact replacement record is safely mirrored.
+    blocked_static: Mutex<std::collections::BTreeSet<u32>>,
     /// Only opt-in ring-backed constant slots have a range owner. Keep it
     /// even after the recording resets: the old slot may still be read.
     upload_ranges: std::sync::OnceLock<Mutex<std::collections::BTreeMap<u32, std::sync::Arc<crate::host::UploadReservation>>>>,
@@ -2518,6 +2595,8 @@ impl HostHeap {
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(SlotOwner::default())).collect(),
             shared_uses: Default::default(),
+            private_versions: Default::default(),
+            blocked_static: Default::default(),
             upload_ranges: Default::default(),
             native_constant_slots: Default::default(),
             next: Mutex::new((0, vec![false; extra as usize])),
@@ -3291,6 +3370,10 @@ impl HostHeap {
         let (true, Some(view)) = (key != 0, view) else {
             return false;
         };
+        if reserved_view_refused(&view) {
+            self.block_static(index);
+            return false;
+        }
         let stale = {
             let _made = self.made.lock(index);
             if record_key(handle) != key {
@@ -3299,6 +3382,11 @@ impl HostHeap {
             let Some(shown) = self.made.get(index) else {
                 return false;
             };
+            if self.static_blocked(index) {
+                // Preserve the preceding ordinary descriptor until the
+                // exact replacement is published, not a neutral texture.
+                return true;
+            }
             if descriptor_identity_matches(shown, key, self.made.get_serial(index), expected_serial) {
                 return false;
             }
@@ -3491,6 +3579,7 @@ impl HostHeap {
                 self.made.set(index, key);
                 self.made.set_serial(index, made_serial.unwrap_or(0));
                 self.keep_texture(index, kept, pin);
+                self.unblock_static(index);
                 (true, stale)
             } else {
                 (false, stale)
@@ -3588,6 +3677,7 @@ impl HostHeap {
                 self.made.set(f.index, f.key);
                 self.made.set_serial(f.index, serial.unwrap_or(0));
                 self.keep_texture(f.index, kept, pin);
+                self.unblock_static(f.index);
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
                     same_bytes(was, f.key);
@@ -3968,11 +4058,87 @@ impl HostHeap {
         }
     }
 
+    pub(crate) fn seal_private_span(&self, first: u32, count: u32) -> Option<u64> {
+        let at = first.checked_sub(self.count)? as usize;
+        let end = at.checked_add(count as usize)?;
+        let slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        if !slots.1.get(at..end)?.iter().all(|&taken| taken) { return None; }
+        self.private_versions.lock().unwrap_or_else(|e| e.into_inner()).seal(first, count)
+    }
+
+    pub(crate) fn private_span_current(&self, first: u32, count: u32, version: u64) -> bool {
+        self.private_versions.lock().unwrap_or_else(|e| e.into_inner()).current(first, count, version)
+    }
+
+    fn writable_slot(&self, index: u32) -> bool {
+        index < self.count || index.checked_add(1).is_some_and(|end|
+            !self.private_versions.lock().unwrap_or_else(|e| e.into_inner()).overlaps(index, end))
+    }
+
+    pub(crate) fn has_blocked_static(&self) -> bool {
+        !self.blocked_static.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    fn static_blocked(&self, index: u32) -> bool {
+        crate::tiles::requested() && self.blocked_static.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
+    }
+
+    /// The current translator does not provide exhaustive GPU-generated
+    /// heap-index bounds. Shared static consumers are ordinary-only.
+    /// In a future enabled sparse policy, inspect even raw-copied guest
+    /// records that have not yet reached the mirror. A failed local
+    /// replacement refuses the heap, not unrelated ordinary heaps.
+    pub(crate) fn ordinary_static_ready(&self, heap: &super::Heap) -> bool {
+        if self.sampler { return true; }
+        if !crate::tiles::sparse_policy_enabled() && !self.has_blocked_static() { return true; }
+        let candidates: Vec<u32> = if crate::tiles::sparse_policy_enabled() {
+            (0..heap.desc.count).collect()
+        } else {
+            self.blocked_static.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect()
+        };
+        for index in candidates {
+            let Some(handle) = heap.handle(index) else { return false; };
+            // A placed heap can be only partly mapped. Never walk its
+            // raw guest address range with unchecked pointer reads.
+            let mut bytes = [0u8; 12];
+            if !crate::host::read_into(handle as *const u8, &mut bytes) { return false; }
+            let words = std::array::from_fn(|i| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()));
+            let Some(view) = super::view_record(words) else {
+                if self.static_blocked(index) { self.mirror_snapshot(index, handle, words); }
+                continue;
+            };
+            if reserved_view_refused(&view) {
+                if index >= self.count { return false; }
+                self.block_static(index);
+                if !ordinary_view_available(&view) { return false; }
+            }
+            if self.static_blocked(index) {
+                self.mirror_snapshot(index, handle, words);
+                if self.static_blocked(index) { return false; }
+            }
+        }
+        !self.has_blocked_static()
+    }
+
+    fn block_static(&self, index: u32) {
+        if index < self.count {
+            self.blocked_static.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+        }
+    }
+
+    fn unblock_static(&self, index: u32) {
+        self.blocked_static.lock().unwrap_or_else(|e| e.into_inner()).remove(&index);
+    }
+
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
     /// returned), only if `id` matches this host heap.
     ///
     /// [`dynamic`]: HostHeap::dynamic
     pub(crate) fn release(&self, id: u64, first: u32, n: u32) {
+        self.release_versioned(id, first, n, None);
+    }
+
+    pub(crate) fn release_versioned(&self, id: u64, first: u32, n: u32, version: Option<u64>) {
         if id != self.id {
             return;
         }
@@ -3981,6 +4147,9 @@ impl HostHeap {
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let end = at.saturating_add(n).min(self.dynamic) as usize;
+        if !self.private_versions.lock().unwrap_or_else(|e| e.into_inner()).release(first, n, version) {
+            return;
+        }
         let mut released = Vec::new();
         let mut native_released = Vec::new();
         let mut texture_released = Vec::new();
@@ -4064,8 +4233,10 @@ impl HostHeap {
 
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
-    pub(crate) fn make_at(&self, index: u32, view: &View) -> Option<u64> {
+    pub(crate) fn make_at(&self, index: u32, view: &View) -> Result<Option<u64>, ()> {
+        if !self.writable_slot(index) || !ordinary_view_available(view) { return Err(()); }
         let made = make_twinned_capture(view, self.at(index), self.twin(index));
+        if reserved_view_refused(view) { return Err(()); }
         let (kept, serial, pin) = match made {
             Some((kept, serial, pin)) => (Some(kept), serial, pin),
             None => (None, None, None),
@@ -4077,7 +4248,7 @@ impl HostHeap {
         self.twin_made(index, kept.is_some() && twinned(view));
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
         self.keep_texture(index, kept.flatten(), pin);
-        serial
+        Ok(serial)
     }
 
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
@@ -4086,7 +4257,7 @@ impl HostHeap {
     /// ([`ListViews`]). What is known of the record in this recording;
     /// `None` (the slot is not made): not a view kept so.
     pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
-        if self.sampler {
+        if self.sampler || !self.writable_slot(index) {
             return None;
         }
         LIST_VIEWS.with(|views| {
@@ -4104,6 +4275,7 @@ impl HostHeap {
             // resource registry. A freed object can recycle its entry
             // and address while this thread's CPU descriptor still exists.
             let current = super::view_record(words)?;
+            if !ordinary_view_available(&current) { return None; }
             if !views.made.contains_key(&words) {
                 let view = current.clone();
                 let at = 2 * views.made.len() as u32;
@@ -4163,6 +4335,7 @@ impl HostHeap {
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
+        if !self.writable_slot(index) { return; }
         if self.sampler {
             self.null_sampler(index);
         } else {
@@ -4176,6 +4349,7 @@ impl HostHeap {
     }
 
     pub(crate) fn make_null_like(&self, index: u32, view: &View) {
+        if !self.writable_slot(index) { return; }
         null_for(view, self.at(index));
         self.put(index);
         self.write_stride(index, 0);
@@ -4329,6 +4503,7 @@ impl HostHeap {
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        if !self.writable_slot(index) { return; }
         let Some(host) = host() else { return };
         let Some(range) = raw_view_range(buffer, offset, len, &RAW_SRV_CUTS) else {
             self.null_raw_at(index);
@@ -4362,6 +4537,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
+        if !self.writable_slot(index) { return; }
         null_buffer_view(self.at(index));
         self.put(index);
         self.clear_twin(index);
@@ -4374,6 +4550,7 @@ impl HostHeap {
     /// root UAV with a size, whose accesses past it do nothing instead of
     /// reaching whatever the host placed after the buffer.
     pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        if !self.writable_slot(index) { return; }
         let Some(host) = host() else { return };
         let Some(range) = raw_view_range(buffer, offset, len, &RAW_UAV_CUTS) else {
             self.null_raw_uav_at(index);
@@ -4410,6 +4587,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
+        if !self.writable_slot(index) { return; }
         let Some(host) = host() else { return };
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -4473,7 +4651,7 @@ impl HostHeap {
     }
 
     pub(crate) fn native_constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) -> bool {
-        if self.sampler || host().is_none() { return false; }
+        if self.sampler || !self.writable_slot(index) || host().is_none() { return false; }
         let Some(at) = index.checked_sub(self.count) else { return false; };
         // SAFETY: the caller holds this exact host resource.
         let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
@@ -4490,6 +4668,7 @@ impl HostHeap {
     }
 
     fn constant_at_owned(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32, upload: Option<std::sync::Arc<crate::host::UploadReservation>>, holds: bool) {
+        if !self.writable_slot(index) { return; }
         let Some(host) = host() else { return };
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
@@ -4679,6 +4858,13 @@ impl HostHeap {
         }
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
+        if tag == VIEW_TAG
+            && let Some(view) = view_at(i, generation)
+            && reserved_view_refused(&view)
+        {
+            self.block_static(index);
+            return Some(view);
+        }
         // A quick hit must not bypass the pending/recovery gate merely
         // because this record was mirrored before its host-copy identity
         // changed. The locked path below repeats this check for races.
@@ -4696,6 +4882,7 @@ impl HostHeap {
         // the opening, profile cpu-1).
         if tag == VIEW_TAG
             && quick_mirror()
+            && !self.static_blocked(index)
             && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
             && let Some(view) = view_at(i, generation)
             && self.made.get_serial(index) == Some(descriptor_candidate_serial(&view).unwrap_or(0))
@@ -4720,8 +4907,13 @@ impl HostHeap {
                 // Left for later and stale since: out of the sets and the stride table.
                 let _ = self.note_buffer(index, None, false);
             }
+            self.unblock_static(index);
             return None;
         };
+        if reserved_view_refused(&view) {
+            self.block_static(index);
+            return Some(view);
+        }
         let candidate_serial = descriptor_candidate_serial(&view).unwrap_or(0);
         if deferred_ahead_view(&view) {
             drop(held);
@@ -4729,7 +4921,7 @@ impl HostHeap {
             self.retry_publication(index, handle, key);
             return Some(view);
         }
-        if shown != key || self.made.get_serial(index) != Some(candidate_serial) {
+        if shown != key || self.made.get_serial(index) != Some(candidate_serial) || self.static_blocked(index) {
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
@@ -4781,6 +4973,7 @@ impl HostHeap {
             // new view when they have all run.
             if !later
                 && !self.sampler
+                && !self.static_blocked(index)
                 && show_new_later()
                 && is_texture_view(&view)
                 && let Some(after) = begun_before(&view)
@@ -4831,6 +5024,12 @@ impl HostHeap {
                 Some((kept, serial, pin)) => (Some(kept), serial, pin),
                 None => (None, None, None),
             };
+            if reserved_view_refused(&view) || (self.static_blocked(index) && kept.is_none()) {
+                self.block_static(index);
+                drop(held);
+                self.retry_publication(index, handle, key);
+                return Some(view);
+            }
             if kept.is_none() && deferred_ahead_view(&view) {
                 drop(held);
                 self.show_later(index, handle, key, descriptor_candidate_serial(&view));
@@ -4847,6 +5046,7 @@ impl HostHeap {
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep_texture(index, kept.flatten(), pin);
+            self.unblock_static(index);
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
@@ -5983,12 +6183,28 @@ pub(crate) fn reserved_view_refused(view: &View) -> bool {
     if !crate::tiles::requested() {
         return false;
     }
-    let resource = match view {
-        View::Unordered(resource, ..) => Some(*resource as crate::object::This),
-        _ => ahead_view_resource(view),
-    };
-    resource.and_then(crate::resource::existing_copy)
+    reserved_view_resource(view).and_then(crate::resource::existing_copy)
         .is_some_and(|copy| copy.tiled.is_some())
+}
+
+fn reserved_view_resource(view: &View) -> Option<crate::object::This> {
+    match view {
+        View::Unordered(resource, ..) => Some(*resource as crate::object::This),
+        View::Placed(_, resource, desc) if resource[0] != 1 => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            crate::resource::texture_at_made(address, resource)
+        }
+        _ => ahead_view_resource(view),
+    }
+}
+
+/// Request the generic ordinary fallback outside descriptor locks. If
+/// it cannot supply the replacement, the consuming command must refuse.
+pub(crate) fn ordinary_view_available(view: &View) -> bool {
+    if !reserved_view_refused(view) { return true; }
+    reserved_view_resource(view).and_then(crate::resource::host_copy)
+        .is_some_and(|copy| copy.tiled.is_none() && copy.base == 0)
+        && !reserved_view_refused(view)
 }
 
 /// The current candidate serial without admitting it to an ordinary
@@ -6165,28 +6381,16 @@ fn make_twinned_record(
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
-                let range = if let Some(tiled) = &copy.tiled {
-                    // SAFETY: the copy owns this exact native resource.
-                    let own = unsafe { texture.GetDesc() };
-                    let requested = sparse_srv_range(&own, desc.as_ref());
-                    // The exact native fence provides initialized coverage.
-                    // Keep admission closed until all descriptor pins,
-                    // fallback and card-written paths are also proven.
-                    if !RESERVED_VIEW_ADMISSION || static_slot || tiled.layers() != u32::from(own.DepthOrArraySize)
-                        || !sparse_srv_initialized(copy.serial, requested,
-                        Some((copy.serial, tiled.completed_sampleable_mask()))) {
-                        once!("reserved SRV has no completed initialized range proof");
-                        return None;
-                    }
-                    Some(tiled.pin_sampleable(requested?)?)
-                } else {
-                    // Requested sparse mode falls back to the ordinary
-                    // full copy. Do not rebase explicit mip indices.
-                    if crate::tiles::ordinary_full_fallback() && copy.base != 0 {
-                        return None;
-                    }
-                    None
-                };
+                // A private slot alone is not a proof of the shader's
+                // complete descriptor footprint. No generic constructor,
+                // static or dynamic, may expose reserved textures.
+                if copy.tiled.is_some() {
+                    once!("generic descriptor requires an ordinary native identity");
+                    return None;
+                }
+                if crate::tiles::ordinary_full_fallback() && copy.base != 0 {
+                    return None;
+                }
                 if copy.base > 0
                     && let Some(desc) = &mut desc
                 {
@@ -6195,7 +6399,7 @@ fn make_twinned_record(
                 let pin = std::sync::Arc::new(TextureDescriptorPin { copy: copy.clone(), desc: match view {
                     View::Shader(_, desc) => *desc,
                     _ => unreachable!("texture view resolved above"),
-                }, range });
+                }, range: None });
                 if !pin.current(view) {
                     return None;
                 }
@@ -8250,17 +8454,17 @@ mod tests {
         let s0 = heap.dynamic(4).unwrap();
         // R16G16B16A16_UINT (12): 8 bytes + VIEW_INTEGER
         let u16x4 = placed_typed(true, 12, 64);
-        heap.make_at(s0, &u16x4);
+        heap.make_at(s0, &u16x4).unwrap();
         assert_eq!(read_stride(s0), 8 | VIEW_INTEGER);
 
         // R16_SINT (59): 2 bytes + VIEW_INTEGER | VIEW_SIGNED
         let s16 = placed_typed(false, 59, 64);
-        heap.make_at(s0 + 1, &s16);
+        heap.make_at(s0 + 1, &s16).unwrap();
         assert_eq!(read_stride(s0 + 1), 2 | VIEW_INTEGER | VIEW_SIGNED);
 
         // R16G16B16A16_FLOAT (10): 8 bytes, no integer bits
         let f16x4 = placed_typed(true, 10, 64);
-        heap.make_at(s0 + 2, &f16x4);
+        heap.make_at(s0 + 2, &f16x4).unwrap();
         assert_eq!(read_stride(s0 + 2), 8);
 
         // Clearing / nulling / raw views overwrite stale bits cleanly.
