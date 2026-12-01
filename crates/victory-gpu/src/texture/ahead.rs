@@ -710,6 +710,17 @@ fn worker_state_eligible(state: u32) -> bool {
     state == 0
 }
 
+/// Multi-layer predictive uploads are opt-in with the virtual-streaming
+/// policy. The full footprint validator still checks actual source geometry
+/// before a worker job can be registered.
+fn worker_shape_eligible(shape: &D3D12_RESOURCE_DESC, streaming: bool) -> bool {
+    shape.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && shape.SampleDesc.Count == 1
+        && shape.DepthOrArraySize != 0
+        && (shape.DepthOrArraySize == 1 || (streaming && shape.DepthOrArraySize <= 64))
+        && (1..=16).contains(&shape.MipLevels)
+}
+
 fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     #[cfg(all(windows, feature = "diagnostics"))]
     let _census = crate::heapcensus::scope(crate::heapcensus::Sub::TextureQueue);
@@ -739,8 +750,8 @@ fn claim_copy(resource: This, copy: Arc<HostTexture>, first: u32, there: u64, ma
     if retained_charge(1, destination, limit).is_none() {
         return turned_down();
     }
-    // The footprint recorder is proven for a single-plane, single-layer
-    // ordinary 2D texture. Other shapes keep the normal path.
+    // The independent COPY worker handles complete single-plane 2D
+    // chains, including arrays under the experimental streaming policy.
     let shape = unsafe { copy.texture.GetDesc() };
     let single_plane = crate::resource::texture_memory(resource)
         .and_then(|(_, desc)| crate::resource::texture_layout(&desc))
@@ -754,9 +765,7 @@ fn claim_copy(resource: This, copy: Arc<HostTexture>, first: u32, there: u64, ma
         || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         || !worker_allocation_eligible(copy.ahead_committed, copy.pooled)
         || copy.base != 0
-        || shape.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        || shape.DepthOrArraySize != 1
-        || shape.SampleDesc.Count != 1
+        || !worker_shape_eligible(&shape, crate::tiles::virtual_streaming())
         || !single_plane
         || super::host_wrote_exact(resource as usize, &copy)
         || crate::resource::has_alias_target(resource)
@@ -775,7 +784,9 @@ fn claim_copy(resource: This, copy: Arc<HostTexture>, first: u32, there: u64, ma
     let staging = super::make_staging_bounded(resource, &copy, first, false, limit - destination);
     super::PICKING.set(None);
     let Some(staging) = staging.filter(|s| {
-        !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
+        !s.on_demand && s.strict_snapshot && s.first == s.level0
+            && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
+            && super::full_snapshot_geometry(&s.layout, &shape, s.read, s.footprints.len())
     }) else {
         refuse(&copy.ahead);
         return turned_down();
@@ -1154,7 +1165,9 @@ impl Worker {
                 }
             }
             let (valid, invalid): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|job| {
-                job.copy.ahead.load(Acquire) == PENDING && job.staging.refresh_ahead()
+                job.copy.ahead.load(Acquire) == PENDING
+                    && job.staging.initial_source_current(job.resource as This)
+                    && job.staging.refresh_ahead()
             });
             reject(invalid);
             let jobs = valid;
@@ -1225,25 +1238,8 @@ impl Job {
         // The COPY worker is admitted only for independently committed
         // resources. Pooled placements stay on HostLists for their
         // per-native-serial aliasing barrier.
-        let (s, texture) = (&self.staging, &self.copy.texture);
-        for (i, footprint) in s.footprints.iter().enumerate() {
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                // SAFETY: a borrowed pointer the location never releases.
-                pResource: unsafe { std::mem::transmute_copy(texture) },
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: s.first - s.level0 + i as u32 },
-            };
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                // SAFETY: as above.
-                pResource: unsafe { std::mem::transmute_copy(s.normal_buffer()) },
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: s.base + footprint.Offset, ..*footprint },
-                },
-            };
-            // SAFETY: the caller's.
-            unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
-        }
+        let s = &self.staging;
+        s.record_full(list, &self.copy.texture, s.normal_buffer(), s.base);
     }
 }
 
@@ -1255,7 +1251,9 @@ fn finish(jobs: Vec<Arc<Job>>) {
         job.staging.full_upload_traffic().publish(&COMPLETED_UPLOAD_PAYLOAD);
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
-        let current = job.staging.worker_snapshot_current();
+        let current = job.staging.initial_source_current(job.resource as This)
+            && job.staging.worker_snapshot_current()
+            && job.staging.initial_source_current(job.resource as This);
         // Drain uses the same registry lock when it abandons overdue jobs.
         // Promotion and PENDING->DONE are one critical section: waiters can
         // never observe DONE before this serial's cache entry exists.
@@ -1380,6 +1378,38 @@ mod tests {
             assert_eq!(seen, order[..=at]);
             assert!(!seen.contains(&DirectFallback));
         }
+    }
+
+    #[test]
+    fn cpu_b78_predictive_array_worker_requires_opt_in_and_supported_shape() {
+        let mut shape = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 512, Height: 512, DepthOrArraySize: 1, MipLevels: 10,
+            ..Default::default()
+        };
+        shape.SampleDesc.Count = 1;
+        assert!(worker_shape_eligible(&shape, false));
+        assert!(worker_shape_eligible(&shape, true));
+        for layers in [2, 6, 64] {
+            shape.DepthOrArraySize = layers;
+            assert!(!worker_shape_eligible(&shape, false));
+            assert!(worker_shape_eligible(&shape, true));
+        }
+        for layers in [0, 65, u16::MAX] {
+            shape.DepthOrArraySize = layers;
+            assert!(!worker_shape_eligible(&shape, true));
+        }
+        shape.DepthOrArraySize = 6;
+        shape.SampleDesc.Count = 4;
+        assert!(!worker_shape_eligible(&shape, true));
+        shape.SampleDesc.Count = 1;
+        for mips in [0, 17] {
+            shape.MipLevels = mips;
+            assert!(!worker_shape_eligible(&shape, true));
+        }
+        shape.MipLevels = 10;
+        shape.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        assert!(!worker_shape_eligible(&shape, true));
     }
 
     #[test]

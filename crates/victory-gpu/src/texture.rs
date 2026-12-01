@@ -538,6 +538,22 @@ fn cpu_reserved_read_allocation_refusal_preserves_previous_capture() {
     assert_eq!(reserve_read(&mut buffer, 5), Some(&mut [1, 2, 3, 0, 0][..]));
 }
 
+#[test]
+fn cpu_b78_predictive_scratch_refusal_does_not_corrupt_outer_capture() {
+    let result = with_reserved_read(32, |outer| {
+        outer.fill(0x5a);
+        assert!(with_reserved_read(64, |inner| {
+            inner.fill(0xff);
+            Some(())
+        }).is_none());
+        assert_eq!(outer, &[0x5a; 32]);
+        Some(digest(outer))
+    });
+    assert_eq!(result, Some(digest(&[0x5a; 32])));
+    assert!(with_reserved_read(usize::MAX, |_| Some(())).is_none());
+    assert_eq!(with_reserved_read(32, |read| Some(digest(read))), result);
+}
+
 /// A kernel copy can succeed while a physical view is being replaced, or
 /// span two different mappings. Accept its result only if the runtime's
 /// mapping sequence stayed even and unchanged throughout the operation.
@@ -2777,16 +2793,16 @@ impl Staging {
     /// Ahead work has no list to retry an incomplete snapshot. Only submit
     /// a fully read, successfully detiled private staging allocation.
     fn refresh_ahead(&self) -> bool {
-        with_read(self.read, |read| {
+        with_reserved_read(self.read, |read| {
             if stable_source(|| crate::host::read_there(self.memory, read)) != Some(read.len()) {
-                return false;
+                return None;
             }
             if !self.detile_snapshot(read) {
-                return false;
+                return None;
             }
             self.last.lock().unwrap_or_else(|e| e.into_inner()).hash = Some(digest(read));
-            true
-        })
+            Some(())
+        }).is_some()
     }
 
     // The fence proves what arrived on the GPU, not that the title still
@@ -2795,10 +2811,10 @@ impl Staging {
         let Some(held) = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash else {
             return false;
         };
-        with_read(self.read, |read| {
+        with_reserved_read(self.read, |read| {
             let got = stable_source(|| crate::host::read_there(self.memory, read));
-            got.is_some_and(|got| ahead_snapshot_matches(read, got, held, self.read, self.read))
-        })
+            got.filter(|&got| ahead_snapshot_matches(read, got, held, self.read, self.read))
+        }).is_some()
     }
 
     /// The ordinary queue owns the copy now. Read the full footprint under
@@ -3847,6 +3863,12 @@ fn make_staging_bounded(resource: This, copy: &crate::resource::HostTexture, fir
     // missing source levels. Sparse copies retain their full chain.
     let first = if on_demand { level0 } else { crate::resource::read_from(&layout, first).max(level0).min(mips - 1) };
     let read = layout.bytes_from(first) as usize;
+    // Predictive work is optional. Bound its raw source capture as well
+    // as its native footprint: alignment/tiled padding may be larger
+    // than the upload allocation. Required ordinary staging is unchanged.
+    if strict && read as u64 > max_staging {
+        return None;
+    }
     let count = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
         mips - first
     } else {
@@ -4236,11 +4258,22 @@ pub(crate) fn worker_publication_current(resource: This, copy: &crate::resource:
     };
     let Some((memory, desc)) = crate::resource::texture_memory(resource) else { return false };
     let Some(layout) = crate::resource::texture_layout(&desc).filter(|layout| layout.planes.len() == 1) else { return false };
-    let size = layout.planes[0].layout.bytes_from(first) as usize;
-    let current = with_read(size, |read| {
+    let layout = &layout.planes[0].layout;
+    let size = layout.bytes_from(first) as usize;
+    // A completed digest is meaningful only for the original full native
+    // geometry, never a different shape with an identical byte count.
+    let native = unsafe { copy.texture.GetDesc() };
+    if first != 0 || copy.base != 0 || crate::resource::has_alias_target(resource)
+        || !full_snapshot_geometry(layout, &native, size,
+            usize::from(native.MipLevels) * usize::from(native.DepthOrArraySize))
+    {
+        return false;
+    }
+    let current = with_reserved_read(size, |read| {
         stable_source(|| crate::host::read_there(memory, read))
-            .is_some_and(|got| ahead_snapshot_matches(read, got, held, size, size))
-    });
+            .filter(|&got| ahead_snapshot_matches(read, got, held, size, size))
+    }).is_some();
+    if crate::resource::has_alias_target(resource) { return false; }
     let proof = copy.holds.lock().unwrap_or_else(|e| e.into_inner());
     current && *proof == Some((first, held)) && copy.snapshot_after.load(Acquire) == after
 }
