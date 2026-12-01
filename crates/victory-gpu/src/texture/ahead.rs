@@ -142,6 +142,7 @@ impl ReservedTransfer {
         // must not indefinitely block later descriptor pins.
         let mut retained = upload.clone();
         retained.reserved_refresh = None;
+        retained.reserved_mapping = None;
         Some(Self { direct: host.queue().clone(), copy, mapping_fence, copy_fence,
             alias, fallback, transfer, submitted: AtomicBool::new(false), _upload: retained })
     }

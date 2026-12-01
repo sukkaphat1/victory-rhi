@@ -1424,7 +1424,7 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
         // Refresh at submission, after all preceding title-memory writes.
         // The prelude records this upload before the list executes and notes
         // exactly the bytes it copied, even when wide texture refresh is on.
-        list.defer_prelude_upload(PreludeUpload { staging: staging.clone(), copy: copy.clone(), reserved: None, reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, strict: true, strict_source: None, reserved_transfer: None });
+        list.defer_prelude_upload(PreludeUpload { staging: staging.clone(), copy: copy.clone(), reserved: None, reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, reserved_mapping: None, strict: true, strict_source: None, reserved_transfer: None });
         list.note_texture_prepared(copy.serial, 0);
         list.first_use(resource as usize);
         UPLOAD_STAGED.set(true);
@@ -1454,7 +1454,7 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
             reserved: Some(Arc::new(ReservedRecording {
                 resource: resource as usize, _pin: pin, on_demand, bake: BAKING.get(),
             })),
-            reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, strict: false, strict_source: None, reserved_transfer: None,
+            reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, reserved_mapping: None, strict: false, strict_source: None, reserved_transfer: None,
         });
         list.note_texture_prepared(copy.serial, 0);
         list.first_use(resource as usize);
@@ -1510,7 +1510,7 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
             };
             staging.expected.store(there, Relaxed);
         }
-        list.defer_prelude_upload(PreludeUpload { staging, copy, reserved: None, reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, strict: false, strict_source: None, reserved_transfer: None });
+        list.defer_prelude_upload(PreludeUpload { staging, copy, reserved: None, reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, reserved_mapping: None, strict: false, strict_source: None, reserved_transfer: None });
         return;
     }
     // The host texture has the staging buffer's contents: only the check
@@ -1622,6 +1622,7 @@ fn snapshot_decision(prior: SnapshotProof, current: SnapshotProof) -> SnapshotDe
 #[derive(Default)]
 pub(crate) struct SnapshotPlan {
     planned: HashMap<u64, SnapshotProof>,
+    reserved_sources: HashMap<u64, ReservedCoverage>,
 }
 
 impl SnapshotPlan {
@@ -1631,18 +1632,21 @@ impl SnapshotPlan {
 
     fn copied(&mut self, serial: u64, held: SnapshotProof) {
         self.planned.insert(serial, held);
+        self.reserved_sources.remove(&serial);
     }
 
     pub(crate) fn written(&mut self, serial: u64) {
         self.planned.insert(serial, None);
+        self.reserved_sources.remove(&serial);
     }
 
     fn reserved_may_reuse(&self, serial: u64) -> bool {
         !self.planned.contains_key(&serial)
     }
 
-    fn reserved_copied(&mut self, serial: u64) {
-        self.written(serial);
+    fn reserved_copied(&mut self, coverage: ReservedCoverage) {
+        self.written(coverage.serial);
+        self.reserved_sources.insert(coverage.serial, coverage);
     }
 }
 
@@ -1669,6 +1673,9 @@ pub(crate) struct PreludeUpload {
     // recording and every execution of that recording.
     reserved_mapped: Option<Arc<std::sync::atomic::AtomicU32>>,
     reserved_refresh: Option<Arc<crate::tiles::RefreshPermit>>,
+    // One physical reservation per frozen occurrence. Cloning the
+    // PreludeUpload cannot duplicate ownership or send the mapping twice.
+    reserved_mapping: Option<Arc<Mutex<Option<FrozenMapping>>>>,
     /// A worker/recovery handoff is re-read at submission, and any changed
     /// upload has its own fence-retained immutable source.
     strict: bool,
@@ -1696,6 +1703,34 @@ struct ReservedCoverage {
     digest: Digest,
 }
 
+/// Earlier frozen occurrences in this submission can supply a mapping
+/// predecessor for the SAME held mask, but not for a larger/changed mask.
+/// Content equality and physical ownership are separate decisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReservedSourceDecision {
+    First,
+    ReuseOrdered,
+    CopyOrdered,
+    Refuse,
+}
+
+fn reserved_source_decision(prior: Option<ReservedCoverage>, may_reuse: bool,
+    serial: u64, held: u32, digest: Digest) -> ReservedSourceDecision {
+    match prior {
+        Some(prior) if prior.serial == serial && prior.held == held && held != 0 => {
+            if prior.digest == digest { ReservedSourceDecision::ReuseOrdered }
+            else { ReservedSourceDecision::CopyOrdered }
+        }
+        None if may_reuse => ReservedSourceDecision::First,
+        _ => ReservedSourceDecision::Refuse,
+    }
+}
+
+enum FrozenMapping {
+    New(crate::tiles::MappingReservation),
+    Ordered,
+}
+
 enum ReservedFreeze {
     Reuse,
     Copy {
@@ -1703,6 +1738,7 @@ enum ReservedFreeze {
         buffer: ID3D12Resource,
         base: u64,
         permit: crate::tiles::RefreshPermit,
+        mapping: FrozenMapping,
     },
 }
 
@@ -1789,7 +1825,7 @@ impl PreludeUpload {
     /// its submission order before invoking this method.
     pub(crate) fn prepare_reserved_transfer(&mut self, list: &HostList) -> bool {
         if !ahead::RESERVED_COPY_QUEUE || !crate::descriptor::host::RESERVED_VIEW_ADMISSION
-            || self.reserved_transfer.is_some()
+            || self.reserved_transfer.is_some() || self.reserved_mapping.is_none()
         {
             return false;
         }
@@ -1864,9 +1900,9 @@ impl PreludeUpload {
         // This callback is followed by execution of an already-closed
         // copy list. Returning silently on a bad identity, permit or
         // unknown mapping would allow that list to write anyway.
-        let (Some(recording), Some(coverage), Some(_), Some(permit), Some(published)) =
+        let (Some(recording), Some(coverage), Some(_), Some(permit), Some(published), Some(mapping)) =
             (&self.reserved, self.reserved_coverage, &self.strict_source,
-             &self.reserved_refresh, &self.reserved_mapped) else {
+             &self.reserved_refresh, &self.reserved_mapped, &self.reserved_mapping) else {
             crate::host::fail(format_args!("reserved upload lacks immutable occurrence ownership"));
         };
         let Some(tiled) = self.copy.tiled.as_ref() else {
@@ -1879,8 +1915,27 @@ impl PreludeUpload {
             crate::host::fail(format_args!("reserved upload identity or refresh permit changed during submission"));
         }
         use crate::tiles::RequiredMapping;
-        let mapped = match recording.on_demand.uploaded_checked(held, self.staging.memory as u64) {
-            RequiredMapping::Ready { mapped, .. } if mapped & held == held => mapped,
+        let mapping = mapping.lock().unwrap_or_else(|e| e.into_inner()).take()
+            .unwrap_or_else(|| crate::host::fail(format_args!("reserved upload mapping occurrence reused")));
+        let result = match mapping {
+            FrozenMapping::New(reservation) => reservation.map(),
+            FrozenMapping::Ordered => {
+                // Earlier segment consumed the exclusive reservation.
+                // This occurrence is forbidden from allocating new tiles.
+                match tiled.mapped_mask_checked() {
+                    Some(mapped) if mapped & held == held => RequiredMapping::Ready { mapped, changed: false },
+                    Some(_) => RequiredMapping::Refused,
+                    None => RequiredMapping::Uncertain,
+                }
+            }
+        };
+        let mapped = match result {
+            RequiredMapping::Ready { mapped, changed } if mapped & held == held => {
+                if changed {
+                    crate::descriptor::host::levels_changed_after(self.staging.memory as u64);
+                }
+                mapped
+            }
             RequiredMapping::Refused => {
                 // No queue mutation, old contents retained. Do not execute
                 // a closed list expecting a new mapping. Admission stays
@@ -1903,21 +1958,23 @@ impl PreludeUpload {
             && self.staging.reserved_shape(&self.copy, &recording.on_demand)
     }
 
-    fn freeze_reserved(&mut self, list: &HostList, may_reuse: bool) -> Option<bool> {
+    fn freeze_reserved(&mut self, list: &HostList, may_reuse: bool,
+        prior: Option<ReservedCoverage>) -> Option<bool> {
         let recording = self.reserved.as_ref()?;
         if !self.reserved_current(recording) {
             return None;
         }
         let host = host()?;
-        let decision = self.staging.freeze_reserved(list, host, self.copy.tiled.as_ref()?, may_reuse, recording.bake)?;
+        let decision = self.staging.freeze_reserved(list, host, &self.copy, may_reuse, prior, recording.bake)?;
         if !self.reserved_current(recording) {
             return None;
         }
-        if let ReservedFreeze::Copy { coverage, buffer, base, permit } = decision {
+        if let ReservedFreeze::Copy { coverage, buffer, base, permit, mapping } = decision {
             self.strict_source = Some((buffer, base));
             self.reserved_coverage = Some(coverage);
             self.reserved_mapped = Some(Arc::new(std::sync::atomic::AtomicU32::new(0)));
             self.reserved_refresh = Some(Arc::new(permit));
+            self.reserved_mapping = Some(Arc::new(Mutex::new(Some(mapping))));
             Some(true)
         } else {
             Some(false)
@@ -1934,11 +1991,12 @@ impl PreludeUpload {
         if self.is_reserved() {
             // A sparse snapshot has its own mapping and exact native
             // completion proof. Never reuse a committed B56 digest alone.
-            match self.freeze_reserved(list, snapshots.reserved_may_reuse(self.copy.serial)) {
+            match self.freeze_reserved(list, snapshots.reserved_may_reuse(self.copy.serial),
+                snapshots.reserved_sources.get(&self.copy.serial).copied()) {
                 Some(true) => {
                     // A prior completed digest cannot justify skipping a
                     // later upload after a changed copy in this batch.
-                    snapshots.reserved_copied(self.copy.serial);
+                    snapshots.reserved_copied(self.reserved_coverage.expect("frozen reserved coverage"));
                 }
                 Some(false) => {
                     #[cfg(feature = "diagnostics")]
@@ -2522,7 +2580,9 @@ impl Staging {
     /// staging growth nor an upload-ring reservation. Changed bytes are
     /// detiled from the same captured source into a private upload range.
     fn freeze_reserved(&self, list: &HostList, host: &crate::host::Host,
-        tiled: &Arc<crate::tiles::Tiled>, may_reuse: bool, bake: bool) -> Option<ReservedFreeze> {
+        copy: &Arc<crate::resource::HostTexture>, may_reuse: bool,
+        prior: Option<ReservedCoverage>, bake: bool) -> Option<ReservedFreeze> {
+        let tiled = copy.tiled.as_ref()?;
         let bytes = usize::try_from(self.bytes).ok()?;
         if bytes == 0 || bytes > isize::MAX as usize {
             return None;
@@ -2546,22 +2606,43 @@ impl Staging {
                 })?
             };
             let hash = digest(read);
-            if may_reuse && tiled.unchanged(held, hash) {
+            let decision = reserved_source_decision(prior, may_reuse, copy.serial, held, hash);
+            if decision == ReservedSourceDecision::Refuse { return None; }
+            if decision == ReservedSourceDecision::First && tiled.unchanged(held, hash) {
                 return Some(ReservedFreeze::Reuse);
             }
             // A packed sibling can be zero-filled only when no published
             // descriptor requires its contents. Retain the permit for
             // the actual frozen submission, including failed assembly.
             let permit = tiled.begin_refresh(held)?;
+            if decision == ReservedSourceDecision::ReuseOrdered {
+                // The earlier immutable occurrence holds its own permit
+                // and reservation. Do not allocate or remap for equal data.
+                return Some(ReservedFreeze::Reuse);
+            }
             if !crate::residency::allow_staging_growth(bake) {
                 return None;
             }
+            // Reserve before a command list is closed. Failure leaves the
+            // prior native contents and maps unchanged. If a later staging
+            // allocation fails, Drop releases the unissued tile leases.
+            let mapping = if decision == ReservedSourceDecision::CopyOrdered {
+                FrozenMapping::Ordered
+            } else { match tiled.reserve_upload(&copy.texture, held,
+                crate::resource::room(host.video_memory())) {
+                Ok(mapping) => FrozenMapping::New(mapping),
+                Err(crate::tiles::RequiredMapping::Refused) => {
+                    crate::tiles::STATS[9].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return None;
+                }
+                Err(_) => crate::host::fail(format_args!("reserved upload mapping ownership is uncertain")),
+            }};
             let (buffer, base, data) = list.copy_upload(host, self.bytes)?;
             if data.is_null() { return None; }
             // SAFETY: this submission retains an exclusive mapped range.
             let dest = unsafe { std::slice::from_raw_parts_mut(data, bytes) };
             let initialized = detile_reserved(&self.layout, read, held, &self.footprints, &self.rows, dest)?;
-            Some(ReservedFreeze::Copy { coverage: ReservedCoverage { serial: self.serial, initialized, held, digest: hash }, buffer, base, permit })
+            Some(ReservedFreeze::Copy { coverage: ReservedCoverage { serial: self.serial, initialized, held, digest: hash }, buffer, base, permit, mapping })
         })
     }
 
@@ -4350,8 +4431,21 @@ mod ahead_staging_reuse_tests {
         assert!(plan.reserved_may_reuse(7));
         // A completed A snapshot followed by B then A in one batch must
         // record both changes; A cannot reuse the earlier completed A.
-        plan.reserved_copied(7);
+        let a = super::digest(b"first authored source");
+        let b = super::digest(b"second authored source");
+        let proof = super::ReservedCoverage { serial: 7, initialized: 0b111, held: 0b110, digest: b };
+        plan.reserved_copied(proof);
         assert!(!plan.reserved_may_reuse(7));
+        let prior = plan.reserved_sources.get(&7).copied();
+        use super::ReservedSourceDecision::*;
+        assert_eq!(super::reserved_source_decision(prior, false, 7, 0b110, a), CopyOrdered);
+        assert_eq!(super::reserved_source_decision(prior, false, 7, 0b110, b), ReuseOrdered);
+        assert_eq!(super::reserved_source_decision(prior, false, 7, 0b111, b), Refuse);
+        assert_eq!(super::reserved_source_decision(prior, false, 8, 0b110, b), Refuse);
+        plan.written(7);
+        assert!(plan.reserved_sources.get(&7).is_none());
+        assert_eq!(super::reserved_source_decision(None, false, 7, 0b110, a), Refuse);
+        assert_eq!(super::reserved_source_decision(None, true, 7, 0b110, a), First);
         assert!(plan.reserved_may_reuse(8));
         plan.written(8);
         assert!(!plan.reserved_may_reuse(8));
