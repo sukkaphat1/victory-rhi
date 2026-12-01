@@ -5007,6 +5007,17 @@ mod land_tests {
 struct Entry {
     end: u64,
     shadow: Option<Arc<Shadow>>,
+    // Only committed Resource objects own their allocation. Other entries
+    // include upload arenas (whose keys are not Object pointers at all).
+    committed: bool,
+}
+
+/// A registered allocation's identity, not an arbitrary address. Thin
+/// recordings keep the corresponding live Resource referenced separately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct BufferKey {
+    pub(crate) start: u64,
+    pub(crate) resource: usize,
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -5031,6 +5042,7 @@ const FOUND_MOST: usize = 1024;
 /// An ask (address, bytes), the count of changes it was answered at, and the
 /// answer.
 type Found = (u64, u64, u64, std::sync::Weak<Shadow>);
+type FoundOwner = (u64, u64, u64, Option<BufferKey>);
 
 thread_local! {
     /// The last answers of [`lookup`] out of [`BUFFERS`], by a hash of the
@@ -5038,6 +5050,10 @@ thread_local! {
     /// threads, each time through the map's lock and a dozen of its nodes
     /// (7 % of the recording threads' time, profile waits-1).
     static FOUND: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
+    // A full overlap scan is needed on a miss, never on each repeated bind.
+    // Unlike a reference, this classification is safe to cache only under
+    // the registry's read lock and while its mutation generation matches.
+    static FOUND_OWNER: std::cell::RefCell<Vec<Option<FoundOwner>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Whether [`FOUND`] is kept (`VICTORY_QUICK_FIND=0`: not).
@@ -5081,15 +5097,70 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
+    register_entry(resource, start, len, false);
+}
+
+pub(crate) fn register_resource(resource: usize, start: u64, len: u64, committed: bool) {
+    register_entry(resource, start, len, committed);
+}
+
+fn register_entry(resource: usize, start: u64, len: u64, committed: bool) {
     #[cfg(all(windows, feature = "diagnostics"))]
     let _census = crate::heapcensus::scope(crate::heapcensus::Sub::Shadow);
+    let Some(end) = start.checked_add(len) else { return };
     buffers().insert(
         (start, resource),
         Entry {
-            end: start + len,
+            end,
             shadow: None,
+            committed,
         },
     );
+}
+
+/// Find a unique live committed allocation for an address binding and take
+/// one reference before releasing the registry lock. A root address has no
+/// declared byte count: identify its owner by containment, rejecting aliases
+/// anywhere in the allocation. This does not infer a shader access range.
+pub(crate) fn pin_buffer(address: u64, len: Option<u64>) -> Option<BufferKey> {
+    if address == 0 || len == Some(0) { return None; }
+    let end = address.checked_add(len.unwrap_or(1))?;
+    let map = buffers_read();
+    let size = len.unwrap_or(0);
+    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let key = FOUND_OWNER.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.is_empty() { cache.resize(FOUND_MOST, None); }
+        let slot = &mut cache[found_at(address, size)];
+        if let Some((a, n, generation, key)) = *slot
+            && (a, n, generation) == (address, size, changed)
+        {
+            return key;
+        }
+        let key = buffer_owner(&map, address, end, len.is_none());
+        *slot = Some((address, size, changed, key));
+        key
+    })?;
+    // The Resource unregisters before its Box storage is freed. The lock
+    // prevents that removal; try_add_live_ref cannot resurrect refcount 0.
+    if !unsafe { crate::object::try_add_live_ref(key.resource as crate::object::This) } {
+        return None;
+    }
+    Some(key)
+}
+
+fn buffer_owner(map: &BTreeMap<(u64, usize), Entry>, address: u64, end: u64, root: bool) -> Option<BufferKey> {
+    let mut candidates = map.range(..=(address, usize::MAX))
+        .filter(|((start, _), e)| e.end > *start && e.end >= end);
+    let (&(start, resource), entry) = candidates.next()?;
+    if candidates.next().is_some() || !entry.committed { return None; }
+    let (lo, hi) = if root { (start, entry.end) } else { (address, end) };
+    // No bounded lookback: a containing/overlapping allocation could begin
+    // arbitrarily far before the requested address.
+    if map.range(..(hi, 0)).any(|(key, e)| {
+        *key != (start, resource) && e.end > key.0 && e.end > lo
+    }) { return None; }
+    Some(BufferKey { start, resource })
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
@@ -5179,6 +5250,27 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, false)
 }
 
+/// Resolve a previously pinned allocation without selecting a newer alias
+/// at the same address. No fallback to a different allocation on failure.
+pub(crate) fn find_bound(key: Option<BufferKey>, address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    let Some(key) = key else {
+        return if any { find_any(address, len) } else { find(address, len) };
+    };
+    let end = address.checked_add(len.max(1))?;
+    if address < key.start { return None; }
+    let key = (key.start, key.resource);
+    {
+        let map = buffers_read();
+        let entry = map.get(&key)?;
+        if !entry.committed || entry.end < end { return None; }
+        if let Some(shadow) = &entry.shadow { return Some(shadow.clone()); }
+    }
+    let mut map = buffers();
+    let entry = map.get_mut(&key)?;
+    if !entry.committed || entry.end < end { return None; }
+    make_buffer_shadow(key, entry)
+}
+
 /// As [`find`], for an ask that is done with the copy when its list has
 /// run (a draw's vertex and index buffers, indirect arguments): outside
 /// buffer objects it takes a window that is there already and holds the
@@ -5246,6 +5338,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         return loose(address, end, len <= 1, any);
     };
     let entry = map.get_mut(&key)?;
+    make_buffer_shadow(key, entry)
+}
+
+fn make_buffer_shadow(key: (u64, usize), entry: &mut Entry) -> Option<Arc<Shadow>> {
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
@@ -5978,17 +6074,52 @@ mod remap_tests {
 
     #[test]
     fn remapping_finds_buffers_behind_more_than_256_other_entries() {
-        let mut map = BTreeMap::from([((0, 0), Entry { end: 1000, shadow: None })]);
+        let mut map = BTreeMap::from([((0, 0), Entry { end: 1000, shadow: None, committed: false })]);
         for start in 1..=300u64 {
-            map.insert((start, 0), Entry { end: start + 1, shadow: None });
+            map.insert((start, 0), Entry { end: start + 1, shadow: None, committed: false });
         }
-        map.insert((399, 0), Entry { end: 400, shadow: None });
-        map.insert((400, 0), Entry { end: 401, shadow: None });
-        map.insert((400, 1), Entry { end: 400, shadow: None });
-        map.insert((401, 0), Entry { end: 402, shadow: None });
+        map.insert((399, 0), Entry { end: 400, shadow: None, committed: false });
+        map.insert((400, 0), Entry { end: 401, shadow: None, committed: false });
+        map.insert((400, 1), Entry { end: 400, shadow: None, committed: false });
+        map.insert((401, 0), Entry { end: 402, shadow: None, committed: false });
         let mut found: Vec<_> = buffers_overlapping(&mut map, 400, 401).map(|(key, _)| *key).collect();
         found.sort_unstable();
         assert_eq!(found, vec![(0, 0), (400, 0)]);
         assert_eq!(buffers_overlapping(&mut map, 400, 400).count(), 0);
+    }
+
+    #[test]
+    fn thin_address22_bound_lookup_does_not_switch_to_later_alias() {
+        let object = crate::resource::test_buffer(256);
+        let data = crate::resource::buffer_bytes(object).unwrap().0;
+        let at = data as u64;
+        let key = pin_buffer(at + 32, Some(16)).unwrap();
+        // These existing authored fixtures have no usable D3D12 interface;
+        // only compare Arc identity, never call their fake interface.
+        let original = Shadow::unbacked(at, data, 256, false);
+        let alias = Shadow::unbacked(at + 16, data, 64, false);
+        register(1, at + 16, 64);
+        {
+            let mut map = buffers();
+            map.get_mut(&(at, object as usize)).unwrap().shadow = Some(original.clone());
+            map.get_mut(&(at + 16, 1)).unwrap().shadow = Some(alias.clone());
+        }
+        assert!(pin_buffer(at + 32, Some(16)).is_none(), "cached positive invalidated by alias");
+        assert!(Arc::ptr_eq(&find(at + 32, 16).unwrap(), &alias));
+        assert!(Arc::ptr_eq(&find_bound(Some(key), at + 32, 16, true).unwrap(), &original));
+        assert!(Arc::ptr_eq(&find_bound(Some(key), at + 32, 1, false).unwrap(), &original));
+        assert!(find_bound(Some(BufferKey { start: at, resource: 2 }), at + 32, 16, true).is_none());
+        assert!(find_bound(Some(key), at + 255, 2, true).is_none());
+        unregister(1, at + 16);
+        assert_eq!(pin_buffer(at + 32, Some(16)), Some(key), "cached negative invalidated by removal");
+        assert_eq!(crate::resource::resource_release(object), 2);
+        assert_eq!(crate::resource::resource_release(object), 1);
+        assert_eq!(crate::resource::resource_release(object), 0);
+        assert!(pin_buffer(at + 32, Some(16)).is_none());
+        // The same numeric key/address reused for a non-resource window
+        // must not hit a stale classification or dereference the old Box.
+        register(object as usize, at, 256);
+        assert!(pin_buffer(at + 32, Some(16)).is_none());
+        unregister(object as usize, at);
     }
 }

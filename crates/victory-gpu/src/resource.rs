@@ -3071,7 +3071,10 @@ fn hand_out_resource(
     #[cfg(windows)]
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        crate::shadow::register(at, resource.data() as u64, desc.width);
+        crate::shadow::register_resource(
+            at, resource.data() as u64, desc.width,
+            matches!(resource.backing, Backing::Committed(_)),
+        );
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
@@ -3770,6 +3773,42 @@ mod tests {
         for r in [committed, placed, at, heap] {
             slot::<Release>(r, 0x10)(r);
         }
+    }
+
+    #[test]
+    fn thin_address22_only_committed_allocations_have_proven_owner() {
+        let null = std::ptr::null();
+        let committed = test_buffer(256);
+        let base = resource(committed).data() as u64;
+        let desc = resource(committed).desc;
+        let key = crate::shadow::pin_buffer(base + 8, Some(16)).unwrap();
+        assert_eq!(key.start, base);
+        assert_eq!(key.resource, committed as usize);
+        assert_eq!(resource_release(committed), 1);
+
+        let mut alias = null;
+        assert_eq!(create_at_address(null, base, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut alias), S_OK);
+        assert!(crate::shadow::pin_buffer(base + 8, Some(16)).is_none());
+        assert!(crate::shadow::pin_buffer(base + 8, None).is_none());
+        assert_eq!(resource_release(alias), 0);
+        assert_eq!(resource_release(committed), 0);
+
+        // An address resource does not own the memory it views, even if
+        // there is exactly one registry entry at its address.
+        let memory = vec![0u8; 256];
+        let at = memory.as_ptr() as u64;
+        let mut raw = null;
+        assert_eq!(create_at_address(null, at, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut raw), S_OK);
+        assert!(crate::shadow::pin_buffer(at + 8, Some(16)).is_none());
+        assert_eq!(resource_release(raw), 0);
+
+        let heap = heap(KIB_64);
+        let mut placed = null;
+        assert_eq!(create_placed(null, heap, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut placed), S_OK);
+        let at = resource(placed).data() as u64;
+        assert!(crate::shadow::pin_buffer(at + 8, Some(16)).is_none());
+        assert_eq!(resource_release(placed), 0);
+        assert_eq!(heap_release(heap), 0);
     }
 
     #[test]

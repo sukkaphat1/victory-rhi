@@ -120,8 +120,9 @@ enum Root {
     /// A descriptor table's first descriptor (an address in a heap).
     Table(u64),
     Constants(Vec<u32>),
-    /// A root view's GPU address.
-    View(u64),
+    /// A root view's GPU address, and its exact allocation when a thin
+    /// recording proved and retained one.
+    View(u64, Option<crate::shadow::BufferKey>),
 }
 
 #[repr(C)]
@@ -519,7 +520,9 @@ pub(crate) struct State {
     graphics: Vec<Root>,
     compute: Vec<Root>,
     vertex: [VertexView; 32],
+    vertex_keys: [Option<crate::shadow::BufferKey>; 32],
     index: IndexView,
+    index_key: Option<crate::shadow::BufferKey>,
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
     depth: usize,
@@ -577,12 +580,12 @@ pub(crate) struct State {
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
-    /// address; 0 for none) → dynamic slot, and the host copy the slot
+    /// address; 0 for none, optional allocation identity) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
-    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_srv_slots: std::collections::HashMap<(usize, u64, Option<crate::shadow::BufferKey>), RootSlot>,
     /// Root UAVs bound as one-view tables in this list, likewise.
-    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_uav_slots: std::collections::HashMap<(usize, u64, Option<crate::shadow::BufferKey>), RootSlot>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
@@ -634,6 +637,50 @@ impl State {
         self.root_uav_slots.clear();
         self.tables_gone = true;
     }
+}
+
+#[cfg(test)]
+#[test]
+fn thin_address22_same_raw_address_rebind_changes_owner_identity() {
+    use crate::shadow::BufferKey;
+    let a = Some(BufferKey { start: 0x1000, resource: 1 });
+    let b = Some(BufferKey { start: 0x1000, resource: 2 });
+    let view = VertexView { address: 0x1008, size: 32, stride: 8 };
+    let index = IndexView { address: 0x1008, size: 32, format: 0x39 };
+    let mut state = State::default();
+    state.set_vertex_buffers_owned(1, &[view], &[a]);
+    state.set_index_buffer_owned(Some(&index), a);
+    state.set_view_owned(false, 3, view.address, a);
+    state.set_view_owned(true, 3, view.address, a);
+    let before = state.rebinds();
+    state.set_vertex_buffers_owned(1, &[view], &[a]);
+    state.set_index_buffer_owned(Some(&index), a);
+    state.set_view_owned(false, 3, view.address, a);
+    assert_eq!(state.rebinds(), before);
+    state.set_vertex_buffers_owned(1, &[view], &[b]);
+    state.set_index_buffer_owned(Some(&index), b);
+    state.set_view_owned(false, 3, view.address, b);
+    assert_eq!(state.rebinds()[OTHERS], before[OTHERS] + 3);
+    assert_eq!(state.vertex_keys[1], b);
+    assert_eq!(state.index_key, b);
+    assert_eq!(state.graphics[3], Root::View(view.address, b));
+    assert_eq!(state.compute[3], Root::View(view.address, a));
+    state.set_vertex_buffers_owned(1, &[view], &[]);
+    state.set_index_buffer_owned(Some(&index), None);
+    state.set_view(false, 3, view.address);
+    assert_eq!(state.vertex_keys[1], None);
+    assert_eq!(state.index_key, None);
+    assert_eq!(state.graphics[3], Root::View(view.address, None));
+    state.set_vertex_buffers_owned(1, &[view], &[a]);
+    state.clear_vertex_buffers(1, 1);
+    assert_eq!(state.vertex_keys[1], None);
+    state.set_view_owned(false, 3, view.address, a);
+    state.set_table(false, 3, 0x2000);
+    assert_eq!(state.graphics[3], Root::Table(0x2000));
+    state.reset(std::ptr::null());
+    assert!(state.compute.is_empty() && state.graphics.is_empty());
+    assert_eq!(state.vertex_keys, [None; 32]);
+    assert_eq!(state.index_key, None);
 }
 
 /// An experiment on the title's scissor rectangles (`VICTORY_SCISSOR_TEST=full`):
@@ -1178,7 +1225,7 @@ type TargetKey = (usize, (usize, [u32; 7]));
 /// streams of a cutscene frame reach further, and what lay past the first
 /// megabyte was never brought up to date - meshes without bodies, exploded
 /// triangles. `VICTORY_ROOT_VIEW_MB` sets a limit again.)
-fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
+fn root_view(list: &HostList, address: u64, srv: bool, key: Option<crate::shadow::BufferKey>) -> Option<u64> {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
         std::env::var("VICTORY_ROOT_VIEW_MB")
@@ -1186,7 +1233,7 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(u64::MAX, |mb| mb << 20)
     });
-    let shadow = crate::shadow::find(address, 1)?;
+    let shadow = crate::shadow::find_bound(key, address, 1, false)?;
     let len = shadow
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
@@ -1453,7 +1500,11 @@ impl State {
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64) {
-        let changed = set(self.roots(compute), slot, Root::View(address));
+        self.set_view_owned(compute, slot, address, None);
+    }
+
+    pub(crate) fn set_view_owned(&mut self, compute: bool, slot: u32, address: u64, key: Option<crate::shadow::BufferKey>) {
+        let changed = set(self.roots(compute), slot, Root::View(address, key));
         self.rebound(OTHERS, changed);
     }
 
@@ -1476,12 +1527,16 @@ impl State {
         self.rebound(CONSTANTS, changed);
     }
 
-    pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
+    pub(crate) fn set_vertex_buffers_owned(&mut self, start: u32, views: &[VertexView], keys: &[Option<crate::shadow::BufferKey>]) {
         let mut changed = false;
         for (i, v) in views.iter().enumerate() {
             if let Some(slot) = self.vertex.get_mut(start as usize + i) {
                 changed |= *slot != *v;
                 *slot = *v;
+                let key = keys.get(i).copied().flatten();
+                let old = &mut self.vertex_keys[start as usize + i];
+                changed |= *old != key;
+                *old = key;
             }
         }
         self.rebound(OTHERS, changed);
@@ -1489,17 +1544,19 @@ impl State {
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
         let mut changed = false;
-        for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
+        for (slot, key) in self.vertex.iter_mut().zip(&mut self.vertex_keys).skip(start as usize).take(count as usize) {
             changed |= *slot != VertexView::default();
             *slot = VertexView::default();
+            changed |= key.take().is_some();
         }
         self.rebound(OTHERS, changed);
     }
 
-    pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
+    pub(crate) fn set_index_buffer_owned(&mut self, view: Option<&IndexView>, key: Option<crate::shadow::BufferKey>) {
         let index = view.copied().unwrap_or_default();
-        self.rebound(OTHERS, self.index != index);
+        self.rebound(OTHERS, self.index != index || self.index_key != key);
         self.index = index;
+        self.index_key = key;
     }
 
     /// Render targets and depth, set on the host list at once, unless it has
@@ -1725,8 +1782,8 @@ impl State {
         }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
-                Some(&Root::View(address)) if kind == USER_ROOT_ADDRESS => address as u32,
-                Some(&Root::View(address)) => (address >> 32) as u32,
+                Some(&Root::View(address, _)) if kind == USER_ROOT_ADDRESS => address as u32,
+                Some(&Root::View(address, _)) => (address >> 32) as u32,
                 _ => 0,
             };
         }
@@ -1735,7 +1792,7 @@ impl State {
             // (`root_uav`, `root_srv_table`).
             // shortcut: found again here, not taken from the list's slot.
             return match self.roots_ref(compute).get(usize::from(slot)) {
-                Some(&Root::View(address)) => crate::shadow::find(address, 1).map_or(0, |s| {
+                Some(&Root::View(address, key)) => crate::shadow::find_bound(key, address, 1, false).map_or(0, |s| {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
                     ((s.gpu(address) - base) & 15) as u32
@@ -1800,7 +1857,7 @@ impl State {
             .iter()
             .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
             .filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
-                Some(&Root::View(address)) => Some(address),
+                Some(&Root::View(address, _)) => Some(address),
                 _ => None,
             })
             .collect();
@@ -1808,7 +1865,7 @@ impl State {
             match root {
                 // (Of a program that only walks structures, the structures'
                 // views below: its root views are constants and tables.)
-                Root::View(address) if use_ != crate::memory::Use::Reads => addresses.push(*address),
+                Root::View(address, _) if use_ != crate::memory::Use::Reads => addresses.push(*address),
                 Root::Constants(values) => constants.extend_from_slice(values),
                 _ => {}
             }
@@ -1868,7 +1925,7 @@ impl State {
             if v.address == 0 || v.size == 0 {
                 continue;
             }
-            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+            let Some(shadow) = crate::shadow::find_bound(self.vertex_keys[slot], v.address, u64::from(v.size), true) else {
                 continue;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
@@ -1886,7 +1943,7 @@ impl State {
         }
         if indexed {
             let v = self.index;
-            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+            let Some(shadow) = crate::shadow::find_bound(self.index_key, v.address, u64::from(v.size), true) else {
                 return false;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
@@ -2147,11 +2204,11 @@ impl State {
                         continue;
                     }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
-                    let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
+                    let Some(&Root::View(address, key)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
                         // A table left unset is undefined: a null view.
-                        if tabled && !self.root_srv_table(list, None, param, compute, false) {
+                        if tabled && !self.root_srv_table(list, None, param, compute, false, None) {
                             return false;
                         }
                         continue;
@@ -2163,12 +2220,12 @@ impl State {
                                 && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
                         });
                     if tabled {
-                        if !self.root_srv_table(list, Some(address), param, compute, biased) {
+                        if !self.root_srv_table(list, Some(address), param, compute, biased, key) {
                             return false;
                         }
                         continue;
                     }
-                    let Some(mut gpu) = root_view(list, address, srv) else {
+                    let Some(mut gpu) = root_view(list, address, srv, key) else {
                         continue;
                     };
                     if biased {
@@ -2222,14 +2279,14 @@ impl State {
                     }
                     continue;
                 }
-                let address = match self.roots_ref(compute).get(usize::from(slot)) {
-                    Some(&Root::View(address)) => Some(address),
+                let (address, key) = match self.roots_ref(compute).get(usize::from(slot)) {
+                    Some(&Root::View(address, key)) => (Some(address), key),
                     _ => {
                         once!(slot, "a shader writes through a root view the title did not set");
-                        None
+                        (None, None)
                     }
                 };
-                if !self.root_uav(list, address, param, compute, writes) {
+                if !self.root_uav(list, address, param, compute, writes, key) {
                     return false;
                 }
             }
@@ -2258,6 +2315,7 @@ impl State {
         param: u32,
         compute: bool,
         writes: bool,
+        owner: Option<crate::shadow::BufferKey>,
     ) -> bool {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -2268,7 +2326,7 @@ impl State {
                 .map_or(u64::MAX, |mb| mb << 20)
         });
         let find = |a: u64| {
-            let s = crate::shadow::find(a, 1)?;
+            let s = crate::shadow::find_bound(owner, a, 1, false)?;
             // SAFETY: a live buffer.
             let flags = unsafe { s.buffer.GetDesc() }.Flags;
             if flags.0 & UNORDERED == 0 {
@@ -2314,7 +2372,7 @@ impl State {
             once!("a root UAV without a bound view heap: the draw is dropped");
             return false;
         };
-        let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
+        let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0), owner);
         let (index, shadow) = match self.root_uav_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
@@ -2374,6 +2432,7 @@ impl State {
         param: u32,
         compute: bool,
         biased: bool,
+        owner: Option<crate::shadow::BufferKey>,
     ) -> bool {
         let heap = match self.heaps[0] {
             0 => None,
@@ -2388,11 +2447,12 @@ impl State {
         let key = (
             std::ptr::from_ref(heap) as usize,
             address.unwrap_or(0) | u64::from(biased) << 63,
+            owner,
         );
         let (index, shadow) = match self.root_srv_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
-                let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
+                let shadow = address.and_then(|a| crate::shadow::find_bound(owner, a, 1, false).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1).or_else(|| {
                     crate::host::settle_for_fence();
                     host.dynamic(1)
@@ -3754,7 +3814,7 @@ impl State {
                     Root::Constants(v) => {
                         let _ = write!(text, " {slot}=constants {:x?}", &v[..v.len().min(48)]);
                     }
-                    Root::View(a) => {
+                    Root::View(a, _) => {
                         let _ = write!(text, " {slot}=view {a:#x}");
                         match crate::shadow::extent(*a) {
                             Some((start, len)) => {
@@ -4219,8 +4279,8 @@ impl State {
                 }
             }
             for &(slot, _) in stage.root_cbvs.iter().chain(&stage.root_srvs).chain(&stage.root_uavs) {
-                if let Some(Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) {
-                    let host = crate::shadow::find(*address, 1)
+                if let Some(Root::View(address, key)) = self.roots_ref(compute).get(usize::from(slot)) {
+                    let host = crate::shadow::find_bound(*key, *address, 1, false)
                         .map(|s| (s.gpu(*address), s.left(*address)));
                     let _ = write!(text, " root{slot}={address:#x} host {host:#x?}");
                 }

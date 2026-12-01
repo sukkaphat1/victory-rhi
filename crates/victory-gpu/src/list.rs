@@ -1920,11 +1920,17 @@ mod state {
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
         with_binding(this, |s| s.set_view(false, slot, address));
     }
+    pub(super) fn view_owned(this: This, compute: bool, slot: u32, address: u64, key: Option<crate::shadow::BufferKey>) {
+        with_binding(this, |s| s.set_view_owned(compute, slot, address, key));
+    }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
+        index_buffer_owned(this, view, None);
+    }
+    pub(super) fn index_buffer_owned(this: This, view: *const IndexView, key: Option<crate::shadow::BufferKey>) {
         crate::calllog::note_list_bytes(ls::INDEX_BUFFER, this as u64, &[], view.cast(), 16);
 
         // SAFETY: the title passes a view or null.
-        with_binding(this, |s| s.set_index_buffer(unsafe { view.as_ref() }));
+        with_binding(this, |s| s.set_index_buffer_owned(unsafe { view.as_ref() }, key));
     }
     pub(super) extern "system" fn vertex_buffers(
         this: This,
@@ -1932,12 +1938,17 @@ mod state {
         count: u32,
         views: *const VertexView,
     ) {
+        vertex_buffers_owned(this, start, count, views, &[]);
+    }
+    pub(super) fn vertex_buffers_owned(
+        this: This, start: u32, count: u32, views: *const VertexView, keys: &[Option<crate::shadow::BufferKey>],
+    ) {
         crate::calllog::note_list_bytes(ls::VERTEX_BUFFERS, this as u64, &[u64::from(start), u64::from(count)], views.cast(), count as usize * 16);
         with_binding(this, |s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
             } else {
-                s.set_vertex_buffers(start, items(views, count));
+                s.set_vertex_buffers_owned(start, items(views, count), keys);
             }
         });
     }

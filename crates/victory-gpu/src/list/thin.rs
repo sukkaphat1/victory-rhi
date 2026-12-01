@@ -103,6 +103,13 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        if op == Plain::COMPUTE_VIEW as u64 || op == Plain::GRAPHICS_VIEW as u64 {
+            if let Some(key) = self.pin_buffer(args[1], None) {
+                let owned = if op == Plain::COMPUTE_VIEW as u64 { COMPUTE_VIEW_OWNED } else { GRAPHICS_VIEW_OWNED };
+                self.put(owned, &[args[0], args[1], key.start, key.resource as u64]);
+                return;
+            }
+        }
         // These argument positions are resource objects, not GPU addresses.
         let positions: &[usize] = match op {
             n if n == Plain::COPY_BUFFER as u64 || n == Plain::RESOLVE as u64 => &[0, 2],
@@ -133,6 +140,11 @@ impl Front {
     /// accepted packets acquire references.
     fn keep_resources(&self, resources: impl IntoIterator<Item = This>) {
         self.keep_objects(resources, crate::resource::resource_release);
+    }
+
+    fn pin_buffer(&self, address: u64, len: Option<u64>) -> Option<crate::shadow::BufferKey> {
+        if self.closed { return None; }
+        self.recording.as_ref()?.resources.pin_buffer(address, len)
     }
 
     fn keep_objects(&self, objects: impl IntoIterator<Item = This>, release: ReleaseObject) {
@@ -224,7 +236,7 @@ pub(crate) struct Recording {
 
 type ReleaseObject = extern "system" fn(This) -> u32;
 
-/// One reference to each explicitly named object in a recording. The
+/// One reference to each explicitly named or proven address owner in a recording. The
 /// producer and translator share the recording; the detached submission
 /// shares this set independently of the reusable back-list wrapper.
 /// Each object uses its own final-release implementation.
@@ -232,6 +244,20 @@ type ReleaseObject = extern "system" fn(This) -> u32;
 pub(crate) struct ResourceRefs(Mutex<HashMap<usize, ReleaseObject>>);
 
 impl ResourceRefs {
+    fn pin_buffer(&self, address: u64, len: Option<u64>) -> Option<crate::shadow::BufferKey> {
+        let key = crate::shadow::pin_buffer(address, len)?;
+        // The registry already took one live reference. Transfer it into
+        // the same submission owner set as explicitly named resources.
+        let mut owned = held(&self.0);
+        if let std::collections::hash_map::Entry::Vacant(entry) = owned.entry(key.resource) {
+            entry.insert(crate::resource::resource_release);
+        } else {
+            drop(owned);
+            crate::resource::resource_release(key.resource as This);
+        }
+        Some(key)
+    }
+
     fn keep(&self, objects: impl IntoIterator<Item = This>, release: ReleaseObject) {
         let mut owned = held(&self.0);
         for object in objects {
@@ -552,6 +578,18 @@ const COPY_TEXTURE: u64 = after(16);
 /// Work of ours (`super::external`), boxed.
 const EXTERNAL: u64 = after(17);
 const BARRIER_GROUPS_SNAPSHOT: u64 = after(18);
+const INDEX_BUFFER_OWNED: u64 = after(19);
+const VERTEX_BUFFERS_OWNED: u64 = after(20);
+const COMPUTE_VIEW_OWNED: u64 = after(21);
+const GRAPHICS_VIEW_OWNED: u64 = after(22);
+
+fn key_words(key: Option<crate::shadow::BufferKey>) -> [u64; 2] {
+    key.map_or([0; 2], |k| [k.start, k.resource as u64])
+}
+
+fn key_from_words(words: &[u64]) -> Option<crate::shadow::BufferKey> {
+    (words[1] != 0).then_some(crate::shadow::BufferKey { start: words[0], resource: words[1] as usize })
+}
 
 /// The owned arguments of the two commands that transfer a Box rather than
 /// copy plain words. Both replay and discard take exactly the same ownership.
@@ -759,14 +797,43 @@ extern "system" fn graphics_constants(this: This, slot: u32, count: u32, values:
 }
 extern "system" fn index_buffer(this: This, view: *const IndexView) {
     let given = !view.is_null();
-    front(this).put_with(INDEX_BUFFER, &[u64::from(given)], &[bytes_of(view, usize::from(given))]);
+    let f = front(this);
+    if f.closed || f.recording.is_none() { return; }
+    // Read and copy the same view; the original input need not be aligned.
+    let value = given.then(|| unsafe { view.read_unaligned() });
+    if let Some(v) = value && let Some(key) = f.pin_buffer(v.address, Some(u64::from(v.size))) {
+        let key = key_words(Some(key));
+        f.put_with(INDEX_BUFFER_OWNED, &[1], &[bytes_of(&v, 1), bytes_of(key.as_ptr(), 2)]);
+    } else {
+        let view = value.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+        f.put_with(INDEX_BUFFER, &[u64::from(given)], &[bytes_of(view, usize::from(given))]);
+    }
 }
 extern "system" fn vertex_buffers(this: This, start: u32, count: u32, views: *const VertexView) {
     let given = !views.is_null();
-    front(this).put_with(
-        VERTEX_BUFFERS,
+    let f = front(this);
+    let mut keys = [[0u64; 2]; 32];
+    let mut captured = [VertexView::default(); 32];
+    let n = (count as usize).min(32usize.saturating_sub(start as usize));
+    if f.closed || f.recording.is_none() { return; }
+    if given {
+        // Only the slots that the back draw state can bind acquire owners.
+        for (i, key) in keys[..n].iter_mut().enumerate() {
+            let view = unsafe { views.add(i).read_unaligned() };
+            captured[i] = view;
+            *key = key_words(f.pin_buffer(view.address, Some(u64::from(view.size))));
+        }
+    }
+    let owned = keys[..n].iter().any(|key| key[1] != 0);
+    let copied = if given { n } else { 0 };
+    // Preserve the old full packet, including ignored out-of-range slots;
+    // for bound slots the bytes and ownership come from the same snapshot.
+    let tail = if given { unsafe { views.add(copied) } } else { views };
+    f.put_with(
+        if owned { VERTEX_BUFFERS_OWNED } else { VERTEX_BUFFERS },
         &[u64::from(start) | u64::from(count) << 32, u64::from(given)],
-        &[bytes_of(views, count as usize)],
+        &[bytes_of(captured.as_ptr(), copied), bytes_of(tail, count as usize - copied),
+          bytes_of(keys.as_ptr(), if owned { n } else { 0 })],
     );
 }
 extern "system" fn targets(this: This, count: u32, handles: *const u64, one_range: i32, depth: *const u64) {
@@ -946,9 +1013,19 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
             }
             INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
+            INDEX_BUFFER_OWNED => state::index_buffer_owned(list, at(w, 1, n), key_from_words(&w[3..5])),
             VERTEX_BUFFERS => {
                 let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
                 state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
+            }
+            VERTEX_BUFFERS_OWNED => {
+                let start = w[0] as u32;
+                let count = (w[0] >> 32) as u32;
+                let keys = w[2 + 2 * count as usize..].chunks_exact(2).map(key_from_words).collect::<Vec<_>>();
+                state::vertex_buffers_owned(list, start, count, at_or(w, 2), &keys);
+            }
+            COMPUTE_VIEW_OWNED | GRAPHICS_VIEW_OWNED => {
+                state::view_owned(list, op == COMPUTE_VIEW_OWNED, w[0] as u32, w[1], key_from_words(&w[2..4]));
             }
             TARGETS => {
                 let (handles, n, depth) = target_args(w);
@@ -1779,5 +1856,126 @@ mod tests {
         object::add_ref(signature);
         list.thin.begin(0, std::ptr::null());
         assert_eq!(release_object(signature), 0);
+    }
+
+    #[test]
+    fn thin_address22_recorded_bindings_keep_exact_objects_through_submission() {
+        let mut list = cpu_front_list();
+        let this = (&mut list as *mut List).cast::<Object>().cast_const();
+        let null = std::ptr::null();
+        let allocator = std::ptr::NonNull::<Object>::dangling().as_ptr().cast_const();
+        let reset = object::slot::<extern "system" fn(This, This, This) -> HRESULT>(this, 10 * 8);
+        let index = object::slot::<extern "system" fn(This, *const IndexView)>(this, 47 * 8);
+        let vertex = object::slot::<extern "system" fn(This, u32, u32, *const VertexView)>(this, 48 * 8);
+        let compute = object::slot::<extern "system" fn(This, u32, u64)>(this, 41 * 8);
+        let graphics = object::slot::<extern "system" fn(This, u32, u64)>(this, 44 * 8);
+        let a = crate::resource::test_buffer(256);
+        let b = crate::resource::test_buffer(256);
+        let c = crate::resource::test_buffer(256);
+        let at = crate::resource::buffer_bytes(a).unwrap().0 as u64;
+        let bt = crate::resource::buffer_bytes(b).unwrap().0 as u64;
+        let ct = crate::resource::buffer_bytes(c).unwrap().0 as u64;
+        assert_eq!(reset(this, allocator, null), S_OK);
+        let i = IndexView { address: at + 16, size: 32, format: 0x39 };
+        let mut v = [
+            VertexView { address: at + 32, size: 64, stride: 16 },
+            VertexView { address: bt + 8, size: 32, stride: 8 },
+            VertexView { address: 1, size: 16, stride: 4 },
+        ];
+        index(this, &i);
+        vertex(this, 2, 3, v.as_ptr());
+        v.fill(VertexView::default());
+        compute(this, 3, bt + 255); // unsized root: interior last byte
+        graphics(this, 4, at + 8);
+        graphics(this, 4, ct + 8); // rebind retains the earlier object too
+        let expected = [
+            RESET | 1 << 16, 0,
+            INDEX_BUFFER_OWNED | 5 << 16, 1, at + 16, 32 | 0x39 << 32, at, a as u64,
+            VERTEX_BUFFERS_OWNED | 14 << 16, 2 | 3 << 32, 1,
+            at + 32, 64 | 16 << 32, bt + 8, 32 | 8 << 32, 1, 16 | 4 << 32,
+            at, a as u64, bt, b as u64, 0, 0,
+            COMPUTE_VIEW_OWNED | 4 << 16, 3, bt + 255, bt, b as u64,
+            GRAPHICS_VIEW_OWNED | 4 << 16, 4, at + 8, at, a as u64,
+            GRAPHICS_VIEW_OWNED | 4 << 16, 4, ct + 8, ct, c as u64,
+        ];
+        assert_eq!(list.thin.words, expected);
+        // An overlap appearing after the first bind cannot retroactively
+        // change its key. A new ambiguous bind keeps the old raw path.
+        crate::shadow::register(1, at + 8, 64);
+        index(this, &i);
+        graphics(this, 4, at + 8);
+        crate::shadow::unregister(1, at + 8);
+        assert_eq!(&list.thin.words[..expected.len()], &expected);
+        assert_eq!(&list.thin.words[expected.len()..], &[
+            INDEX_BUFFER | 3 << 16, 1, at + 16, 32 | 0x39 << 32,
+            Plain::GRAPHICS_VIEW as u64 | 2 << 16, 4, at + 8,
+        ]);
+        // Explicit-object operations share the same reference set.
+        copy_resource(this, a, b);
+        for r in [a, b, c] { assert_eq!(release_object(r), 1); }
+        let old = list.thin.recording.clone().unwrap();
+        assert_eq!(held(&old.resources.0).len(), 3);
+        // Prevent the CPU fixture from starting a translator. Submission
+        // still closes the actual front, hands off its stream and owners.
+        held(&old.inner).scheduled = true;
+        let queued = submitted(&[this]);
+        assert!(Arc::ptr_eq(&queued[0], &old));
+        assert_eq!(held(&old.inner).chunks.front().unwrap().last(), Some(&CLOSE));
+        let first = submission_resources(&queued);
+        let last = first.clone();
+        assert_eq!(reset(this, allocator, null), S_OK);
+        assert!(!old.abandoned.load(Acquire));
+        drop(queued);
+        drop(old);
+        drop(first);
+        for r in [a, b, c] { assert_eq!(object::add_ref(r), 2); }
+        drop(last);
+        for r in [a, b, c] { assert_eq!(release_object(r), 0); }
+        for address in [at, bt, ct] { assert!(crate::shadow::pin_buffer(address, None).is_none()); }
+    }
+
+    #[test]
+    fn thin_address22_rejects_unknown_alias_and_out_of_bounds_bindings() {
+        let mut list = cpu_front_list();
+        let this = (&mut list as *mut List).cast::<Object>().cast_const();
+        let a = crate::resource::test_buffer(256);
+        let at = crate::resource::buffer_bytes(a).unwrap().0 as u64;
+        let valid = IndexView { address: at + 16, size: 16, format: 0x39 };
+        index_buffer(this, &valid); // before reset
+        list.thin.begin(0, std::ptr::null());
+        for (address, size) in [(0, 1), (at, 0), (at + 255, 2), (u64::MAX, 2), (at + 256, 1)] {
+            let v = IndexView { address, size, ..valid };
+            index_buffer(this, &v);
+            assert_eq!(list.thin.words[list.thin.words.len() - 4] & 0xffff, INDEX_BUFFER);
+        }
+        compute_view(this, 0, at + 256);
+        compute_view(this, 0, u64::MAX);
+        assert!(held(&list.thin.recording.as_ref().unwrap().resources.0).is_empty());
+        // A non-resource upload-arena key is not a pointer. Partial alias
+        // outside a sized view still makes the unsized root ambiguous.
+        crate::shadow::register(1, at + 128, 64);
+        graphics_view(this, 0, at + 16);
+        assert_eq!(list.thin.words[list.thin.words.len() - 3] & 0xffff, Plain::GRAPHICS_VIEW as u64);
+        index_buffer(this, &IndexView { address: at + 96, size: 64, ..valid });
+        assert!(held(&list.thin.recording.as_ref().unwrap().resources.0).is_empty());
+        index_buffer(this, &valid);
+        assert_eq!(list.thin.words[list.thin.words.len() - 6] & 0xffff, INDEX_BUFFER_OWNED);
+        crate::shadow::unregister(1, at + 128);
+        assert_eq!(object::add_ref(a), 3);
+        assert_eq!(release_object(a), 2);
+        list.thin.begin(0, std::ptr::null());
+        assert_eq!(object::add_ref(a), 2, "abandoned recording released its pin");
+        assert_eq!(release_object(a), 1);
+        list.thin.closed = true;
+        index_buffer(this, &valid);
+        graphics_view(this, 0, at);
+        vertex_buffers(this, 0, 1, &VertexView { address: at, size: 32, stride: 8 });
+        assert_eq!(release_object(a), 0, "closed calls acquired nothing");
+        // A raw registry key, even when it fully contains the ask, is
+        // never treated as a resource object.
+        crate::shadow::register(1, 0x1000, 256);
+        assert!(crate::shadow::pin_buffer(0x1001, Some(1)).is_none());
+        assert!(crate::shadow::pin_buffer(0x1001, None).is_none());
+        crate::shadow::unregister(1, 0x1000);
     }
 }
