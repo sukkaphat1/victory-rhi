@@ -4071,6 +4071,10 @@ impl HostHeap {
         }
         // SAFETY: the handle is a descriptor slot in title memory.
         let [tag, i, generation] = snapshot.unwrap_or_else(|| unsafe { (handle as *const [u32; 3]).read_unaligned() });
+        // Do not overwrite a newer mirror with an older copy transaction.
+        if snapshot.is_some_and(|words| unsafe { (handle as *const [u32; 3]).read_unaligned() } != words) {
+            return None;
+        }
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         // Made from this record, and nothing has changed it: most of the
@@ -4085,6 +4089,9 @@ impl HostHeap {
             return Some(view);
         }
         let held = self.made.lock(index);
+        if snapshot.is_some_and(|words| unsafe { (handle as *const [u32; 3]).read_unaligned() } != words) {
+            return None;
+        }
         let shown = self.made.get(index).unwrap_or(0);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let Some(view) = view else {
