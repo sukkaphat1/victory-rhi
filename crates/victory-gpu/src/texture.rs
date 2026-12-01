@@ -510,6 +510,31 @@ fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
     })
 }
 
+/// Sparse arrays may require a large capture. Unlike an infallible
+/// resize, this can refuse the refresh before disturbing any live copy.
+fn reserve_read(read: &mut Vec<u8>, size: usize) -> Option<&mut [u8]> {
+    if size == 0 || size > isize::MAX as usize { return None; }
+    if read.len() < size {
+        read.try_reserve_exact(size - read.len()).ok()?;
+        read.resize(size, 0);
+    }
+    Some(&mut read[..size])
+}
+
+fn with_reserved_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> Option<R>) -> Option<R> {
+    READ.with(|read| f(reserve_read(&mut read.try_borrow_mut().ok()?, size)?))
+}
+
+#[test]
+fn cpu_reserved_read_allocation_refusal_preserves_previous_capture() {
+    let mut buffer = vec![1, 2, 3];
+    assert!(reserve_read(&mut buffer, 0).is_none());
+    assert!(reserve_read(&mut buffer, usize::MAX).is_none());
+    assert_eq!(buffer, [1, 2, 3]);
+    assert_eq!(reserve_read(&mut buffer, 2), Some(&mut [1, 2][..]));
+    assert_eq!(reserve_read(&mut buffer, 5), Some(&mut [1, 2, 3, 0, 0][..]));
+}
+
 /// A kernel copy can succeed while a physical view is being replaced, or
 /// span two different mappings. Accept its result only if the runtime's
 /// mapping sequence stayed even and unchanged throughout the operation.
@@ -2497,18 +2522,24 @@ impl Staging {
         if bytes == 0 || bytes > isize::MAX as usize {
             return None;
         }
-        let _mapped = crate::watch::title_memory_reading();
-        let judgement = self.judgement();
-        with_read(self.read, |read| {
-            let held = reserved_source_levels(&self.layout, judgement, read, |offset, slice| {
-                let address = self.memory.wrapping_add(offset);
-                if !committed(address, slice.len()) {
-                    return Some(false);
-                }
-                // A failed read of memory we judged present invalidates
-                // the entire candidate, not just its claimed mip mask.
-                crate::host::read_into(address, slice).then_some(true)
-            })?;
+        with_reserved_read(self.read, |read| {
+            let held = {
+                // Hold the mapping lock only for the source judgement and
+                // exact capture. No D3D allocation or detile under it.
+                let _mapped = crate::watch::title_memory_reading();
+                let judgement = self.judgement();
+                reserved_source_levels(&self.layout, judgement, read, |offset, slice| {
+                    let start = (self.memory as usize).checked_add(offset)?;
+                    start.checked_add(slice.len())?;
+                    let address = start as *const u8;
+                    if !committed(address, slice.len()) {
+                        return Some(false);
+                    }
+                    // A failed read of memory we judged present invalidates
+                    // the entire candidate, not just its claimed mip mask.
+                    crate::host::read_into(address, slice).then_some(true)
+                })?
+            };
             let hash = digest(read);
             if may_reuse && tiled.unchanged(held, hash) {
                 return Some(ReservedFreeze::Reuse);
