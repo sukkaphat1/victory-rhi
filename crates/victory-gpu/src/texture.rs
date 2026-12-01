@@ -1653,6 +1653,15 @@ struct ReservedCoverage {
     held: u32,
 }
 
+static RESERVED_SUBMITTED_UPLOAD_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Sum of immutable copy footprint spans whose ordinary queue submission
+/// received a successful signal. Excludes refused freezes; not completed
+/// transfer bytes or a measurement of bandwidth.
+pub(crate) fn reserved_submitted_upload_bytes() -> u64 {
+    RESERVED_SUBMITTED_UPLOAD_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl ReservedCoverage {
     fn mapping(self, serial: u64, all: u32) -> Option<u32> {
         (serial != 0 && self.serial == serial && all != 0
@@ -1668,6 +1677,14 @@ impl PreludeUpload {
 
     pub(crate) fn is_reserved(&self) -> bool {
         self.reserved.is_some()
+    }
+
+    /// Called once for each successfully signalled submission occurrence,
+    /// while its exact private upload is still retained by the flight.
+    pub(crate) fn note_reserved_submitted(&self) {
+        if self.reserved.is_some() && self.reserved_coverage.is_some() && self.strict_source.is_some() {
+            RESERVED_SUBMITTED_UPLOAD_BYTES.fetch_add(self.staging.bytes, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Called only after the prelude has closed, immediately before its
@@ -3350,6 +3367,10 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 /// speculative copy can be abandoned while an ordinary list takes another
 /// host-copy identity; the two must never share a staging allocation.
 fn make_staging(resource: This, copy: &crate::resource::HostTexture, first: u32, on_demand: bool) -> Option<Arc<Staging>> {
+    make_staging_bounded(resource, copy, first, on_demand, u64::MAX)
+}
+
+fn make_staging_bounded(resource: This, copy: &crate::resource::HostTexture, first: u32, on_demand: bool, max_staging: u64) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     let strict = ahead::snapshot_owned(copy.ahead.load(std::sync::atomic::Ordering::Acquire));
@@ -3410,7 +3431,8 @@ fn make_staging(resource: This, copy: &crate::resource::HostTexture, first: u32,
     // strict snapshots also prove every destination byte row is actually
     // written by the source layout, not merely that the vectors agree.
     if total == 0 || total.checked_add(511).is_none() || read == 0
-        || total > isize::MAX as u64 || read > isize::MAX as usize {
+        || total > isize::MAX as u64 || read > isize::MAX as usize
+        || total.next_multiple_of(512) > max_staging {
         return None;
     }
     if let Some(row_bytes) = row_bytes {

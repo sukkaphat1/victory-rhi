@@ -7063,6 +7063,9 @@ impl Host {
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
+            for (_, maps) in &reserved_maps {
+                maps.iter().for_each(crate::texture::PreludeUpload::note_reserved_submitted);
+            }
             // ExecuteCommandLists and its following signal succeeded. Only
             // now may later recordings skip title uploads for these serials.
             for list in runs {
@@ -7117,6 +7120,11 @@ impl Host {
                 self.card_sent();
                 if let Err(e) = self.queue.Signal(&self.fence, *submitted) {
                     fail(format_args!("host submission could not be followed by a signal ({e})"));
+                }
+                for (run, maps) in &reserved_maps {
+                    if group.contains(&firsts[*run]) {
+                        maps.iter().for_each(crate::texture::PreludeUpload::note_reserved_submitted);
+                    }
                 }
                 let range = if groups.len() == runs.len() { i..i + 1 } else { 0..runs.len() };
                 for list in &runs[range] {

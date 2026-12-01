@@ -75,18 +75,11 @@ pub(crate) struct Job {
     staging: Arc<Staging>,
     copy: Arc<HostTexture>,
     /// Holds the guest Resource alive until cache promotion and retirement.
-    _resource: ResourcePin,
+    resource: usize,
+    _resource: crate::resource::TextureIdentityPin,
     asked: std::time::Instant,
     charge: u64,
     then: Mutex<Callbacks>,
-}
-
-struct ResourcePin(usize);
-
-impl Drop for ResourcePin {
-    fn drop(&mut self) {
-        crate::resource::resource_release(self.0 as This);
-    }
 }
 
 type Callback = (Option<(u64, u32, u64)>, Box<dyn FnOnce(bool) + Send>);
@@ -148,6 +141,11 @@ impl Job {
         self.copy.serial
     }
 
+    /// Conservative retained storage charge (including pool alignment).
+    pub(crate) fn charge(&self) -> u64 {
+        self.charge
+    }
+
     pub(crate) fn then_for(&self, key: Option<(u64, u32, u64)>, f: impl FnOnce(bool) + Send + 'static) {
         register_callback(&self.then, key, f);
     }
@@ -171,11 +169,35 @@ static DISABLED: AtomicBool = AtomicBool::new(false);
 /// Since the start: uploads, bytes, microseconds from the asking until the
 /// copy had run, the longest; askings turned down; waits of lists.
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static COMPLETED_UPLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Copy footprints whose worker fence actually completed, including stale
+/// snapshots that were not published. Not an estimate of GPU bus traffic.
+pub(crate) fn completed_upload_bytes() -> u64 {
+    COMPLETED_UPLOAD_BYTES.load(Relaxed)
+}
 
 /// Takes the first upload of `resource`'s levels from `first` on, `there` of
 /// whose bytes are mapped (`u64::MAX`: not known). `None`: the list's.
 pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
     if on() { claim(resource, first, there) } else { None }
+}
+
+/// Non-allocating native destination lookup: only the caller's already
+/// existing, exact copy may be claimed. Never create a replacement for
+/// speculative work. Budget is checked before allocating staging.
+pub(crate) fn take_existing_exact(resource: This, expected: &Arc<HostTexture>, first: u32, there: u64, max_charge: u64) -> Option<Taken> {
+    if !on() || DISABLED.load(Acquire) {
+        return None;
+    }
+    claim_copy(resource, expected.clone(), first, there, max_charge)
+}
+
+fn retained_charge(staging: u64, destination: u64, limit: u64) -> Option<u64> {
+    if staging == 0 || destination == 0 {
+        return None;
+    }
+    staging.checked_next_multiple_of(512)?.checked_add(destination).filter(|&n| n <= limit)
 }
 
 fn worker_allocation_eligible(committed: bool, pooled: bool) -> bool {
@@ -197,16 +219,28 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         return None;
     }
     workers()?;
+    let copy = crate::resource::ahead_candidate(resource)?;
+    claim_copy(resource, copy, first, there, u64::MAX)
+}
+
+fn claim_copy(resource: This, copy: Arc<HostTexture>, first: u32, there: u64, max_charge: u64) -> Option<Taken> {
     let turned_down = || {
         STATS[4].fetch_add(1, Relaxed);
         None
     };
-    let copy = crate::resource::ahead_candidate(resource)?;
+    let resource_pin = crate::resource::pin_texture_identity(resource, &copy)?;
+    let current = || crate::resource::existing_copy(resource).is_some_and(|made| Arc::ptr_eq(&made, &copy));
     if copy.ahead.load(Acquire) == PENDING {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
+        return way.iter().find(|(serial, job)| *serial == copy.serial && Arc::ptr_eq(&job.copy, &copy)
+            && job.charge <= max_charge && current()).map(|(_, job)| Taken::Known(job.clone()));
     }
     let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
+    let destination = copy.ahead_bytes();
+    let limit = max_charge.min(most.saturating_sub(BYTES.load(Acquire)));
+    if retained_charge(1, destination, limit).is_none() {
+        return turned_down();
+    }
     // The footprint recorder is proven for a single-plane, single-layer
     // ordinary 2D texture. Other shapes keep the normal path.
     let shape = unsafe { copy.texture.GetDesc() };
@@ -231,16 +265,16 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     {
         return turned_down();
     }
-    if !reserve(&copy.ahead) {
+    workers()?;
+    if !current() || !reserve(&copy.ahead) {
         return turned_down();
     }
-    if !crate::resource::pin_ahead(resource, copy.serial) {
+    if !current() {
         refuse(&copy.ahead);
         return turned_down();
     }
-    let resource_pin = ResourcePin(resource as usize);
     super::PICKING.set(Some(there));
-    let staging = super::make_staging(resource, &copy, first, false);
+    let staging = super::make_staging_bounded(resource, &copy, first, false, limit - destination);
     super::PICKING.set(None);
     let Some(staging) = staging.filter(|s| {
         !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
@@ -250,15 +284,15 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     };
     // Charge actual retained storage, including the destination, before
     // registering the job. Uncertain submissions retain their charge.
-    let charge = staging.bytes.checked_add(copy.ahead_bytes());
-    let Some(charge) = charge.filter(|&charge| charge_bytes(&BYTES, charge, most)) else {
+    let charge = retained_charge(staging.bytes, destination, max_charge);
+    let Some(charge) = charge.filter(|&charge| current() && charge_bytes(&BYTES, charge, most)) else {
         refuse(&copy.ahead);
         return turned_down();
     };
-    let job = Arc::new(Job { staging, copy, _resource: resource_pin, charge, asked: std::time::Instant::now(), then: Mutex::new(Callbacks::Pending(Vec::new())) });
+    let job = Arc::new(Job { staging, copy: copy.clone(), resource: resource as usize, _resource: resource_pin, charge, asked: std::time::Instant::now(), then: Mutex::new(Callbacks::Pending(Vec::new())) });
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        if DISABLED.load(Acquire) || job.copy.ahead.load(Acquire) != PENDING {
+        if DISABLED.load(Acquire) || job.copy.ahead.load(Acquire) != PENDING || !current() {
             BYTES.fetch_sub(charge, AcqRel);
             refuse(&job.copy.ahead);
             return turned_down();
@@ -718,6 +752,7 @@ impl Job {
 fn finish(jobs: Vec<Arc<Job>>) {
     let mut publishable = Vec::with_capacity(jobs.len());
     for job in &jobs {
+        COMPLETED_UPLOAD_BYTES.fetch_add(job.staging.bytes, Relaxed);
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
         let current = job.staging.worker_snapshot_current();
@@ -729,7 +764,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
             if current {
                 job.staging.note_held();
                 crate::resource::promote_ahead_staging(
-                    job._resource.0 as This,
+                    job.resource as This,
                     &job.copy,
                     job.staging.clone(),
                 )
@@ -818,6 +853,17 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_prefetch19_retained_charge_checks_alignment_and_cap() {
+        assert_eq!(retained_charge(513, 65536, 66560), Some(66560));
+        assert_eq!(retained_charge(513, 65536, 66559), None);
+        assert_eq!(retained_charge(512, 65536, 66048), Some(66048));
+        assert_eq!(retained_charge(0, 65536, u64::MAX), None);
+        assert_eq!(retained_charge(512, 0, u64::MAX), None);
+        assert_eq!(retained_charge(u64::MAX, 65536, u64::MAX), None);
+        assert_eq!(retained_charge(512, u64::MAX, u64::MAX), None);
+    }
 
     #[test]
     fn cpu_cross_consumer_quarantine_reclaims_only_exact_completed_fences() {
