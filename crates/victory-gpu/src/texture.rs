@@ -387,7 +387,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: crate::resource::Alia
 ///
 /// With the switch the refresh asks for the lock without waiting. If the
 /// runtime has it, the texture is read through the kernel instead, which
-/// needs no lock: it fails if a page is not there, and then the texture is
+/// needs no lock: a missing page or a changed mapping generation rejects
+/// the snapshot, and then the texture is
 /// left as it is and read at its next refresh, a frame later. A read
 /// through the kernel costs about 0.6 ms a megabyte against 0.3 in place.
 ///
@@ -435,9 +436,9 @@ pub(crate) static EXACT_UNLOCKED: [std::sync::atomic::AtomicU64; 2] = [const { s
 /// finds the runtime remapping title memory first reads the texture whole
 /// through the kernel, and waits for the remapping to end only if a page of
 /// it is not there (`VICTORY_EXACT_NO_WAIT=0`: it always waits, as before).
-/// A read through the kernel that succeeds got every byte as title memory
-/// holds it at that moment, which is what waiting gave; it fails, rather
-/// than reading something else, where a page is away. Waiting made the
+/// A successful kernel read is accepted only across one even mapping
+/// generation. A missing page or a remap during the read falls back to
+/// waiting. Waiting made the
 /// texture refreshes of a cutscene second 866 ms a frame, 808 of them
 /// waiting for title memory to hold still (diag run of 2026-11-26 15:58,
 /// with `VICTORY_TEXTURE_NO_WAIT=1`, where only exact refreshes wait).
@@ -487,6 +488,35 @@ fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
         }
         f(&mut read[..size])
     })
+}
+
+/// A kernel copy can succeed while a physical view is being replaced, or
+/// span two different mappings. Accept its result only if the runtime's
+/// mapping sequence stayed even and unchanged throughout the operation.
+/// Include any mapping-dependent metadata in `read`, and never publish
+/// its result from inside that closure. This is not a lease on a title
+/// allocation, nor does it exclude ordinary writes to mapped pages.
+fn stable_source<R>(read: impl FnOnce() -> R) -> Option<R> {
+    let before = crate::watch::changes();
+    if !before.is_multiple_of(2) {
+        return None;
+    }
+    let value = read();
+    (crate::watch::changes() == before).then_some(value)
+}
+
+/// Each partial attempt overwrites the scratch bytes. Return only metadata
+/// from the last attempt, never metadata for a discarded earlier buffer.
+fn stable_partial<R>(mut read: impl FnMut() -> R, enough: impl Fn(&R) -> bool) -> Option<R> {
+    let mut sample = None;
+    for _ in 0..4 {
+        sample = stable_source(&mut read);
+        if sample.as_ref().is_some_and(&enough) {
+            break;
+        }
+        crate::watch::change_over();
+    }
+    sample
 }
 
 /// Whether a texture all of whose memory is mapped is read through the
@@ -1480,16 +1510,30 @@ impl Staging {
             if !exact && last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
                 return 0;
             }
-            last.asked = now;
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
-            with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                self.detile(read);
+            let accepted = with_read(size, |read| {
+                let Some(levels) = stable_source(|| {
+                    crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                    self.level_snapshot()
+                }) else { return false };
+                self.detile_snapshot(read, levels);
+                true
             });
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
-            return size;
+            if accepted {
+                last.asked = now;
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
+                return size;
+            }
+            last.asked = 0;
+            last.partial = None;
+            // Exact bakes retain the existing blocking fallback below.
+            // Ordinary checks can retry at the next refresh.
+            if !exact {
+                crate::descriptor::host::read_short(start as u64);
+                return 0;
+            }
         }
         // View memory has no write-watch, and a texture there was hashed
         // whole at every check: 229 MB and 51 ms a frame in a gameplay view
@@ -1639,25 +1683,15 @@ impl Staging {
     }
 
     /// A refresh while the runtime is remapping title memory ([`no_wait`]):
-    /// the texture is read through the kernel, which fails if a page of it
-    /// is not there at this moment. Then a staging buffer that was filled
+    /// the texture is read through the kernel, which is rejected if a page
+    /// is absent or a mapping changed. Then a staging buffer that was filled
     /// before keeps what it holds and the texture is looked at again at its
     /// next refresh (what was learnt about writes to it is forgotten, so
     /// that it is not passed over as unwritten); one never filled takes the
     /// pages that are there ([`Staging::fill`]). Returns the bytes read.
     fn refresh_unlocked(&self, last: &mut Last, size: usize) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
-        let read = with_read(size, |read| {
-            if !crate::host::read_into(self.memory, read) {
-                return false;
-            }
-            let hash = digest(read);
-            if last.hash != Some(hash) {
-                last.hash = Some(hash);
-                self.detile(read);
-            }
-            true
-        });
+        let read = self.read_whole_unlocked(last, size).is_some();
         if read {
             UNLOCKED[0].fetch_add(1, Relaxed);
             size
@@ -1666,6 +1700,8 @@ impl Staging {
         } else {
             UNLOCKED[1].fetch_add(1, Relaxed);
             last.asked = 0;
+            last.partial = None;
+            crate::descriptor::host::read_short(self.memory as u64);
             0
         }
     }
@@ -1673,27 +1709,32 @@ impl Staging {
     /// An exact refresh (for a bake) that finds the runtime remapping
     /// title memory ([`exact_unlocked`]): the texture is read whole through
     /// the kernel, which needs no lock and fails if a page of it is not
-    /// there; read, it is what title memory holds now, as a read under the
-    /// lock would be. `Some(changed)` if read (and detiled if it changed),
-    /// `None` if a page was missing: then the refresh waits for the lock
+    /// there or a mapping changes. `Some(changed)` if a stable snapshot
+    /// was read (and detiled if it changed),
+    /// `None` otherwise: then the refresh waits for the lock
     /// as before.
     fn refresh_exact_unlocked(&self, last: &mut Last, size: usize) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
-        let mut changed = false;
-        let read = with_read(size, |read| {
-            if !crate::host::read_into(self.memory, read) {
-                return false;
-            }
-            let hash = digest(read);
-            if last.hash != Some(hash) {
+        let read = self.read_whole_unlocked(last, size);
+        EXACT_UNLOCKED[usize::from(read.is_none())].fetch_add(1, Relaxed);
+        read
+    }
+
+    fn read_whole_unlocked(&self, last: &mut Last, size: usize) -> Option<bool> {
+        with_read(size, |read| {
+            let (hash, levels) = stable_source(|| {
+                if !crate::host::read_into(self.memory, read) {
+                    return None;
+                }
+                let hash = digest(read);
+                Some((hash, (last.hash != Some(hash)).then(|| self.level_snapshot())))
+            })??;
+            if let Some(levels) = levels {
                 last.hash = Some(hash);
-                self.detile(read);
-                changed = true;
+                self.detile_snapshot(read, levels);
             }
-            true
-        });
-        EXACT_UNLOCKED[usize::from(!read)].fetch_add(1, Relaxed);
-        read.then_some(changed)
+            Some(levels.is_some())
+        })
     }
 
     /// The first filling of the staging buffer while the runtime is
@@ -1707,25 +1748,31 @@ impl Staging {
     fn fill(&self, last: &mut Last, size: usize) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let start = self.memory as u64;
-        let mut there = 0;
-        let got = with_read(size, |read| {
-            let mut got = 0;
-            for _ in 0..4 {
-                got = crate::host::read_there(self.memory, read) as u64;
-                there = mapped_bytes(self.memory, size);
-                if got >= there.max(self.expected.load(Relaxed)) {
-                    break;
-                }
-                crate::watch::change_over();
-            }
+        let sample = with_read(size, |read| {
+            let (got, there, levels) = stable_partial(
+                || {
+                    let got = crate::host::read_there(self.memory, read) as u64;
+                    let there = mapped_bytes(self.memory, size);
+                    let levels = (got != 0).then(|| self.level_snapshot());
+                    (got, there, levels)
+                },
+                |&(got, there, _)| got >= there.max(self.expected.load(Relaxed)),
+            )?;
             if got != 0 {
                 last.hash = Some(digest(read));
-                self.detile(read);
+                self.detile_snapshot(read, levels.unwrap());
             }
-            got
+            Some((got, there))
         });
-        last.partial = Some(crate::frame::current());
         UNLOCKED[2].fetch_add(1, Relaxed);
+        let Some((got, there)) = sample else {
+            UNLOCKED[3].fetch_add(1, Relaxed);
+            last.asked = 0;
+            last.partial = None;
+            crate::descriptor::host::read_short(start);
+            return 0;
+        };
+        last.partial = Some(crate::frame::current());
         if got < there.max(self.expected.load(Relaxed)) {
             UNLOCKED[3].fetch_add(1, Relaxed);
             last.asked = 0;
@@ -1738,16 +1785,27 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        self.detile_snapshot(tiled, self.level_snapshot());
+    }
+
+    /// Collect the mapping-dependent on-demand decision with the bytes,
+    /// before validating an unlocked snapshot's generation.
+    fn level_snapshot(&self) -> Option<([u64; 2], u32)> {
+        self.on_demand.then(|| {
+            let judged = self.judgement();
+            (judged, self.held_levels(judged))
+        })
+    }
+
+    fn detile_snapshot(&self, tiled: &[u8], levels: Option<([u64; 2], u32)>) {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
         // that gives levels their memory goes by this answer.
-        let held = if self.on_demand {
+        let held = if let Some((judged, held)) = levels {
             use std::sync::atomic::Ordering::Relaxed;
-            let judged = self.judgement();
             self.judged[0].store(judged[0], Relaxed);
             self.judged[1].store(judged[1], Relaxed);
-            let held = self.held_levels(judged);
             self.detiled.store(held, Relaxed);
             held
         } else {
@@ -1894,9 +1952,16 @@ pub(crate) fn unchanged_recheck(resource: This, first: u32, recheck: bool) -> Op
     let size = layout.bytes_from(from) as usize;
     let span = (recheck && recheck_snapshot_on()).then(|| (memory as u64, layout.bytes_from(requested)));
     with_read(size, |read| {
-        let got = crate::host::read_there(memory, read);
-        unchanged_snapshot(read, got, held, span)
+        unchanged_from_read(read, held, span, |read| crate::host::read_there(memory, read))
     })
+}
+
+fn unchanged_from_read(
+    read: &mut [u8], held: Digest, span: Option<(u64, u64)>,
+    read_source: impl FnOnce(&mut [u8]) -> usize,
+) -> Option<Option<(u64, u64, u64)>> {
+    let got = stable_source(|| read_source(read))?;
+    unchanged_snapshot(read, got, held, span)
 }
 
 fn recheck_snapshot_on() -> bool {
@@ -1934,6 +1999,96 @@ fn unchanged_snapshot(read: &[u8], got: usize, held: Digest, span: Option<(u64, 
 #[cfg(test)]
 mod recheck_snapshot_tests {
     use super::*;
+
+    #[test]
+    fn texture_source21_remap_interleaving() {
+        const CHILD: &str = "VICTORY_TEST_TEXTURE_SOURCE21_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "texture::recheck_snapshot_tests::texture_source21_remap_interleaving", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+            VirtualAlloc, VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!at.is_null());
+        unsafe { std::ptr::write_bytes(at, 0x41, 2 * PAGE); }
+        let address = at as usize;
+        let change = |value: u8| {
+            let _remapping = crate::watch::title_memory_remapping();
+            let page = (address + PAGE) as *mut u8;
+            assert_ne!(unsafe { VirtualFree(page.cast(), PAGE, MEM_DECOMMIT) }, 0);
+            assert_eq!(unsafe { VirtualAlloc(page.cast(), PAGE, MEM_COMMIT, PAGE_READWRITE) }, page.cast());
+            unsafe { std::ptr::write_bytes(page, value, PAGE); }
+        };
+        let mut read = vec![0; 2 * PAGE];
+        let original = digest(&vec![0x41; 2 * PAGE]);
+        let span = Some((address as u64, (2 * PAGE) as u64));
+        assert_eq!(
+            unchanged_from_read(&mut read, original, span, |out| crate::host::read_there(at, out)),
+            Some(Some((address as u64, (2 * PAGE) as u64, finish_fingerprint(original.0))))
+        );
+
+        // Two individually successful reads from different generations.
+        // The mixed bytes can even match a previously held hash. They must
+        // not suppress an upload or yield a recheck fingerprint.
+        let mut mixed = vec![0x41; 2 * PAGE];
+        mixed[PAGE..].fill(0x42);
+        let held = digest(&mixed);
+        assert_eq!(unchanged_from_read(&mut read, held, span, |out| {
+            assert!(crate::host::read_into(at, &mut out[..PAGE]));
+            change(0x42);
+            assert!(crate::host::read_into(at.wrapping_add(PAGE), &mut out[PAGE..]));
+            2 * PAGE
+        }), None);
+        assert_eq!(read, mixed);
+        assert!(unchanged_snapshot(&read, 2 * PAGE, held, span).is_some(),
+            "the previous unchecked equality test would accept these bytes");
+        assert!(unchanged_from_read(&mut read, held, span, |out| crate::host::read_there(at, out)).is_some());
+
+        // A read beginning in an odd generation is not attempted.
+        {
+            let _remapping = crate::watch::title_memory_remapping();
+            assert_eq!(stable_source(|| panic!("must not read during remap")), None::<()>);
+        }
+
+        // A genuinely absent page is still a valid partial snapshot;
+        // preserve zero-fill and the old same-content policy.
+        {
+            let _remapping = crate::watch::title_memory_remapping();
+            assert_ne!(unsafe { VirtualFree(at.wrapping_add(PAGE).cast(), PAGE, MEM_DECOMMIT) }, 0);
+        }
+        let got = stable_partial(|| crate::host::read_there(at, &mut read), |&got| got >= PAGE);
+        assert_eq!(got, Some(PAGE));
+        assert_eq!(&read[..PAGE], &[0x41; PAGE]);
+        assert_eq!(&read[PAGE..], &[0; PAGE]);
+        let partial = digest(&read);
+        assert_eq!(unchanged_from_read(&mut read, partial, span, |out| crate::host::read_there(at, out)), Some(None));
+        assert_eq!(stable_source(|| crate::host::read_into(at, &mut read)), Some(false));
+
+        // A later unstable attempt overwrites the scratch buffer; never
+        // report the earlier stable attempt's metadata for those bytes.
+        let mut attempts = 0;
+        let got = stable_partial(|| {
+            attempts += 1;
+            let got = crate::host::read_there(at, &mut read);
+            if attempts > 1 {
+                change(attempts);
+            }
+            got
+        }, |_| false);
+        assert_eq!(attempts, 4);
+        assert_eq!(got, None);
+        let got = stable_partial(|| crate::host::read_there(at, &mut read), |&got| got == 2 * PAGE);
+        assert_eq!(got, Some(2 * PAGE));
+        assert_eq!(&read[PAGE..], &[4; PAGE]);
+        assert_ne!(unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) }, 0);
+    }
 
     #[test]
     fn same_content_recheck_reuses_complete_comparison_bytes() {
