@@ -14,6 +14,7 @@ pub mod batch;
 pub mod batch2;
 pub mod batch3;
 pub mod descriptor_flush;
+mod format_lookup;
 pub mod inline_packets;
 pub mod layer_descriptors;
 pub mod layer_tracker;
@@ -224,6 +225,9 @@ fn log_summary() {
     }
     if let Some(line) = batch::texture_view_summary() {
         tracing::info!("title texture view replacements, since the start: {line}");
+    }
+    if let Some(line) = format_lookup::summary() {
+        tracing::info!("title format lookups, since the start: {line}");
     }
     if let Some(line) = batch2::summary() {
         tracing::info!("shadow (batch 2), since the start: {line}");

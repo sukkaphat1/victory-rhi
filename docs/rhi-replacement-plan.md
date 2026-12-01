@@ -151,6 +151,15 @@ GPU base publication or fence policy is enabled by these cursor hooks.
 
 ## Step 3: buffer and texture creation
 
+The two live format-table leaf entrypoints `0x4D9F3C0` and `0x4D9DEB0`
+accept `VICTORY_HOOK_FORMAT_TABLE=1` and `VICTORY_HOOK_FORMAT_ELEM=1`.
+Each uses its original live table with the documented signed-low-byte,
+one-based indexing contract: positive codes 1 through 127 read the table;
+all other low bytes return zero. The installer checks the table extent and
+existing entry fingerprint. Both hooks remain default-off and are excluded
+from descriptor comparison mode. They do not replace creation, layout,
+allocation or texture lifetime management.
+
 - **Buffers `0x6DC20`:** ours sees size and usage before the title's allocator; GPU-only buffers (no CPU writes
   after creation) are made as host resources directly, and the title gets a GPU address the layer resolves without
   a copy of title memory.

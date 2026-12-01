@@ -634,6 +634,10 @@ pub(super) fn install(base: usize, size: usize) {
     shadow::BASE.store(base, Relaxed);
     for (s, wrapper) in all() {
         if Mode::of(s.name) == Mode::On {
+            if s.name == FORMAT_TABLE.name {
+                super::format_lookup::install(base, size, s, super::format_lookup::Kind::Size);
+                continue;
+            }
             if let Some((index, target)) = ring_replacement(s) {
                 let global_end = if index == 0 { RING_CURSOR_BASE + 8 } else { RING_TOTAL + 8 };
                 if global_end > size {
@@ -681,6 +685,7 @@ pub(super) fn summary() -> Option<String> {
     let parts: Vec<String> = all()
         .iter()
         .filter(|(s, _)| s.stats.installed.load(Relaxed) &&
+            !(s.name == FORMAT_TABLE.name && super::format_lookup::installed(super::format_lookup::Kind::Size)) &&
             !ring_replacement(s).is_some_and(|(i, _)| RING_REPLACEMENTS[i].installed.load(Relaxed)) &&
             !state_address::replacement(s).is_some_and(|(i, _, _)| state_address::installed(i)) &&
             !tracker_state::replacement(s).is_some_and(|(i, _, _)| tracker_state::installed(i)))

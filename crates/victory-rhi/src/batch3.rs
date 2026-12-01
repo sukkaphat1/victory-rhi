@@ -416,6 +416,10 @@ pub(super) fn install(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
         TITLE_TLS_BLOCK_SIZE.store(0, Relaxed);
     }
     for (s, wrapper) in all() {
+        if s.name == FORMAT_ELEM.name && super::Mode::of(s.name) == super::Mode::On {
+            super::format_lookup::install(base, size, s, super::format_lookup::Kind::Element);
+            continue;
+        }
         let flush_index = match s.name {
             "COMPUTE_FLUSH" => Some(0),
             "COMPUTE_FLUSH_L" => Some(1),
@@ -450,7 +454,8 @@ pub(super) fn install(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
 #[cfg(feature = "diagnostics")]
 pub(super) fn summary() -> Option<String> {
     let parts: Vec<String> =
-        all().iter().filter(|(s, _)| s.stats.installed.load(Relaxed)).map(|(s, _)| {
+        all().iter().filter(|(s, _)| s.stats.installed.load(Relaxed) &&
+            !(s.name == FORMAT_ELEM.name && super::format_lookup::installed(super::format_lookup::Kind::Element))).map(|(s, _)| {
             if s.name == DISPATCH_C.name && REPLACE_DISPATCH_C.load(Relaxed) {
                 format!("DISPATCH_C {} replaced, {} original fallback",
                     DISPATCH_C_REPLACED.load(Relaxed), DISPATCH_C_FALLBACK.load(Relaxed))
