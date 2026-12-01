@@ -551,6 +551,7 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 /// Work of ours (`super::external`), boxed.
 const EXTERNAL: u64 = after(17);
+const BARRIER_GROUPS_SNAPSHOT: u64 = after(18);
 
 /// The owned arguments of the two commands that transfer a Box rather than
 /// copy plain words. Both replay and discard take exactly the same ownership.
@@ -704,7 +705,21 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     0
 }
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+    record_groups(this, count, _groups, super::enhanced::enabled());
+}
+fn record_groups(this: This, count: u32, groups: *const u8, enabled: bool) {
+    let f = front(this);
+    if f.closed || f.recording.is_none() { return; }
+    if enabled && let Some(snapshot) = super::enhanced::capture(count, groups) {
+        f.keep_resources(snapshot.resources);
+        crate::calllog::note_barrier_groups(this as u64, count, groups);
+        let mut args = Vec::with_capacity(1 + snapshot.words.len());
+        args.push(u64::from(count));
+        args.extend(snapshot.words);
+        f.put(BARRIER_GROUPS_SNAPSHOT, &args);
+    } else {
+        f.put(BARRIER_GROUPS, &[u64::from(count)]);
+    }
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -919,6 +934,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 super::barrier(list, n as u32, at_or(w, 1));
             }
             BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+            BARRIER_GROUPS_SNAPSHOT => super::barrier_groups_recorded(list, n as u32, Some(&w[1..])),
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
@@ -1641,6 +1657,56 @@ mod tests {
 
     fn release_object(r: This) -> u32 {
         object::slot::<extern "system" fn(This) -> u32>(r, 0x10)(r)
+    }
+
+    #[test]
+    fn enhanced_groups19_thin_snapshot_survives_rewrite_and_submission() {
+        let mut list = cpu_front_list();
+        list.thin.begin(0, std::ptr::null());
+        let this = (&mut list as *mut List).cast::<Object>().cast_const();
+        let buffer = crate::resource::test_buffer(64);
+        let tag = 2u64 | 1 << 32;
+        let mut record = [1u64, 2, buffer as u64, 0, u64::MAX];
+        let mut header = [tag, record.as_ptr() as u64];
+        record_groups(this, 1, header.as_ptr().cast(), true);
+        let expected = [BARRIER_GROUPS_SNAPSHOT | 7 << 16, 1, tag, 1, 2, buffer as u64, 0, u64::MAX];
+        record.fill(0);
+        header.fill(0);
+        assert_eq!(&list.thin.words[2..], &expected);
+        let refs = object::add_ref(buffer);
+        release_object(buffer);
+        assert_eq!(refs, 3, "recorded groups must retain their resource");
+        let stream = std::mem::take(&mut list.thin.words);
+        assert_eq!(translate(this, &stream[2..], || false), (1, false));
+        list.thin.submitted = true;
+        let recording = list.thin.recording.clone().unwrap();
+        let owners = submission_resources(&[recording.clone()]);
+        list.thin.begin(0, std::ptr::null());
+        drop(recording);
+        assert_eq!(object::add_ref(buffer), 3);
+        assert_eq!(release_object(buffer), 2);
+        drop(owners);
+        assert_eq!(release_object(buffer), 0);
+    }
+
+    #[test]
+    fn enhanced_groups19_thin_invalid_or_disabled_groups_keep_old_command() {
+        let mut list = cpu_front_list();
+        let this = (&mut list as *mut List).cast::<Object>().cast_const();
+        let buffer = crate::resource::test_buffer(64);
+        let record = [1u64, 2, buffer as u64, 0, u64::MAX];
+        let valid = [2u64 | 1 << 32, record.as_ptr() as u64];
+        let invalid = [9u64 | 1 << 32, record.as_ptr() as u64];
+        record_groups(this, 1, valid.as_ptr().cast(), true);
+        assert!(list.thin.words.is_empty());
+        list.thin.begin(0, std::ptr::null());
+        record_groups(this, 1, valid.as_ptr().cast(), false);
+        record_groups(this, 1, invalid.as_ptr().cast(), true);
+        record_groups(this, 1, std::ptr::null(), true);
+        assert_eq!(&list.thin.words[2..], &[BARRIER_GROUPS | 1 << 16, 1, BARRIER_GROUPS | 1 << 16, 1, BARRIER_GROUPS | 1 << 16, 1]);
+        assert_eq!(object::add_ref(buffer), 2);
+        assert_eq!(release_object(buffer), 1);
+        assert_eq!(release_object(buffer), 0);
     }
 
     #[test]

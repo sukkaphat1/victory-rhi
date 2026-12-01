@@ -22,6 +22,8 @@ use crate::resource::PAGEABLE_IIDS;
 pub(crate) mod thin;
 #[cfg(windows)]
 pub mod fixed;
+#[cfg(windows)]
+mod enhanced;
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
@@ -2456,6 +2458,16 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     crate::calllog::note_barrier_groups(this as u64, count, _groups);
+    #[cfg(windows)]
+    let captured = enhanced::enabled().then(|| enhanced::capture(count, _groups)).flatten();
+    #[cfg(windows)]
+    barrier_groups_recorded(this, count, captured.as_ref().map(|s| s.words.as_slice()));
+    #[cfg(not(windows))]
+    let _ = (this, count);
+}
+
+#[cfg(windows)]
+fn barrier_groups_recorded(this: This, count: u32, words: Option<&[u64]>) {
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
@@ -2472,11 +2484,14 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         with_state(this, |_, state| state.synced());
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        let wait = || {
+            // SAFETY: an open list.
+            unsafe { list.list.ResourceBarrier(std::slice::from_ref(&barrier)) }
+        };
+        if !words.is_some_and(|w| enhanced::execute(list, count, w, wait)) {
+            wait();
+        }
     }
-    #[cfg(not(windows))]
-    let _ = (this, count);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and

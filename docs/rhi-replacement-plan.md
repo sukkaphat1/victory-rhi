@@ -408,6 +408,18 @@ epochs, pending-node slots, nodes, pool, chain tails and heads, barrier groups a
 `0x4DA9930`, `0x57300` -> `0x1533190`) is not replaced and works on our data. The step replaces the whole per-call path;
 it is not yet a PC-style tracker (that comes when the resolver and the record lifetime are ours too).
 
+`VICTORY_TRACKER_BARRIER_GROUPS=1` (off by default) makes the host list's
+existing slot 0x490 consume the documented texture and buffer groups, rather
+than dropping their contents in the thin recording path. The recorder copies
+the records and retains their referenced resources through submission. The
+host keeps conservative UAV ordering; only exact whole-resource color
+transitions on already-created, full, host-owned, non-tiled textures are
+lowered via the existing list state tracker. Unknown group types, malformed
+arrays, depth, partial ranges, discard/split, CPU-filled textures, and
+unsupported layouts retain the conservative path. This is host command
+recording/lifetime work, not a replacement of the title's resolver or new
+title hook. Physical execution validation remains required.
+
 ### Sites
 
 Installed together (all or nothing; every site's bytes are checked first, and a failure while patching puts the patched
