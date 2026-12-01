@@ -2762,6 +2762,10 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Rust ownership associated with immutable native descriptor records.
+    /// Retained for repeated executions, until recording reset or final
+    /// detached flight retirement, not merely until queue submission.
+    descriptor_pins: std::collections::HashMap<usize, Arc<dyn Send + Sync>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -8913,6 +8917,11 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    pub(crate) fn keep_descriptor_pin<T: Send + Sync + 'static>(&self, pin: Arc<T>) {
+        let key = Arc::as_ptr(&pin) as usize;
+        self.deferred().descriptor_pins.entry(key).or_insert(pin);
     }
 
     /// Whether this is the first time since the reset that the list asks

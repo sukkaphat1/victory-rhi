@@ -702,6 +702,53 @@ struct Given {
     upload_fence: Option<ID3D12Fence>,
     snapshot: Option<ResidentSnapshot>,
     gpu_written: bool,
+    pins: MipPins,
+}
+
+#[derive(Default)]
+struct MipPins([u32; 16]);
+
+impl MipPins {
+    fn acquire(&mut self, requested: u32, completed: u32) -> bool {
+        if requested == 0 || requested & !completed != 0 || requested & !0xffff != 0
+            || self.0.iter().enumerate().any(|(i, &n)| requested & (1 << i) != 0 && n == u32::MAX)
+        { return false; }
+        for (i, n) in self.0.iter_mut().enumerate() {
+            if requested & (1 << i) != 0 { *n += 1; }
+        }
+        true
+    }
+
+    fn release(&mut self, mask: u32) {
+        for (i, n) in self.0.iter_mut().enumerate() {
+            if mask & (1 << i) != 0 {
+                *n = n.checked_sub(1).expect("sampleable pin count");
+            }
+        }
+    }
+
+    fn mask(&self) -> u32 {
+        self.0.iter().enumerate().fold(0, |mask, (i, &n)| if n != 0 { mask | (1 << i) } else { mask })
+    }
+}
+
+/// Exact native tile owner retained by a descriptor and its recorded users.
+/// This protects physical mappings, not arbitrary later source-content
+/// changes. The consuming record must also retain its native HostTexture.
+pub(crate) struct SampleablePin {
+    owner: Arc<Tiled>,
+    mask: u32,
+}
+
+impl SampleablePin {
+    pub(crate) fn mask(&self) -> u32 { self.mask }
+    pub(crate) fn belongs_to(&self, owner: &Arc<Tiled>) -> bool { Arc::ptr_eq(&self.owner, owner) }
+}
+
+impl Drop for SampleablePin {
+    fn drop(&mut self) {
+        self.owner.given.lock().unwrap_or_else(|e| e.into_inner()).pins.release(self.mask);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -968,6 +1015,7 @@ impl Tiled {
                 upload_fence: None,
                 snapshot: None,
                 gpu_written: false,
+                pins: MipPins::default(),
             }),
             standard,
             standard_widths,
@@ -1199,12 +1247,25 @@ impl Tiled {
     /// live resource may be added without invalidating this evidence.
     pub(crate) fn completed_sampleable_mask(&self) -> u32 {
         let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        self.sampleable_locked(&given)
+    }
+
+    fn sampleable_locked(&self, given: &Given) -> u32 {
         if given.failed { return 0; }
         let (Some(proof), Some(fence)) = (given.snapshot, &given.upload_fence) else { return 0; };
         // SAFETY: the fence is retained by this native texture owner.
         let finished = unsafe { fence.GetCompletedValue() };
         let mapped = self.every_level() & !self.without_locked(&given, self.every_level());
         proof.sampleable(mapped, given.initialized.completed(finished), finished, given.gpu_written)
+    }
+
+    /// Acquire coverage and a mapping lifetime pin atomically under Given.
+    /// No refcount or mask may be fabricated for incomplete upload proof.
+    pub(crate) fn pin_sampleable(self: &Arc<Self>, requested: u32) -> Option<SampleablePin> {
+        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let completed = self.sampleable_locked(&given);
+        if !given.pins.acquire(requested, completed) { return None; }
+        Some(SampleablePin { owner: self.clone(), mask: requested })
     }
 
     /// At the renderer's existing idle sweep boundary only. The caller
@@ -1218,7 +1279,7 @@ impl Tiled {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         if given.failed { return 0; }
         let needed = self.held.load(Ordering::Relaxed) | self.card.load(Ordering::Relaxed)
-            | self.claimed.load(Ordering::Relaxed);
+            | self.claimed.load(Ordering::Relaxed) | given.pins.mask();
         let mapped = self.every_level() & !self.without_locked(&given, self.every_level());
         let groups = idle_unused_groups(self.levels, self.standard.len() as u32, mapped, needed);
         if groups.is_empty() { return 0; }
@@ -1448,6 +1509,8 @@ impl Tiled {
     pub(crate) fn every_level(&self) -> u32 {
         if self.levels >= 32 { u32::MAX } else { (1 << self.levels) - 1 }
     }
+
+    pub(crate) fn layers(&self) -> u32 { self.layers }
 
     /// The bytes of the tiles it has now.
     pub(crate) fn given_bytes(&self) -> u64 {
@@ -2441,7 +2504,8 @@ void look() {
         Tiled {
             standard: vec![1], standard_widths: vec![1], packed: 0, levels: 1, layers: 1, full: TILE,
             given: Mutex::new(Given { levels: vec![false], packed: false, leases: Vec::new(), failed: false,
-                initialized: MipInitialization::default(), upload_fence: None, snapshot: None, gpu_written: false }),
+                initialized: MipInitialization::default(), upload_fence: None, snapshot: None, gpu_written: false,
+                pins: MipPins::default() }),
             shown: AtomicU32::new(u32::MAX), held: AtomicU32::new(0),
             card: AtomicU32::new(0), claimed: AtomicU32::new(0),
         }
@@ -2548,6 +2612,25 @@ void look() {
         assert_eq!(idle_unused_groups(5, 2, 0b01111, 0b00011), vec![]);
         assert_eq!(idle_unused_groups(3, 3, 0b111, 0b101), vec![(1, 2)]);
         assert!(idle_unused_groups(5, 2, 0b11111, 0b11111).is_empty());
+    }
+
+    #[test]
+    fn virtual_tile_descriptor_pins_are_transactional_and_protect_packed_groups() {
+        let mut pins = MipPins::default();
+        assert!(!pins.acquire(0, 0xffff));
+        assert!(!pins.acquire(0b11, 0b01));
+        assert!(!pins.acquire(1 << 16, u32::MAX));
+        assert_eq!(pins.mask(), 0);
+        assert!(pins.acquire(0b101, 0b111));
+        assert!(pins.acquire(0b100, 0b111));
+        assert_eq!(idle_unused_groups(4, 2, 0b1111, pins.mask()), vec![(1, 2)]);
+        pins.release(0b101);
+        assert_eq!(pins.mask(), 0b100);
+        pins.release(0b100);
+        assert_eq!(pins.mask(), 0);
+        pins.0[2] = u32::MAX;
+        assert!(!pins.acquire(0b101, 0b111));
+        assert_eq!(pins.0[0], 0);
     }
 
     #[test]
@@ -2915,6 +2998,7 @@ void look() {
                 upload_fence: None,
                 snapshot: None,
                 gpu_written: false,
+                pins: MipPins::default(),
             }),
             shown: AtomicU32::new(u32::MAX),
             held: AtomicU32::new(0),
