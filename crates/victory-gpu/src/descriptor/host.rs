@@ -4161,6 +4161,16 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        self.mirror_record(index, handle, for_draw, None)
+    }
+
+    /// Immediate mirror of a checked descriptor transaction. The writer
+    /// supplies the exact words it just published while pinning the heap.
+    pub(super) fn mirror_snapshot(&self, index: u32, handle: u64, words: [u32; 3]) -> Option<View> {
+        self.mirror_record(index, handle, false, Some(words))
+    }
+
+    fn mirror_record(&self, index: u32, handle: u64, for_draw: bool, snapshot: Option<[u32; 3]>) -> Option<View> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -4176,7 +4186,7 @@ impl HostHeap {
             return None;
         }
         // SAFETY: the handle is a descriptor slot in title memory.
-        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let [tag, i, generation] = snapshot.unwrap_or_else(|| unsafe { (handle as *const [u32; 3]).read_unaligned() });
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         // A quick hit must not bypass the pending/recovery gate merely

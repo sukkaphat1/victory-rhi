@@ -271,6 +271,116 @@ pub unsafe fn copy_inline_record(dst: usize, src: usize, site: usize, after: imp
     true
 }
 
+/// The supported scratch SRV create-and-copy transaction on our synthetic
+/// device. Both slots must belong to the same live, notification-covered
+/// placed view heap. Pin the mapping and heap while building and publishing
+/// the exact descriptor bytes; never re-enter a device method under those
+/// locks. No original/device fallback is permitted after the first store.
+///
+/// # Safety
+/// The original writer owns the two descriptor slots for this call.
+/// The caller supplies the checked placed-buffer descriptions.
+#[cfg(windows)]
+pub unsafe fn scratch_placed_copy(
+    device: usize,
+    resource: [u32; 14],
+    desc: [u32; 16],
+    scratch: usize,
+    destination: usize,
+) -> bool {
+    if device != crate::device::device() as usize || !notify::on()
+        || resource[0] != 1 || desc[1] != 1
+        || scratch == 0 || destination == 0
+    {
+        return false;
+    }
+    // Only the actual synthetic device methods, not census or foreign
+    // wrappers. Preserve those methods by using the original on refusal.
+    let this = crate::device::device();
+    if unsafe { object::method::<usize>(this, 0x230) } != create_placed_srv as *const () as usize
+        || unsafe { object::method::<usize>(this, 0xC0) } != copy_simple as *const () as usize
+    {
+        return false;
+    }
+    let Some(mapping) = crate::watch::title_memory_reading_now() else { return false };
+    let Ok(heaps) = SHADER_HEAPS.try_read() else { return false };
+    let record = |at: usize| {
+        let end = at.checked_add(32)? as u64;
+        let address = at as u64;
+        let mut matching = heaps.iter().filter(|&&(start, stop, _)| start < end && address < stop);
+        let &(start, stop, ptr) = matching.next()?;
+        if matching.next().is_some() || address < start || end > stop
+            || at % 32 != 0 || (address - start) % 32 != 0
+        {
+            return None;
+        }
+        let heap = unsafe { &*(ptr as *const Heap) };
+        if heap.desc.kind != VIEWS_KIND || heap.memory.is_some() {
+            return None;
+        }
+        let notes = heap.notes?;
+        let index = ((address - start) / 32) as usize;
+        (index < notes.hook.limit()).then_some((ptr, notes, index))
+    };
+    let Some((src_heap, notes, src_index)) = record(scratch) else { return false };
+    let Some((dst_heap, _, dst_index)) = record(destination) else { return false };
+    if src_heap != dst_heap { return false; }
+    let Ok(_handoff) = notes.handoff.try_lock() else { return false };
+    if src_index >= notes.hook.limit() || dst_index >= notes.hook.limit() {
+        return false;
+    }
+    let writable = |at: usize| {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery};
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
+            && (info.BaseAddress as usize).checked_add(info.RegionSize).is_some_and(|end| at + 32 <= end)
+    };
+    if !writable(scratch) || !writable(destination) {
+        return false;
+    }
+
+    // The ordinary synthetic create writes only the first three words;
+    // CopyDescriptorsSimple copies all 32 bytes, including the old tail.
+    // Snapshot the entire resulting record before either destination
+    // store, so even a reused scratch slot cannot substitute another view.
+    let [i, generation] = words_for(View::Placed(false, resource, desc));
+    let words = [VIEW_TAG, i, generation];
+    let mut bytes = unsafe { (scratch as *const [u8; 32]).read_unaligned() };
+    for (n, word) in words.into_iter().enumerate() {
+        bytes[n * 4..n * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    crate::calllog::note2(crate::calllog::PLACED_SRV, [0; 3], scratch as u64,
+        resource.as_ptr().cast(), 56, desc.as_ptr().cast(), 64);
+    unsafe {
+        (scratch as *mut [u32; 3]).write_unaligned(words);
+    }
+    crate::calllog::note(crate::calllog::COPY_SIMPLE,
+        [1, destination as u64, scratch as u64, 0], 0, std::ptr::null(), 0);
+    unsafe { (destination as *mut [u8; 32]).write_unaligned(bytes) };
+    notify::written_at(6, scratch, 32);
+    notify::written_at(6, destination, 32);
+    // Like sync_heaps, keep the heap and handoff alive while mirroring.
+    // No mapping guard crosses the host mirror's potential allocation
+    // path, and the exact words, not a potentially remapped address, are
+    // supplied to that mirror.
+    drop(mapping);
+    let heap = unsafe { &*(src_heap as *const Heap) };
+    for (index, handle) in [(src_index, scratch), (dst_index, destination)] {
+        let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+        match heap.host.get() {
+            None => pending.push(index as u32),
+            Some(host) => {
+                drop(pending);
+                if let Some(host) = host {
+                    let _ = host.mirror_snapshot(index as u32, handle as u64, words);
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.
@@ -2132,6 +2242,79 @@ mod tests {
     fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
         let extended = Extended(desc, placement);
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scratch_transaction53_matches_real_device_create_copy_and_notifies() {
+        const CHILD: &str = "VICTORY_TEST_SCRATCH_TRANSACTION53";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "descriptor::tests::scratch_transaction53_matches_real_device_create_copy_and_notifies", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        #[repr(align(32))]
+        struct Records([[u8; 32]; 8]);
+        let mut records = Records([[0x77; 32]; 8]);
+        records.0[0] = std::array::from_fn(|i| i as u8);
+        records.0[2] = records.0[0];
+        let start = records.0.as_mut_ptr() as usize;
+        notify::enable(false);
+        let mk = |at: usize, count| {
+            let mut h = std::ptr::null();
+            assert_eq!(create(HeapDesc { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 1 },
+                Placement { address: at as u64, size: u64::from(count) * 32 }, &mut h), S_OK);
+            h
+        };
+        let a = mk(start, 4);
+        let b = mk(start + 128, 4);
+        let notes = heap(a).notes.unwrap();
+        let other = heap(b).notes.unwrap();
+        let device = crate::device::device();
+        let resource = [1, 0, 0, 0, 0x7fc, 0, 1, 0x10001, 0, 0, 0, 0, 0, 0];
+        let desc = [0, 1, 0x1688, 0, 0, 0, 1, 0x7fc, 0, 0, 0x12340000, 0, 0, 0, 0, 0];
+        create_placed_srv(device, &resource, &desc, start as u64);
+        copy_simple(device, 1, (start + 32) as u64, start as u64, 0);
+        let expected = records.0[1];
+        assert_eq!(records.0[0], expected);
+        heap(a).pending.lock().unwrap().clear();
+        let execute = |src, dst| unsafe { scratch_placed_copy(device as usize, resource, desc, src, dst) };
+        crate::calllog::ANY.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (handled, log) = crate::calllog::scope(|| execute(start + 64, start + 96));
+        assert!(handled);
+        assert_eq!(records.0[2], expected);
+        assert_eq!(records.0[3], expected);
+        assert_eq!(notes.hook.take(), vec![2, 3]);
+        assert!(other.hook.take().is_empty());
+        assert_eq!(*heap(a).pending.lock().unwrap(), vec![2, 3]);
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].slot, crate::calllog::PLACED_SRV);
+        assert_eq!(log[0].handle, (start + 64) as u64);
+        assert_eq!(log[1].slot, crate::calllog::COPY_SIMPLE);
+        assert_eq!(log[1].args, [1, (start + 96) as u64, (start + 64) as u64, 0]);
+        assert_eq!(view((start + 96) as u64), Some(View::Placed(false, resource, desc)));
+        let saved = records.0;
+        for (src, dst) in [(start + 1, start + 32), (start, start + 128), (start + 128, start),
+            (start, start + 127), (start, start + 256), (0, start), (start, usize::MAX - 15)] {
+            assert!(!execute(src, dst));
+        }
+        assert!(!unsafe { scratch_placed_copy(1, resource, desc, start, start + 32) });
+        {
+            let _handoff = notes.handoff.lock().unwrap();
+            assert!(!execute(start, start + 32));
+            notes.split(2);
+        }
+        assert!(!execute(start, start + 64));
+        assert!(!execute(start + 64, start));
+        assert_eq!(records.0, saved);
+        assert!(notes.hook.take().is_empty());
+        assert!(other.hook.take().is_empty());
+        release(a);
+        assert!(!execute(start, start + 32));
+        release(b);
+        assert_eq!(records.0, saved);
     }
 
     #[cfg(windows)]
