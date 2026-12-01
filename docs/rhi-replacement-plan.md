@@ -721,6 +721,21 @@ native wait-memory pinning or ring pressure wake contract. No
 runtime validation is implied; the stricter scheduling policy
 remains disabled by default.
 
+The queue's asynchronous jobs and asks retain a live queue reference
+and use a monotonic queue identity for scheduling and planner state
+instead of a reusable address. Each successful late host send in
+strict mode publishes an exact landing receipt in the existing
+ordered flight line, after that flight's deferred writes and
+readbacks. Completion of a different flight or mere destruction of
+a receipt does not satisfy it. Waits and asynchronous presents
+check their own queue's most recent receipt before passing; an older
+concurrent caller cannot overwrite a newer receipt. Split sends
+return the last actual flight's receipt, after all earlier flights
+in that send. No extra GPU wait or global queue drain is introduced
+by the receipt check. The original native-memory wait address
+ownership and original allocator-pressure lifecycle still require
+completion and runtime comparison.
+
 ### Guarded close-thread tracker operations
 
 Four independent default-off switches add the original packet and chain

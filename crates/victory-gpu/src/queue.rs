@@ -41,6 +41,10 @@ struct Queue {
     /// reached, in order; it runs when the fence gets there.
     #[cfg(windows)]
     held: std::sync::Mutex<Vec<Held>>,
+    #[cfg(windows)]
+    identity: usize,
+    #[cfg(windows)]
+    last_landing: std::sync::Mutex<Option<crate::host::Landing>>,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
@@ -73,7 +77,48 @@ impl Drop for Queue {
 }
 
 #[cfg(windows)]
-struct WaitingPin(This);
+pub(super) struct WaitingPin(This);
+
+#[cfg(windows)]
+impl WaitingPin {
+    /// Caller already owns a live queue reference.
+    pub(super) fn new(this: This)->Self{
+        object::add_ref(this);
+        Self(this)
+    }
+    pub(super) fn key(&self)->usize {queue(self.0).identity}
+    pub(super) fn at(&self)->usize {self.0 as usize}
+    pub(super) fn kind(&self)->u32 {queue(self.0).kind}
+    pub(super) fn prior_landed(&self)->bool {queue(self.0).prior_landed()}
+    pub(super) fn record_landing(&self,receipt:Option<crate::host::Landing>){
+        queue(self.0).record_landing(receipt);
+    }
+}
+
+#[cfg(windows)]
+impl Clone for WaitingPin {
+    fn clone(&self)->Self{Self::new(self.0)}
+}
+
+#[cfg(windows)]
+impl Queue {
+    fn prior_landed(&self)->bool{
+        self.prior_landed_for(strict_wait_evidence())
+    }
+    fn prior_landed_for(&self,strict:bool)->bool{
+        !strict || lock(&self.last_landing).as_ref().is_none_or(|r|r.landed())
+    }
+    fn record_landing(&self,receipt:Option<crate::host::Landing>){
+        if let Some(receipt)=receipt{
+            let mut last=lock(&self.last_landing);
+            // Concurrent callers can return from their actual host sends
+            // out of order. Never replace a newer receipt with an older one.
+            if last.as_ref().is_none_or(|r|r.number()<receipt.number()){
+                *last=Some(receipt);
+            }
+        }
+    }
+}
 
 #[cfg(windows)]
 impl Drop for WaitingPin {
@@ -204,7 +249,8 @@ fn submit_cut(this: This, lists: &[This]) {
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
-        crate::host::two_queues::for_title(Some(queue(this).kind), 0, || host.execute_late(taken, order));
+        let receipt=crate::host::two_queues::for_title(Some(queue(this).kind), 0, || host.execute_late(taken, order));
+        queue(this).record_landing(receipt);
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -377,11 +423,11 @@ pub(crate) fn release_held(all: bool) {
                 match held.first() {
                     None => break,
                     Some(Held::Wait(fence, value))
-                        if !all && crate::fence::completed(fence.this()) < *value =>
+                        if !all && (!pin.prior_landed() || crate::fence::completed(fence.this()) < *value) =>
                     {
                         break;
                     }
-                    Some(Held::Value(wait)) if !all && !value_met(wait) => break,
+                    Some(Held::Value(wait)) if !all && (!pin.prior_landed() || !value_met(wait)) => break,
                     Some(_) => {}
                 }
                 match held.remove(0) {
@@ -427,7 +473,8 @@ pub(crate) fn release_held(all: bool) {
                         {
                             // Not waited for: the host keeps the lists
                             // until they are settled.
-                            crate::host::two_queues::for_title(kind_of(q), 0, || host.execute_late(lists, order));
+                            let receipt=crate::host::two_queues::for_title(Some(pin.kind()), 0, || host.execute_late(lists, order));
+                            pin.record_landing(receipt);
                         } else {
                             let ran = {
                                 let runs: Vec<&crate::host::HostList> =
@@ -555,6 +602,14 @@ pub(crate) extern "system" fn create(
         desc,
         #[cfg(windows)]
         held: Default::default(),
+        #[cfg(windows)]
+        identity: {
+            static NEXT:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(1);
+            NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1))
+                .unwrap_or_else(|_|crate::host::fail(format_args!("queue identity space exhausted")))
+        },
+        #[cfg(windows)]
+        last_landing: Default::default(),
     });
     let made = object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out);
     #[cfg(windows)]
@@ -822,7 +877,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         }
         let behind = {
             let mut held = lock(&queue(this).held);
-            let behind = !held.is_empty() || now < value;
+            let behind = !held.is_empty() || now < value || !queue(this).prior_landed();
             if behind && waits() {
                 held.push(Held::Wait(crate::fence::FenceRef::new(fence), value));
             }
@@ -1339,6 +1394,45 @@ static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn landing49_exact_queue_generation_and_predecessor(){
+        let mut a=std::ptr::null();
+        let mut b=std::ptr::null();
+        let desc=QueueDesc{kind:0,priority:0,flags:0,nodes:1};
+        assert_eq!(create(std::ptr::null(),&desc,&QUEUE_IIDS[0],&mut a),S_OK);
+        assert_eq!(create(std::ptr::null(),&desc,&QUEUE_IIDS[0],&mut b),S_OK);
+        let first=WaitingPin::new(a);
+        let second=WaitingPin::new(b);
+        assert_ne!(first.key(),second.key());
+        let early=crate::host::test_landing(1);
+        let late=crate::host::test_landing(3);
+        let other=crate::host::test_landing(2);
+        first.record_landing(Some(late.clone()));
+        first.record_landing(Some(early.clone()));
+        second.record_landing(Some(other.clone()));
+        assert!(!queue(a).prior_landed_for(true));
+        assert!(!queue(b).prior_landed_for(true));
+        crate::host::test_complete_landing(&early);
+        crate::host::test_complete_landing(&other);
+        assert!(!queue(a).prior_landed_for(true));
+        assert!(queue(b).prior_landed_for(true));
+        assert!(queue(a).prior_landed_for(false));
+        let key=first.key();
+        assert_eq!(release(a),1);
+        assert_eq!(first.key(),key);
+        crate::host::test_complete_landing(&late);
+        assert!(queue(a).prior_landed_for(true));
+        drop(first);
+        assert_eq!(release(b),1);
+        drop(second);
+        let mut c=std::ptr::null();
+        assert_eq!(create(std::ptr::null(),&desc,&QUEUE_IIDS[0],&mut c),S_OK);
+        assert_ne!(queue(c).identity,key);
+        assert!(queue(c).prior_landed_for(true));
+        assert_eq!(release(c),0);
+    }
 
     #[cfg(windows)]
     #[test]

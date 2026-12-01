@@ -49,7 +49,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::This;
+use super::{This, WaitingPin};
 
 /// One thing in the line: what it stands at, if it does, and what it does.
 pub(super) trait Work: Send {
@@ -443,23 +443,24 @@ type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>
 /// What the title's queues put in the line.
 enum Job {
     /// The queue waits for the fence (its address) to reach the value.
-    Wait(crate::fence::FenceRef, u64),
+    Wait(WaitingPin, crate::fence::FenceRef, u64),
     /// A part of a submission to the queue (its address) waits for a memory
     /// value.
-    Value(usize, crate::list::ValueWait),
+    Value(WaitingPin, crate::list::ValueWait),
     /// A submission, or a part of one: the lists' host sides and the order
     /// they run in.
-    Run(usize, Vec<crate::list::Detached>, Vec<usize>),
+    Run(WaitingPin, Vec<crate::list::Detached>, Vec<usize>),
     /// A submission whose lists are being translated ([`crate::list::thin`]):
     /// the parts of it are known when they are.
-    Lists(usize, Recordings),
+    Lists(WaitingPin, Recordings),
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
     /// begin in the order, and the signals given behind them.
-    Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(crate::fence::FenceRef, u64)>),
+    Joined(WaitingPin, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(crate::fence::FenceRef, u64)>),
     /// A signal of the queue's.
-    Signal(crate::fence::FenceRef, u64),
+    Signal(WaitingPin, crate::fence::FenceRef, u64),
     /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
     Present(
+        WaitingPin,
         Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
         Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
         super::Shown,
@@ -472,8 +473,9 @@ enum Job {
 unsafe impl Send for Job {}
 
 enum Ask {
-    Wait(crate::fence::FenceRef, u64),
-    Value(crate::list::ValueWait),
+    Wait(WaitingPin, crate::fence::FenceRef, u64),
+    Value(WaitingPin, crate::list::ValueWait),
+    Landing(WaitingPin),
     Lists(Recordings),
 }
 
@@ -482,9 +484,10 @@ impl Work for Job {
 
     fn ask(&self) -> Option<Ask> {
         match self {
-            Job::Wait(fence, value) => Some(Ask::Wait(fence.clone(), *value)),
-            Job::Value(_, wait) => Some(Ask::Value(*wait)),
+            Job::Wait(queue, fence, value) => Some(Ask::Wait(queue.clone(),fence.clone(), *value)),
+            Job::Value(queue, wait) => Some(Ask::Value(queue.clone(),*wait)),
             Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
+            Job::Present(queue,..) if super::strict_wait_evidence()=>Some(Ask::Landing(queue.clone())),
             _ => None,
         }
     }
@@ -498,7 +501,7 @@ impl Work for Job {
             return vec![self];
         };
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
-        let mut jobs = jobs_of(queue as This, &lists);
+        let mut jobs = jobs_of(&queue, &lists);
         // The front may reset as soon as the recording is submitted. Keep
         // resource owners in each detached part, not in the reusable wrapper.
         let resources = crate::list::thin::submission_resources(&recordings);
@@ -550,8 +553,9 @@ impl Work for Job {
 
     fn met(ask: &Ask) -> bool {
         match ask {
-            Ask::Wait(fence, value) => crate::fence::completed(fence.this()) >= *value,
-            Ask::Value(wait) => super::value_met(wait),
+            Ask::Wait(queue,fence, value) => queue.prior_landed() && crate::fence::completed(fence.this()) >= *value,
+            Ask::Value(queue,wait) => queue.prior_landed() && super::value_met(wait),
+            Ask::Landing(queue)=>queue.prior_landed(),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
         }
     }
@@ -577,8 +581,8 @@ impl Work for Job {
         }
         // Nothing but waits and signals that a submission may follow.
         let (queue, count, lists, signals) = match self {
-            Job::Run(queue, lists, order) => (*queue, 1, (&*lists, &*order), &[][..]),
-            Job::Joined(queue, lists, order, parts, signals) => (*queue, 1 + parts.len(), (&*lists, &*order), &signals[..]),
+            Job::Run(queue, lists, order) => (queue.clone(), 1, (&*lists, &*order), &[][..]),
+            Job::Joined(queue, lists, order, parts, signals) => (queue.clone(), 1 + parts.len(), (&*lists, &*order), &signals[..]),
             _ => return Err(next),
         };
         let hosts = || lists.1.iter().map(|&i| lists.0[i].host());
@@ -592,10 +596,10 @@ impl Work for Job {
                 // Met by a flight in the air: on a queue of its own the
                 // submission would wait for it.
                 if ahead && crate::host::two_queues::on() && !hosts().any(|list| crate::host::will_meet(list, wait)) {
-                    crate::host::two_queues::value_passed(queue, wait);
+                    crate::host::two_queues::value_passed(queue.key(), wait);
                 }
             }
-            Job::Wait(fence, value) => {
+            Job::Wait(_,fence, value) => {
                 if crate::fence::completed(fence.this()) < *value && !signals.iter().any(|(f, v)| f.this() == fence.this() && *v >= *value) {
                     return Err(next);
                 }
@@ -609,7 +613,7 @@ impl Work for Job {
             }
             Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(next),
         }
-        let taken = std::mem::replace(self, Job::Run(0, Vec::new(), Vec::new()));
+        let taken = std::mem::replace(self, Job::Run(queue, Vec::new(), Vec::new()));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
             Job::Run(queue, lists, order) => (queue, lists, order, Vec::new(), Vec::new()),
             Job::Joined(queue, lists, order, parts, signals) => (queue, lists, order, parts, signals),
@@ -626,7 +630,7 @@ impl Work for Job {
                 lists.extend(more);
                 STATS[JOINED].fetch_add(1, Relaxed);
             }
-            Job::Signal(fence, value) => signals.push((fence, value)),
+            Job::Signal(_,fence, value) => signals.push((fence, value)),
             _ => {}
         }
         *self = Job::Joined(queue, lists, order, parts, signals);
@@ -654,29 +658,37 @@ impl Work for Job {
             Job::Wait(..) | Job::Lists(..) => {}
             Job::Value(queue, wait) => {
                 if !forced && !super::strict_wait_evidence() {
-                    crate::host::two_queues::value_passed(queue, &wait);
+                    crate::host::two_queues::value_passed(queue.key(), &wait);
                 }
             }
             Job::Run(queue, lists, order) => {
                 #[cfg(feature = "diagnostics")]
-                crate::capture::op(queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
-                let after = crate::host::two_queues::take_after(queue);
-                crate::host::two_queues::for_title(super::kind_of(queue), after, || match crate::host::host() {
+                crate::capture::op(queue.at(), || format!("RUN submission of {} lists (its thread's)", order.len()));
+                let after = crate::host::two_queues::take_after(queue.key());
+                let receipt=crate::host::two_queues::for_title(Some(queue.kind()), after, || match crate::host::host() {
                     Some(host) => host.execute_late(lists, order),
-                    None => drop(lists),
+                    None => {
+                        if super::strict_wait_evidence(){crate::host::fail(format_args!("strict queue has no host"));}
+                        drop(lists);None
+                    },
                 });
+                queue.record_landing(receipt);
                 QUEUED.fetch_sub(1, Relaxed);
             }
             Job::Joined(queue, lists, order, parts, signals) => {
                 #[cfg(feature = "diagnostics")]
-                crate::capture::op(queue, || {
+                crate::capture::op(queue.at(), || {
                     format!("RUN {} parts of submissions in one, {} lists (its thread's)", 1 + parts.len(), order.len())
                 });
-                let after = crate::host::two_queues::take_after(queue);
-                crate::host::two_queues::for_title(super::kind_of(queue), after, || match crate::host::host() {
+                let after = crate::host::two_queues::take_after(queue.key());
+                let receipt=crate::host::two_queues::for_title(Some(queue.kind()), after, || match crate::host::host() {
                     Some(host) => host.execute_parts(lists, order, &parts),
-                    None => drop(lists),
+                    None => {
+                        if super::strict_wait_evidence(){crate::host::fail(format_args!("strict joined queue has no host"));}
+                        drop(lists);None
+                    },
                 });
+                queue.record_landing(receipt);
                 // (A part that had no list is one all the same.)
                 QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
                 for (fence, value) in signals {
@@ -685,12 +697,13 @@ impl Work for Job {
                     }
                 }
             }
-            Job::Signal(fence, value) => {
+            Job::Signal(queue,fence, value) => {
                 if !crate::host::late_signal(fence.this() as usize, value) {
                     crate::fence::set(fence.this(), value);
                 }
+                drop(queue);
             }
-            Job::Present(texture, overlay, shown) => {
+            Job::Present(_,texture, overlay, shown) => {
                 if let Some((texture, state)) = texture {
                     // (Where its lists were not translated when the title
                     // presented: the state they left it in.)
@@ -855,7 +868,7 @@ pub(super) fn drain() {
 
 /// A submission of `lists` to queue `this`.
 pub(super) fn submit(this: This, lists: &[This]) {
-    let queue = this as usize;
+    let queue = WaitingPin::new(this);
     if crate::list::thin::on() {
         let recordings = crate::list::thin::submitted(lists);
         if recordings.is_empty() {
@@ -864,17 +877,17 @@ pub(super) fn submit(this: This, lists: &[This]) {
         let before = QUEUED.fetch_add(1, Relaxed);
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
-        LANE.push(queue, [Job::Lists(queue, recordings)]);
+        LANE.push(queue.key(), [Job::Lists(queue, recordings)]);
         room(before + 1);
         return;
     }
-    let jobs = jobs_of(this, lists);
+    let jobs = jobs_of(&queue, lists);
     let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
     let before = QUEUED.fetch_add(runs, Relaxed);
     STATS[RUNS].fetch_add(runs, Relaxed);
     STATS[DEPTH].fetch_add(before, Relaxed);
     STATS[DEEPEST].fetch_max(before + runs, Relaxed);
-    LANE.push(queue, jobs);
+    LANE.push(queue.key(), jobs);
     room(before + runs);
 }
 
@@ -889,13 +902,12 @@ fn room(queued: u64) {
 }
 
 /// What a submission of `lists` is in the line.
-fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
-    let queue = this as usize;
+fn jobs_of(queue: &WaitingPin, lists: &[This]) -> Vec<Job> {
     // In one piece up to the first list that waits for a memory value, as
     // `super::submit_cut` runs them; the rest part by part.
     let first = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
     #[cfg(feature = "diagnostics")]
-    crate::capture::op(queue, || {
+    crate::capture::op(queue.at(), || {
         let named: Vec<String> = lists
             .iter()
             .map(|&l| match crate::list::host_list(l) {
@@ -905,18 +917,18 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
             .collect();
         format!(
             "SUBMIT queue kind {} lists {named:?} to the line (the first {first} in one piece)",
-            super::queue(this).kind
+            queue.kind()
         )
     });
     let mut jobs: Vec<Job> = Vec::new();
     if first > 0 {
         let (taken, order) = crate::list::detach(&lists[..first]);
-        jobs.push(Job::Run(queue, taken, order));
+        jobs.push(Job::Run(queue.clone(), taken, order));
     }
     if first < lists.len() {
         for (waits, taken, order) in crate::list::detach_parts(&lists[first..]) {
-            jobs.extend(waits.into_iter().map(|wait| Job::Value(queue, wait)));
-            jobs.push(Job::Run(queue, taken, order));
+            jobs.extend(waits.into_iter().map(|wait| Job::Value(queue.clone(), wait)));
+            jobs.push(Job::Run(queue.clone(), taken, order));
         }
     }
     jobs
@@ -925,7 +937,8 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
 /// A signal of queue `this`: behind what it has in the line; if that is
 /// nothing, behind the flights in the air, or now.
 pub(super) fn signal(this: This, fence: This, value: u64) {
-    LANE.push_behind(this as usize, false, Job::Signal(crate::fence::FenceRef::new(fence), value), || {
+    let queue=WaitingPin::new(this);
+    LANE.push_behind(queue.key(), false, Job::Signal(queue,crate::fence::FenceRef::new(fence), value), || {
         if !crate::host::late_signal(fence as usize, value) {
             crate::fence::set(fence, value);
         }
@@ -935,8 +948,9 @@ pub(super) fn signal(this: This, fence: This, value: u64) {
 /// Queue `this` waits for `fence`: nothing if it has nothing in the line and
 /// the fence is there already.
 pub(super) fn wait(this: This, fence: This, value: u64) {
-    let always = crate::fence::completed(fence) < value;
-    LANE.push_behind(this as usize, always, Job::Wait(crate::fence::FenceRef::new(fence), value), || {});
+    let queue=WaitingPin::new(this);
+    let always = crate::fence::completed(fence) < value || !queue.prior_landed();
+    LANE.push_behind(queue.key(), always, Job::Wait(queue,crate::fence::FenceRef::new(fence), value), || {});
 }
 
 /// A present on queue `this` of `texture`, in the state the lists recorded so
@@ -949,7 +963,8 @@ pub(super) fn present(
 ) {
     QUEUED.fetch_add(1, Relaxed);
     STATS[PRESENTS].fetch_add(1, Relaxed);
-    LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
+    let queue=WaitingPin::new(this);
+    LANE.push(queue.key(), [Job::Present(queue,texture, overlay, shown)]);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(frames_most());
@@ -985,6 +1000,33 @@ pub(super) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn landing49_actual_wait_ask_retains_queue_and_fence(){
+        let mut q=std::ptr::null();
+        let mut f=std::ptr::null();
+        let desc=super::super::QueueDesc{kind:2,priority:0,flags:0,nodes:0};
+        assert_eq!(super::super::create(std::ptr::null(),&desc,&super::super::QUEUE_IIDS[0],&mut q),crate::object::S_OK);
+        assert_eq!(crate::fence::create(std::ptr::null(),0,0,&crate::fence::FENCE_IIDS[0],&mut f),crate::object::S_OK);
+        let job=Job::Wait(WaitingPin::new(q),crate::fence::FenceRef::new(f),5);
+        let ask=job.ask().unwrap();
+        assert_eq!(super::super::release(q),2);
+        let release=crate::object::slot::<extern "system" fn(This)->u32>(f,0x10);
+        assert_eq!(release(f),2);
+        drop(job);
+        let Ask::Wait(queue,fence,value)=&ask else{panic!("wrong ask")};
+        assert_eq!(queue.kind(),2);
+        assert_eq!(*value,5);
+        assert!(!Job::met(&ask));
+        crate::fence::set(fence.this(),5);
+        assert!(Job::met(&ask));
+        let key=queue.key();
+        drop(ask);
+        let mut next=std::ptr::null();
+        assert_eq!(super::super::create(std::ptr::null(),&desc,&super::super::QUEUE_IIDS[0],&mut next),crate::object::S_OK);
+        assert_ne!(super::super::queue(next).identity,key);
+        assert_eq!(super::super::release(next),0);
+    }
 
     type Log = Arc<Mutex<Vec<String>>>;
 

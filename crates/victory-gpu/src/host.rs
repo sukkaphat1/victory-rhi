@@ -3092,6 +3092,48 @@ struct Flight {
     texture_back_ranges: Vec<(usize, usize)>,
 }
 
+/// Exact one-flight receipt, published only after a real host send and
+/// signalled by its landing item after the flight's CPU memory effects.
+/// Dropping it or completing some other flight cannot satisfy it.
+pub(crate) struct LandingReceipt {
+    number:u64,
+    done:std::sync::atomic::AtomicBool,
+}
+impl LandingReceipt {
+    fn new(number:u64)->Self{Self{number,done:std::sync::atomic::AtomicBool::new(false)}}
+    pub(crate) fn number(&self)->u64{self.number}
+    pub(crate) fn landed(&self)->bool {self.done.load(Ordering::Acquire)}
+    fn complete(&self){self.done.store(true,Ordering::Release);}
+}
+pub(crate) type Landing = std::sync::Arc<LandingReceipt>;
+
+#[cfg(test)]
+pub(crate) fn test_landing(number:u64)->Landing{
+    std::sync::Arc::new(LandingReceipt::new(number))
+}
+#[cfg(test)]
+pub(crate) fn test_complete_landing(receipt:&Landing){receipt.complete();}
+
+#[cfg(test)]
+#[test]
+fn landing49_completion_marker_follows_its_real_fence_and_writes(){
+    let a=test_landing(4);
+    let b=test_landing(5);
+    let line=[Some(20),None,None,Some(21),None,None];
+    assert_eq!(landable(&line,19),0);
+    assert_eq!(landable(&line,20),3);
+    assert!(!a.landed() && !b.landed());
+    // The completed prefix contains the first flight, its write, then
+    // its exact receipt. Dropping an unrelated receipt is not completion.
+    a.complete();
+    assert!(a.landed());
+    assert!(!b.landed());
+    assert_eq!(landable(&line[3..],20),0);
+    assert_eq!(landable(&line[3..],21),3);
+    b.complete();
+    assert!(b.landed());
+}
+
 /// One thing in the line of what waits for the card, in order.
 enum Late {
     Run(Flight),
@@ -3099,6 +3141,8 @@ enum Late {
     Write(usize, crate::queue::Written, usize),
     /// A fence (its address) signalled behind the flights before it.
     Signal(crate::fence::FenceRef, u64),
+    /// Ordered immediately after this flight's writes/readbacks.
+    Complete(Landing),
 }
 
 struct Line {
@@ -5481,6 +5525,10 @@ impl Host {
                     crate::fence::set(fence.this(), value);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
+                Late::Complete(receipt) => {
+                    receipt.complete();
+                    telling
+                }
             };
         }
         if last > 0 {
@@ -5687,49 +5735,55 @@ impl Host {
     /// the air, at the next point where what they do can be observed
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
-    pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>) {
-        self.execute_parts(lists, order, &[]);
+    pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>) -> Option<Landing> {
+        self.execute_parts(lists, order, &[])
     }
 
     /// [`Host::execute_late`] of parts of submissions in one: another begins
     /// at each place of `order` in `parts` ([`joins`]).
-    pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+    pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) -> Option<Landing> {
         if order.is_empty() {
+            if crate::queue::strict_wait_evidence() && !lists.is_empty() {
+                fail(format_args!("strict queue submission has owners but no actual execution order"));
+            }
             crate::list::recycle(lists, &order);
-            return;
+            return None;
         }
         late_threads();
         if let Some(cut) = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             card_steps::cut_for(&runs)
         } {
-            match split(lists, order, cut) {
+            return match split(lists, order, cut) {
                 Ok([(lists, order), (more, behind)]) => {
                     let first: Vec<usize> = parts.iter().copied().filter(|&p| p < cut).collect();
                     let second: Vec<usize> = parts.iter().filter(|&&p| p > cut).map(|p| p - cut).collect();
                     self.execute_parts(lists, order, &first);
-                    self.execute_parts(more, behind, &second);
+                    self.execute_parts(more, behind, &second)
                 }
                 Err((lists, order)) => self.send_late(lists, order, parts),
-            }
-            return;
+            };
         }
-        self.send_late(lists, order, parts);
+        self.send_late(lists, order, parts)
     }
 
-    fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+    fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) -> Option<Landing> {
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             self.submit(&runs, parts, true)
         };
         let Some((mut submitted, sent)) = sent else {
+            if crate::queue::strict_wait_evidence() {
+                fail(format_args!("strict queue submission has no genuine host send"));
+            }
             // (Not reached: a submission sent ahead always comes back.)
             crate::list::recycle(lists, &order);
-            return;
+            return None;
         };
         let after = std::time::Instant::now();
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        let receipt=crate::queue::strict_wait_evidence().then(||std::sync::Arc::new(LandingReceipt::new(sent.number)));
         let most = {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;
@@ -5753,6 +5807,7 @@ impl Host {
                 texture_back_ranges: sent.texture_back_ranges,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
+            if let Some(receipt)=&receipt {items.push(Late::Complete(receipt.clone()));}
             *flying >= late_most()
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -5773,6 +5828,7 @@ impl Host {
         let _landing = crate::timeline::span("landed lists reset and given back");
         land();
         AFTER_SEND.fetch_add(after.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        receipt
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -5957,6 +6013,7 @@ impl Host {
                     }
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
                     Late::Signal(fence, value) => crate::fence::set(fence.this(), value),
+                    Late::Complete(receipt) => receipt.complete(),
                 }
             }
             if last > 0 {

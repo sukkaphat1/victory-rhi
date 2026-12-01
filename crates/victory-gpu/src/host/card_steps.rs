@@ -271,7 +271,7 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                 to: *at + *bytes,
                 copy: false,
             }),
-            Late::Signal(..) => {}
+            Late::Signal(..) | Late::Complete(..) => {}
         }
     }
     out
