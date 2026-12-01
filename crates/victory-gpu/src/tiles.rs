@@ -764,6 +764,14 @@ fn required_transaction<T>(
     submit: impl FnOnce(&RequiredReservations<T>) -> MappingResult,
 ) -> Option<(MappingResult, RequiredReservations<T>)> {
     let reserved = reserve_required_groups(wanted, allocate, &mut rollback)?;
+    submit_required_transaction(reserved, rollback, submit)
+}
+
+fn submit_required_transaction<T>(
+    reserved: RequiredReservations<T>,
+    mut rollback: impl FnMut(T),
+    submit: impl FnOnce(&RequiredReservations<T>) -> MappingResult,
+) -> Option<(MappingResult, RequiredReservations<T>)> {
     let result = submit(&reserved);
     if result == MappingResult::NotSubmitted {
         for (_, slices) in reserved {
@@ -815,6 +823,136 @@ struct Given {
     gpu_written: bool,
     pins: MipPins,
     refreshing: u32,
+    reservation: MappingSlot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MappingStamp {
+    id: u64,
+    requested: u32,
+    upload_held: Option<u32>,
+}
+
+#[derive(Default)]
+struct MappingSlot {
+    next: u64,
+    active: Option<MappingStamp>,
+}
+
+impl MappingSlot {
+    fn claim(&mut self, requested: u32, upload_held: Option<u32>) -> Option<MappingStamp> {
+        if self.active.is_some() { return None; }
+        let id = self.next.checked_add(1)?;
+        self.next = id;
+        let stamp = MappingStamp { id, requested, upload_held };
+        self.active = Some(stamp);
+        Some(stamp)
+    }
+
+    fn release(&mut self, stamp: MappingStamp) -> bool {
+        if self.active != Some(stamp) { return false; }
+        self.active = None;
+        true
+    }
+
+    fn permits_refresh(&self, held: u32) -> bool {
+        self.active.is_none_or(|stamp| held & !stamp.requested == 0
+            && stamp.upload_held.is_none_or(|expected| expected == held))
+    }
+}
+
+struct MappingClaim {
+    owner: Arc<Tiled>,
+    stamp: MappingStamp,
+}
+
+impl Drop for MappingClaim {
+    fn drop(&mut self) {
+        let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(given.reservation.release(self.stamp), "stale mapping reservation");
+    }
+}
+
+/// Drop returns only reservations that have not crossed the queue boundary.
+/// Taking the parts transfers that obligation to the submission code.
+struct UnissuedReservations<T, R: FnMut(T)> {
+    parts: Option<RequiredReservations<T>>,
+    rollback: R,
+}
+
+impl<T, R: FnMut(T)> UnissuedReservations<T, R> {
+    fn new(parts: RequiredReservations<T>, rollback: R) -> Self {
+        Self { parts: Some(parts), rollback }
+    }
+
+    fn take(&mut self) -> RequiredReservations<T> {
+        self.parts.take().expect("unissued mapping reservation")
+    }
+}
+
+impl<T, R: FnMut(T)> Drop for UnissuedReservations<T, R> {
+    fn drop(&mut self) {
+        if let Some(reserved) = self.parts.take() {
+            for (_, slices) in reserved {
+                for part in slices.into_iter().flatten() { (self.rollback)(part); }
+            }
+        }
+    }
+}
+
+/// Exclusive, unissued reservation for an exact native generation.
+/// The native owner does not retain this object; the caller may store it
+/// beside an unpublished HostTexture without a reference cycle.
+pub(crate) struct MappingReservation {
+    // Drop order matters: return unissued leases before unlocking the
+    // mapping claim and allowing another owner to reserve.
+    reserved: UnissuedReservations<(ID3D12Heap, TileLease), fn((ID3D12Heap, TileLease))>,
+    claim: MappingClaim,
+    texture: ID3D12Resource,
+    device: ID3D12Device,
+    before: u32,
+}
+
+// SAFETY: the D3D12 objects are free-threaded, and the exclusive claim
+// and its leases can only be consumed once.
+unsafe impl Send for MappingReservation {}
+
+impl MappingReservation {
+    /// Only call at the serialized ordinary submission boundary.
+    /// The token is consumed; failed preflight cannot later be retried.
+    pub(crate) fn map(mut self) -> RequiredMapping {
+        let Some(host) = host() else { return self.claim.owner.unavailable_mapping(); };
+        let owner = self.claim.owner.clone();
+        let stamp = self.claim.stamp;
+        let mut given = owner.given.lock().unwrap_or_else(|e| e.into_inner());
+        if given.failed { return RequiredMapping::Uncertain; }
+        if given.reservation.active != Some(stamp)
+            || !owner.matches_native(&self.texture)
+            || host.device.as_raw() != self.device.as_raw()
+            || self.before != owner.every_level() & !owner.without_locked(&given, owner.every_level())
+        {
+            return RequiredMapping::Refused;
+        }
+        if let Some(held) = stamp.upload_held {
+            if !refresh_allowed(held, given.pins.mask(), given.failed, given.gpu_written)
+                || held | owner.card.load(Ordering::Relaxed) != stamp.requested
+            {
+                return RequiredMapping::Refused;
+            }
+        }
+        let reserved = self.reserved.take();
+        let result = owner.submit_required_leases(&mut given, host.queue(), &host.device,
+            &self.texture, self.before, stamp.requested, reserved);
+        match result {
+            RequiredMapping::Ready { mapped, changed } if stamp.upload_held.is_some() => {
+                let held = stamp.upload_held.unwrap();
+                owner.held.store(held, Ordering::Relaxed);
+                let shown = owner.update_required_shown(stamp.requested, mapped);
+                RequiredMapping::Ready { mapped, changed: changed || shown }
+            }
+            other => other,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -957,6 +1095,10 @@ impl MipInitialization {
 /// A host texture made without memory, and the tiles its levels have been
 /// given.
 pub(crate) struct Tiled {
+    // Exact attached native interface identity. The notice clears the
+    // liveness bit before a later unrelated COM object can reuse the address.
+    native: usize,
+    native_attached: AtomicBool,
     /// Tiles of each level that has tiles of its own (level 0 first).
     standard: Vec<u32>,
     standard_widths: Vec<u32>,
@@ -1152,6 +1294,8 @@ impl Tiled {
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(full, Ordering::Relaxed);
         let tiled = retain_tiled(Tiled {
+            native: texture.as_raw() as usize,
+            native_attached: AtomicBool::new(false),
             given: Mutex::new(Given {
                 levels: vec![false; standard.len()],
                 packed: false,
@@ -1163,6 +1307,7 @@ impl Tiled {
                 gpu_written: false,
                 pins: MipPins::default(),
                 refreshing: 0,
+                reservation: MappingSlot::default(),
             }),
             standard,
             standard_widths,
@@ -1224,6 +1369,7 @@ impl Tiled {
     ) -> (bool, bool) {
         let held = held & self.every_level();
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        if given.reservation.active.is_some() { return (false, true); }
         self.held.store(held, Ordering::Relaxed);
         let card = self.card.load(Ordering::Relaxed);
         let named = held | card;
@@ -1271,6 +1417,69 @@ impl Tiled {
         self.map_required_locked(&mut given, queue, device, texture, requested, required, room)
     }
 
+    fn matches_native(&self, texture: &ID3D12Resource) -> bool {
+        self.native != 0 && self.native == texture.as_raw() as usize
+            && self.native_attached.load(Ordering::Acquire)
+    }
+
+    /// Reserve upload coverage without changing the queue or publication
+    /// state. The frozen source's held mask is exact and the caller still
+    /// owns any RefreshPermit needed through copy submission.
+    pub(crate) fn reserve_upload(self: &Arc<Self>, texture: &ID3D12Resource,
+        held: u32, room: bool) -> Result<MappingReservation, RequiredMapping> {
+        self.reserve_mapping(texture, held, 0, room, Some(held))
+    }
+
+    /// Mapping-only reservation, e.g. full-chain prepublication admission.
+    /// It does not claim source contents or GPU-write initialization.
+    pub(crate) fn reserve_required(self: &Arc<Self>, texture: &ID3D12Resource,
+        requested: u32, required: u32, room: bool) -> Result<MappingReservation, RequiredMapping> {
+        self.reserve_mapping(texture, requested, required, room, None)
+    }
+
+    fn reserve_mapping(self: &Arc<Self>, texture: &ID3D12Resource,
+        mut requested: u32, mut required: u32, room: bool,
+        upload_held: Option<u32>) -> Result<MappingReservation, RequiredMapping> {
+        let Some(host) = host() else { return Err(self.unavailable_mapping()); };
+        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        if given.failed { return Err(RequiredMapping::Uncertain); }
+        if given.reservation.active.is_some() || !self.matches_native(texture) {
+            return Err(RequiredMapping::Refused);
+        }
+        if let Some(held) = upload_held {
+            if !refresh_allowed(held, given.pins.mask(), given.failed, given.gpu_written) {
+                return Err(RequiredMapping::Refused);
+            }
+            required = self.card.load(Ordering::Relaxed);
+            requested = held | required;
+        }
+        let before = self.every_level() & !self.without_locked(&given, self.every_level());
+        let wanted = required_groups(&self.standard, self.packed, self.levels,
+            before, requested, required, room).ok_or(RequiredMapping::Refused)?;
+        // Do not make the claim visible until every allocation succeeded.
+        // Given serializes competing mappings throughout the allocation.
+        let reserved = reserve_required_groups(&wanted,
+            |group| self.reserve_group(&host.device, group), return_part)
+            .ok_or_else(|| {
+                GROUP_REFUSED.fetch_add(1, Ordering::Relaxed);
+                RequiredMapping::Refused
+            })?;
+        let Some(stamp) = given.reservation.claim(requested, upload_held) else {
+            for (_, slices) in reserved {
+                for part in slices.into_iter().flatten() { return_part(part); }
+            }
+            return Err(RequiredMapping::Refused);
+        };
+        drop(given);
+        Ok(MappingReservation {
+            reserved: UnissuedReservations::new(reserved, return_part),
+            claim: MappingClaim { owner: self.clone(), stamp },
+            texture: texture.clone(),
+            device: host.device.clone(),
+            before,
+        })
+    }
+
     fn unavailable_mapping(&self) -> RequiredMapping {
         if self.given.lock().unwrap_or_else(|e| e.into_inner()).failed {
             RequiredMapping::Uncertain
@@ -1306,6 +1515,9 @@ impl Tiled {
         device: &ID3D12Device, texture: &ID3D12Resource,
         requested: u32, required: u32, room: bool) -> RequiredMapping {
         if given.failed { return RequiredMapping::Uncertain; }
+        if given.reservation.active.is_some() || !self.matches_native(texture) {
+            return RequiredMapping::Refused;
+        }
         let before = self.every_level() & !self.without_locked(given, self.every_level());
         let Some(wanted) = required_groups(&self.standard, self.packed, self.levels,
             before, requested, required, room) else { return RequiredMapping::Refused; };
@@ -1314,15 +1526,8 @@ impl Tiled {
         }
         // Reserve every group and every slice first. The same pool and
         // required/optional budget decisions as give_locked are used.
-        let Some((result, reserved)) = required_transaction(&wanted, |group| {
-            reserve_slices(self.layers, |_| {
-                group_parts(group.tiles, virtual_streaming(), |left, partial| {
-                    let part = take(device, left, group.required, partial)?;
-                    let n = part.1.runs.iter().map(|run| run.1).sum();
-                    Some((part, n))
-                }, return_part)
-            }, return_part)
-        }, return_part, |reserved| {
+        let Some((result, reserved)) = required_transaction(&wanted,
+            |group| self.reserve_group(device, group), return_part, |reserved| {
             // A single mapping flight covers the entire batch. The queue's
             // preflight (fence creation, available value) precedes every call.
             queue_mapping(device, queue, texture, &mut Vec::new(), || {
@@ -1334,6 +1539,42 @@ impl Tiled {
             GROUP_REFUSED.fetch_add(1, Ordering::Relaxed);
             return RequiredMapping::Refused;
         };
+        self.commit_required_leases(given, result, before, requested, reserved)
+    }
+
+    fn reserve_group(&self, device: &ID3D12Device, group: RequiredGroup)
+        -> Option<Vec<Vec<(ID3D12Heap, TileLease)>>> {
+        reserve_slices(self.layers, |_| {
+            group_parts(group.tiles, virtual_streaming(), |left, partial| {
+                let part = take(device, left, group.required, partial)?;
+                let n = part.1.runs.iter().map(|run| run.1).sum();
+                Some((part, n))
+            }, return_part)
+        }, return_part)
+    }
+
+    fn submit_required_leases(&self, given: &mut Given, queue: &ID3D12CommandQueue,
+        device: &ID3D12Device, texture: &ID3D12Resource, before: u32, requested: u32,
+        reserved: RequiredReservations<(ID3D12Heap, TileLease)>) -> RequiredMapping {
+        if reserved.is_empty() {
+            return RequiredMapping::Ready { mapped: before, changed: false };
+        }
+        let Some((result, reserved)) = submit_required_transaction(reserved, return_part, |reserved| {
+            queue_mapping(device, queue, texture, &mut Vec::new(), || {
+                for (group, slices) in reserved {
+                    self.record_required_group(queue, texture, *group, slices);
+                }
+            })
+        }) else {
+            GROUP_REFUSED.fetch_add(1, Ordering::Relaxed);
+            return RequiredMapping::Refused;
+        };
+        self.commit_required_leases(given, result, before, requested, reserved)
+    }
+
+    fn commit_required_leases(&self, given: &mut Given, result: MappingResult,
+        before: u32, requested: u32, reserved: RequiredReservations<(ID3D12Heap, TileLease)>)
+        -> RequiredMapping {
         // After any queue mutation the leases must stay with this exact
         // native owner, even on failed Signal. Do not publish mapped bits
         // for an uncertain flight and do not return possibly mapped tiles.
@@ -1419,6 +1660,7 @@ impl Tiled {
     ) -> bool {
         let levels = levels & self.every_level();
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        if given.reservation.active.is_some() { return false; }
         let prev = self.card.load(Ordering::Relaxed);
         let changed = self.give_locked(
             &mut given,
@@ -1616,7 +1858,7 @@ impl Tiled {
     /// No refcount or mask may be fabricated for incomplete upload proof.
     pub(crate) fn pin_sampleable(self: &Arc<Self>, requested: u32) -> Option<SampleablePin> {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        if given.refreshing != 0 { return None; }
+        if given.refreshing != 0 || given.reservation.active.is_some() { return None; }
         let completed = self.sampleable_locked(&given);
         if !given.pins.acquire(requested, completed) { return None; }
         SAMPLEABLE_PINS.fetch_add(1, Ordering::Relaxed);
@@ -1626,6 +1868,7 @@ impl Tiled {
     pub(crate) fn begin_refresh(self: &Arc<Self>, held: u32) -> Option<RefreshPermit> {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         if held & !self.every_level() != 0 ||
+            !given.reservation.permits_refresh(held) ||
             !refresh_allowed(held, given.pins.mask(), given.failed, given.gpu_written)
         { return None; }
         given.refreshing = given.refreshing.checked_add(1)?;
@@ -1641,7 +1884,7 @@ impl Tiled {
         if !virtual_streaming() { return 0; }
         let Some(host) = host() else { return 0; };
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        if given.failed || given.refreshing != 0 { return 0; }
+        if given.failed || given.refreshing != 0 || given.reservation.active.is_some() { return 0; }
         let needed = self.held.load(Ordering::Relaxed) | self.card.load(Ordering::Relaxed)
             | self.claimed.load(Ordering::Relaxed) | given.pins.mask();
         let mapped = self.every_level() & !self.without_locked(&given, self.every_level());
@@ -1737,7 +1980,7 @@ impl Tiled {
         may: u32,
         required: u32,
     ) -> bool {
-        if given.failed { return false; }
+        if given.failed || given.reservation.active.is_some() { return false; }
         let has = |level: u32| level < 32 && named & (1 << level) != 0;
         let now = |level: u32| level < 32 && named & may & (1 << level) != 0;
         let first_packed = self.standard.len() as u32;
@@ -1943,7 +2186,9 @@ unsafe extern "system" fn notice_release(this: *mut c_void) -> u32 {
     unsafe {
         let left = (*this.cast::<TileNotice>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
-            drop(Box::from_raw(this.cast::<TileNotice>()));
+            let notice = Box::from_raw(this.cast::<TileNotice>());
+            notice._tiles.native_attached.store(false, Ordering::Release);
+            drop(notice);
         }
         left
     }
@@ -1960,7 +2205,9 @@ fn retain_tiled(tiled: Tiled, attach: impl FnOnce(&IUnknown) -> bool) -> Option<
     let notice = unsafe { IUnknown::from_raw(raw.cast()) };
     // No tile mappings exist yet. If attachment fails, refuse this reserved
     // texture and let the existing committed-texture fallback run.
-    attach(&notice).then_some(tiled)
+    if !attach(&notice) { return None; }
+    tiled.native_attached.store(true, Ordering::Release);
+    Some(tiled)
 }
 
 /// Keeps a two-dimensional shader view (2D or 2D array) from the levels
@@ -2866,10 +3113,11 @@ void look() {
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(TILE, Ordering::Relaxed);
         Tiled {
+            native: 0, native_attached: AtomicBool::new(false),
             standard: vec![1], standard_widths: vec![1], packed: 0, levels: 1, layers: 1, full: TILE,
             given: Mutex::new(Given { levels: vec![false], packed: false, leases: Vec::new(), failed: false,
                 initialized: MipInitialization::default(), upload_fence: None, snapshot: None, gpu_written: false,
-                pins: MipPins::default(), refreshing: 0 }),
+                pins: MipPins::default(), refreshing: 0, reservation: MappingSlot::default() }),
             shown: AtomicU32::new(u32::MAX), held: AtomicU32::new(0),
             card: AtomicU32::new(0), claimed: AtomicU32::new(0),
         }
@@ -2907,6 +3155,82 @@ void look() {
         assert_eq!(required_groups(&standard, 1, 6, 0b000010, 0b000010, 0, false), Some(vec![]));
         assert!(required_groups(&standard, 1, 6, 0b010000, 1, 1, true).is_none());
         assert!(required_groups(&standard, 1, 6, 0, 1, 2, true).is_none());
+    }
+
+    #[test]
+    fn cpu_required_reservation21_claim_excludes_duplicate_and_stale_release() {
+        let owner = Arc::new(ownership_fixture());
+        let stamp = owner.given.lock().unwrap().reservation.claim(1, Some(1)).unwrap();
+        let claim = MappingClaim { owner: owner.clone(), stamp };
+        {
+            let mut given = owner.given.lock().unwrap();
+            assert!(given.reservation.claim(1, None).is_none());
+            assert!(!given.reservation.permits_refresh(2));
+            assert!(given.reservation.permits_refresh(1));
+            assert!(!given.reservation.release(MappingStamp { id: stamp.id + 1, ..stamp }));
+        }
+        // Matching refresh can be frozen while the reservation owns the
+        // future mapping; its normal permit is still independently owned.
+        let refresh = owner.begin_refresh(1).unwrap();
+        assert!(refresh.matches(&owner, 1));
+        assert!(owner.begin_refresh(2).is_none());
+        assert!(owner.pin_sampleable(1).is_none());
+        drop(refresh);
+        drop(claim);
+        let mut given = owner.given.lock().unwrap();
+        let next = given.reservation.claim(1, None).unwrap();
+        assert_ne!(stamp.id, next.id);
+        assert!(!given.reservation.release(stamp));
+        assert!(given.reservation.release(next));
+    }
+
+    #[test]
+    fn cpu_required_reservation21_native_notice_clears_liveness() {
+        let mut notice = None;
+        let owner = retain_tiled(ownership_fixture(), |value| {
+            notice = Some(value.clone());
+            true
+        }).unwrap();
+        assert!(owner.native_attached.load(Ordering::Acquire));
+        drop(notice);
+        // A separately retained Rust tile owner cannot admit a new native
+        // mapping after the original native attachment has been released.
+        assert!(!owner.native_attached.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn cpu_required_reservation21_drop_returns_only_unissued_leases() {
+        use std::cell::RefCell;
+        let pool = RefCell::new(TilePool::new());
+        pool.borrow_mut().heaps.push(Some(Heap { heap: 1u8, free: vec![(0, 12)] }));
+        let prior = pool.borrow_mut().take_runs(0, 2).unwrap();
+        let wanted = required_groups(&[2, 1], 1, 4, 0, 0b1011, 0b1011, true).unwrap();
+        let reserve = || reserve_required_groups(&wanted, |group| {
+            reserve_slices(2, |_| group_parts(group.tiles, true, |left, partial| {
+                let mut p = pool.borrow_mut();
+                let (index, count) = p.space(left, partial)?;
+                Some((p.take_runs(index, count)?, count))
+            }, |lease| { pool.borrow_mut().return_lease(lease, 0, 0); }),
+            |lease| { pool.borrow_mut().return_lease(lease, 0, 0); })
+        }, |lease| { pool.borrow_mut().return_lease(lease, 0, 0); }).unwrap();
+        let rollback = |lease| { pool.borrow_mut().return_lease(lease, 0, 0); };
+        let first = UnissuedReservations::new(reserve(), rollback);
+        assert_eq!(pool.borrow().reserved_bytes(), 10 * TILE);
+        drop(first);
+        assert_eq!(pool.borrow().reserved_bytes(), 2 * TILE);
+        assert_eq!(pool.borrow().live.get(&prior.id), Some(&prior));
+        let mut next = UnissuedReservations::new(reserve(), rollback);
+        let submitted = next.take();
+        drop(next);
+        // Transfer ownership to the queue path before submission. An
+        // uncertain outcome must retain these exact leases, not drop them.
+        let (_, submitted) = submit_required_transaction(submitted, rollback, |_| MappingResult::Uncertain).unwrap();
+        assert_eq!(pool.borrow().reserved_bytes(), 10 * TILE);
+        assert_eq!(submitted.iter().flat_map(|(_, slices)| slices).flatten().count(), 6);
+        for (_, slices) in submitted {
+            for part in slices.into_iter().flatten() { rollback(part); }
+        }
+        assert_eq!(pool.borrow().reserved_bytes(), 2 * TILE);
     }
 
     #[test]
@@ -3494,6 +3818,7 @@ void look() {
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(TILE, Ordering::Relaxed);
         let mut tiled = Tiled {
+            native: 0, native_attached: AtomicBool::new(false),
             // Level 0 demands > HEAP_TILES so `take()` fails deterministically.
             standard: vec![HEAP_TILES + 1, 1],
             standard_widths: vec![HEAP_TILES + 1, 1],
@@ -3512,6 +3837,7 @@ void look() {
                 gpu_written: false,
                 pins: MipPins::default(),
                 refreshing: 0,
+                reservation: MappingSlot::default(),
             }),
             shown: AtomicU32::new(u32::MAX),
             held: AtomicU32::new(0),
