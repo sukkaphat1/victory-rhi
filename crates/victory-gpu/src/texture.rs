@@ -1832,28 +1832,34 @@ impl PreludeUpload {
     /// segment is sent on the ordinary host queue. Nothing is mapped from
     /// a refused/abandoned refresh or from an earlier native generation.
     pub(crate) fn map_reserved(&self) {
-        let (Some(recording), Some(coverage), Some(_)) =
-            (&self.reserved, self.reserved_coverage, &self.strict_source) else { return };
-        let Some(tiled) = recording.on_demand.tiled() else { return };
+        if !self.is_reserved() { return; }
+        // This callback is followed by execution of an already-closed
+        // copy list. Returning silently on a bad identity, permit or
+        // unknown mapping would allow that list to write anyway.
+        let (Some(recording), Some(coverage), Some(_), Some(permit), Some(published)) =
+            (&self.reserved, self.reserved_coverage, &self.strict_source,
+             &self.reserved_refresh, &self.reserved_mapped) else {
+            crate::host::fail(format_args!("reserved upload lacks immutable occurrence ownership"));
+        };
+        let Some(tiled) = self.copy.tiled.as_ref() else {
+            crate::host::fail(format_args!("reserved upload lost its tile owner"));
+        };
+        let Some(held) = coverage.mapping(self.copy.serial, tiled.every_level()) else {
+            crate::host::fail(format_args!("reserved upload coverage is invalid"));
+        };
+        if !permit.matches(tiled, held) || !self.reserved_current(recording) {
+            crate::host::fail(format_args!("reserved upload identity or refresh permit changed during submission"));
+        }
         tiled.invalidate_snapshot();
-        let Some(held) = coverage.mapping(self.copy.serial, tiled.every_level()) else { return };
-        if !self.reserved_current(recording) {
-            if self.reserved_transfer.is_some() {
-                crate::host::fail(format_args!("reserved texture transfer identity changed during submission"));
-            }
-            return;
-        }
         let waiting = recording.on_demand.uploaded(held, self.staging.memory as u64);
-        if let Some(mapped) = &self.reserved_mapped {
-            mapped.store(tiled.mapped_mask(), std::sync::atomic::Ordering::Release);
-        }
+        let Some(mapped) = tiled.mapped_mask_checked() else {
+            crate::host::fail(format_args!("reserved texture mapping ownership is uncertain"));
+        };
+        published.store(mapped, std::sync::atomic::Ordering::Release);
         if waiting {
             crate::descriptor::host::levels_waiting(self.staging.memory as u64);
         }
         if let Some(transfer) = &self.reserved_transfer {
-            let Some(mapped) = tiled.mapped_mask_checked() else {
-                crate::host::fail(format_args!("reserved texture mapping ownership is uncertain"));
-            };
             // A partial mapping retains the normal direct-queue upload.
             // Only full mapping may cross to the COPY queue.
             transfer.send(!waiting && mapped == tiled.every_level());

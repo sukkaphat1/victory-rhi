@@ -1,6 +1,6 @@
 # Experimental texture streaming
 
-The renderer has an independent Direct3D 12 tile allocator, immutable staging, exact native-generation and fence ownership, budget accounting, predictive texture scheduling, and idle mip retirement. The ordinary texture path remains the fallback. Reserved texture admission is deliberately blocked (`RESERVED_VIEW_ADMISSION = false`); a request is not evidence that sparse resources are active. Native title-buffer admission is also unchanged and blocked.
+The renderer has an independent Direct3D 12 tile allocator, immutable staging, exact native-generation and fence ownership, budget accounting, predictive texture scheduling, and idle mip retirement. Descriptor range pins retain the exact texture and mip ownership through the recording lifetime. Array and block-compressed immutable staging covers every slice; GPU copy and resolve initialization is ordered at actual queue submission. A separately gated COPY-queue transfer prepares private command lists and orders its mapping, aliasing, copy, and consuming direct queue through fences. The ordinary texture path remains the fallback. Reserved texture admission and its COPY-queue path are deliberately blocked (`RESERVED_VIEW_ADMISSION = false`, `RESERVED_COPY_QUEUE = false`); a request is not evidence that sparse resources are active. Native title-buffer admission is also unchanged and blocked.
 
 ## Current benchmark: policy only
 
@@ -28,6 +28,9 @@ Sparse benchmarking requires a later validated admission path. Do not bypass the
 
 ```sh
 cargo test --offline --locked -p victory-gpu --lib --features diagnostics virtual_tile_ -- --test-threads=1
+cargo test --offline --locked -p victory-gpu --lib --features diagnostics cpu_reserved -- --test-threads=1
+cargo test --offline --locked -p victory-gpu --lib --features diagnostics cpu_sparse_descriptor20_ -- --test-threads=1
+cargo test --offline --locked -p victory-gpu --lib --features diagnostics cpu_descriptor_pin20_ -- --test-threads=1
 python -m unittest discover -s scripts -p test_virtual_texture_benchmark.py -v
 cargo check --offline --locked -p victory --features diagnostics
 cargo check --offline --locked -p victory
@@ -37,18 +40,23 @@ Do not run arbitrary GPU-backed tests as CPU-only tests. Physical Direct3D valid
 
 ## Remaining admission requirements
 
-- Every static, dynamic, and bindless consumer must retain exact initialized range coverage or use a correct ordinary fallback. A LOD clamp cannot prove explicit loads safe.
-- Partial GPU copy and resolve writes need ordered initialization and failure-safe publication; failed staging cannot publish a reserved descriptor.
-- Array tile geometry is validated, but array source uploads and array/cube views are not admitted.
-- Idle unmapping is conservative; active referenced textures cannot be unmapped. Reserved upload work uses the ordinary direct-queue prelude; speculative copy-worker jobs use existing committed resources only.
+- Known graphics and compute tables retain exact native identity and initialized mip-range pins; arbitrary bindless/static consumers still need immutable lifetime and content coverage. A LOD clamp cannot prove explicit loads safe.
+- GPU copy and resolve writes have submission-ordered group initialization, but allocation refusal and unavailable source data still need recovery before an incompatible native identity reaches a recorded consumer. A terminal refusal is not a production fallback.
+- Array source uploads, compressed block footprints and array/cube view range proofs have CPU fixtures. Actual reserved array admission remains closed; the new COPY path only accepts a full single-layer, single-plane immutable source with an exact refresh permit.
+- Idle unmapping is conservative; active referenced textures cannot be unmapped. Reserved COPY execution and its ordinary direct fallback are prepared but not physically validated. Speculative copy-worker jobs use existing committed resources only.
 - Physical GPU validation and matched visual/performance measurements remain necessary.
 
 ## References and licensing
 
 Independent implementation using documented Direct3D 12 interfaces. No NVIDIA SDK source is bundled, downloaded by the build, or linked. RTXTS and RTXTS-TTM are reference material; their separate license terms must be respected. The renderer retains its existing license.
 
+Sampler feedback requires explicit shader feedback writes and appropriate feedback resources. Until the renderer has a validated feedback-aware shader interface, use conservative known descriptor demand instead of assuming a feedback tier alone proves coverage. DirectStorage GPU decompression requires a supported encoded input (such as GDeflate); an existing block-compressed texture is not necessarily a GDeflate stream. Keep the independent detiling and immutable upload path as the baseline, rather than adding a decompressor for unknown input.
+
 - https://learn.microsoft.com/en-us/windows/win32/direct3d12/tiled-resources
 - https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12commandqueue-updatetilemappings
 - https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-getresourcetiling
+- https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_packed_mip_info
+- https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_sampler_feedback_tier
+- https://learn.microsoft.com/en-us/windows/win32/dstorage/dstorage/ne-dstorage-dstorage_compression_format
 - https://github.com/NVIDIA-RTX/RTXTS
 - https://github.com/NVIDIA-RTX/RTXTS-TTM
