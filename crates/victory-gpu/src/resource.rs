@@ -4070,6 +4070,23 @@ impl OnDemand {
         self.0.tiled.as_deref()
     }
 
+    pub(crate) fn uploaded_checked(&self, held: u32, memory: u64) -> crate::tiles::RequiredMapping {
+        use crate::tiles::RequiredMapping;
+        let Some(tiled) = &self.0.tiled else { return RequiredMapping::Refused; };
+        let result = tiled.uploaded_checked(&self.0.texture, held,
+            room(crate::host::host_made().and_then(|h| h.video_memory())));
+        match result {
+            RequiredMapping::Ready { changed: true, .. } =>
+                crate::descriptor::host::levels_changed_after(memory),
+            RequiredMapping::Refused => {
+                crate::tiles::STATS[9].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::descriptor::host::levels_waiting(memory);
+            }
+            _ => {}
+        }
+        result
+    }
+
     /// [`crate::tiles::Tiled::uploaded`]; `memory`: where the texture's
     /// title memory starts (its slots are made again if the first level
     /// they may show changed).

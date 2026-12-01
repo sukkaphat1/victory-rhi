@@ -522,7 +522,10 @@ fn reserve_read(read: &mut Vec<u8>, size: usize) -> Option<&mut [u8]> {
 }
 
 fn with_reserved_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> Option<R>) -> Option<R> {
-    READ.with(|read| f(reserve_read(&mut read.try_borrow_mut().ok()?, size)?))
+    READ.with(|read| {
+        let mut read = read.try_borrow_mut().ok()?;
+        f(reserve_read(&mut read, size)?)
+    })
 }
 
 #[test]
@@ -1875,19 +1878,21 @@ impl PreludeUpload {
         if !permit.matches(tiled, held) || !self.reserved_current(recording) {
             crate::host::fail(format_args!("reserved upload identity or refresh permit changed during submission"));
         }
-        tiled.invalidate_snapshot();
-        let waiting = recording.on_demand.uploaded(held, self.staging.memory as u64);
-        let Some(mapped) = tiled.mapped_mask_checked() else {
-            crate::host::fail(format_args!("reserved texture mapping ownership is uncertain"));
+        use crate::tiles::RequiredMapping;
+        let mapped = match recording.on_demand.uploaded_checked(held, self.staging.memory as u64) {
+            RequiredMapping::Ready { mapped, .. } if mapped & held == held => mapped,
+            RequiredMapping::Refused => {
+                // No queue mutation, old contents retained. Do not execute
+                // a closed list expecting a new mapping. Admission stays
+                // closed until refusal is handled before list assembly.
+                crate::host::fail(format_args!("reserved upload mapping allocation refused before execution"));
+            }
+            _ => crate::host::fail(format_args!("reserved texture mapping ownership is uncertain")),
         };
+        tiled.invalidate_snapshot();
         published.store(mapped, std::sync::atomic::Ordering::Release);
-        if waiting {
-            crate::descriptor::host::levels_waiting(self.staging.memory as u64);
-        }
         if let Some(transfer) = &self.reserved_transfer {
-            // A partial mapping retains the normal direct-queue upload.
-            // Only full mapping may cross to the COPY queue.
-            transfer.send(!waiting && mapped == tiled.every_level());
+            transfer.send(mapped == tiled.every_level());
         }
     }
 
@@ -2393,8 +2398,8 @@ impl PreparedReservedWrite {
 
     pub(crate) fn map(&self) {
         let tiled = self.copy.tiled.as_ref().expect("reserved write owner");
-        tiled.card_wrote(&self.copy.texture, self.levels);
-        if tiled.mapped_mask() & self.levels != self.levels {
+        if !matches!(tiled.card_wrote_checked(&self.copy.texture, self.levels),
+            crate::tiles::RequiredMapping::Ready { mapped, .. } if mapped & self.levels == self.levels) {
             // Admission remains closed until allocation refusal can
             // recover before any native identity is recorded.
             crate::host::fail(format_args!("reserved write could not map all required mip groups"));
