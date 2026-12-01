@@ -10755,6 +10755,8 @@ impl Meter {
                 reserved_submitted_bytes_total = crate::texture::reserved_submitted_upload_bytes(),
                 ahead_completed_bytes_total = crate::texture::ahead::completed_upload_bytes(),
                 virtual_policy = crate::tiles::virtual_streaming(),
+                sparse_requested = crate::tiles::requested(),
+                sparse_admission_ready = crate::descriptor::host::RESERVED_VIEW_ADMISSION,
                 dxgi_valid = memory.is_some(),
                 local_budget, local_used, nonlocal_budget, nonlocal_used,
                 "presentation window"

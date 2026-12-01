@@ -2098,7 +2098,9 @@ struct Hosted {
 pub(crate) fn held_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0") && !crate::tiles::wanted()
+        // A requested sparse path that cannot safely be admitted uses the
+        // full ordinary texture, not a smaller resource with rebased LOD.
+        std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0") && !crate::tiles::requested()
     })
 }
 
@@ -2574,12 +2576,16 @@ fn hosted_candidate(this: This, make: bool) -> Option<Made> {
             crate::residency::note_staging_deferred();
             return None;
         }
-        if !recovering && shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
+        if !recovering && shape_fits && r.host.placed.load(Relaxed)
+            && crate::descriptor::host::RESERVED_VIEW_ADMISSION
+            && crate::tiles::wanted() && !has_alias_target(this)
+        {
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
             let start = r.data() as u64;
             // What the upload can read: a console layout, no XOR mode
             // (`crate::texture` `staging`).
-            let readable = texture_layout(&r.desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor());
+            let readable = texture_layout(&r.desc).is_some_and(|t| t.planes.len() == 1
+                && !t.planes[0].layout.desc.swizzle.xor());
             let partly = readable
                 && bytes >= crate::tiles::floor()
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)

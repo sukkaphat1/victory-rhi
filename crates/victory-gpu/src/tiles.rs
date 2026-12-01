@@ -82,10 +82,19 @@ pub(crate) static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 /// (`VICTORY_LEVELS_ON_DEMAND=1`; off by default), and a card that reads
 /// zeros from, and drops writes to, levels without memory (tiled resources
 /// tier 2).
+pub(crate) fn requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LEVELS_ON_DEMAND").is_some_and(|v| v == "1"))
+}
+
+fn sparse_capable(requested: bool, policy: bool, safe_views: bool, tier: Option<i32>) -> bool {
+    requested && policy && safe_views && tier.is_some_and(|tier| tier >= 2)
+}
+
 pub(crate) fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var_os("VICTORY_LEVELS_ON_DEMAND").is_some_and(|v| v == "1") {
+        if !requested() || !virtual_streaming() || !crate::descriptor::host::RESERVED_VIEW_ADMISSION {
             return false;
         }
         let Some(host) = host() else {
@@ -101,7 +110,8 @@ pub(crate) fn wanted() -> bool {
             )
         };
         let tier = options.TiledResourcesTier.0;
-        let on = asked.is_ok() && tier >= 2;
+        let on = sparse_capable(requested(), virtual_streaming(), crate::descriptor::host::RESERVED_VIEW_ADMISSION,
+            asked.ok().map(|_| tier));
         tracing::info!(
             tier,
             on,
@@ -2272,6 +2282,17 @@ void look() {
         assert!(!trim_under_pressure(None, 0, false));
         assert!(trim_under_pressure(None, 0, true));
         assert!(!trim_under_pressure(Some([0, 8*gib, 0, 0]), 0, false));
+    }
+
+    #[test]
+    fn virtual_tile_admission_requires_every_dependency_and_tier() {
+        assert!(sparse_capable(true, true, true, Some(2)));
+        assert!(sparse_capable(true, true, true, Some(3)));
+        assert!(!sparse_capable(false, true, true, Some(2)));
+        assert!(!sparse_capable(true, false, true, Some(2)));
+        assert!(!sparse_capable(true, true, false, Some(2)));
+        assert!(!sparse_capable(true, true, true, Some(1)));
+        assert!(!sparse_capable(true, true, true, None));
     }
 
     #[test]
