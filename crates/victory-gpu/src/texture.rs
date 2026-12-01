@@ -1371,6 +1371,12 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
     if !ahead::publication_deferred(&copy)
         && host_write_ready(list.has_whole_texture_write(copy.serial), host_wrote_exact(resource as usize, &copy))
     {
+        // A qualified whole native write is already prepared. The strict
+        // dynamic descriptor check must distinguish this from a failed upload.
+        if ahead::snapshot_owned(copy.ahead.load(std::sync::atomic::Ordering::Acquire)) {
+            list.note_texture_prepared(copy.serial, first);
+            UPLOAD_STAGED.set(true);
+        }
         return;
     }
     // Provenance belongs to the native identity, not a cache entry or its
@@ -3319,7 +3325,10 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 fn make_staging(resource: This, copy: &crate::resource::HostTexture, first: u32, on_demand: bool) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
     let (memory, desc) = crate::resource::texture_memory(resource)?;
-    let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
+    let strict = ahead::snapshot_owned(copy.ahead.load(std::sync::atomic::Ordering::Acquire));
+    let Some(layout) = crate::resource::texture_layout(&desc)
+        .filter(|t| !strict || t.planes.len() == 1)
+        .and_then(|t| t.planes.first().map(|p| p.layout.clone()))
     else {
         once!(
             ?desc,
@@ -3336,6 +3345,9 @@ fn make_staging(resource: This, copy: &crate::resource::HostTexture, first: u32,
     let d = unsafe { texture.GetDesc() };
     let level0 = copy.base;
     let mips = level0 + u32::from(d.MipLevels);
+    if mips == 0 {
+        return None;
+    }
     let first = crate::resource::read_from(&layout, first).max(level0).min(mips - 1);
     let read = layout.bytes_from(first) as usize;
     let count = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
@@ -3345,6 +3357,7 @@ fn make_staging(resource: This, copy: &crate::resource::HostTexture, first: u32,
     };
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
     let mut rows = vec![0u32; count as usize];
+    let mut row_bytes = strict.then(|| vec![0u64; count as usize]);
     let mut total = 0;
     // SAFETY: outputs for `count` subresources.
     unsafe {
@@ -3355,9 +3368,40 @@ fn make_staging(resource: This, copy: &crate::resource::HostTexture, first: u32,
             0,
             Some(footprints.as_mut_ptr()),
             Some(rows.as_mut_ptr()),
-            None,
+            row_bytes.as_mut().map(|bytes| bytes.as_mut_ptr()),
             Some(&mut total),
         );
+    }
+    // GetCopyableFootprints returns a sentinel for invalid descriptions.
+    // Reject before the pool's alignment arithmetic or allocation. For
+    // strict snapshots also prove every destination byte row is actually
+    // written by the source layout, not merely that the vectors agree.
+    if total == 0 || total.checked_add(511).is_none() || read == 0 {
+        return None;
+    }
+    if let Some(row_bytes) = row_bytes {
+        if level0 != 0 || first != 0 || on_demand
+            || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || d.DepthOrArraySize != 1 || d.SampleDesc.Count != 1
+            || layout.slices != 1 || layout.mips.len() != mips as usize
+            || !strict_footprints_cover(
+                total,
+                layout.mips.iter().zip(footprints.iter().zip(rows.iter().zip(row_bytes.iter())))
+                    .map(|(mip, (footprint, (&rows, &row_bytes)))| StrictFootprint {
+                        offset: footprint.Offset,
+                        pitch: u64::from(footprint.Footprint.RowPitch),
+                        rows,
+                        depth: footprint.Footprint.Depth,
+                        row_bytes,
+                        source_rows: mip.height,
+                        source_depth: mip.depth,
+                        source_row_bytes: u64::from(mip.width) * u64::from(layout.desc.element_bytes),
+                    }),
+                mips as usize,
+            )
+        {
+            return None;
+        }
     }
     let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
@@ -3405,7 +3449,7 @@ fn make_staging(resource: This, copy: &crate::resource::HostTexture, first: u32,
         last: Mutex::default(),
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),
-        strict_snapshot: ahead::snapshot_owned(copy.ahead.load(std::sync::atomic::Ordering::Acquire)),
+        strict_snapshot: strict,
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),
         on_demand,
@@ -3415,6 +3459,44 @@ fn make_staging(resource: This, copy: &crate::resource::HostTexture, first: u32,
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
     });
     Some(s)
+}
+
+/// Native footprint geometry and the exact element rows the detiler writes.
+/// A last row need not be pitch-padded; its actual byte count must fit.
+struct StrictFootprint {
+    offset: u64,
+    pitch: u64,
+    rows: u32,
+    depth: u32,
+    row_bytes: u64,
+    source_rows: u32,
+    source_depth: u32,
+    source_row_bytes: u64,
+}
+
+fn strict_footprints_cover(total: u64, footprints: impl IntoIterator<Item = StrictFootprint>, count: usize) -> bool {
+    let mut previous_end = 0;
+    let mut seen = 0;
+    for f in footprints {
+        if f.rows == 0 || f.depth != 1 || f.source_depth != 1
+            || f.rows != f.source_rows || f.row_bytes == 0
+            || f.row_bytes != f.source_row_bytes || f.pitch < f.row_bytes
+            || f.pitch % 256 != 0 || f.offset % 512 != 0
+            || f.offset < previous_end
+        {
+            return false;
+        }
+        let Some(end) = u64::from(f.rows - 1).checked_mul(f.pitch)
+            .and_then(|n| f.offset.checked_add(n))
+            .and_then(|n| n.checked_add(f.row_bytes))
+        else { return false; };
+        if end > total {
+            return false;
+        }
+        previous_end = end;
+        seen += 1;
+    }
+    count != 0 && seen == count
 }
 
 /// Whether the worker's full staging range is still the current title
@@ -3544,6 +3626,28 @@ mod ahead_staging_reuse_tests {
     };
     use std::sync::{Arc, Weak};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, AcqRel, Relaxed}};
+
+    #[test]
+    fn cpu_review55_strict_footprints_require_every_native_row() {
+        use super::{StrictFootprint, strict_footprints_cover};
+        let row = || StrictFootprint {
+            offset: 0, pitch: 256, rows: 2, depth: 1, row_bytes: 16,
+            source_rows: 2, source_depth: 1, source_row_bytes: 16,
+        };
+        // D3D12's final row need not have padding up to RowPitch.
+        assert!(strict_footprints_cover(272, [row()], 1));
+        assert!(!strict_footprints_cover(271, [row()], 1));
+        assert!(!strict_footprints_cover(272, [row()], 2));
+        assert!(!strict_footprints_cover(272, [StrictFootprint { source_rows: 1, ..row() }], 1));
+        assert!(!strict_footprints_cover(272, [StrictFootprint { source_row_bytes: 8, ..row() }], 1));
+        assert!(!strict_footprints_cover(272, [StrictFootprint { source_depth: 2, ..row() }], 1));
+        assert!(!strict_footprints_cover(272, [StrictFootprint { pitch: 8, ..row() }], 1));
+        assert!(!strict_footprints_cover(1024, [row(), row()], 2));
+        assert!(strict_footprints_cover(784, [row(), StrictFootprint { offset: 512, ..row() }], 2));
+        assert!(!strict_footprints_cover(u64::MAX, [StrictFootprint {
+            offset: u64::MAX - 511, pitch: 512, ..row()
+        }], 1));
+    }
 
     #[test]
     fn unchanged_full_snapshot_is_reused_but_changed_or_partial_is_uploaded() {

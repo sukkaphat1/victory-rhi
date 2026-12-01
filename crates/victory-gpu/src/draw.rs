@@ -4828,16 +4828,16 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) -> bool {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-            return;
+            return true;
         };
         let handle = table + u64::from(u.table_offset_dwords) * 4;
         let Some(heap) = self.heap_of(handle) else {
-            return;
+            return true;
         };
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
-            return;
+            return true;
         };
         if let Some(view) = host.mirror(index, handle, true) {
             let descriptor_serial = crate::descriptor::host::descriptor_serial(&view);
@@ -4845,14 +4845,23 @@ impl State {
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 let recovering = crate::descriptor::host::deferred_ahead_view(&view);
-                host.texture_slot_tabled(index, !recovering);
-                if recovering && recovery_ready(list, &view, descriptor_serial) {
+                let strict = crate::descriptor::host::strict_ahead_view(&view);
+                let ready = !strict || recovery_ready(list, &view, descriptor_serial);
+                host.texture_slot_tabled(index, ready && !recovering);
+                if recovering && ready {
                     host.mirror_after(list, index, handle);
+                }
+                // The shared slot may be referenced by other recordings.
+                // Do not replace it with null for a failed local refresh;
+                // reject this draw instead.
+                if !ready {
+                    return false;
                 }
             } else {
                 host.slot_tabled(index);
             }
         }
+        true
     }
 
     /// The descriptors a shader reads through tables. Tables holding a
@@ -4880,7 +4889,15 @@ impl State {
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
-                            .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
+                            .is_some_and(|host| group.needs_snapshot(heap, host.count(), table)
+                                || group.indexed.iter().any(|index| {
+                                    let constant = self.user_value(compute, index.constant_slot,
+                                        RootType::Constants, index.constant_dword);
+                                    let k = index.byte_offset.wrapping_add(constant << index.shift) / 32;
+                                    table.checked_add(u64::from(k) * 32)
+                                        .and_then(crate::descriptor::view)
+                                        .is_some_and(|view| crate::descriptor::host::strict_ahead_view(&view))
+                                }))
                     }),
                     _ => false,
                 };
@@ -4888,13 +4905,16 @@ impl State {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
         }
+        let mut made = Few::default();
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
-            if !selected_slot(&fresh, group.slot) {
-                self.table_entry(list, &group.entries[e], compute);
+            if !selected_slot(&fresh, group.slot)
+                && !self.table_entry(list, &group.entries[e], compute)
+            {
+                made.push((group.slot, u32::MAX));
+                return made;
             }
         }
-        let mut made = Few::default();
         for group in &plan.groups {
             let slot = group.slot;
             if !selected_slot(&fresh, slot) {
@@ -4935,18 +4955,29 @@ impl State {
                 || last.and_then(|handle| heap.index(handle)).is_none()
             {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
+                made.push((slot, u32::MAX));
                 continue;
             }
             // The table and what its entries hold (record words).
-            let key = {
+            let (key, mut strict) = {
                 let mut h = RecordHash::default();
+                let mut strict = false;
                 for k in 0..n {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
                     h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+                    strict |= crate::descriptor::view(at)
+                        .is_some_and(|view| crate::descriptor::host::strict_ahead_view(&view));
                 }
-                (table, n, h.0)
+                ((table, n, h.0), strict)
             };
+            // A prior table may contain a null descriptor from a refused
+            // refresh, or a now-replaced native serial. Never mutate a
+            // table referenced by earlier recorded draws; allocate a new
+            // dynamic span and revalidate the actual strict preparation.
+            if strict {
+                self.fresh_tables.remove(&key);
+            }
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
@@ -5009,7 +5040,9 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            if !strict {
+                self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            }
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             // The title's own slots of this table: what the draw reads of
@@ -5040,16 +5073,18 @@ impl State {
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
                     let view = crate::descriptor::host::listed_view(recording, words);
+                    let requires_preparation = view.as_ref().is_some_and(crate::descriptor::host::strict_ahead_view);
                     let recovering = view.as_ref().is_some_and(crate::descriptor::host::deferred_ahead_view);
+                    strict |= requires_preparation;
                     let mut kind = group
                         .entry(k)
                         .map(|u| u.kind)
                         .or_else(|| selected.binary_search(&k).ok().and(listed.kind))
-                        .or_else(|| recovering.then_some(ResourceType::Srv));
+                        .or_else(|| requires_preparation.then_some(ResourceType::Srv));
                     let was = (listed.ready, listed.tabled);
                     if let Some(kind) = kind {
                         let tested = TESTED_DEPTH.get();
-                        if !recovering && kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
+                        if !requires_preparation && kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
@@ -5120,10 +5155,12 @@ impl State {
                     }
                     Some(view) => {
                         let descriptor_serial = host.make_at(index, &view);
+                        let requires_preparation = crate::descriptor::host::strict_ahead_view(&view);
                         let recovering = crate::descriptor::host::deferred_ahead_view(&view);
+                        strict |= requires_preparation;
                         let mut kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
-                        }).or_else(|| recovering.then_some(ResourceType::Srv));
+                        }).or_else(|| requires_preparation.then_some(ResourceType::Srv));
                         if let Some(kind) = kind {
                             readable(list, kind, &view);
                         }
@@ -5152,6 +5189,9 @@ impl State {
                         }
                     }
                 }
+            }
+            if strict {
+                self.fresh_tables.remove(&key);
             }
             made.push((slot, first * 32));
         }
@@ -6076,7 +6116,7 @@ fn recovery_ready(list: &HostList, view: &View, descriptor_serial: Option<u64>) 
     if descriptor_serial != current {
         return false;
     }
-    if !crate::descriptor::host::deferred_ahead_view(view) {
+    if !crate::descriptor::host::strict_ahead_view(view) {
         return true;
     }
     crate::descriptor::host::dynamic_descriptor_ready(

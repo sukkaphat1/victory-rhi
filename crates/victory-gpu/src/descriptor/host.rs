@@ -5212,16 +5212,23 @@ fn make_twinned_capture_for(
     Some((kept, serial))
 }
 
-pub(crate) fn deferred_ahead_view(view: &View) -> bool {
-    let resource = match view {
+fn ahead_view_resource(view: &View) -> Option<crate::object::This> {
+    match view {
         View::Shader(resource, _) => Some(*resource as crate::object::This),
         View::Placed(false, resource, desc) if resource[0] != 1 => {
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             crate::resource::texture_at_made(address, resource)
         }
         _ => None,
-    };
-    resource.is_some_and(crate::resource::ahead_publication_deferred)
+    }
+}
+
+pub(crate) fn deferred_ahead_view(view: &View) -> bool {
+    ahead_view_resource(view).is_some_and(crate::resource::ahead_publication_deferred)
+}
+
+pub(crate) fn strict_ahead_view(view: &View) -> bool {
+    ahead_view_resource(view).is_some_and(crate::resource::ahead_preparation_required)
 }
 
 pub(crate) fn descriptor_serial(view: &View) -> Option<u64> {
