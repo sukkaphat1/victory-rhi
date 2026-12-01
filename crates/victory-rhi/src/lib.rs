@@ -18,6 +18,7 @@ mod format_lookup;
 pub mod inline_packets;
 pub mod layer_descriptors;
 pub mod layer_tracker;
+mod ring_outer;
 pub mod shadow;
 pub mod snap;
 pub mod tracker_model;
@@ -190,6 +191,7 @@ pub fn install_hooks(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
         descriptor_flush::install(base, size);
     }
     batch::install(base, size);
+    ring_outer::install(base, size);
     batch2::install(base, size);
     batch3::install(base, size, tls);
 }
@@ -234,6 +236,9 @@ fn log_summary() {
     }
     if let Some(line) = batch2::ring_summary() {
         tracing::info!("title ring cursor replacements, since the start: {line}");
+    }
+    if let Some(line) = ring_outer::summary() {
+        tracing::info!("title outer ring replacements, since the start: {line}");
     }
     if let Some(line) = batch2::address_summary() {
         tracing::info!("title context address and allocator query replacements, since the start: {line}");

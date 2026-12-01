@@ -118,6 +118,17 @@ mode still compares the original, with replacement counts reported separately.
 
 The remaining relocation contracts in map §11.2 must be resolved together:
 
+The outer graphics allocator (0x4D9F450) and compute allocator core
+(0x4E32460) now have independent default-off replacements,
+VICTORY_HOOK_RING_OUTER_ALLOC_G=1 and VICTORY_HOOK_RING_OUTER_ALLOC_C=1.
+They preserve the original context offsets, initial bump, block hand-out,
+cursor publication, retry and retirement ordering. The original slow
+helpers still own pressure, credits, fences and shared node transitions;
+the original bump helpers remain callable (including existing leaf hooks).
+No ring base or backing changes. Unsupported arguments use the original
+outer function before any mutations. The installer checks the relevant
+code fingerprints before enabling either path.
+
 - The mapping at `0x1E86440` and sizing at `0x5C5FF00` share one reservation
   across A, B, C and the trailing regions. The mapped allocation interface,
   resource `[0x75DF108]`, trailing regions `[0x75DF148]`/`[0x75DF150]` and
