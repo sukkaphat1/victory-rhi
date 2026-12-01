@@ -10864,6 +10864,12 @@ impl Meter {
                 virtual_policy = crate::tiles::virtual_streaming(),
                 sparse_requested = crate::tiles::requested(),
                 sparse_admission_ready = crate::descriptor::host::RESERVED_VIEW_ADMISSION,
+                sparse_active = crate::tiles::wanted(),
+                sparse_copy_ready = crate::texture::ahead::RESERVED_COPY_QUEUE,
+                sparse_live_textures = crate::tiles::STATS[0].load(Ordering::Relaxed),
+                sparse_leased_bytes = crate::tiles::STATS[2].load(Ordering::Relaxed),
+                sparse_heap_bytes = crate::tiles::STATS[3].load(Ordering::Relaxed),
+                sparse_sampleable_pins_total = crate::tiles::SAMPLEABLE_PINS.load(Ordering::Relaxed),
                 dxgi_valid = memory.is_some(),
                 local_budget, local_used, nonlocal_budget, nonlocal_used,
                 "presentation window"

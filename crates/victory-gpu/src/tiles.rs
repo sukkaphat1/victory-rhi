@@ -49,6 +49,9 @@ const MAX_GROUP_TILES: u32 = HEAP_TILES * MAX_GROUP_PARTS as u32;
 /// uploads that left a held level without tiles (the card had no room, or
 /// no heap could be had); uploads recorded again for such a level.
 pub(crate) static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// Successfully constructed descriptor pins with exact completed source
+/// coverage. Counts publication opportunities, not shader invocations.
+pub(crate) static SAMPLEABLE_PINS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether textures are made this way: the switch
 /// (`VICTORY_LEVELS_ON_DEMAND=1`; off by default), and a card that reads
@@ -1616,6 +1619,7 @@ impl Tiled {
         if given.refreshing != 0 { return None; }
         let completed = self.sampleable_locked(&given);
         if !given.pins.acquire(requested, completed) { return None; }
+        SAMPLEABLE_PINS.fetch_add(1, Ordering::Relaxed);
         Some(SampleablePin { owner: self.clone(), mask: requested })
     }
 

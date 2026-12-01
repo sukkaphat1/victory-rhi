@@ -1,6 +1,6 @@
 """Independently authored synthetic logs; no rendering or game execution."""
 import unittest
-from virtual_texture_benchmark import summarize, parse, TARGET
+from virtual_texture_benchmark import summarize, parse, validate_comparison, TARGET
 
 
 def sample(i, ns):
@@ -56,6 +56,30 @@ class BenchmarkTests(unittest.TestCase):
         data = "\n".join([sample(i, 10_000_000) for i in range(1, 101)] +
                          [window(100, total=1048576)])
         self.assertNotIn("reserved_submitted_bytes", summarize(data, (1, 100)))
+
+    def test_sparse_comparison_requires_actual_residency_not_a_switch(self):
+        common = dict(virtual_policy=True, sparse_admission_ready=True, sparse_copy_ready=True)
+        baseline = dict(common, sparse_requested=False, sparse_active=False,
+                        sparse_live_textures_max=0, sparse_leased_bytes_max=0)
+        enabled = dict(common, sparse_requested=True, sparse_active=True,
+                       sparse_coverage_windows=1)
+        validate_comparison(baseline, enabled, "sparse")
+        for change in (dict(sparse_active=False), dict(sparse_coverage_windows=0),
+                       dict(sparse_copy_ready=False), dict(sparse_admission_ready=False)):
+            with self.assertRaises(ValueError):
+                validate_comparison(baseline, dict(enabled, **change), "sparse")
+        with self.assertRaises(ValueError):
+            validate_comparison(dict(baseline, sparse_leased_bytes_max=65536), enabled, "sparse")
+
+    def test_sparse_metrics_require_resident_owner_and_leases_in_same_window(self):
+        data = "\n".join([sample(i, 10_000_000) for i in range(1, 301)] +
+                         [window(100) + " sparse_active=false sparse_live_textures=1 sparse_leased_bytes=0 sparse_heap_bytes=0 sparse_sampleable_pins_total=0",
+                          window(200) + " sparse_active=false sparse_live_textures=0 sparse_leased_bytes=65536 sparse_heap_bytes=67108864 sparse_sampleable_pins_total=1",
+                          window(300) + " sparse_active=false sparse_live_textures=2 sparse_leased_bytes=131072 sparse_heap_bytes=67108864 sparse_sampleable_pins_total=2"])
+        result = summarize(data, (1, 300))
+        self.assertEqual(result["sparse_coverage_windows"], 1)
+        self.assertEqual(result["sparse_live_textures_max"], 2)
+        self.assertEqual(result["sparse_heap_bytes_max"], 67108864)
 
 
 if __name__ == "__main__":

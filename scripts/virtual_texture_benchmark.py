@@ -96,6 +96,20 @@ def summarize(text, bounds):
         result[flag] = rows[0][flag]
         if any(w[flag] != result[flag] for w in rows):
             raise ValueError("admission state changed: " + flag)
+    for flag in ("sparse_active", "sparse_copy_ready"):
+        if all(flag in w for w in rows):
+            result[flag] = rows[0][flag]
+            if any(w[flag] != result[flag] for w in rows):
+                raise ValueError("admission state changed: " + flag)
+    for field in ("sparse_live_textures", "sparse_leased_bytes", "sparse_heap_bytes"):
+        if all(field in w for w in rows):
+            result[field + "_max"] = max(w[field] for w in rows)
+            result[field + "_mean"] = statistics.mean(w[field] for w in rows)
+    if all(all(field in w for field in ("sparse_live_textures", "sparse_leased_bytes",
+                                       "sparse_sampleable_pins_total")) for w in rows):
+        result["sparse_coverage_windows"] = sum(
+            w["sparse_live_textures"] > 0 and w["sparse_leased_bytes"] > 0
+            and w["sparse_sampleable_pins_total"] > 0 for w in rows)
     valid = [w for w in rows if w.get("dxgi_valid")]
     if valid:
         result["dxgi_samples"] = len(valid)
@@ -143,26 +157,53 @@ def read_log(path):
     return data.decode(encoding, errors="replace")
 
 
+def validate_comparison(disabled, enabled, mode):
+    if mode == "policy":
+        if disabled.get("virtual_policy") is not False or enabled.get("virtual_policy") is not True:
+            raise ValueError("selected windows must prove disabled and enabled policies")
+        if any(run.get(flag) is not False for run in (disabled, enabled)
+               for flag in ("sparse_requested", "sparse_admission_ready")):
+            raise ValueError("policy-only comparison requires disabled sparse admission")
+        if any(run.get("sparse_active", False) for run in (disabled, enabled)):
+            raise ValueError("policy-only comparison cannot contain active sparse resources")
+        return
+    # Isolate sparse mode, not the effects of the ordinary prefetch policy.
+    # An environment switch or a compile gate alone is not usage evidence.
+    for run in (disabled, enabled):
+        if run.get("virtual_policy") is not True or run.get("sparse_admission_ready") is not True:
+            raise ValueError("sparse comparison requires the same admitted policy build")
+    if (disabled.get("sparse_requested") is not False
+            or disabled.get("sparse_active") is not False
+            or disabled.get("sparse_live_textures_max") != 0
+            or disabled.get("sparse_leased_bytes_max") != 0):
+        raise ValueError("baseline must prove no reserved texture usage")
+    if (enabled.get("sparse_requested") is not True
+            or enabled.get("sparse_active") is not True
+            or not enabled.get("sparse_coverage_windows", 0)):
+        raise ValueError("candidate lacks reserved allocations with completed descriptor coverage evidence")
+    if disabled.get("sparse_copy_ready") != enabled.get("sparse_copy_ready"):
+        raise ValueError("COPY-queue build gates differ")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("disabled", type=Path)
     parser.add_argument("enabled", type=Path)
     parser.add_argument("--disabled-range", type=bounds, required=True)
     parser.add_argument("--enabled-range", type=bounds, required=True)
+    parser.add_argument("--mode", choices=("policy", "sparse"), default="policy")
     args = parser.parse_args()
     disabled = summarize(read_log(args.disabled), args.disabled_range)
     enabled = summarize(read_log(args.enabled), args.enabled_range)
-    if disabled.get("virtual_policy") is not False or enabled.get("virtual_policy") is not True:
-        raise ValueError("selected windows must prove disabled and enabled policies")
-    if any(run[flag] for run in (disabled, enabled) for flag in ("sparse_requested", "sparse_admission_ready")):
-        raise ValueError("this comparison is policy-only; sparse admission must be disabled")
+    validate_comparison(disabled, enabled, args.mode)
     print(json.dumps({
+        "mode": args.mode,
         "disabled": disabled, "enabled": enabled,
         "comparison": {
             "average_fps_change_percent": (enabled["average_fps"] / disabled["average_fps"] - 1) * 100,
             "one_percent_low_change_percent": (enabled["one_percent_low_fps"] / disabled["one_percent_low_fps"] - 1) * 100,
         },
-        "limitations": "Presentation intervals, CPU preparation and logical copy traffic, not GPU execution/PCIe counters. Verify matched scene, visual correctness and sparse admission separately.",
+        "limitations": "Presentation intervals, CPU preparation and logical copy traffic, not GPU execution/PCIe counters. Leases include retirement; cumulative descriptor pins prove completed coverage at publication, not shader use. Verify matched scene, visual correctness and actual sparse execution separately.",
     }, indent=2))
 
 
