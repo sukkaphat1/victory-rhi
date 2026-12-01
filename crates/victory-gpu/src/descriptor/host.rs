@@ -1447,6 +1447,42 @@ impl Due {
         known.resize(order.len(), None);
         (order, known)
     }
+
+    /// Prefer textures that still need their first/full upload to periodic
+    /// verification of already-uploaded textures. No new demand is invented:
+    /// every candidate was due, with its exact queue write and checked data.
+    /// Give maintenance a rotating one-in-eight opportunity even when a
+    /// tight pass can only start its first candidate. The original order
+    /// within the demand class (including fresh newest/oldest turns) stays.
+    fn prioritized(self, frame: u64, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+        let Due { again, fresh } = self;
+        let (maintenance, demand): (Vec<_>, Vec<_>) = again.into_iter()
+            .partition(|entry| entry.3.is_some());
+        if maintenance.is_empty() || (demand.is_empty() && fresh.is_empty()) {
+            return Due { again: if maintenance.is_empty() { demand } else { maintenance }, fresh }.ordered(max);
+        }
+        let (wanted, wanted_known) = Due { again: demand, fresh }.ordered(max);
+        // Oldest verification first; don't let a steady stream of new
+        // uploads continually replace the same few maintenance candidates.
+        let mut maintenance = maintenance;
+        maintenance.sort_unstable_by_key(|entry| entry.2);
+        let mut wanted = wanted.into_iter().zip(wanted_known);
+        let mut checks = maintenance.into_iter().map(|(_, index, write, checked)| ((index, write), checked));
+        let mut order = Vec::with_capacity(max.min(wanted.len() + checks.len()));
+        let mut known = Vec::with_capacity(order.capacity());
+        while order.len() < max {
+            let check_first = (frame.wrapping_add(order.len() as u64) & 7) == 7;
+            let next = if check_first {
+                checks.next().or_else(|| wanted.next())
+            } else {
+                wanted.next().or_else(|| checks.next())
+            };
+            let Some((slot, checked)) = next else { break };
+            order.push(slot);
+            known.push(checked);
+        }
+        (order, known)
+    }
 }
 
 impl TextureQueue {
@@ -1526,6 +1562,11 @@ impl TextureQueue {
     /// waiting for such a look.
     fn checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
         self.slots.get(&index).map(|w| w.checked).filter(|c| c.2 != 0)
+    }
+
+    fn checked_for_write(&self, index: u32, write: u64) -> Option<Option<Checked>> {
+        self.slots.get(&index).filter(|w| w.write == write)
+            .map(|w| Some(w.checked).filter(|c| c.2 != 0))
     }
 
     /// The memory slot `index`'s texture lies in was mapped, unmapped or
@@ -2451,9 +2492,29 @@ impl HostHeap {
     /// the lock (the pass asked it slot by slot, under the lock each time);
     /// and the queue's counts ([`TextureQueue::census`]).
     pub(crate) fn texture_slots_due_known(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6]) {
+        self.texture_slots_due_ordered(frame, max, false)
+    }
+
+    pub(crate) fn texture_slots_due_ordered(&self, frame: u64, max: usize, prioritized: bool) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6]) {
         let (due, census) = self.queue(super::queue_site::DUE).due_and_census(frame);
-        let (order, known) = if max == 0 { (Vec::new(), Vec::new()) } else { due.ordered(max) };
+        let (order, known) = if max == 0 {
+            (Vec::new(), Vec::new())
+        } else if prioritized {
+            due.prioritized(frame, max)
+        } else {
+            due.ordered(max)
+        };
         (order, known, census)
+    }
+
+    /// Revalidate the exact scheduled generation before a prioritized pass
+    /// uses its snapshot. With queue marks disabled, check under the queue
+    /// lock instead. This is an admission check, not a lock on title memory.
+    pub(crate) fn texture_slot_scheduled_check(&self, index: u32, write: u64, knew: Option<Checked>, batch: bool) -> Option<Option<Checked>> {
+        if batch && let Some(current) = self.texture_slot_write(index) {
+            return (current == write).then_some(knew);
+        }
+        self.queue(super::queue_site::DUE).checked_for_write(index, write)
     }
 
     /// The write of the entry the queue holds for title slot `index`, by its
@@ -6410,6 +6471,85 @@ mod tests {
         for at in [0, 12, 20] {
             assert_eq!(q.due_and_census(at).1, q.census(at));
         }
+    }
+
+    #[test]
+    fn texture_demand_scheduling_prefers_unserved_and_preserves_exact_metadata() {
+        let mut q = TextureQueue::default();
+        // Verification is due but already has pixels; first upload,
+        // incomplete upload and unserved retry should precede it.
+        for i in 1..=4 {
+            q.written(i, 0, 0, false);
+        }
+        let get = |q: &TextureQueue, i| q.slots[&i].write;
+        let (check, partial, retry) = (get(&q, 1), get(&q, 3), get(&q, 4));
+        q.recheck(1, check, 8, (0x1000, 64), 77, 0, 2);
+        q.partly(3, partial, 8, 128);
+        q.later(4, retry, 7, 4);
+        let (due, census) = q.due_and_census(8);
+        let (order, known) = due.prioritized(8, 4);
+        assert_eq!(order, [(4, retry), (3, partial), (2, get(&q, 2)), (1, check)]);
+        assert_eq!(known, [None, None, None, Some((0x1000, 64, 77, 0, 2))]);
+        assert_eq!(q.checked_for_write(1, check), Some(known[3]));
+        assert_eq!(q.checked_for_write(2, get(&q, 2)), Some(None));
+        assert_eq!(census, q.census(8));
+        let legacy = q.due(8, 4);
+        assert_eq!(legacy[2], (1, check), "fallback retains original recheck ordering");
+    }
+
+    #[test]
+    fn texture_demand_scheduling_keeps_maintenance_opportunity_and_budget() {
+        let mut q = TextureQueue::default();
+        for i in 0..12 {
+            q.written(i, 0, 0, false);
+        }
+        for i in 0..2 {
+            let write = q.slots[&i].write;
+            q.recheck(i, write, 0, (0x1000 + u64::from(i) * 64, 64), 7, 0, 0);
+        }
+        let (due, _) = q.due_and_census(8);
+        let (order, known) = due.prioritized(8, 8);
+        assert_eq!(order.len(), 8);
+        assert!(known[..7].iter().all(Option::is_none));
+        assert_eq!(order[7].0, 0, "oldest due check gets the reserved opportunity");
+        assert!(known[7].is_some());
+        for frame in 0..8 {
+            let (due, _) = q.due_and_census(frame);
+            let (order, known) = due.prioritized(frame, 1);
+            assert_eq!(order.len(), 1);
+            assert_eq!(known[0].is_some(), frame == 7);
+        }
+        let (due, _) = q.due_and_census(8);
+        assert!(due.prioritized(8, 0).0.is_empty());
+    }
+
+    #[test]
+    fn texture_demand_scheduling_respects_backoff_pressure_and_replacement() {
+        let marks = std::sync::Arc::new(QueueMarks::new(8));
+        let mut q = TextureQueue::with_marks(marks.clone());
+        q.written(1, 0, 0, false);
+        q.written(2, 0, 9, false);
+        q.written(3, 0, 0, false);
+        let held = q.slots[&3].write;
+        q.hold(3, held, 20);
+        let old = q.slots[&1].write;
+        let (due, _) = q.due_and_census(8);
+        let (order, _) = due.prioritized(8, 100);
+        assert_eq!(order, [(1, old)]);
+        q.changed(1, 8, 8);
+        assert_ne!(marks.get(1), Some(old));
+        assert!(q.same(1, old).is_none());
+        assert_eq!(q.checked_for_write(1, old), None);
+        q.done(1, old);
+        q.later(1, old, 8, 100);
+        let new = q.slots[&1].write;
+        assert_eq!(marks.get(1), Some(new));
+        assert_eq!(q.checked_for_write(1, new), Some(None));
+        let (due, _) = q.due_and_census(8);
+        assert_eq!(due.prioritized(8, 100).0, [(1, new)]);
+        assert_eq!(q.room(8), 1);
+        let (due, _) = q.due_and_census(8);
+        assert!(due.prioritized(8, 100).0.contains(&(3, held)));
     }
 
     /// Slots held back for lack of room on the card are not handed out
