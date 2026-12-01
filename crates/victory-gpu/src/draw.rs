@@ -1116,6 +1116,34 @@ fn queue_batch() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_BATCH").is_none_or(|v| v != "0"))
 }
 
+fn reserve_predictive_bytes(spent: &AtomicU64, charge: u64, limit: u64) -> bool {
+    charge != 0 && spent.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+        old.checked_add(charge).filter(|&sum| sum <= limit)
+    }).is_ok()
+}
+
+const MAX_PREDICTIVE_BYTES: u64 = 2 << 20;
+// The old ahead::take may discover/create a different native identity
+// after preflight if a racing worker abandoned this one. Do not enable
+// predictive admission until the exact-existing-copy worker entry point
+// can atomically refuse that change and enforce the retained-byte bound.
+const PREDICTIVE_EXACT_ADMISSION: bool = false;
+
+fn predictive_charge(source: u64, footprint: u64, allocation: u64) -> Option<u64> {
+    if source == 0 || footprint == 0 || allocation == 0 {
+        return None;
+    }
+    footprint.checked_add(allocation)
+        .filter(|&charge| charge >= source && charge <= MAX_PREDICTIVE_BYTES)
+}
+
+fn reserve_predictive_attempt(last: &AtomicU64, frame: u64) -> bool {
+    // Zero means no attempt, even in frame zero. A late recording from
+    // an older frame cannot reopen the budget of the current frame.
+    let Some(stamp) = frame.checked_add(1) else { return false };
+    last.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| (stamp > old).then_some(stamp)).is_ok()
+}
+
 /// What the pass over textures picked by index found of its slots, told to
 /// the queue [`Tells::BATCH`] slots at a time and when the pass ends
 /// (`HostHeap::texture_slots_told`): a take of the queue's lock for a batch,
@@ -3904,6 +3932,14 @@ impl State {
         }
         // Told before anything after the loop looks at the queue.
         tells.flush();
+        // No early/bake pass may spend a required draw's budget. Only an
+        // ordinary pass that exhausted its due work can try prediction;
+        // the queue is checked again for newly due work inside the helper.
+        if PREDICTIVE_EXACT_ADMISSION && prioritize && served && room && kind == 0 && !required
+            && census[1] == on_time as u64
+        {
+            Self::predict_texture(heap, host, frame, began, span, &SPENT, bytes_at_most);
+        }
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }
@@ -3911,6 +3947,98 @@ impl State {
         HEAP_TEXTURE_NANOS[4].fetch_add(took, Ordering::Relaxed);
         HEAP_TEXTURE_PASSES[3 + kind].fetch_add(took, Ordering::Relaxed);
         served
+    }
+
+    /// Warm one exact, imminent table-demand texture without publishing a
+    /// descriptor, changing its due date or admitting a speculative native
+    /// allocation. Normal draw/upload admission remains authoritative.
+    fn predict_texture(
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        frame: u64,
+        began: std::time::Instant,
+        span: std::time::Duration,
+        spent: &AtomicU64,
+        limit: u64,
+    ) {
+        static TRIED: AtomicU64 = AtomicU64::new(0);
+        let room = || {
+            !crate::residency::pressured()
+                && !crate::residency::critical_commit()
+                && !crate::residency::limited_host_ram()
+                && !crate::residency::upload_refused()
+                && crate::residency::allow_staging_growth(false)
+                && began.elapsed() < span
+                && spent.load(Ordering::Acquire) < limit
+        };
+        if !crate::texture::ahead::on() || !room()
+            || !reserve_predictive_attempt(&TRIED, frame)
+        {
+            return;
+        }
+        let Some(candidate) = host.predicted_texture(frame) else { return };
+        let Some(handle) = heap.handle(candidate.index) else { return };
+        let Some((View::Placed(false, desc, view), key)) = host.prepare_bake_slot(candidate.index, handle) else { return };
+        if key != candidate.key || crate::resource::first_mip(&view) != 0 {
+            return;
+        }
+        let address = u64::from(view[10]) | u64::from(view[11]) << 32;
+        let Some(bytes) = crate::resource::placed_bytes(&desc).filter(|&bytes| bytes != 0 && bytes <= MAX_PREDICTIVE_BYTES) else { return };
+        if address == 0 || address.checked_add(bytes).is_none()
+            || !crate::texture::committed(address as *const u8, bytes as usize)
+        {
+            return;
+        }
+        // Only cached placed identities. Use the normal checked address
+        // lookup as well, so a native-buffer range cannot enter this path.
+        let Some(old) = crate::resource::texture_at_made(address, &desc) else { return };
+        let Some(resource) = crate::resource::texture_at(address, &desc).filter(|&r| r == old) else { return };
+        let Some(copy) = crate::resource::existing_copy(resource) else { return };
+        if copy.base != 0 || !copy.ahead_committed || copy.pooled || copy.tiled.is_some()
+            || copy.ahead.load(Ordering::Acquire) != crate::texture::ahead::NONE
+            || copy.state.load(Ordering::Acquire) != 0 || copy.flags() & 7 != 0
+            || crate::resource::has_alias_target(resource)
+            || crate::texture::is_staged(resource)
+        {
+            return;
+        }
+        let Some(_pin) = crate::resource::pin_texture_identity(resource, &copy) else { return };
+        // The Arc prevents an idle sweep; base zero cannot be grown by
+        // want_level. The worker independently arbitrates NONE -> PENDING.
+        let shape = unsafe { copy.texture.GetDesc() };
+        if shape.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || shape.DepthOrArraySize != 1
+            || shape.SampleDesc.Count != 1 || shape.MipLevels == 0
+        {
+            return;
+        }
+        let Some(renderer) = crate::host::host() else { return };
+        let mut footprint = 0;
+        // SAFETY: query a live committed texture, all mips, no output arrays.
+        unsafe {
+            renderer.device.GetCopyableFootprints(
+                &shape, 0, u32::from(shape.MipLevels), 0, None, None, None, Some(&mut footprint),
+            );
+        }
+        // Charge the worker's actual retained storage, not just the
+        // smaller title swizzled bytes. Reserve before starting the job;
+        // even a rejected attempt is charged conservatively for this frame.
+        let Some(charge) = predictive_charge(bytes, footprint, copy.ahead_bytes()) else { return };
+        if !room() || !crate::resource::room(renderer.video_memory())
+            || host.predicted_texture(frame) != Some(candidate)
+            || !host.slot_still_at(handle, key)
+            || !room()
+            || !reserve_predictive_bytes(spent, charge, limit)
+        {
+            return;
+        }
+        // No descriptor callback: ordinary consumers and the ordinary due
+        // pass use the worker's completed cache or recover on refusal.
+        // Never take a job without sending it, even if the slot changed.
+        if let Some(crate::texture::ahead::Taken::New(job)) =
+            crate::texture::ahead::take(resource, 0, bytes)
+        {
+            crate::texture::ahead::send(&job);
+        }
     }
 
     /// For the frame listing, after a dropped dispatch's line: its group
@@ -6547,6 +6675,29 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn texture_predictive_prefetch_bounds_charge_and_attempt() {
+        use super::*;
+        let limit = MAX_PREDICTIVE_BYTES;
+        assert_eq!(predictive_charge(100, 128, 128), Some(256));
+        assert_eq!(predictive_charge(300, 128, 128), None);
+        assert_eq!(predictive_charge(0, 128, 128), None);
+        assert_eq!(predictive_charge(1, 0, 128), None);
+        assert_eq!(predictive_charge(1, 128, 0), None);
+        assert_eq!(predictive_charge(1, u64::MAX, 1), None);
+        assert_eq!(predictive_charge(1, limit, 1), None);
+        let spent = AtomicU64::new(limit - 256);
+        assert!(reserve_predictive_bytes(&spent, 256, limit));
+        assert!(!reserve_predictive_bytes(&spent, 1, limit));
+        assert!(!reserve_predictive_bytes(&spent, 0, limit));
+        assert_eq!(spent.load(Ordering::Acquire), limit);
+        let last = AtomicU64::new(0);
+        assert!(reserve_predictive_attempt(&last, 0));
+        assert!(!reserve_predictive_attempt(&last, 0));
+        assert!(reserve_predictive_attempt(&last, 1));
+        assert!(!reserve_predictive_attempt(&last, 0));
+        assert!(!reserve_predictive_attempt(&last, u64::MAX));
+    }
     use super::staging_budget_per_frame;
 
     fn target_keys(bindings: &super::TargetBindings) -> (Vec<Option<(usize, [u32; 7])>>, Option<(usize, [u32; 7])>) {

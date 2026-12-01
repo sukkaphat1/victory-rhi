@@ -1197,6 +1197,27 @@ struct Waiting {
     /// the fingerprint it had at the upload, how many looks found it
     /// unchanged, and the frame of the upload. A fingerprint of 0: none.
     checked: (u64, u64, u64, u8, u64),
+    /// Exact record generation of a fresh write after observed table use.
+    /// Zero means no speculative demand. Remaps create a new write without it.
+    prefetch_key: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PredictedTexture {
+    pub(crate) index: u32,
+    pub(crate) write: u64,
+    pub(crate) key: u64,
+}
+
+// A table's slot was actually read, not merely included in a table.
+// Only the immediately following few frames supply predictive evidence.
+fn predicted_write_key(stamp: u32, now: u32, key: u64, seen: bool) -> u64 {
+    let at = stamp & !TABLED_READ;
+    if !seen && at != 0 && stamp & TABLED_READ != 0 && now.wrapping_sub(at) <= 2 {
+        key
+    } else {
+        0
+    }
 }
 
 /// Which title slots the queue of textures picked by index holds, readable
@@ -1351,16 +1372,49 @@ impl TextureQueue {
     /// the host slot from a view the queue may hold already, which then
     /// stays as it is.
     fn written(&mut self, index: u32, frame: u64, due: u64, seen: bool) {
+        self.written_with_prediction(index, frame, due, seen, 0);
+    }
+
+    fn written_with_prediction(&mut self, index: u32, frame: u64, due: u64, seen: bool, prefetch_key: u64) {
         if seen && self.slots.contains_key(&index) {
             return;
         }
         self.writes += 1;
         let write = self.writes;
-        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), prefetch_key });
     }
 
     fn remove(&mut self, index: u32) {
         self.take_out(index);
+    }
+
+    /// One imminent, actually observed table-demand candidate. Never
+    /// promote held/backed-off/recheck/partial entries, nor compete with
+    /// any due slot (even one beyond the pass's count limit).
+    fn predicted(&self, frame: u64) -> Option<PredictedTexture> {
+        // Don't scan a large future-due backlog just to find a speculative
+        // candidate. The original pass's count/time limits take precedence.
+        if self.slots.len() > 4096 {
+            return None;
+        }
+        let mut best = None;
+        for (&index, w) in &self.slots {
+            if w.due <= frame {
+                return None;
+            }
+            if w.prefetch_key == 0 || w.due.saturating_sub(frame) > 2
+                || w.due != w.written.saturating_add(TABLED_GRACE)
+                || w.looks != 0 || w.mapped != 0 || w.checked.2 != 0
+                || self.held.get(&index) == Some(&w.write)
+            {
+                continue;
+            }
+            let rank = (w.due, std::cmp::Reverse(w.write));
+            if best.as_ref().is_none_or(|(old, _)| rank < *old) {
+                best = Some((rank, PredictedTexture { index, write: w.write, key: w.prefetch_key }));
+            }
+        }
+        best.map(|(_, candidate)| candidate)
     }
 
     /// Up to `max` slots due at `frame`, each with its write number, in
@@ -1605,7 +1659,7 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
-        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), prefetch_key: 0 });
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -2539,6 +2593,10 @@ impl HostHeap {
     /// and the queue's counts ([`TextureQueue::census`]).
     pub(crate) fn texture_slots_due_known(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6]) {
         self.texture_slots_due_ordered(frame, max, false)
+    }
+
+    pub(crate) fn predicted_texture(&self, frame: u64) -> Option<PredictedTexture> {
+        self.queue(super::queue_site::DUE).predicted(frame)
     }
 
     pub(crate) fn texture_slots_due_ordered(&self, frame: u64, max: usize, prioritized: bool) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6]) {
@@ -3485,7 +3543,12 @@ impl HostHeap {
     /// The queue's part of a write of title slot `index` in `frame`:
     /// `texture`, whether it now holds a view of a texture the title may
     /// fill; `seen` as for [`HostHeap::note_buffer`].
+    #[cfg(test)]
     fn queue_texture(&self, index: u32, texture: bool, seen: bool, frame: u64) {
+        self.queue_texture_key(index, texture, seen, frame, 0);
+    }
+
+    fn queue_texture_key(&self, index: u32, texture: bool, seen: bool, frame: u64, key: u64) {
         let stamp = if tabled_out() { self.tabled_stamp(index) } else { 0 };
         let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
         // A table's slot lately: the draw that reads it uploads its
@@ -3516,7 +3579,14 @@ impl HostHeap {
             } else {
                 0
             };
-            textures.written(index, frame, due, seen);
+            // Record the key in the same queue transaction as its write.
+            // A draw observing an existing entry must not relabel it.
+            let prediction = if lately && !seen && key != 0
+                && crate::asked_for!("VICTORY_VIRTUAL_TEXTURE_STREAMING")
+            {
+                predicted_write_key(stamp, now, key, seen)
+            } else { 0 };
+            textures.written_with_prediction(index, frame, due, seen, prediction);
         } else {
             textures.remove(index);
         }
@@ -3556,6 +3626,10 @@ impl HostHeap {
     /// caller's to make null when it has let go of its own slot's lock
     /// ([`HostHeap::unmake_stale`]).
     fn note_buffer(&self, index: u32, view: Option<&View>, seen: bool) -> Vec<(u32, u64)> {
+        self.note_buffer_key(index, view, seen, 0)
+    }
+
+    fn note_buffer_key(&self, index: u32, view: Option<&View>, seen: bool, key: u64) -> Vec<(u32, u64)> {
         if self.sampler {
             return Vec::new();
         }
@@ -3579,7 +3653,14 @@ impl HostHeap {
             }
             _ => false,
         };
-        self.queue_texture(index, texture, seen, crate::frame::current());
+        // Only the normal placed, level-zero SRV path is predicted. The
+        // resource's stricter worker admission still applies later.
+        let prefetch_key = match view {
+            Some(View::Placed(false, resource, desc)) if resource[0] == 3
+                && crate::resource::first_mip(desc) == 0 => key,
+            _ => 0,
+        };
+        self.queue_texture_key(index, texture, seen, crate::frame::current(), prefetch_key);
         // The memory a placed texture view describes. Not for a slot
         // tables read (thousands of writes a frame, each read by its
         // draw): no pass looks at it, and the same texture's view in a
@@ -4344,7 +4425,7 @@ impl HostHeap {
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
             // (When this slot's lock is let go: a lock at a time.)
-            let stale = self.note_buffer(index, Some(&view), for_draw);
+            let stale = self.note_buffer_key(index, Some(&view), for_draw, key);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture is first used (`super::make_waiting`), or
@@ -6894,6 +6975,75 @@ mod tests {
         assert_eq!(q.room(8), 1);
         let (due, _) = q.due_and_census(8);
         assert!(due.prioritized(8, 100).0.contains(&(3, held)));
+    }
+
+    #[test]
+    fn texture_predictive_prefetch_requires_actual_recent_read() {
+        let now = 42;
+        assert_eq!(predicted_write_key(TABLED_READ | 41, now, 100, false), 100);
+        assert_eq!(predicted_write_key(TABLED_READ | 40, now, 100, false), 100);
+        assert_eq!(predicted_write_key(41, now, 100, false), 0);
+        assert_eq!(predicted_write_key(TABLED_READ | 39, now, 100, false), 0);
+        assert_eq!(predicted_write_key(TABLED_READ | 43, now, 100, false), 0);
+        assert_eq!(predicted_write_key(TABLED_READ, now, 100, false), 0);
+        assert_eq!(predicted_write_key(TABLED_READ | 41, now, 100, true), 0);
+    }
+
+    #[test]
+    fn texture_predictive_prefetch_only_imminent_exact_fresh_write_without_due_work() {
+        let mut q = TextureQueue::default();
+        q.written_with_prediction(9, 10, 10 + TABLED_GRACE, false, 91);
+        q.written_with_prediction(1, 11, 11 + TABLED_GRACE, false, 12);
+        q.written(2, 11, 11 + TABLED_GRACE, false); // no observed read
+        assert_eq!(q.predicted(15), None);
+        let prediction = q.predicted(16).unwrap();
+        assert_eq!((prediction.index, prediction.key), (9, 91));
+        assert_eq!(q.slots[&9].due, 18); // prediction cannot change due date
+        q.written(7, 16, 16, false); // required/ordinary due work always wins
+        assert_eq!(q.predicted(16), None);
+        q.remove(7);
+        assert_eq!(q.predicted(16), Some(prediction));
+        q.written_with_prediction(9, 16, 16 + TABLED_GRACE, false, 92);
+        assert!(q.same(9, prediction.write).is_none());
+        assert_ne!(q.predicted(17), Some(prediction));
+        q.remove(1);
+        q.remove(2);
+        assert_eq!(q.predicted(22).unwrap().key, 92);
+        q.changed(9, 22, 24); // remapping cancels the generation hint
+        assert_eq!(q.predicted(22), None);
+        assert_eq!(q.slots[&9].prefetch_key, 0);
+    }
+
+    #[test]
+    fn texture_predictive_prefetch_never_overrides_retry_hold_or_table_consumption() {
+        let mut q = TextureQueue::default();
+        for i in 1..=5 {
+            q.written_with_prediction(i, 10, 18, false, u64::from(i));
+        }
+        let writes: Vec<_> = (1..=5).map(|i| q.slots[&i].write).collect();
+        q.hold(1, writes[0], 18);
+        q.later(2, writes[1], 17, 1);
+        q.partly(3, writes[2], 18, 4096);
+        q.recheck(4, writes[3], 18, (0x1000, 64), 1, 0, 16);
+        q.remove(5); // table read consumed it
+        assert_eq!(q.predicted(16), None);
+        q.written_with_prediction(6, 10, 18, false, 61);
+        let candidate = q.predicted(16).unwrap();
+        assert_eq!(candidate.index, 6);
+        q.written_with_prediction(6, 16, 24, true, 62); // seen is not a write
+        assert_eq!(q.predicted(16), Some(candidate));
+        assert_eq!(q.predicted(18), None); // all are ordinary due now
+    }
+
+    #[test]
+    fn texture_predictive_prefetch_refuses_large_future_backlog() {
+        let mut q = TextureQueue::default();
+        for i in 0..4096 {
+            q.written_with_prediction(i, 10, 18, false, u64::from(i) + 1);
+        }
+        assert!(q.predicted(16).is_some());
+        q.written(4096, 10, 19, false);
+        assert_eq!(q.predicted(16), None);
     }
 
     /// Slots held back for lack of room on the card are not handed out
