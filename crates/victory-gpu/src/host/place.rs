@@ -272,8 +272,24 @@ impl HostList {
         if !on() {
             return None;
         }
-        let host = host()?;
         let from = shaders_own(src, len)?;
+        self.copy_texture_source(&from, src, len)
+    }
+
+    /// The explicit buffer resource of a placed texture footprint. A
+    /// section-backed native source already contains the GPU's writes;
+    /// staging its CPU address before execution would lose same-list writes.
+    pub(crate) fn place_source_owned(&self, resource: crate::object::This, src: usize, len: usize) -> Option<ID3D12Resource> {
+        if !on() || len == 0 { return None; }
+        let (start, _) = crate::resource::buffer_bytes(resource)?;
+        if let Some(from) = crate::shadow::peek_section_source(resource as usize, start as u64, src as u64, len as u64) {
+            return self.copy_texture_source(&from, src, len);
+        }
+        self.place_source(src, len)
+    }
+
+    fn copy_texture_source(&self, from: &std::sync::Arc<Shadow>, src: usize, len: usize) -> Option<ID3D12Resource> {
+        let host = host()?;
         let between = self.between(host, len as u64)?;
         from.refresh(self, src as u64, len as u64);
         STATS[3].fetch_add(1, Ordering::Relaxed);
@@ -289,7 +305,7 @@ impl HostList {
 
     /// A buffer on the card for this recording alone.
     fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
-        let buffer = host.uav_buffer(len.next_multiple_of(1 << 16))?;
+        let buffer = host.uav_buffer(len.checked_next_multiple_of(1 << 16)?)?;
         name(&buffer, || "bytes between copies".into());
         self.keep(&buffer);
         Some(buffer)

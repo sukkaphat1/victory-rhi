@@ -5302,6 +5302,25 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
+/// An already opened section-backed buffer belonging to the explicit live
+/// resource of a copy command. Do not substitute an overlapping allocation,
+/// open a new heap, or extend the copy to the rounded host allocation.
+pub(crate) fn peek_section_source(resource: usize, start: u64, address: u64, len: u64) -> Option<Arc<Shadow>> {
+    section_source(&buffers_read(), resource, start, address, len)
+}
+
+fn section_source(map: &BTreeMap<(u64, usize), Entry>, resource: usize, start: u64, address: u64, len: u64) -> Option<Arc<Shadow>> {
+    if resource == 0 || len == 0 || address < start { return None; }
+    let end = address.checked_add(len)?;
+    let entry = map.get(&(start, resource))?;
+    let shadow = entry.shadow.as_ref()?;
+    if entry.end < end || shadow.start != start || shadow.len != entry.end.checked_sub(start)? ||
+        !shadow.place.as_ref().is_some_and(|p| p.2) {
+        return None;
+    }
+    Some(shadow.clone())
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
@@ -6054,6 +6073,45 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod remap_tests {
     use super::*;
+
+    #[test]
+    fn native_source25_selects_exact_section_and_bounds() {
+        // Authored metadata only: neither fake interface is ever called or
+        // released. This exercises the same registry admission as recording.
+        let start = 0x10000;
+        let make = |section_backed| {
+            let buffer = unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+            let heap = unsafe { std::mem::transmute::<usize, windows::Win32::Graphics::Direct3D12::ID3D12Heap>(8) };
+            let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), 0, start, 1024);
+            shadow.place = Some((heap, 128, section_backed));
+            let shadow = Arc::new(shadow);
+            std::mem::forget(shadow.clone());
+            shadow
+        };
+        let native = make(true);
+        let other = make(false);
+        let mut map = BTreeMap::from([
+            ((start, 1), Entry { end: start + 1024, shadow: Some(native.clone()), committed: false }),
+            ((start, 2), Entry { end: start + 1024, shadow: Some(other), committed: false }),
+            ((start, 3), Entry { end: start + 1024, shadow: None, committed: false }),
+        ]);
+        let selected = section_source(&map, 1, start, start + 32, 992).unwrap();
+        assert!(Arc::ptr_eq(&selected, &native));
+        assert_eq!(selected.offset(start + 32), 160);
+        for (resource, base, at, len) in [
+            (2, start, start, 1), (3, start, start, 1), (4, start, start, 1),
+            (1, start + 1, start + 1, 1), (1, start, start - 1, 1),
+            (1, start, start, 0), (1, start, start + 1023, 2),
+            (1, start, u64::MAX, 2),
+        ] {
+            assert!(section_source(&map, resource, base, at, len).is_none());
+        }
+        // A remap removes the registry's old native owner. Already recorded
+        // commands retain that owner, but new commands must not select it.
+        map.get_mut(&(start, 1)).unwrap().shadow = None;
+        assert!(section_source(&map, 1, start, start, 1).is_none());
+        assert!(Arc::ptr_eq(&selected, &native));
+    }
 
     #[test]
     fn remapping_finds_windows_that_span_more_than_one_cell() {

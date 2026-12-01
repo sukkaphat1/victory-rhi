@@ -1202,7 +1202,7 @@ extern "system" fn copy_texture_region(
             let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
                 return;
             };
-            let (buffer, base) = match list.place_source(data as usize, bytes as usize) {
+            let (buffer, base) = match list.place_source_owned(src.resource, data as usize, bytes as usize) {
                 // What shaders wrote to it, at this place of the list.
                 Some(buffer) => (buffer, 0),
                 None => {
