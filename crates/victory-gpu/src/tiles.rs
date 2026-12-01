@@ -311,6 +311,10 @@ impl<B> TilePool<B> {
 
 static POOL: Mutex<TilePool<ID3D12Heap>> = Mutex::new(TilePool::new());
 static TRIM_IDLE: AtomicBool = AtomicBool::new(false);
+// Active eviction is bounded per existing pressure tick, not per texture.
+// Mapping commands are issued only at the serialized renderer boundary.
+const ACTIVE_EVICT_LIMIT: u64 = 128 << 20;
+static ACTIVE_EVICT_BUDGET: Mutex<u64> = Mutex::new(0);
 // Cumulative successful heap creations, never reduced by heap destruction.
 // This is separate from the current live heap count used for diagnostics.
 static HEAP_GROWTH: AtomicU64 = AtomicU64::new(0);
@@ -365,6 +369,13 @@ pub(crate) enum RequiredMapping {
     Refused,
     /// A mapping may have been issued without a usable fence. Never retry
     /// or substitute a resource that already names these uncertain tiles.
+    Uncertain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveEviction {
+    Refused,
+    Queued { mask: u32, bytes: u64 },
     Uncertain,
 }
 
@@ -467,6 +478,15 @@ fn trim_under_pressure(memory: Option<[u64; 4]>, reserve: u64, pressure: bool) -
     })
 }
 
+fn active_eviction_budget(memory: Option<[u64; 4]>, reserve: u64, pressure: bool,
+    cap: Option<u64>, charged: u64) -> u64 {
+    let deficit = memory.filter(|m| m[0] != 0).map_or(0, |[budget, used, ..]|
+        used.saturating_add(reserve).saturating_sub(crate::resource::room_line(budget)));
+    let cap_deficit = cap.map_or(0, |cap| charged.saturating_sub(cap));
+    let bytes = deficit.max(cap_deficit).max(if pressure { ACTIVE_EVICT_LIMIT } else { 0 });
+    if bytes == 0 { 0 } else { bytes.max(TILE).min(ACTIVE_EVICT_LIMIT) }
+}
+
 // A heap is charged at its full physical size, not at the number of tiles
 // requested. Do not spend the renderer's reserve for non-texture allocations.
 // Additional heaps created since the sample are conservatively charged again
@@ -496,8 +516,21 @@ pub(crate) fn budget_tick(memory: Option<[u64; 4]>, pressure: bool) {
         let reserve = memory.map_or(0, |[budget, ..]| {
             crate::shadow::card_room_kept().saturating_add(crate::resource::targets_room_kept(budget))
         });
-        TRIM_IDLE.store(trim_under_pressure(memory, reserve, pressure), Ordering::Relaxed);
+        let charged = crate::resource::KINDS[1].load(Ordering::Relaxed)
+            .saturating_add(given_total());
+        let pending_retirement = MIP_RETIRE_ISSUED_BYTES.load(Ordering::Relaxed)
+            .saturating_sub(MIP_RECLAIMED_BYTES.load(Ordering::Relaxed));
+        // Pending unmaps remain fully charged to the allocation policy.
+        // This only avoids asking for redundant *future* retirement.
+        let credit = active_eviction_budget(memory, reserve, pressure,
+            crate::resource::texture_budget_limit(), charged).saturating_sub(pending_retirement);
+        TRIM_IDLE.store(trim_under_pressure(memory, reserve, pressure) || credit != 0, Ordering::Relaxed);
+        *ACTIVE_EVICT_BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = credit;
     }
+}
+
+pub(crate) fn active_pressure() -> bool {
+    virtual_streaming() && *ACTIVE_EVICT_BUDGET.lock().unwrap_or_else(|e| e.into_inner()) != 0
 }
 
 fn account_return((bytes, heaps): (u64, u64)) {
@@ -804,6 +837,51 @@ fn idle_unused_groups(levels: u32, standard: u32, mapped: u32, needed: u32) -> V
     groups
 }
 
+/// Prefer fine detail, leaving the coarsest source-backed group in place.
+/// Every physical group is indivisible across both packed siblings and
+/// array slices. A caller may authorize only independently recoverable
+/// mips, and any pin/claim on a sibling protects the entire group.
+fn active_groups(standard: &[u32], packed: u32, levels: u32, layers: u32,
+    mapped: u32, sampleable: u32, initialized: u32, recoverable: u32,
+    protected: u32, max_bytes: u64) -> Vec<(u32, u32)> {
+    if levels == 0 || levels > 16 || layers == 0 || layers > 64
+        || standard.len() > levels as usize || sampleable == 0 { return Vec::new(); }
+    let all = (1u32 << levels) - 1;
+    if (mapped | sampleable | initialized | recoverable | protected) & !all != 0
+        || sampleable & !(mapped & initialized) != 0 { return Vec::new(); }
+    let coarsest = 31 - sampleable.leading_zeros();
+    let mut result = Vec::new();
+    let mut left = max_bytes;
+    for (mip, mask) in idle_unused_groups(levels, standard.len() as u32, mapped, protected) {
+        if mask & (1 << coarsest) != 0 || mask & !(sampleable & initialized & recoverable) != 0 {
+            continue;
+        }
+        let count = standard.get(mip as usize).copied().unwrap_or(packed);
+        let bytes = u64::from(count) * u64::from(layers) * TILE;
+        if bytes == 0 || bytes > left { continue; }
+        left -= bytes;
+        result.push((mip, mask));
+    }
+    result
+}
+
+fn retirement_tiles(leases: &[(u32, TileLease)], groups: &[(u32, u32)],
+    mut tiles: impl FnMut(u32) -> u64) -> Option<u64> {
+    let mut total = 0u64;
+    let mut ids = std::collections::BTreeSet::new();
+    for &(mip, _) in groups {
+        let expected = tiles(mip);
+        let mut actual = 0u64;
+        for (_, lease) in leases.iter().filter(|(group, _)| *group == mip) {
+            if !ids.insert(lease.id) { return None; }
+            actual = actual.checked_add(lease.runs.iter().map(|&(_, n)| u64::from(n)).sum())?;
+        }
+        if expected == 0 || expected != actual { return None; }
+        total = total.checked_add(actual)?;
+    }
+    (total != 0).then_some(total)
+}
+
 /// What is given so far to one texture.
 struct Given {
     /// Per level with tiles of its own: whether it has them.
@@ -819,6 +897,9 @@ struct Given {
     // initialized coverage. Mapping fences alone cannot do so.
     initialized: MipInitialization,
     upload_fence: Option<ID3D12Fence>,
+    // Only this completed private initialization may hand ownership to a
+    // different ordinary fence. All subsequent fence identities are exact.
+    initial_after: Option<u64>,
     snapshot: Option<ResidentSnapshot>,
     gpu_written: bool,
     pins: MipPins,
@@ -1032,11 +1113,14 @@ struct ResidentSnapshot {
     mapped: u32,
     digest: crate::texture::Digest,
     after: u64,
+    // A surviving view may still use the completed source-backed mips,
+    // but the digest of a pre-eviction full copy cannot justify reuse.
+    reusable: bool,
 }
 
 impl ResidentSnapshot {
     fn reusable(self, held: u32, mapped: u32, digest: crate::texture::Digest, initialized: u32, finished: u64, gpu_written: bool) -> bool {
-        !gpu_written && held != 0 && held & !mapped == 0
+        self.reusable && !gpu_written && held != 0 && held & !mapped == 0
             && self.held == held && self.mapped == mapped && self.digest == digest
             && initialized & mapped == mapped && mapping_landed(finished, self.after)
     }
@@ -1049,11 +1133,20 @@ impl ResidentSnapshot {
         // makes its storage initialized, but is not source-content proof.
         self.held & mapped & initialized
     }
+
+    fn retire(self, mask: u32) -> Option<Self> {
+        let held = self.held & !mask;
+        (held != 0).then_some(Self { held, mapped: self.mapped & !mask,
+            reusable: false, ..self })
+    }
 }
 
 #[derive(Default)]
 struct MipInitialization {
     first_after: [u64; 16],
+    // Completed proof from the prior private fence, not a fabricated
+    // value on the ordinary queue's fence.
+    completed_prior: u32,
 }
 
 impl MipInitialization {
@@ -1061,7 +1154,7 @@ impl MipInitialization {
         if after == 0 || after == u64::MAX { return false; }
         let mut changed = false;
         for (level, first) in self.first_after.iter_mut().enumerate() {
-            if mask & (1 << level) != 0 && (*first == 0 || after < *first) {
+            if mask & !self.completed_prior & (1 << level) != 0 && (*first == 0 || after < *first) {
                 *first = after;
                 changed = true;
             }
@@ -1071,7 +1164,7 @@ impl MipInitialization {
 
     fn completed(&self, finished: u64) -> u32 {
         if finished == u64::MAX { return 0; }
-        self.first_after.iter().enumerate().fold(0, |mask, (level, &after)| {
+        self.first_after.iter().enumerate().fold(self.completed_prior, |mask, (level, &after)| {
             if mapping_landed(finished, after) { mask | (1 << level) } else { mask }
         })
     }
@@ -1080,15 +1173,23 @@ impl MipInitialization {
     // usable as predecessors ONLY by later commands on the same queue.
     // This is not completed/sampleable coverage.
     fn ordered(&self) -> u32 {
-        self.first_after.iter().enumerate().fold(0, |mask, (level, &after)| {
+        self.first_after.iter().enumerate().fold(self.completed_prior, |mask, (level, &after)| {
             if after != 0 && after != u64::MAX { mask | (1 << level) } else { mask }
         })
     }
 
     fn clear(&mut self, mask: u32) {
+        self.completed_prior &= !mask;
         for (level, first) in self.first_after.iter_mut().enumerate() {
             if mask & (1 << level) != 0 { *first = 0; }
         }
+    }
+
+    fn adopt_completed(&mut self, finished: u64) -> bool {
+        if finished == u64::MAX || self.completed(finished) != self.ordered() { return false; }
+        self.completed_prior = self.completed(finished);
+        self.first_after = [0; 16];
+        true
     }
 }
 
@@ -1127,6 +1228,21 @@ pub(crate) struct Tiled {
 }
 
 impl Given {
+    fn adopt_upload_fence(&mut self, fence: &ID3D12Fence) -> bool {
+        if let Some(old) = &self.upload_fence {
+            if old.as_raw() == fence.as_raw() { return true; }
+            let Some(after) = self.initial_after else { return false; };
+            // SAFETY: this exact private fence is retained by the owner.
+            let finished = unsafe { old.GetCompletedValue() };
+            if !mapping_landed(finished, after) || !self.initialized.adopt_completed(finished) {
+                return false;
+            }
+        }
+        self.upload_fence = Some(fence.clone());
+        self.initial_after = None;
+        true
+    }
+
     #[cfg(test)]
     fn physical_runs(&self) -> Vec<(usize, u32, u32)> {
         self.leases.iter().flat_map(|(_, lease)| lease.runs.iter().map(|&(start, count)| (lease.index, start, count))).collect()
@@ -1303,6 +1419,7 @@ impl Tiled {
                 failed: false,
                 initialized: MipInitialization::default(),
                 upload_fence: None,
+                initial_after: None,
                 snapshot: None,
                 gpu_written: false,
                 pins: MipPins::default(),
@@ -1703,7 +1820,9 @@ impl Tiled {
     /// zeros before the card's own write, so that what the write does not
     /// cover is not what the tiles' last owner left.
     pub(crate) fn claim(&self, levels: u32) -> u32 {
-        let fresh = self.without(levels);
+        // Claim and active unmapping must see each other's exact mask.
+        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = self.without_locked(&given, levels);
         fresh & !self.claimed.fetch_or(fresh, Ordering::Relaxed)
     }
 
@@ -1763,10 +1882,46 @@ impl Tiled {
     /// completion. Other queues must have their own wait/proof.
     pub(crate) fn ordered_initialized_mask(&self, fence: &ID3D12Fence) -> u32 {
         let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        if given.failed || given.upload_fence.as_ref().is_none_or(|old| old.as_raw() != fence.as_raw())
-            || unsafe { fence.GetCompletedValue() } == u64::MAX
-        { return 0; }
-        given.initialized.ordered() & !self.without_locked(&given, self.every_level())
+        if given.failed || unsafe { fence.GetCompletedValue() } == u64::MAX { return 0; }
+        let Some(old) = &given.upload_fence else { return 0; };
+        let initialized = if old.as_raw() == fence.as_raw() {
+            given.initialized.ordered()
+        } else {
+            let Some(after) = given.initial_after else { return 0; };
+            let finished = unsafe { old.GetCompletedValue() };
+            if !mapping_landed(finished, after) { return 0; }
+            // A private initialization has already completed physically;
+            // it is not merely a predecessor on an unrelated queue.
+            given.initialized.completed(finished)
+        };
+        initialized & !self.without_locked(&given, self.every_level())
+    }
+
+    /// Publish the exact full-chain source initialization of a private,
+    /// not-yet-exposed native owner. The private DIRECT queue must have
+    /// finished its final COMMON transition before its signal.
+    pub(crate) fn accept_initial_snapshot(&self, held: u32, digest: crate::texture::Digest,
+        fence: &ID3D12Fence, after: u64) -> bool {
+        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let all = self.every_level();
+        if !self.native_attached.load(Ordering::Acquire) || held == 0 || held != all
+            || given.failed || given.upload_fence.is_some() || given.initial_after.is_some()
+            || given.snapshot.is_some() || given.initialized.ordered() != 0
+            || given.gpu_written || given.refreshing != 0 || given.reservation.active.is_some()
+            || given.pins.mask() != 0 || self.card.load(Ordering::Relaxed) != 0
+            || self.claimed.load(Ordering::Relaxed) != 0 || self.held.load(Ordering::Relaxed) != 0
+            || self.without_locked(&given, all) != 0
+            || !mapping_landed(unsafe { fence.GetCompletedValue() }, after)
+        {
+            return false;
+        }
+        given.upload_fence = Some(fence.clone());
+        given.initial_after = Some(after);
+        given.initialized.note(all, after);
+        given.snapshot = Some(ResidentSnapshot { held, mapped: all, digest, after, reusable: true });
+        self.held.store(held, Ordering::Relaxed);
+        self.update_required_shown(held, all);
+        true
     }
 
     /// A GPU-written group had its missing storage initialized in the
@@ -1777,9 +1932,7 @@ impl Tiled {
         if given.failed || mask == 0 || mask & !self.every_level() != 0
             || self.without_locked(&given, mask) != 0 || after == 0 || after == u64::MAX
         { return false; }
-        if let Some(old) = &given.upload_fence {
-            if old.as_raw() != fence.as_raw() { return false; }
-        } else { given.upload_fence = Some(fence.clone()); }
+        if !given.adopt_upload_fence(fence) { return false; }
         given.gpu_written = true;
         given.snapshot = None;
         given.initialized.note(mask, after);
@@ -1796,15 +1949,11 @@ impl Tiled {
         {
             return false;
         }
-        if let Some(prior) = &given.upload_fence {
-            if prior.as_raw() != fence.as_raw() { return false; }
-        } else {
-            given.upload_fence = Some(fence.clone());
-        }
+        if !given.adopt_upload_fence(fence) { return false; }
         let changed = given.initialized.note(mask, after);
         let current = self.every_level() & !self.without_locked(&given, self.every_level());
         given.snapshot = (!given.gpu_written && held != 0 && held & !mask == 0
-            && mask == current).then_some(ResidentSnapshot { held, mapped: mask, digest, after });
+            && mask == current).then_some(ResidentSnapshot { held, mapped: mask, digest, after, reusable: true });
         // A newly read source level may already have initialized zero
         // storage in a packed group. Its new coverage still requires a
         // completion-qualified descriptor remake.
@@ -1889,33 +2038,83 @@ impl Tiled {
             | self.claimed.load(Ordering::Relaxed) | given.pins.mask();
         let mapped = self.every_level() & !self.without_locked(&given, self.every_level());
         let groups = idle_unused_groups(self.levels, self.standard.len() as u32, mapped, needed);
-        if groups.is_empty() { return 0; }
-        let (mut retired, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut given.leases).into_iter()
-            .partition(|(mip, _)| groups.iter().any(|(group, _)| group == mip));
-        given.leases = kept;
-        let group_tiles = |mip| self.standard.get(mip as usize).copied().unwrap_or(self.packed);
-        let expected = groups.iter().map(|&(mip, _)| u64::from(group_tiles(mip)) * u64::from(self.layers)).sum::<u64>();
-        let actual = retired.iter().flat_map(|(_, lease)| &lease.runs)
-            .map(|&(_, n)| u64::from(n)).sum::<u64>();
-        if expected == 0 || expected != actual || groups.iter().any(|&(mip, _)| {
-            retired.iter().filter(|(group, _)| *group == mip)
-                .flat_map(|(_, lease)| &lease.runs).map(|&(_, n)| u64::from(n)).sum::<u64>()
-                != u64::from(group_tiles(mip)) * u64::from(self.layers)
-        }) {
-            given.leases.append(&mut retired);
-            return 0;
+        match self.retire_groups_locked(&mut given, host.queue(), &host.device, texture, &groups, false) {
+            ActiveEviction::Queued { bytes, .. } => bytes,
+            _ => 0,
         }
-        let queue = host.queue();
-        let result = queue_mapping(&host.device, queue, texture, &mut retired, || {
-            for &(mip, _) in &groups {
+    }
+
+    /// At a serialized ordinary queue boundary, with the exact native
+    /// owner locked against replacement. Caller must prove that every
+    /// possible consumer of this identity either owns a per-range pin
+    /// or is excluded; and that recoverable mips can be restored from
+    /// the actual source before a new consumer is recorded. Do not call
+    /// this merely because the resource has a low Arc reference count.
+    pub(crate) fn evict_active(&self, texture: &ID3D12Resource,
+        recoverable: u32, max_bytes: u64) -> ActiveEviction {
+        if !virtual_streaming() || !crate::descriptor::host::RESERVED_VIEW_ADMISSION {
+            return ActiveEviction::Refused;
+        }
+        let Some(host) = crate::host::host_made() else { return ActiveEviction::Refused; };
+        let mut budget = ACTIVE_EVICT_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+        let max_bytes = max_bytes.min(*budget);
+        if max_bytes == 0 { return ActiveEviction::Refused; }
+        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        if given.failed { return ActiveEviction::Uncertain; }
+        if !self.matches_native(texture) || given.gpu_written || given.refreshing != 0
+            || given.reservation.active.is_some() { return ActiveEviction::Refused; }
+        let (Some(snapshot), Some(fence)) = (given.snapshot, &given.upload_fence) else {
+            return ActiveEviction::Refused;
+        };
+        let finished = unsafe { fence.GetCompletedValue() };
+        if !mapping_landed(finished, snapshot.after) { return ActiveEviction::Refused; }
+        let initialized = given.initialized.completed(finished);
+        let mapped = self.every_level() & !self.without_locked(&given, self.every_level());
+        let sampleable = snapshot.sampleable(mapped, initialized, finished, given.gpu_written);
+        let protected = self.card.load(Ordering::Relaxed) | self.claimed.load(Ordering::Relaxed) | given.pins.mask();
+        let groups = active_groups(&self.standard, self.packed, self.levels, self.layers,
+            mapped, sampleable, initialized, recoverable, protected, max_bytes);
+        let result = self.retire_groups_locked(&mut given, host.queue(), &host.device, texture, &groups, true);
+        match result {
+            ActiveEviction::Queued { bytes, .. } => *budget -= bytes,
+            // Do not issue another pressure-driven mutation this tick
+            // after a failed queue signal.
+            ActiveEviction::Uncertain => *budget = 0,
+            ActiveEviction::Refused => {}
+        }
+        result
+    }
+
+    fn retire_groups_locked(&self, given: &mut Given, queue: &ID3D12CommandQueue,
+        device: &ID3D12Device, texture: &ID3D12Resource, groups: &[(u32, u32)],
+        preserve_source: bool) -> ActiveEviction {
+        if groups.is_empty() || !self.matches_native(texture) { return ActiveEviction::Refused; }
+        let group_tiles = |mip| self.standard.get(mip as usize).copied().unwrap_or(self.packed);
+        let Some(actual) = retirement_tiles(&given.leases, groups,
+            |mip| u64::from(group_tiles(mip)) * u64::from(self.layers)) else {
+            return ActiveEviction::Refused;
+        };
+        let mut retired: Vec<_> = given.leases.iter()
+            .filter(|(mip, _)| groups.iter().any(|(group, _)| group == mip)).cloned().collect();
+        {
+            let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if retired.iter().any(|(_, lease)| pool.live.get(&lease.id) != Some(lease)) {
+                return ActiveEviction::Refused;
+            }
+        }
+        // Until the queue's preflight succeeds, the original ordered
+        // lease vector and all logical coverage remain untouched.
+        let result = queue_mapping(device, queue, texture, &mut retired, || {
+            for &(mip, _) in groups {
                 let count = group_tiles(mip);
                 for slice in 0..self.layers {
                     let at = group_coordinate(mip + slice * self.levels, 0,
                         self.standard_widths.get(mip as usize).copied());
                     let size = D3D12_TILE_REGION_SIZE { NumTiles: count, ..Default::default() };
                     let flag = D3D12_TILE_RANGE_FLAG_NULL;
-                    // SAFETY: full mip group, no users of the native
-                    // resource; the queue's fence retains its old leases.
+                    // SAFETY: full group, excluded/pinned consumers were
+                    // checked at the serialized boundary. The mapping
+                    // flight retains old leases until its exact signal.
                     unsafe {
                         queue.UpdateTileMappings(texture, 1, Some(&raw const at), Some(&raw const size),
                             None::<&ID3D12Heap>, 1, Some(&raw const flag), None, Some(&raw const count),
@@ -1927,22 +2126,27 @@ impl Tiled {
             }
         });
         if result == MappingResult::NotSubmitted {
-            given.leases.append(&mut retired);
-            return 0;
+            return ActiveEviction::Refused;
         }
-        for (mip, mask) in groups {
+        given.leases.retain(|(mip, _)| !groups.iter().any(|(group, _)| group == mip));
+        let mut removed = 0;
+        for &(mip, mask) in groups {
             if let Some(level) = given.levels.get_mut(mip as usize) { *level = false; }
             else { given.packed = false; }
             given.initialized.clear(mask);
-        }
-        given.snapshot = None;
-        if result == MappingResult::Uncertain {
-            given.failed = true;
-            return 0;
+            removed |= mask;
         }
         let bytes = actual * TILE;
         MIP_RETIRE_ISSUED_BYTES.fetch_add(bytes, Ordering::Relaxed);
-        bytes
+        if result == MappingResult::Uncertain {
+            given.snapshot = None;
+            given.failed = true;
+            return ActiveEviction::Uncertain;
+        }
+        given.snapshot = if preserve_source { given.snapshot.and_then(|proof| proof.retire(removed)) } else { None };
+        let mapped = self.every_level() & !self.without_locked(given, self.every_level());
+        self.update_required_shown(self.held.load(Ordering::Relaxed) | self.card.load(Ordering::Relaxed), mapped);
+        ActiveEviction::Queued { mask: removed, bytes }
     }
 
     /// Gives tiles to the levels of `texture` that both `named` and `may`
@@ -3116,7 +3320,7 @@ void look() {
             native: 0, native_attached: AtomicBool::new(false),
             standard: vec![1], standard_widths: vec![1], packed: 0, levels: 1, layers: 1, full: TILE,
             given: Mutex::new(Given { levels: vec![false], packed: false, leases: Vec::new(), failed: false,
-                initialized: MipInitialization::default(), upload_fence: None, snapshot: None, gpu_written: false,
+                initialized: MipInitialization::default(), upload_fence: None, initial_after: None, snapshot: None, gpu_written: false,
                 pins: MipPins::default(), refreshing: 0, reservation: MappingSlot::default() }),
             shown: AtomicU32::new(u32::MAX), held: AtomicU32::new(0),
             card: AtomicU32::new(0), claimed: AtomicU32::new(0),
@@ -3138,6 +3342,116 @@ void look() {
         }
         assert_eq!(tiled.mapped_mask_checked(), None);
         assert_eq!(tiled.mapped_mask(), 0);
+    }
+
+    #[test]
+    fn cpu_b73_active21_pressure_credit_respects_budget_and_cap() {
+        let gib = 1u64 << 30;
+        assert_eq!(active_eviction_budget(None, 0, false, None, 0), 0);
+        assert_eq!(active_eviction_budget(Some([0, 9*gib, 0, 0]), 0, false, None, 0), 0);
+        assert_eq!(active_eviction_budget(None, 0, true, None, 0), ACTIVE_EVICT_LIMIT);
+        assert_eq!(active_eviction_budget(None, 0, false, Some(4*TILE), 5*TILE), TILE);
+        assert_eq!(active_eviction_budget(None, 0, false, Some(4*TILE), 4*TILE), 0);
+        let line = crate::resource::room_line(8*gib);
+        assert_eq!(active_eviction_budget(Some([8*gib, line - TILE, 0, 0]), 0, false, None, 0), 0);
+        assert_eq!(active_eviction_budget(Some([8*gib, line - TILE, 0, 0]), 2*TILE, false, None, 0), TILE);
+        assert_eq!(active_eviction_budget(Some([8*gib, u64::MAX, 0, 0]), u64::MAX, true, Some(0), u64::MAX), ACTIVE_EVICT_LIMIT);
+    }
+
+    #[test]
+    fn cpu_b73_active21_groups_respect_pins_arrays_packed_and_recovery() {
+        let all = 0b11111;
+        // Two array slices. Mips 3 and 4 are one packed tail;
+        // neither half of it can be selected independently.
+        let select = |recoverable, protected, budget| active_groups(&[4, 2, 1], 1, 5, 2,
+            all, all, all, recoverable, protected, budget);
+        assert_eq!(select(all, 0, 14*TILE), [(0, 1), (1, 2), (2, 4)]);
+        assert_eq!(select(all, 0b00010, 14*TILE), [(0, 1), (2, 4)]);
+        assert_eq!(select(0b00110, 0, 14*TILE), [(1, 2), (2, 4)]);
+        assert_eq!(select(all, 0, 7*TILE), [(1, 2), (2, 4)]);
+        assert!(select(all, 0, TILE).is_empty());
+        assert!(select(0b01000, 0, 100*TILE).is_empty());
+        assert!(active_groups(&[4, 2, 1], 1, 5, 2,
+            all, all, 0b11110, all, 0, 100*TILE).is_empty());
+        assert!(active_groups(&[4, 2, 1], 1, 5, 2,
+            all, all, all, all, 1 << 6, 100*TILE).is_empty());
+        // A physically present but zero-filled packed sibling is not
+        // source-backed proof and cannot be reclaimed as recoverable data.
+        assert!(active_groups(&[4, 2, 1], 1, 5, 2,
+            all, 0b01000, all, all, 0, 100*TILE).is_empty());
+    }
+
+    #[test]
+    fn cpu_b73_active21_retirement_preserves_other_exact_leases() {
+        let mut pool = TilePool::new();
+        pool.heaps.push(Some(Heap { heap: 1u8, free: vec![(0, 16)] }));
+        let first = pool.take_runs(0, 4).unwrap();
+        let second = pool.take_runs(0, 4).unwrap();
+        let keep = pool.take_runs(0, 2).unwrap();
+        let leases = vec![(0, first.clone()), (0, second.clone()), (1, keep.clone())];
+        assert_eq!(retirement_tiles(&leases, &[(0, 1)], |_| 8), Some(8));
+        assert_eq!(retirement_tiles(&leases, &[(0, 1)], |_| 4), None);
+        assert_eq!(retirement_tiles(&[(0, first.clone()), (0, first.clone())], &[(0, 1)], |_| 8), None);
+        assert_eq!(retirement_tiles(&leases, &[(0, 1), (0, 1)], |_| 8), None);
+        // Model exact unmap fence retirement: no reclaim while its value
+        // is incomplete, or if the device reports removal.
+        assert!(!mapping_landed(8, 9));
+        assert!(!mapping_landed(u64::MAX, 9));
+        assert!(mapping_landed(9, 9));
+        assert_eq!(pool.reserved_bytes(), 10*TILE);
+        assert_eq!(pool.return_lease(first, 0, 0).0, 4*TILE);
+        assert_eq!(pool.return_lease(second, 0, 0).0, 4*TILE);
+        assert_eq!(pool.reserved_bytes(), 2*TILE);
+        assert_eq!(pool.live.get(&keep.id), Some(&keep));
+    }
+
+    #[test]
+    fn cpu_b73_active21_eviction_retains_survivor_proof_and_forces_new_upload() {
+        let digest = crate::texture::digest(b"authored full source");
+        let proof = ResidentSnapshot { held: 0b111, mapped: 0b111, digest, after: 9, reusable: true };
+        let mut initialized = MipInitialization::default();
+        assert!(initialized.note(0b111, 9));
+        assert_eq!(proof.sampleable(0b111, initialized.completed(8), 8, false), 0);
+        assert_eq!(proof.sampleable(0b111, initialized.completed(9), 9, false), 0b111);
+        let reduced = proof.retire(1).unwrap();
+        initialized.clear(1);
+        assert_eq!(reduced.sampleable(0b110, initialized.completed(9), 9, false), 0b110);
+        assert!(!reduced.reusable(0b110, 0b110, digest, initialized.completed(9), 9, false));
+        assert!(!reduced.reusable(0b111, 0b111, digest, initialized.completed(9), 9, false));
+        assert_eq!(reduced.sampleable(0b111, initialized.completed(9), 9, false), 0);
+        // Mapping again supplies storage only. Initialization follows
+        // the new actual upload fence, never the retired fence value.
+        assert_eq!(initialized.completed(9), 0b110);
+        assert!(initialized.note(0b001, 11));
+        assert_eq!(initialized.completed(10), 0b110);
+        let restored = ResidentSnapshot { after: 11, ..proof };
+        assert_eq!(restored.sampleable(0b111, initialized.completed(10), 10, false), 0);
+        assert_eq!(restored.sampleable(0b111, initialized.completed(11), 11, false), 0b111);
+        assert!(restored.reusable(0b111, 0b111, digest, initialized.completed(11), 11, false));
+        assert!(proof.retire(0b111).is_none());
+    }
+
+    #[test]
+    fn cpu_b73_active21_private_completed_fence_adoption_never_fabricates_values() {
+        let mut initialized = MipInitialization::default();
+        assert!(initialized.note(0b111, 43));
+        assert!(!initialized.adopt_completed(42));
+        assert!(!initialized.adopt_completed(u64::MAX));
+        assert_eq!(initialized.first_after[..3], [43, 43, 43]);
+        assert!(initialized.adopt_completed(43));
+        assert_eq!(initialized.first_after, [0; 16]);
+        assert_eq!(initialized.completed_prior, 0b111);
+        assert_eq!(initialized.ordered(), 0b111);
+        assert_eq!(initialized.completed(0), 0b111);
+        assert_eq!(initialized.completed(u64::MAX), 0);
+        // Unmapping clears both kinds of proof. A restored mip on the
+        // ordinary queue may have a lower numeric fence than the private one.
+        initialized.clear(1);
+        assert_eq!(initialized.completed(0), 0b110);
+        assert!(initialized.note(1, 2));
+        assert_eq!(initialized.completed(1), 0b110);
+        assert_eq!(initialized.completed(2), 0b111);
+        assert!(!initialized.note(0b010, 5));
     }
 
     #[test]
@@ -3473,7 +3787,7 @@ void look() {
     fn virtual_tile_snapshot_reuse_requires_same_content_and_completed_residency() {
         let hash = crate::texture::digest(b"authored texture bytes");
         let changed = crate::texture::digest(b"different authored bytes");
-        let proof = ResidentSnapshot { held: 0b110, mapped: 0b111, digest: hash, after: 5 };
+        let proof = ResidentSnapshot { held: 0b110, mapped: 0b111, digest: hash, after: 5, reusable: true };
         assert!(proof.reusable(0b110, 0b111, hash, 0b111, 5, false));
         assert!(!proof.reusable(0b110, 0b111, changed, 0b111, 5, false));
         assert!(!proof.reusable(0b100, 0b111, hash, 0b111, 5, false));
@@ -3833,6 +4147,7 @@ void look() {
                 failed: false,
                 initialized: MipInitialization::default(),
                 upload_fence: None,
+                initial_after: None,
                 snapshot: None,
                 gpu_written: false,
                 pins: MipPins::default(),
