@@ -128,6 +128,8 @@ pub(crate) struct HostHeap {
     /// list resetting after a title heap was replaced at the same address does
     /// not free slots belonging to the new heap.
     id: u64,
+    // Worker callbacks can outlive this heap; they own only the token.
+    flip_alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
@@ -321,9 +323,9 @@ static RESHOWN_AFTER: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 struct Flip {
     /// The submission to wait for.
     after: u64,
-    /// The heap (its address), the slot, where its record is and which
+    /// The heap (its unique instance id), the slot, where its record is and which
     /// record it was.
-    heap: usize,
+    heap: u64,
     index: u32,
     handle: u64,
     key: u64,
@@ -369,7 +371,7 @@ pub(crate) fn show_new_later() -> bool {
 
 /// Slots [`show_new_later`] holds back now: heap, slot, record. (A slot
 /// held back is held once, not again at each draw that reads it.)
-static NEW_PENDING: std::sync::LazyLock<Mutex<std::collections::HashSet<(usize, u32, u64)>>> =
+static NEW_PENDING: std::sync::LazyLock<Mutex<std::collections::HashSet<(u64, u32, u64)>>> =
     std::sync::LazyLock::new(Default::default);
 
 /// Slots held back by [`show_new_later`] since the start.
@@ -604,7 +606,7 @@ fn remove_pending_list_flip(id: u64) {
     let _ = take_pending_list_flip(id);
 }
 
-fn loan_pending_list_flips(heap: usize) -> Vec<PendingListFlipLoan> {
+fn loan_pending_list_flips(heap: u64) -> Vec<PendingListFlipLoan> {
     if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return Vec::new();
     }
@@ -646,6 +648,29 @@ impl Drop for PendingFlipGuard {
             remove_pending_list_flip(id);
         }
     }
+}
+
+// Serialize late worker completion with retirement of the exact heap.
+fn enqueue_worker_flip(alive: &std::sync::atomic::AtomicBool, flip: Flip) {
+    let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+    if alive.load(std::sync::atomic::Ordering::Acquire) {
+        flips.push(flip);
+    }
+}
+
+fn retire_flip_heap(heap: u64, alive: &std::sync::atomic::AtomicBool) {
+    // Same lock order as submission and loan restoration.
+    let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+    pending.retain(|p| p.flip.heap != heap);
+    PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
+    {
+        let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+        alive.store(false, std::sync::atomic::Ordering::Release);
+        flips.retain(|f| f.heap != heap);
+    }
+    drop(pending);
+    NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner())
+        .retain(|&(id, _, _)| id != heap);
 }
 
 /// Makes the slots whose new texture's upload has run
@@ -2043,6 +2068,7 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
 
 impl Drop for HostHeap {
     fn drop(&mut self) {
+        retire_flip_heap(self.id, &self.flip_alive);
         if let Some(ranges) = self.upload_ranges.get_mut() {
             let ranges = ranges.get_mut().unwrap_or_else(|e| e.into_inner());
             if !ranges.is_empty() {
@@ -2143,6 +2169,7 @@ impl HostHeap {
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
         let h = HostHeap {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            flip_alive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
@@ -2944,11 +2971,12 @@ impl HostHeap {
         if !self.show_later(index, handle) {
             return;
         }
-        let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
+        let (heap, key) = (self.id, record_key(handle));
         let late = Some(crate::frame::current());
+        let alive = self.flip_alive.clone();
         job.then(move || {
             let flip = Flip { after: 0, heap, index, handle, key, late };
-            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+            enqueue_worker_flip(&alive, flip);
         });
     }
 
@@ -2973,7 +3001,7 @@ impl HostHeap {
 
     fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, late: Option<u64>) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
-        let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
+        let (heap, key) = (self.id, record_key(handle));
         let id = NEXT_PENDING_FLIP.fetch_add(1, Relaxed);
         let origin = (std::ptr::from_ref(list) as usize, list.epoch());
         {
@@ -2996,7 +3024,7 @@ impl HostHeap {
     /// settling in-flight GPU submissions before exposing real textures to a
     /// one-shot decoration bake draw.
     pub(crate) fn needs_gpu_settle_for_bake(&self) -> bool {
-        let own = std::ptr::from_ref(self) as usize;
+        let own = self.id;
         let finished = crate::host::submissions().1;
         if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
             let pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3019,7 +3047,7 @@ impl HostHeap {
     /// Entries that cannot be promoted yet (unmapped memory or deferred
     /// staging) must be returned via [`HostHeap::restore_pending_list_flip`].
     pub(crate) fn take_pending_list_flips(&self) -> Vec<PendingListFlipLoan> {
-        loan_pending_list_flips(std::ptr::from_ref(self) as usize)
+        loan_pending_list_flips(self.id)
     }
 
     /// Re-queues an unpromoted deferred flip drained by
@@ -3091,7 +3119,7 @@ impl HostHeap {
             if flips.is_empty() {
                 return 0;
             }
-            let own = std::ptr::from_ref(self) as usize;
+            let own = self.id;
             let (ready, wait): (Vec<Flip>, Vec<Flip>) =
                 flips.drain(..).partition(|f| f.after <= finished && f.heap == own);
             *flips = wait;
@@ -3109,6 +3137,9 @@ impl HostHeap {
         let mut flipped = 0;
         let mut late_flipped = 0;
         for f in ready {
+            if f.index >= self.count {
+                continue;
+            }
             let _made = self.made.lock(f.index);
             let Some(shown) = self.made.get(f.index) else {
                 continue;
@@ -4118,7 +4149,7 @@ impl HostHeap {
             {
                 // Asked again (each draw that reads the slot, each pass)
                 // while it waits: nothing more to do.
-                let own = (std::ptr::from_ref(self) as usize, index, key);
+                let own = (self.id, index, key);
                 if !NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(own) {
                     drop(held);
                     self.unmake_stale(index, stale);
@@ -4140,7 +4171,7 @@ impl HostHeap {
                     self.keep(index, kept);
                 }
                 let late = Some(crate::frame::current());
-                let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late };
+                let flip = Flip { after, heap: self.id, index, handle, key, late };
                 FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
                 NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 drop(held);
@@ -7105,12 +7136,12 @@ pub(crate) fn list_views() -> bool {
 mod bake_flip_tests {
     use super::*;
 
-    fn loan_fixture() -> (usize, u64, PendingFlipGuard) {
+    fn loan_fixture() -> (u64, u64, PendingFlipGuard) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
         let id = NEXT_PENDING_FLIP.fetch_add(1, Relaxed);
         // Distinct authored heap identity for each fixture; no real heap
         // or GPU object is accessed by the pending registry.
-        let heap = usize::MAX - id as usize;
+        let heap = u64::MAX - id;
         let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
         pending.push(PendingListFlip {
             id,
@@ -7123,11 +7154,55 @@ mod bake_flip_tests {
         (heap, id, PendingFlipGuard(std::sync::atomic::AtomicU64::new(id)))
     }
 
-    fn fixture_flips(heap: usize) -> Vec<Flip> {
+    fn fixture_flips(heap: u64) -> Vec<Flip> {
         let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
         let (mine, rest) = flips.drain(..).partition(|f| f.heap == heap);
         *flips = rest;
         mine
+    }
+
+    #[test]
+    fn heap_flip_lifetime46_retirement_cancels_loan_and_late_worker_flip() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (old, id, guard) = loan_fixture();
+        let (new, new_id, new_guard) = loan_fixture();
+        let alive = std::sync::Arc::new(AtomicBool::new(true));
+        let replacement_alive = AtomicBool::new(true);
+        let flip = |heap| Flip { after: 0, heap, index: 17, handle: 0, key: 22, late: Some(3) };
+        enqueue_worker_flip(&alive, flip(old));
+        enqueue_worker_flip(&replacement_alive, flip(new));
+        NEW_PENDING.lock().unwrap().extend([(old, 17, 22), (new, 17, 22)]);
+        let loan = loan_pending_list_flips(old).pop().unwrap();
+        retire_flip_heap(old, &alive);
+        assert!(!alive.load(Ordering::Acquire));
+        guard.submitted(81);
+        loan.restore();
+        enqueue_worker_flip(&alive, flip(old));
+        assert!(fixture_flips(old).is_empty());
+        assert!(take_pending_list_flip(id).is_none());
+        assert!(loan_pending_list_flips(old).is_empty());
+        assert_eq!(fixture_flips(new).len(), 1);
+        {
+            let pending = NEW_PENDING.lock().unwrap();
+            assert!(!pending.contains(&(old, 17, 22)));
+            assert!(pending.contains(&(new, 17, 22)));
+        }
+        new_guard.submitted(82);
+        assert_eq!(fixture_flips(new)[0].after, 82);
+        assert!(take_pending_list_flip(new_id).is_none());
+        retire_flip_heap(new, &replacement_alive);
+    }
+
+    #[test]
+    fn heap_flip_lifetime46_submission_during_loan_then_retirement_cannot_restore() {
+        let (heap, id, guard) = loan_fixture();
+        let alive = std::sync::atomic::AtomicBool::new(true);
+        let loan = loan_pending_list_flips(heap).pop().unwrap();
+        guard.submitted(99);
+        retire_flip_heap(heap, &alive);
+        loan.restore();
+        assert!(take_pending_list_flip(id).is_none());
+        assert!(fixture_flips(heap).is_empty());
     }
 
     #[test]
@@ -7197,7 +7272,7 @@ mod bake_flip_tests {
     }
     #[test]
     fn pending_list_flips_promote_once_and_clean_up() {
-        let heap = 0xdead_beefusize;
+        let heap = 0xdead_beefu64;
         let id1 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let id2 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {
@@ -7225,7 +7300,7 @@ mod bake_flip_tests {
 
     #[test]
     fn deferred_flip_closure_keeps_pending_entry_alive_until_called_or_dropped() {
-        let heap = 0xcafe_babeusize;
+        let heap = 0xcafe_babeu64;
         let id1 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let id2 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {
