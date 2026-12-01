@@ -2519,6 +2519,22 @@ pub(crate) fn host_waits(this: This) -> bool {
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
 }
 
+/// Only a replacement after abandonment or refused recovery is eligible
+/// for retry under the allocation cooldown; ordinary permanent refusals
+/// retain their existing behavior.
+fn retry_recovery_allocation(recovering: bool, cooldown: bool) -> bool {
+    recovering && cooldown
+}
+
+#[cfg(test)]
+#[test]
+fn cpu_review55_replacement_pressure_is_not_permanent_refusal() {
+    assert!(retry_recovery_allocation(true, true));
+    assert!(!retry_recovery_allocation(true, false));
+    assert!(!retry_recovery_allocation(false, true));
+    assert!(!retry_recovery_allocation(false, false));
+}
+
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
@@ -2554,6 +2570,10 @@ fn hosted_candidate(this: This, make: bool) -> Option<Made> {
             && r.desc.mip_levels > 1
             && r.desc.sample_count <= 1;
         let recovering = r.host.ahead_recover.load(Relaxed);
+        if retry_recovery_allocation(recovering, crate::residency::upload_refused()) {
+            crate::residency::note_staging_deferred();
+            return None;
+        }
         if !recovering && shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
             let start = r.data() as u64;
@@ -2593,7 +2613,14 @@ fn hosted_candidate(this: This, make: bool) -> Option<Made> {
             None => host_texture(&r.desc.from_level(base), r.host.state, clear, recovering),
         };
         let Some((texture, committed, pooled)) = texture else {
-            r.host.refused.store(true, Relaxed);
+            // An abandoned copy requires a different identity, but a
+            // transient allocation failure must not permanently disable
+            // that replacement. The old identity remains quarantined.
+            if retry_recovery_allocation(recovering, crate::residency::upload_refused()) {
+                crate::residency::note_staging_deferred();
+            } else {
+                r.host.refused.store(true, Relaxed);
+            }
             return None;
         };
         let twin = twin_texture(&r.desc, &texture);
@@ -2815,6 +2842,22 @@ pub(crate) fn ahead_publication_deferred(this: This) -> bool {
     let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     r.host.ahead_recover.load(std::sync::atomic::Ordering::Relaxed)
         || made.as_ref().is_some_and(|(copy, _)| crate::texture::ahead::publication_deferred(copy))
+}
+
+/// Unlike static first-publication deferral, this persists for every
+/// ordinary consumer of a worker/recovery-derived native identity.
+#[cfg(windows)]
+pub(crate) fn ahead_preparation_required(this: This) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    if this.is_null() || resource(this).desc.dimension == BUFFER {
+        return false;
+    }
+    let r = resource(this);
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    r.host.ahead_recover.load(Acquire)
+        || made.as_ref().is_some_and(|(copy, _)| {
+            crate::texture::ahead::requires_preparation(copy.ahead.load(Acquire))
+        })
 }
 
 /// The host copy of title texture `this` if it is made, without making it
@@ -3876,6 +3919,9 @@ fn host_texture_as(
         && let Some(t) = &texture
         && let Err(e) = crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device))
     {
+        if independent {
+            crate::residency::allocation_error(&e);
+        }
         tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
         texture = None;
     }

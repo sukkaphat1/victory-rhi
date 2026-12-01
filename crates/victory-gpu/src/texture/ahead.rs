@@ -48,6 +48,12 @@ pub(crate) fn snapshot_owned(state: u8) -> bool {
     matches!(state, PENDING | DONE | REFUSED | RECOVERY_NEEDED | RECOVERED)
 }
 
+/// Dynamic consumers must establish their own preparation even after
+/// initial publication. An abandoned identity must never qualify.
+pub(crate) fn requires_preparation(state: u8) -> bool {
+    snapshot_owned(state) || state == ABANDONED
+}
+
 /// Bytes of title memory on their way at most: past it uploads go into the
 /// lists, as before.
 const MOST: u64 = 96 << 20;
@@ -926,6 +932,20 @@ mod tests {
             assert_eq!(ordinary_upload_allowed(&state), allowed);
             assert_eq!(state.load(Acquire), initial);
         }
+    }
+
+    #[test]
+    fn cpu_review55_preparation_requirement_survives_all_worker_outcomes() {
+        for state in [PENDING, DONE, REFUSED, RECOVERY_NEEDED, RECOVERED, ABANDONED] {
+            assert!(requires_preparation(state));
+        }
+        for state in [NONE, LISTED] {
+            assert!(!requires_preparation(state));
+        }
+        let state = AtomicU8::new(DONE);
+        assert!(ordinary_published(&state, 8, 8));
+        assert_eq!(state.load(Acquire), RECOVERED);
+        assert!(requires_preparation(state.load(Acquire)));
     }
 
     #[test]
