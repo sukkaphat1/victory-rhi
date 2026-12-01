@@ -945,12 +945,16 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
     let end = offset.checked_add(len)?;
     let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
     let table = page_table();
+    // All page names must resolve before exposing any physical identity.
+    // An incomplete submitted list must not pin a valid prefix permanently.
+    if let Some(page) = pages.iter().find(|page| !table.pages.contains_key(page)) {
+        tracing::warn!(page, offset, len, "a physical page the title does not own (any more)");
+        return None;
+    }
     let mut runs: Vec<(Slice, usize)> = Vec::new();
     for page in pages {
-        let Some(slice) = table.pages.get(page) else {
-            tracing::warn!(page, offset, len, "a physical page the title does not own (any more)");
-            return None;
-        };
+        // Same page-table read lock as the complete preflight above.
+        let slice = &table.pages[page];
         slice.section.expose(slice.index);
         match runs.last_mut() {
             Some((first, n))
@@ -4137,6 +4141,18 @@ mod tests {
     fn page_bytes(page: usize) -> Vec<u8> {
         let slice = page_table().pages.get(&page).cloned().expect("known page");
         View::map(&slice, 1).expect("mapped").bytes().to_vec()
+    }
+
+    #[test]
+    fn streaming_submit22_unresolved_list_does_not_expose_valid_prefix() {
+        let pages = allocate(2);
+        let slice = page_table().pages.get(&pages[0]).cloned().unwrap();
+        assert!(slice.section.fresh(slice.index));
+        assert!(WriteTarget::new(&[pages[0], 0], 0, 2 * PAGE).is_none());
+        assert!(slice.section.fresh(slice.index));
+        assert!(WriteTarget::new(&pages, 0, 2 * PAGE).is_some());
+        assert!(!slice.section.fresh(slice.index));
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
     }
 
     #[test]

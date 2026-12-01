@@ -594,6 +594,7 @@ struct Job {
     seq: u64,
     request: Request,
     note: Note,
+    submitted_pages: Option<SubmittedPages>,
     staging: u64,
 }
 
@@ -798,7 +799,7 @@ pub(crate) mod stream_log {
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
+        let Some(mut job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -806,13 +807,16 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
+        let result = execute(&job.request, job.submitted_pages.as_ref());
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
         if let Some(traced) = traced {
             traced.end(&job, &result);
         }
+        // Release the captured sections outside the scheduler lock, before
+        // publishing completion. A section's final drop can notify the GPU.
+        drop(job.submitted_pages.take());
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -868,14 +872,14 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
+        let (_, read) = lane.reads.front()?;
+        let staging = staging_bytes(&read.request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_front();
+        let (seq, Read { request, note, submitted_pages }) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -888,6 +892,7 @@ impl Lanes {
             seq,
             request,
             note,
+            submitted_pages,
             staging,
         })
     }
@@ -931,6 +936,7 @@ impl Lanes {
             match command {
                 Command::Read(mut read) => {
                     read.note.submitted(&read.request, early);
+                    read.submitted_pages = SubmittedPages::capture(&read.request, early);
                     lane.reads.push_back((seq, read));
                 }
                 Command::Status(status) => lane.statuses.push_back((seq, status)),
@@ -1010,8 +1016,13 @@ fn close_lane(id: u64) {
     };
     lane.closed = true;
     lane.unsubmitted.clear();
-    lane.reads.clear();
+    let abandoned = std::mem::take(&mut lane.reads);
     lane.statuses.clear(); // releases their arrays
+    // Captured sections can notify the GPU when their last owner drops.
+    // The lane is closed, so workers cannot start these abandoned reads.
+    drop(lanes);
+    drop(abandoned);
+    let mut lanes = scheduler.lock();
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
@@ -1063,10 +1074,41 @@ enum Command {
 }
 
 /// An enqueued request, and what the trace knows of it.
-#[derive(Clone, Copy)]
 struct Read {
     request: Request,
     note: Note,
+    submitted_pages: Option<SubmittedPages>,
+}
+
+/// Physical ownership captured at an explicit submit, not enqueue:
+/// the title fills these page lists immediately before Submit. Automatic
+/// early submits and unfilled/unsupported lists retain the late path.
+struct SubmittedPages {
+    pages: Vec<usize>,
+    target: super::xmem::WriteTarget,
+    len: usize,
+}
+
+impl SubmittedPages {
+    fn capture(request: &Request, early: bool) -> Option<Self> {
+        if early || request.options & PAGE_DESTINATION == 0
+            || request.options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0
+            || request.destination.is_null() || request.source.is_null()
+        {
+            return None;
+        }
+        let len = if request.options & (ZLIB | BCPACK) == 0 {
+            if request.source_size > request.destination_size { return None }
+            request.source_size as usize
+        } else {
+            request.destination_size as usize
+        };
+        if len == 0 { return None }
+        let offset = (request.page_offset & 0xffff) as usize;
+        let pages = read_list(request.destination.cast(), offset, len);
+        let target = super::xmem::WriteTarget::new(&pages, offset, len)?;
+        Some(Self { pages, target, len })
+    }
 }
 
 /// The streaming trace (`VICTORY_DSTORAGE_TRACE`): 0 or unset: off; 1: a
@@ -1293,7 +1335,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
         return;
     };
     let note = Note::enqueued(&request);
-    queue(this, Command::Read(Read { request, note }));
+    queue(this, Command::Read(Read { request, note, submitted_pages: None }));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1396,7 +1438,7 @@ extern "system" fn close(this: QueueRef) {
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
-fn execute(request: &Request) -> Result<(), HRESULT> {
+fn execute(request: &Request, submitted: Option<&SubmittedPages>) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1425,7 +1467,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
+        return into_destination(request, size, submitted, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
@@ -1439,7 +1481,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
+    into_destination(request, size, submitted, |out| match tables {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
@@ -1617,6 +1659,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 fn into_destination(
     request: &Request,
     len: usize,
+    submitted: Option<&SubmittedPages>,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
@@ -1640,13 +1683,20 @@ fn into_destination(
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let list = request.destination.cast();
-    let mut pages = page_list(list, offset, len);
+    // Respect the existing recovery for a changed page list. A stable
+    // submitted list can name pages whose numeric IDs have since been
+    // freed; its captured physical identity is still the write target.
+    let captured = submitted.filter(|s| s.len == len && read_list(list, offset, len) == s.pages);
+    let (mut pages, mut target) = match captured {
+        Some(s) => (s.pages.clone(), Some(s.target.clone())),
+        None => (page_list(list, offset, len), None),
+    };
     // The title sees its destination through the pages its list names: if
     // it names others by the time the data is written, they get it as well.
     // (Said aloud: by the title's protocol a submitted request's list stays
     // as it is.)
     for _ in 0..3 {
-        into_pages(&pages, offset, len, &mut fill)?;
+        into_pages_with_target(&pages, offset, len, target.take(), &mut fill)?;
         let now = read_list(list, offset, len);
         if now == pages || !super::xmem::pages_known(&now, offset, len) {
             break;
@@ -1665,16 +1715,27 @@ fn into_destination(
 }
 
 /// Runs `fill` on `len` bytes of `pages`, from `offset` into the first.
+#[cfg(test)]
 fn into_pages(
     pages: &[usize],
     offset: usize,
     len: usize,
+    fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<(), HRESULT> {
+    into_pages_with_target(pages, offset, len, None, fill)
+}
+
+fn into_pages_with_target(
+    pages: &[usize],
+    offset: usize,
+    len: usize,
+    captured: Option<super::xmem::WriteTarget>,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     // Resolve physical ownership before decoding or attempting a writable
     // view. The title may free page numbers while the request is active;
     // mapped aliases and the request's section references remain valid.
-    let mut target = super::xmem::WriteTarget::new(pages, offset, len);
+    let mut target = captured.or_else(|| super::xmem::WriteTarget::new(pages, offset, len));
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = target.as_ref().and_then(super::xmem::WriteTarget::window) {
@@ -2119,7 +2180,7 @@ mod tests {
             let len = PAGE + 100;
             let r = request(PAGE_DESTINATION, at.cast(), len, std::ptr::null(), 0, len);
             let mut runs = 0;
-            let written = into_destination(&r, len, |out| {
+            let written = into_destination(&r, len, None, |out| {
                 runs += 1;
                 out.fill(0xa5);
                 // SAFETY: our own list.
@@ -2159,7 +2220,7 @@ mod tests {
             protect(PAGE_READWRITE)
         });
         let r = request(0, at as *mut c_void, plain.len(), file, 0, plain.len());
-        assert_eq!(execute(&r), Ok(()));
+        assert_eq!(execute(&r, None), Ok(()));
         assert_ne!(opener.join().unwrap(), 0);
         // SAFETY: as above, all of it readable.
         assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, plain.len()) }, plain);
@@ -2269,7 +2330,7 @@ mod tests {
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
-        lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+        lane.unsubmitted.push(Command::Read(Read { request: r, note, submitted_pages: None }));
     }
 
     #[test]
@@ -2536,6 +2597,63 @@ mod tests {
         }
         assert_eq!(xmem::XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(xmem::XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn streaming_submit22_keeps_physical_destination_until_worker_start() {
+        use crate::modules::xmem;
+        let mut pages = [0usize; 2];
+        let mut n = pages.len();
+        assert_eq!(xmem::XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let at = xmem::XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, 0x2000 | 0x2040_0000, 0, 4);
+        assert!(!at.is_null());
+        assert_eq!(xmem::XMemMapPhysicalPages(at, 2, pages.as_ptr()), at);
+        let mut list = [0usize; 2]; // the title has not filled the list yet
+        let src = [1u8, 2, 3, 4, 5, 6, 7];
+        let mut r = request(PAGE_DESTINATION | MEMORY_SOURCE, list.as_mut_ptr().cast(), 12, src.as_ptr().cast(), 0, src.len());
+        r.page_offset = (PAGE - 4) as u64;
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Read(Read { request: r, note: Note::default(), submitted_pages: None }));
+        // No capture at enqueue. Actual explicit submit observes the
+        // completed list, and a delayed worker still owns those sections.
+        list.copy_from_slice(&[pages[1], pages[0]]);
+        l.submit(0, false);
+        assert!(l.lanes[&0].reads.front().unwrap().1.submitted_pages.is_some());
+        assert_eq!(xmem::XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        assert!(!xmem::pages_known(&list, PAGE - 4, src.len()));
+        let mut job = l.start().unwrap();
+        let result = execute(&job.request, job.submitted_pages.as_ref());
+        let bytes = unsafe { std::slice::from_raw_parts(at.cast::<u8>(), 2 * PAGE) };
+        let contents = (bytes[..4].to_vec(), bytes[2 * PAGE - 4..].to_vec());
+        drop(job.submitted_pages.take());
+        l.finish(&job, result);
+        assert_eq!(xmem::XMemMapPhysicalPages(at, 2, std::ptr::null()), at);
+        unsafe { windows_sys::Win32::System::Memory::VirtualFree(at, 0, 0x8000) };
+        assert_eq!(result, Ok(()));
+        assert_eq!(contents, (vec![5, 6, 7, 0], vec![1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn streaming_submit22_preserves_early_unfilled_and_changed_list_paths() {
+        use crate::modules::xmem;
+        let mut pages = [0usize; 2];
+        let mut n = pages.len();
+        assert_eq!(xmem::XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let src = [0xabu8; 16];
+        let mut list = [0usize];
+        let r = request(PAGE_DESTINATION | MEMORY_SOURCE, list.as_mut_ptr().cast(), src.len(), src.as_ptr().cast(), 0, src.len());
+        assert!(SubmittedPages::capture(&r, false).is_none());
+        list[0] = pages[0];
+        assert!(SubmittedPages::capture(&r, true).is_none());
+        let captured = SubmittedPages::capture(&r, false).unwrap();
+        // SAFETY: our own list. Emulate the title's broken late-write protocol.
+        unsafe { list.as_mut_ptr().write_volatile(pages[1]) };
+        assert_eq!(execute(&r, Some(&captured)), Ok(()));
+        assert_eq!(xmem::page_window(&pages[..1], 0, src.len()).unwrap().bytes(), &[0; 16]);
+        assert_eq!(xmem::page_window(&pages[1..], 0, src.len()).unwrap().bytes(), &src);
+        drop(captured);
+        assert_eq!(xmem::XMemFreePhysicalPages(2, pages.as_ptr()), 1);
     }
 
     #[test]
