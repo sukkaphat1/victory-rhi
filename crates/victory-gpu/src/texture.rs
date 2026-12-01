@@ -1396,7 +1396,7 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
         // Refresh at submission, after all preceding title-memory writes.
         // The prelude records this upload before the list executes and notes
         // exactly the bytes it copied, even when wide texture refresh is on.
-        list.defer_prelude_upload(PreludeUpload { staging: staging.clone(), copy: copy.clone(), reserved: None, reserved_coverage: None, reserved_mapped: None, strict: true, strict_source: None });
+        list.defer_prelude_upload(PreludeUpload { staging: staging.clone(), copy: copy.clone(), reserved: None, reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, strict: true, strict_source: None });
         list.note_texture_prepared(copy.serial, 0);
         list.first_use(resource as usize);
         UPLOAD_STAGED.set(true);
@@ -1426,7 +1426,7 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
             reserved: Some(Arc::new(ReservedRecording {
                 resource: resource as usize, _pin: pin, on_demand, bake: BAKING.get(),
             })),
-            reserved_coverage: None, reserved_mapped: None, strict: false, strict_source: None,
+            reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, strict: false, strict_source: None,
         });
         list.note_texture_prepared(copy.serial, 0);
         list.first_use(resource as usize);
@@ -1482,7 +1482,7 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
             };
             staging.expected.store(there, Relaxed);
         }
-        list.defer_prelude_upload(PreludeUpload { staging, copy, reserved: None, reserved_coverage: None, reserved_mapped: None, strict: false, strict_source: None });
+        list.defer_prelude_upload(PreludeUpload { staging, copy, reserved: None, reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, strict: false, strict_source: None });
         return;
     }
     // The host texture has the staging buffer's contents: only the check
@@ -1640,6 +1640,7 @@ pub(crate) struct PreludeUpload {
     // Fresh per frozen submission occurrence, not shared by the original
     // recording and every execution of that recording.
     reserved_mapped: Option<Arc<std::sync::atomic::AtomicU32>>,
+    reserved_refresh: Option<Arc<crate::tiles::RefreshPermit>>,
     /// A worker/recovery handoff is re-read at submission, and any changed
     /// upload has its own fence-retained immutable source.
     strict: bool,
@@ -1668,7 +1669,12 @@ struct ReservedCoverage {
 
 enum ReservedFreeze {
     Reuse,
-    Copy(ReservedCoverage),
+    Copy {
+        coverage: ReservedCoverage,
+        buffer: ID3D12Resource,
+        base: u64,
+        permit: crate::tiles::RefreshPermit,
+    },
 }
 
 static RESERVED_SUBMITTED_UPLOAD_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1804,26 +1810,24 @@ impl PreludeUpload {
             && self.staging.reserved_shape(&self.copy, &recording.on_demand)
     }
 
-    fn freeze_reserved(&mut self, list: &HostList, may_reuse: bool) -> Option<ReservedFreeze> {
+    fn freeze_reserved(&mut self, list: &HostList, may_reuse: bool) -> Option<bool> {
         let recording = self.reserved.as_ref()?;
-        if !self.reserved_current(recording)
-            || !crate::residency::allow_staging_growth(recording.bake)
-        {
-            return None;
-        }
-        let host = host()?;
-        let (buffer, base, data) = list.copy_upload(host, self.staging.bytes)?;
-        let decision = self.staging.freeze_reserved(data, recording.on_demand.tiled()?, may_reuse)?;
         if !self.reserved_current(recording) {
             return None;
         }
-        if let ReservedFreeze::Copy(coverage) = decision {
+        let host = host()?;
+        let decision = self.staging.freeze_reserved(list, host, self.copy.tiled.as_ref()?, may_reuse, recording.bake)?;
+        if !self.reserved_current(recording) {
+            return None;
+        }
+        if let ReservedFreeze::Copy { coverage, buffer, base, permit } = decision {
             self.strict_source = Some((buffer, base));
             self.reserved_coverage = Some(coverage);
             self.reserved_mapped = Some(Arc::new(std::sync::atomic::AtomicU32::new(0)));
-            Some(ReservedFreeze::Copy(coverage))
+            self.reserved_refresh = Some(Arc::new(permit));
+            Some(true)
         } else {
-            Some(ReservedFreeze::Reuse)
+            Some(false)
         }
     }
 
@@ -1838,12 +1842,12 @@ impl PreludeUpload {
             // A sparse snapshot has its own mapping and exact native
             // completion proof. Never reuse a committed B56 digest alone.
             match self.freeze_reserved(list, snapshots.reserved_may_reuse(self.copy.serial)) {
-                Some(ReservedFreeze::Copy(_)) => {
+                Some(true) => {
                     // A prior completed digest cannot justify skipping a
                     // later upload after a changed copy in this batch.
                     snapshots.reserved_copied(self.copy.serial);
                 }
-                Some(ReservedFreeze::Reuse) => {
+                Some(false) => {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::TexSkipped, 1);
                     return None;
@@ -2423,18 +2427,17 @@ impl Staging {
             && on_demand.matches_resource(&copy.texture)
     }
 
-    /// Called by the submitting thread only, into that occurrence's
-    /// independently retained upload range, not the shared staging cache.
-    fn freeze_reserved(&self, data: *mut u8, tiled: &crate::tiles::Tiled, may_reuse: bool) -> Option<ReservedFreeze> {
+    /// Capture source once. A completed identical snapshot needs neither
+    /// staging growth nor an upload-ring reservation. Changed bytes are
+    /// detiled from the same captured source into a private upload range.
+    fn freeze_reserved(&self, list: &HostList, host: &crate::host::Host,
+        tiled: &Arc<crate::tiles::Tiled>, may_reuse: bool, bake: bool) -> Option<ReservedFreeze> {
         let bytes = usize::try_from(self.bytes).ok()?;
-        if data.is_null() || bytes == 0 || bytes > isize::MAX as usize {
+        if bytes == 0 || bytes > isize::MAX as usize {
             return None;
         }
         let _mapped = crate::watch::title_memory_reading();
         let judgement = self.judgement();
-        // SAFETY: copy_upload owns a mapped, exclusive range of self.bytes
-        // bytes for this submission; no later list can recycle it early.
-        let dest = unsafe { std::slice::from_raw_parts_mut(data, bytes) };
         with_read(self.read, |read| {
             let held = reserved_source_levels(&self.layout, judgement, read, |offset, slice| {
                 let address = self.memory.wrapping_add(offset);
@@ -2449,8 +2452,19 @@ impl Staging {
             if may_reuse && tiled.unchanged(held, hash) {
                 return Some(ReservedFreeze::Reuse);
             }
+            // A packed sibling can be zero-filled only when no published
+            // descriptor requires its contents. Retain the permit for
+            // the actual frozen submission, including failed assembly.
+            let permit = tiled.begin_refresh(held)?;
+            if !crate::residency::allow_staging_growth(bake) {
+                return None;
+            }
+            let (buffer, base, data) = list.copy_upload(host, self.bytes)?;
+            if data.is_null() { return None; }
+            // SAFETY: this submission retains an exclusive mapped range.
+            let dest = unsafe { std::slice::from_raw_parts_mut(data, bytes) };
             let initialized = detile_reserved(&self.layout, read, held, &self.footprints, &self.rows, dest)?;
-            Some(ReservedFreeze::Copy(ReservedCoverage { serial: self.serial, initialized, held, digest: hash }))
+            Some(ReservedFreeze::Copy { coverage: ReservedCoverage { serial: self.serial, initialized, held, digest: hash }, buffer, base, permit })
         })
     }
 
@@ -3737,7 +3751,8 @@ fn mip_mask(count: usize) -> Option<u32> {
 /// coverage to the same 2D single-plane shape accepted by that owner.
 fn reserved_subresource_count(layout: &victory_formats::texture::Layout) -> Option<usize> {
     use victory_formats::texture::Dimension;
-    if layout.desc.dimension != Dimension::Tex2d || layout.thick
+    if layout.desc.dimension != Dimension::Tex2d || layout.thick || layout.desc.samples != 1
+        || layout.desc.depth != layout.slices || layout.desc.mips as usize != layout.mips.len()
         || !(1..=64).contains(&layout.slices)
         || !(1..=16).contains(&layout.mips.len())
         || layout.slice_size == 0

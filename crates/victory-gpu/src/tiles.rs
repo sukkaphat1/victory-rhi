@@ -703,6 +703,7 @@ struct Given {
     snapshot: Option<ResidentSnapshot>,
     gpu_written: bool,
     pins: MipPins,
+    refreshing: u32,
 }
 
 #[derive(Default)]
@@ -732,6 +733,10 @@ impl MipPins {
     }
 }
 
+fn refresh_allowed(held: u32, pinned: u32, failed: bool, gpu_written: bool) -> bool {
+    held != 0 && pinned & !held == 0 && !failed && !gpu_written
+}
+
 /// Exact native tile owner retained by a descriptor and its recorded users.
 /// This protects physical mappings, not arbitrary later source-content
 /// changes. The consuming record must also retain its native HostTexture.
@@ -748,6 +753,27 @@ impl SampleablePin {
 impl Drop for SampleablePin {
     fn drop(&mut self) {
         self.owner.given.lock().unwrap_or_else(|e| e.into_inner()).pins.release(self.mask);
+    }
+}
+
+/// A captured full-mip source is allowed to overwrite the reserved native
+/// identity only if all already-published mip pins have source coverage.
+/// New publications are excluded during assembly and queue submission.
+pub(crate) struct RefreshPermit {
+    owner: Arc<Tiled>,
+    held: u32,
+}
+
+impl RefreshPermit {
+    pub(crate) fn matches(&self, owner: &Arc<Tiled>, held: u32) -> bool {
+        Arc::ptr_eq(&self.owner, owner) && self.held == held
+    }
+}
+
+impl Drop for RefreshPermit {
+    fn drop(&mut self) {
+        let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
+        given.refreshing = given.refreshing.checked_sub(1).expect("reserved refresh count");
     }
 }
 
@@ -1016,6 +1042,7 @@ impl Tiled {
                 snapshot: None,
                 gpu_written: false,
                 pins: MipPins::default(),
+                refreshing: 0,
             }),
             standard,
             standard_widths,
@@ -1213,7 +1240,10 @@ impl Tiled {
         let current = self.every_level() & !self.without_locked(&given, self.every_level());
         given.snapshot = (!given.gpu_written && held != 0 && held & !mask == 0
             && mask == current).then_some(ResidentSnapshot { held, mapped: mask, digest, after });
-        changed
+        // A newly read source level may already have initialized zero
+        // storage in a packed group. Its new coverage still requires a
+        // completion-qualified descriptor remake.
+        changed || given.snapshot.is_some()
     }
 
     /// A digest alone is not residency evidence. Check exact native
@@ -1263,9 +1293,19 @@ impl Tiled {
     /// No refcount or mask may be fabricated for incomplete upload proof.
     pub(crate) fn pin_sampleable(self: &Arc<Self>, requested: u32) -> Option<SampleablePin> {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        if given.refreshing != 0 { return None; }
         let completed = self.sampleable_locked(&given);
         if !given.pins.acquire(requested, completed) { return None; }
         Some(SampleablePin { owner: self.clone(), mask: requested })
+    }
+
+    pub(crate) fn begin_refresh(self: &Arc<Self>, held: u32) -> Option<RefreshPermit> {
+        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        if held & !self.every_level() != 0 ||
+            !refresh_allowed(held, given.pins.mask(), given.failed, given.gpu_written)
+        { return None; }
+        given.refreshing = given.refreshing.checked_add(1)?;
+        Some(RefreshPermit { owner: self.clone(), held })
     }
 
     /// At the renderer's existing idle sweep boundary only. The caller
@@ -1277,7 +1317,7 @@ impl Tiled {
         if !virtual_streaming() { return 0; }
         let Some(host) = host() else { return 0; };
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        if given.failed { return 0; }
+        if given.failed || given.refreshing != 0 { return 0; }
         let needed = self.held.load(Ordering::Relaxed) | self.card.load(Ordering::Relaxed)
             | self.claimed.load(Ordering::Relaxed) | given.pins.mask();
         let mapped = self.every_level() & !self.without_locked(&given, self.every_level());
@@ -2505,7 +2545,7 @@ void look() {
             standard: vec![1], standard_widths: vec![1], packed: 0, levels: 1, layers: 1, full: TILE,
             given: Mutex::new(Given { levels: vec![false], packed: false, leases: Vec::new(), failed: false,
                 initialized: MipInitialization::default(), upload_fence: None, snapshot: None, gpu_written: false,
-                pins: MipPins::default() }),
+                pins: MipPins::default(), refreshing: 0 }),
             shown: AtomicU32::new(u32::MAX), held: AtomicU32::new(0),
             card: AtomicU32::new(0), claimed: AtomicU32::new(0),
         }
@@ -2631,6 +2671,31 @@ void look() {
         pins.0[2] = u32::MAX;
         assert!(!pins.acquire(0b101, 0b111));
         assert_eq!(pins.0[0], 0);
+    }
+
+    #[test]
+    fn virtual_tile_refresh_permit_refuses_missing_pins_and_gpu_written_content() {
+        assert!(refresh_allowed(0b111, 0b101, false, false));
+        assert!(!refresh_allowed(0b011, 0b100, false, false));
+        assert!(!refresh_allowed(0b111, 0b100, true, false));
+        assert!(!refresh_allowed(0b111, 0b100, false, true));
+        assert!(!refresh_allowed(0, 0, false, false));
+        let owner = Arc::new(ownership_fixture());
+        let other = Arc::new(ownership_fixture());
+        let permit = owner.begin_refresh(1).unwrap();
+        assert!(permit.matches(&owner, 1));
+        assert!(!permit.matches(&other, 1));
+        assert!(!permit.matches(&owner, 0));
+        assert!(owner.pin_sampleable(1).is_none());
+        assert_eq!(owner.given.lock().unwrap().refreshing, 1);
+        let second = owner.begin_refresh(1).unwrap();
+        assert_eq!(owner.given.lock().unwrap().refreshing, 2);
+        drop(permit);
+        assert_eq!(owner.given.lock().unwrap().refreshing, 1);
+        drop(second);
+        assert_eq!(owner.given.lock().unwrap().refreshing, 0);
+        owner.note_gpu_written();
+        assert!(owner.begin_refresh(1).is_none());
     }
 
     #[test]
@@ -2999,6 +3064,7 @@ void look() {
                 snapshot: None,
                 gpu_written: false,
                 pins: MipPins::default(),
+                refreshing: 0,
             }),
             shown: AtomicU32::new(u32::MAX),
             held: AtomicU32::new(0),
