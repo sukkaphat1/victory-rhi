@@ -604,8 +604,8 @@ fn all() -> [(&'static Shadow, usize); 27] {
     ]
 }
 
-// The two title cursor functions and pure offset function also support
-// replacement mode. Keep actual replacement calls separate from shadow comparisons.
+// Ring cursor, offset and outside-ring release-check branches support replacement
+// mode. Keep actual replacement calls separate from shadow comparisons.
 struct RingReplacement {
     installed: AtomicBool,
     handled: AtomicU64,
@@ -618,13 +618,14 @@ impl RingReplacement {
     }
 }
 
-static RING_REPLACEMENTS: [RingReplacement; 3] = [const { RingReplacement::new() }; 3];
+static RING_REPLACEMENTS: [RingReplacement; 4] = [const { RingReplacement::new() }; 4];
 
 fn ring_replacement(s: &Shadow) -> Option<(usize, usize)> {
     match s.name {
         "RING_OFFSET" => Some((0, ring_offset_replace as *const () as usize)),
         "RING_BUMP_DOWN" => Some((1, bump_replace as *const () as usize)),
         "RING_BUMP_DOWN16" => Some((2, bump16_replace as *const () as usize)),
+        "RING_CONTAINS" => Some((3, ring_contains_replace as *const () as usize)),
         _ => None,
     }
 }
@@ -1016,6 +1017,32 @@ extern "win64" fn ring_contains_w(p: usize) -> u8 {
         },
         args!(p),
     )
+}
+
+extern "win64" fn ring_contains_replace(p: usize) -> u8 {
+    let stats = &RING_REPLACEMENTS[3];
+    let image = base();
+    // The two globals are immutable after initialization (see RING_CONTAINS).
+    // With a non-wrapping extent, the original unsigned-subtraction test is
+    // false exactly outside the half-open interval. Only this branch is pure.
+    if image != 0 && image.checked_add(RING_TOTAL + 8).is_some() {
+        let ring = r64(image + RING_CPU_BASE);
+        let size = r64(image + RING_TOTAL);
+        if ring != 0 && size != 0 {
+            if let Some(end) = ring.checked_add(size) {
+                if p < ring || p >= end {
+                    stats.handled.fetch_add(1, Relaxed);
+                    return 0;
+                }
+            }
+        }
+    }
+    // In-range calls drop a shared reference. Unknown extents are also the
+    // original's responsibility; no title memory has been modified here.
+    stats.fallback.fetch_add(1, Relaxed);
+    let orig: extern "win64" fn(usize) -> u8 =
+        unsafe { std::mem::transmute(RING_CONTAINS.original()) };
+    orig(p)
 }
 
 extern "win64" fn ring_offset_w(p: usize) -> usize {
@@ -1664,6 +1691,66 @@ extern "win64" fn range_default_w(out: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ring_release_check24_actual_wrapper_preserves_original_reference_drop() {
+        use std::sync::atomic::AtomicUsize;
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static LAST: AtomicUsize = AtomicUsize::new(0);
+        extern "win64" fn original(p: usize) -> u8 {
+            CALLS.fetch_add(1, Relaxed);
+            LAST.store(p, Relaxed);
+            1
+        }
+
+        // Authored image globals only; the pointer argument is never dereferenced.
+        let mut globals = [0xA5A5_A5A5_A5A5_A5A5usize; 5];
+        let image = globals.as_ptr() as usize - RING_CPU_BASE;
+        let stats = &RING_REPLACEMENTS[3];
+        let old_base = shadow::BASE.swap(image, Relaxed);
+        let old_tramp = RING_CONTAINS.tramp.swap(original as *const () as usize, Relaxed);
+        let old_handled = stats.handled.swap(0, Relaxed);
+        let old_fallback = stats.fallback.swap(0, Relaxed);
+        CALLS.store(0, Relaxed);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (index, entry) = ring_replacement(&RING_CONTAINS).unwrap();
+            assert_eq!(index, 3);
+            let wrapper: extern "win64" fn(usize) -> u8 = unsafe { std::mem::transmute(entry) };
+            let mut run = |ring: usize, size: usize, p: usize, expected: u8| {
+                globals[0] = ring;
+                globals[(RING_TOTAL - RING_CPU_BASE) / 8] = size;
+                let before = globals;
+                let calls = CALLS.load(Relaxed);
+                assert_eq!(wrapper(p), expected);
+                assert_eq!(globals, before, "wrapper must not write ring globals");
+                assert_eq!(CALLS.load(Relaxed), calls + usize::from(expected));
+                if expected == 1 { assert_eq!(LAST.load(Relaxed), p); }
+            };
+            let ring = 0x1_0000usize;
+            let size = 0x100usize;
+            for p in [0, ring - 1, ring + size, usize::MAX] {
+                run(ring, size, p, 0);
+            }
+            for p in [ring, ring + 1, ring + size - 1] {
+                run(ring, size, p, 1);
+            }
+            run(0, size, usize::MAX, 1);
+            run(ring, 0, 0, 1);
+            run(usize::MAX - 4, 8, 0, 1);
+            run(usize::MAX - 4, 4, usize::MAX, 0);
+            shadow::BASE.store(0, Relaxed);
+            assert_eq!(wrapper(42), 1);
+            assert_eq!(LAST.load(Relaxed), 42);
+            assert_eq!(stats.handled.load(Relaxed), 5);
+            assert_eq!(stats.fallback.load(Relaxed), 7);
+            assert_eq!(CALLS.load(Relaxed), 7);
+        }));
+        shadow::BASE.store(old_base, Relaxed);
+        RING_CONTAINS.tramp.store(old_tramp, Relaxed);
+        stats.handled.store(old_handled, Relaxed);
+        stats.fallback.store(old_fallback, Relaxed);
+        if let Err(e) = result { std::panic::resume_unwind(e); }
+    }
 
     #[test]
     fn the_usage_maps() {
