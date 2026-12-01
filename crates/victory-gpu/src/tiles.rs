@@ -63,16 +63,18 @@ fn sparse_capable(requested: bool, policy: bool, safe_views: bool, tier: Option<
     requested && policy && safe_views && tier.is_some_and(|tier| tier >= 2)
 }
 
+pub(crate) fn sparse_policy_enabled() -> bool {
+    requested() && virtual_streaming() && crate::descriptor::host::RESERVED_VIEW_ADMISSION
+        && !crate::host::two_queues::on()
+}
+
+/// Never initialize the host from a descriptor/resource lock. Do not cache
+/// "unsupported" merely because no native device has been created yet.
 pub(crate) fn wanted() -> bool {
+    if !sparse_policy_enabled() { return false; }
+    let Some(host) = crate::host::host_made() else { return false; };
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        if !requested() || !virtual_streaming() || !crate::descriptor::host::RESERVED_VIEW_ADMISSION
-            || crate::host::two_queues::on() {
-            return false;
-        }
-        let Some(host) = host() else {
-            return false;
-        };
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
         // SAFETY: a plain query into a struct of its own size.
         let asked = unsafe {
@@ -93,6 +95,13 @@ pub(crate) fn wanted() -> bool {
         );
         on
     })
+}
+
+/// A globally unavailable experiment leaves the baseline ordinary path
+/// unchanged. When sparse admission is possible, individual unsupported
+/// resources must retain their original mip numbering.
+pub(crate) fn ordinary_full_fallback() -> bool {
+    wanted()
 }
 
 fn parse_floor(value: Option<&str>) -> u64 {

@@ -2072,6 +2072,9 @@ struct Hosted {
     used: std::sync::atomic::AtomicU64,
     /// The host refused to make it: not tried again.
     refused: std::sync::atomic::AtomicBool,
+    /// An exact memory-allocation failure of this texture, not a global
+    /// guess from another allocation. No native identity was published.
+    retry_at: std::sync::atomic::AtomicU64,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
@@ -2097,11 +2100,8 @@ struct Hosted {
 #[cfg(windows)]
 pub(crate) fn held_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        // A requested sparse path that cannot safely be admitted uses the
-        // full ordinary texture, not a smaller resource with rebased LOD.
-        std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0") && !crate::tiles::requested()
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0"))
+        && !crate::tiles::ordinary_full_fallback()
 }
 
 /// The first level a placed texture's view shows: of views of one 2D
@@ -2528,6 +2528,57 @@ fn retry_recovery_allocation(recovering: bool, cooldown: bool) -> bool {
     recovering && cooldown
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextureAllocationFailure {
+    Memory,
+    Unavailable,
+    Unsupported,
+    DeviceLost,
+}
+
+#[cfg(windows)]
+impl TextureAllocationFailure {
+    fn from_error(error: &windows::core::Error) -> Self {
+        use windows::Win32::Graphics::Dxgi::*;
+        match error.code() {
+            windows::Win32::Foundation::E_OUTOFMEMORY => Self::Memory,
+            DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET | DXGI_ERROR_DEVICE_HUNG => Self::DeviceLost,
+            _ => Self::Unsupported,
+        }
+    }
+
+    fn retry_at(self, now: u64, retry_memory: bool) -> Option<u64> {
+        match self {
+            Self::Memory if retry_memory => Some(now.saturating_add(500)),
+            Self::Unavailable => Some(now.saturating_add(500)),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(windows)]
+type TextureAllocation = Result<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool, bool),
+    TextureAllocationFailure>;
+
+#[cfg(test)]
+#[test]
+fn cpu_virtual_fallback_allocation_failure_is_local_and_retryable() {
+    use TextureAllocationFailure::*;
+    let oom = windows::core::Error::from_hresult(windows::Win32::Foundation::E_OUTOFMEMORY);
+    let unsupported = windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG);
+    assert_eq!(TextureAllocationFailure::from_error(&oom), Memory);
+    assert_eq!(TextureAllocationFailure::from_error(&unsupported), Unsupported);
+    let lost = windows::core::Error::from_hresult(windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED);
+    assert_eq!(TextureAllocationFailure::from_error(&lost), DeviceLost);
+    assert_eq!(Memory.retry_at(100, true), Some(600));
+    assert_eq!(Memory.retry_at(100, false), None);
+    assert_eq!(Unsupported.retry_at(100, true), None);
+    assert_eq!(DeviceLost.retry_at(100, true), None);
+    assert_eq!(Unavailable.retry_at(100, true), Some(600));
+    assert_eq!(Memory.retry_at(u64::MAX - 1, true), Some(u64::MAX));
+}
+
 #[cfg(test)]
 #[test]
 fn cpu_review55_replacement_pressure_is_not_permanent_refusal() {
@@ -2550,6 +2601,16 @@ fn hosted_candidate(this: This, make: bool) -> Option<Made> {
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
             return None;
+        }
+        if crate::host::coarse_ms() < r.host.retry_at.load(Relaxed) {
+            crate::residency::note_staging_deferred();
+            return None;
+        }
+        // In a future admitted sparse mode, establish the device's stable
+        // capability before choosing either native texture layout. This
+        // is the existing allocation boundary, not descriptor lookup.
+        if crate::tiles::sparse_policy_enabled() {
+            let _ = crate::host::host();
         }
         let clear = r
             .host
@@ -2591,7 +2652,7 @@ fn hosted_candidate(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true, false).map(|(texture, _, _)| texture) } else { None };
+            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true, false).ok().map(|(texture, _, _)| texture) } else { None };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -2615,20 +2676,28 @@ fn hosted_candidate(this: This, make: bool) -> Option<Made> {
             }
         }
         let texture = match texture {
-            Some(texture) => Some((texture, false, false)),
+            Some(texture) => Ok((texture, false, false)),
             None => host_texture(&r.desc.from_level(base), r.host.state, clear, recovering),
         };
-        let Some((texture, committed, pooled)) = texture else {
-            // An abandoned copy requires a different identity, but a
-            // transient allocation failure must not permanently disable
-            // that replacement. The old identity remains quarantined.
-            if retry_recovery_allocation(recovering, crate::residency::upload_refused()) {
-                crate::residency::note_staging_deferred();
-            } else {
-                r.host.refused.store(true, Relaxed);
+        let (texture, committed, pooled) = match texture {
+            Ok(texture) => texture,
+            Err(failure) => {
+                // An abandoned copy requires a different identity, but a
+                // transient allocation failure must not permanently disable
+                // that replacement or an opt-in ordinary fallback. No
+                // descriptor sees a failed native allocation.
+                if let Some(retry_at) = failure.retry_at(crate::host::coarse_ms(),
+                    recovering || crate::tiles::virtual_streaming())
+                {
+                    r.host.retry_at.store(retry_at, Relaxed);
+                    crate::residency::note_staging_deferred();
+                } else {
+                    r.host.refused.store(true, Relaxed);
+                }
+                return None;
             }
-            return None;
         };
+        r.host.retry_at.store(0, Relaxed);
         let twin = twin_texture(&r.desc, &texture);
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
@@ -3824,7 +3893,7 @@ fn host_texture(
     state: u32,
     clear: *const c_void,
     independent: bool,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool, bool)> {
+) -> TextureAllocation {
     host_texture_as(desc, state, clear, false, independent)
 }
 
@@ -3837,13 +3906,13 @@ fn host_texture_as(
     clear: *const c_void,
     reserved: bool,
     independent: bool,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool, bool)> {
+) -> TextureAllocation {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
-        return None;
+        return Err(TextureAllocationFailure::Unsupported);
     }
-    let host = crate::host::host()?;
+    let host = crate::host::host().ok_or(TextureAllocationFailure::Unsupported)?;
     let mut d = *desc;
     d.layout = 0;
     d.alignment = 0;
@@ -3910,7 +3979,7 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some((t, false, true));
+        return Ok((t, false, true));
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
@@ -3948,24 +4017,25 @@ fn host_texture_as(
     if let Err(e) = &made {
         crate::residency::allocation_error(&e);
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
+        return Err(TextureAllocationFailure::from_error(e));
     }
     if !reserved
         && made.is_ok()
         && let Some(t) = &texture
         && let Err(e) = crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device))
     {
-        if independent {
+        if independent || crate::tiles::virtual_streaming() {
             crate::residency::allocation_error(&e);
         }
         tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
-        texture = None;
+        return Err(TextureAllocationFailure::from_error(&e));
     }
     if let Some(t) = &texture {
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
     }
-    texture.map(|texture| (texture, !reserved, false))
+    texture.map(|texture| (texture, !reserved, false)).ok_or(TextureAllocationFailure::Unavailable)
 }
 
 /// A host copy made without memory of its own (`crate::tiles`), as a
@@ -4151,6 +4221,7 @@ fn hand_out_resource(
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
             used: std::sync::atomic::AtomicU64::new(0),
             refused: std::sync::atomic::AtomicBool::new(false),
+            retry_at: std::sync::atomic::AtomicU64::new(0),
             gone: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
