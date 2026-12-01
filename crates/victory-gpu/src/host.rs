@@ -2749,6 +2749,10 @@ struct Deferred {
     /// Title textures whose upload the list's prelude records if the check at
     /// submission finds it due (`crate::texture::prelude_uploads`).
     prelude_uploads: Vec<crate::texture::PreludeUpload>,
+    /// A reserved upload may occur more than once in a submission. Each
+    /// occurrence keeps its own allocator and closed prelude until the
+    /// exact flight lands; never reset one still named by a queue send.
+    reserved_preludes: Vec<Prelude>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -3316,6 +3320,23 @@ mod relay_tests {
         );
         assert_eq!(copies, vec![17]);
         assert_eq!(order.into_inner(), ["Step::Texture refresh", "PreludeUpload::finish_refresh / note_held"]);
+    }
+
+    #[test]
+    fn cpu_reserved19_mapping_occurs_at_exact_send_boundary() {
+        use std::cell::RefCell;
+        let events = RefCell::new(Vec::new());
+        // Two successful frozen uploads. The first recording has no
+        // mapping; the third was refused and contributed no mapping.
+        // The original queue cut at 5 is retained.
+        for (from, to) in [(0, 5), (5, 9)] {
+            super::send_mapping_segments(from, to, [(2, 19), (7, 20)],
+                |range| events.borrow_mut().push(format!("send {}..{}", range.start, range.end)),
+                |serial| events.borrow_mut().push(format!("map {serial}")));
+        }
+        assert_eq!(events.into_inner(), [
+            "send 0..2", "map 19", "send 2..5", "send 5..7", "map 20", "send 7..9",
+        ]);
     }
 
     #[test]
@@ -6868,6 +6889,7 @@ impl Host {
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
+        let mut reserved_maps = Vec::new();
         let mut aliasing_planned = std::collections::HashSet::new();
         let mut batch = Batch::reused();
         let split = Split::begin();
@@ -6919,13 +6941,18 @@ impl Host {
         }
         stage.next("submit: the lists' steps");
         let mut snapshots = crate::texture::SnapshotPlan::default();
-        for list in runs {
+        for (run, list) in runs.iter().enumerate() {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch, &mut snapshots);
             if let Some(prelude) = list.prelude(&uploads, &mut aliasing_planned) {
                 lists.push(Some(prelude));
+            }
+            let reserved: Vec<_> = uploads.into_iter().filter_map(|(upload, _)|
+                upload.is_reserved().then_some(upload)).collect();
+            if !reserved.is_empty() {
+                reserved_maps.push((run, reserved));
             }
             lists.push(Some(list.list.cast().unwrap_or_else(|e| fail(format_args!("host main list interface unavailable ({e})")))));
             list.finish_snapshot_writes(&mut snapshots);
@@ -7020,7 +7047,10 @@ impl Host {
             let signalled = unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
+                    send_mapping_segments(from, to,
+                        reserved_maps.iter().map(|(run, maps)| (firsts[*run], maps)),
+                        |range| self.queue.ExecuteCommandLists(&lists[range]),
+                        |maps| maps.iter().for_each(crate::texture::PreludeUpload::map_reserved));
                     from = to;
                 }
                 self.queue.Signal(&self.fence, *submitted)
@@ -7063,24 +7093,27 @@ impl Host {
         }
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
-        let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() {
+        let groups: Vec<std::ops::Range<usize>> = if timing() {
             firsts
                 .iter()
                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
-                .map(|(&a, &b)| &lists[a..b])
+                .map(|(&a, &b)| a..b)
                 .collect()
         } else {
-            vec![&lists[..]]
+            vec![0..lists.len()]
         };
         #[cfg(not(feature = "diagnostics"))]
-        let groups = [&lists[..]];
+        let groups = [0..lists.len()];
         submitting(2, runs.len());
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                self.queue.ExecuteCommandLists(group);
+                send_mapping_segments(group.start, group.end,
+                    reserved_maps.iter().map(|(run, maps)| (firsts[*run], maps)),
+                    |range| self.queue.ExecuteCommandLists(&lists[range]),
+                    |maps| maps.iter().for_each(crate::texture::PreludeUpload::map_reserved));
                 self.card_sent();
                 if let Err(e) = self.queue.Signal(&self.fence, *submitted) {
                     fail(format_args!("host submission could not be followed by a signal ({e})"));
@@ -7515,6 +7548,34 @@ impl Host {
 fn after_texture_refresh<T>(refresh: impl FnOnce(), finish: impl FnOnce() -> T) -> T {
     refresh();
     finish()
+}
+
+/// Preserve the actual send order, including the caller's existing cuts.
+/// Mapping for a later recording must not be enqueued ahead of an earlier
+/// recording. No extra queue fence or global drain is needed: the copy
+/// and the mapping use the same queue, and the normal flight owns them.
+fn send_mapping_segments<T>(
+    from: usize,
+    to: usize,
+    mappings: impl IntoIterator<Item = (usize, T)>,
+    mut send: impl FnMut(std::ops::Range<usize>),
+    mut map: impl FnMut(T),
+) {
+    let mut cursor = from;
+    for (at, work) in mappings {
+        if at < from || at >= to {
+            continue;
+        }
+        assert!(at >= cursor, "reserved mapping points must follow list order");
+        if cursor < at {
+            send(cursor..at);
+        }
+        map(work);
+        cursor = at;
+    }
+    if cursor < to {
+        send(cursor..to);
+    }
 }
 
 fn aliasing_barrier(
@@ -8159,6 +8220,13 @@ impl HostList {
                 self.defer_after_submit(move |_| commit_aliasing_barrier(&copy.aliasing_done));
             }
         }
+        // A full reserved upload may activate newly mapped physical
+        // tiles even if this native resource was used before. Its queue
+        // mapping precedes this barrier, then the complete copy initializes
+        // every subresource (including the packed tail).
+        for (upload, _) in uploads.iter().filter(|(upload, _)| upload.is_reserved()) {
+            aliasing.push(aliasing_barrier(&upload.copy));
+        }
         // A copy runs with its textures in the copy states: each moves
         // there from its real state, and from there to the state the list
         // starts with (back to its real state if the list does not use it).
@@ -8215,10 +8283,11 @@ impl HostList {
         if barriers.is_empty() && aliasing.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
-        let Some((allocator, list)) = self
-            .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()))
-            .as_ref()
+        let fresh = self.deferred().prelude_uploads.iter().any(|upload| upload.is_reserved())
+            .then(|| host().and_then(|h| h.make_prelude())
+                .unwrap_or_else(|| fail(format_args!("no private reserved texture prelude"))));
+        let Some((allocator, list)) = fresh.as_ref().or_else(|| self
+            .prelude.get_or_init(|| host().and_then(|h| h.make_prelude())).as_ref())
         else {
             fail(format_args!("no host list for a state prelude"));
         };
@@ -8248,7 +8317,11 @@ impl HostList {
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
-        Some(list.cast().unwrap_or_else(|e| fail(format_args!("host prelude interface unavailable ({e})"))))
+        let command = list.cast().unwrap_or_else(|e| fail(format_args!("host prelude interface unavailable ({e})")));
+        if let Some(fresh) = fresh {
+            self.deferred().reserved_preludes.push(fresh);
+        }
+        Some(command)
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -8986,6 +9059,9 @@ impl HostList {
         let waiting = self.deferred().prelude_uploads.clone();
         if waiting.is_empty() {
             return Vec::new();
+        }
+        if waiting.iter().any(|upload| upload.is_reserved()) {
+            batch.fill();
         }
         after_texture_refresh(
             || batch.refresh_textures(),
