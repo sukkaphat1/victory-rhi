@@ -6955,9 +6955,9 @@ impl Host {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
-            let uploads = list.prelude_uploads(&mut batch, &mut snapshots);
+            let mut uploads = list.prelude_uploads(&mut batch, &mut snapshots);
             let writes = list.prepare_reserved_writes(self, &mut reserved_write_plan);
-            if let Some(prelude) = list.prelude(&uploads, &writes, &mut aliasing_planned) {
+            if let Some(prelude) = list.prelude(&mut uploads, &writes, &mut aliasing_planned) {
                 lists.push(Some(prelude));
             }
             let mut traffic = list.deferred().direct_texture_upload;
@@ -7618,7 +7618,7 @@ fn send_mapping_segments<T>(
     }
 }
 
-fn aliasing_barrier(
+pub(crate) fn aliasing_barrier(
     copy: &crate::resource::HostTexture,
 ) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER {
     use windows::Win32::Graphics::Direct3D12::*;
@@ -8222,7 +8222,7 @@ impl HostList {
     /// `crate::texture::prelude_uploads`) are copied into their host copies
     /// here, right before the list runs (Belobug/VIctory-Belobug-AMD
     /// 5d6bd84).
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)],
+    fn prelude(&self, uploads: &mut [(crate::texture::PreludeUpload, bool)],
         writes: &[crate::texture::PreparedReservedWrite],
         planned: &mut std::collections::HashSet<u64>) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
@@ -8248,6 +8248,27 @@ impl HostList {
             u.twin.behind.store(left, Ordering::Relaxed);
         }
         drop(twins);
+        // Decide before recording any of this prelude. The handoff and
+        // direct fallback both restore COMMON before this list's states.
+        // A duplicate upload or twin copy cannot be split this way.
+        // Stage 2 can use a GPU-writable shared source instead of an
+        // immutable upload heap. Keep that source on the direct queue.
+        if crate::texture::ahead::RESERVED_COPY_QUEUE && card_steps::stage() <= 1 {
+            let mut counts = std::collections::HashMap::new();
+            for (upload, _) in uploads.iter() {
+                *counts.entry(upload.copy.serial).or_insert(0usize) += 1;
+            }
+            for (upload, _) in uploads.iter_mut() {
+                if upload.copy.state.load(Ordering::Relaxed) == 0
+                    && counts.get(&upload.copy.serial) == Some(&1)
+                    && !writes.iter().any(|write| write.copy.serial == upload.copy.serial)
+                    && !syncs.iter().any(|(depth, twin, _)| depth.serial == upload.copy.serial
+                        || twin.colour.serial == upload.copy.serial)
+                {
+                    upload.prepare_reserved_transfer(self);
+                }
+            }
+        }
         // Every first use (including an upload or a twin sync) is preceded
         // by the alias barrier, before any transition in this prelude.
         // Assembly is serialized, and a submission-local set prevents a
@@ -8266,7 +8287,7 @@ impl HostList {
         // tiles even if this native resource was used before. Its queue
         // mapping precedes this barrier, then the complete copy initializes
         // every subresource (including the packed tail).
-        for (upload, _) in uploads.iter().filter(|(upload, _)| upload.is_reserved()) {
+        for (upload, _) in uploads.iter().filter(|(upload, _)| upload.is_reserved() && !upload.has_reserved_transfer()) {
             aliasing.push(aliasing_barrier(&upload.copy));
         }
         for write in writes.iter().filter(|write| write.new_mapping) {
@@ -8307,7 +8328,7 @@ impl HostList {
         // The uploads decided at submission: each host copy to the copy
         // destination state, and from there to the state the list starts
         // with (back to its real state if the list does not use it).
-        for (upload, _first_upload) in uploads {
+        for (upload, _first_upload) in uploads.iter().filter(|(upload, _)| !upload.has_reserved_transfer()) {
             let copy = &upload.copy;
             let key = std::sync::Arc::as_ptr(copy) as usize;
             let real = copying.get(&key).copied().unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
@@ -8363,7 +8384,7 @@ impl HostList {
                 for (depth, twin, colour) in &syncs {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
-                for (upload, _) in uploads {
+                for (upload, _) in uploads.iter().filter(|(upload, _)| !upload.has_reserved_transfer()) {
                     upload.record(list);
                 }
                 for write in writes {

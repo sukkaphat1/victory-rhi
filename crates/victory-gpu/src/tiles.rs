@@ -1226,8 +1226,14 @@ impl Tiled {
     /// Mapping ownership is not initialization. Used only to capture the
     /// exact coverage of the full immutable copy at its queue boundary.
     pub(crate) fn mapped_mask(&self) -> u32 {
+        self.mapped_mask_checked().unwrap_or(0)
+    }
+
+    /// Distinguish an empty/partial mapping (safe direct fallback) from
+    /// uncertain queue ownership (no subsequent copy can be admitted).
+    pub(crate) fn mapped_mask_checked(&self) -> Option<u32> {
         let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        if given.failed { 0 } else { self.every_level() & !self.without_locked(&given, self.every_level()) }
+        if given.failed { None } else { Some(self.every_level() & !self.without_locked(&given, self.every_level())) }
     }
 
     pub(crate) fn write_group(&self, subresource: Option<u32>) -> Option<u32> {
@@ -2594,6 +2600,23 @@ void look() {
             shown: AtomicU32::new(u32::MAX), held: AtomicU32::new(0),
             card: AtomicU32::new(0), claimed: AtomicU32::new(0),
         }
+    }
+
+    #[test]
+    fn cpu_reserved_copy21_mapping_refusal_distinguishes_empty_from_uncertain() {
+        let tiled = ownership_fixture();
+        assert_eq!(tiled.mapped_mask_checked(), Some(0));
+        {
+            let mut given = tiled.given.lock().unwrap();
+            given.levels[0] = true;
+        }
+        assert_eq!(tiled.mapped_mask_checked(), Some(1));
+        {
+            let mut given = tiled.given.lock().unwrap();
+            given.failed = true;
+        }
+        assert_eq!(tiled.mapped_mask_checked(), None);
+        assert_eq!(tiled.mapped_mask(), 0);
     }
 
     #[test]

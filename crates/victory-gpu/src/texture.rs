@@ -1396,7 +1396,7 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
         // Refresh at submission, after all preceding title-memory writes.
         // The prelude records this upload before the list executes and notes
         // exactly the bytes it copied, even when wide texture refresh is on.
-        list.defer_prelude_upload(PreludeUpload { staging: staging.clone(), copy: copy.clone(), reserved: None, reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, strict: true, strict_source: None });
+        list.defer_prelude_upload(PreludeUpload { staging: staging.clone(), copy: copy.clone(), reserved: None, reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, strict: true, strict_source: None, reserved_transfer: None });
         list.note_texture_prepared(copy.serial, 0);
         list.first_use(resource as usize);
         UPLOAD_STAGED.set(true);
@@ -1426,7 +1426,7 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
             reserved: Some(Arc::new(ReservedRecording {
                 resource: resource as usize, _pin: pin, on_demand, bake: BAKING.get(),
             })),
-            reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, strict: false, strict_source: None,
+            reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, strict: false, strict_source: None, reserved_transfer: None,
         });
         list.note_texture_prepared(copy.serial, 0);
         list.first_use(resource as usize);
@@ -1482,7 +1482,7 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
             };
             staging.expected.store(there, Relaxed);
         }
-        list.defer_prelude_upload(PreludeUpload { staging, copy, reserved: None, reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, strict: false, strict_source: None });
+        list.defer_prelude_upload(PreludeUpload { staging, copy, reserved: None, reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, strict: false, strict_source: None, reserved_transfer: None });
         return;
     }
     // The host texture has the staging buffer's contents: only the check
@@ -1645,6 +1645,7 @@ pub(crate) struct PreludeUpload {
     /// upload has its own fence-retained immutable source.
     strict: bool,
     strict_source: Option<(ID3D12Resource, u64)>,
+    reserved_transfer: Option<Arc<ahead::ReservedTransfer>>,
 }
 
 /// The source wrapper, heap backing and native destination stay alive until
@@ -1755,9 +1756,54 @@ impl PreludeUpload {
         self.reserved.is_some()
     }
 
+    /// Only a full, immutable, exact native occurrence can leave the
+    /// direct prelude. The caller establishes COMMON and unique use in
+    /// its submission order before invoking this method.
+    pub(crate) fn prepare_reserved_transfer(&mut self, list: &HostList) -> bool {
+        if !ahead::RESERVED_COPY_QUEUE || !crate::descriptor::host::RESERVED_VIEW_ADMISSION
+            || self.reserved_transfer.is_some()
+        {
+            return false;
+        }
+        let (Some(recording), Some(coverage), Some((_, base))) =
+            (&self.reserved, self.reserved_coverage, &self.strict_source) else { return false };
+        let Some(tiled) = self.copy.tiled.as_ref() else { return false };
+        let all = tiled.every_level();
+        if !self.reserved_current(recording)
+            || coverage.mapping(self.copy.serial, all) != Some(all)
+            || !self.reserved_refresh.as_ref().is_some_and(|permit| permit.matches(tiled, all))
+            || *base % 512 != 0
+            || self.staging.layout.slices != 1
+            || !crate::resource::texture_memory(recording.resource as This)
+                .and_then(|(_, desc)| crate::resource::texture_layout(&desc))
+                .is_some_and(|layout| layout.planes.len() == 1)
+            || self.copy.flags() & 0x7 != 0
+            || self.copy.pooled
+        {
+            return false;
+        }
+        let Some(host) = host() else { return false };
+        let Some(transfer) = ahead::ReservedTransfer::prepare(host, self) else { return false };
+        let transfer = Arc::new(transfer);
+        // This list also retains the exact immutable upload range through
+        // its ordinary flight. The direct fence follows the COPY wait.
+        list.keep_descriptor_pin(transfer.clone());
+        self.reserved_transfer = Some(transfer);
+        true
+    }
+
+    pub(crate) fn has_reserved_transfer(&self) -> bool {
+        self.reserved_transfer.is_some()
+    }
+
     /// Called once for each successfully signalled submission occurrence,
     /// while its exact private upload is still retained by the flight.
     pub(crate) fn note_reserved_submitted(&self, fence: &ID3D12Fence, after: u64) {
+        if let Some(transfer) = &self.reserved_transfer {
+            if !transfer.submitted() {
+                crate::host::fail(format_args!("reserved texture transfer was not ordered before its consumer"));
+            }
+        }
         if self.reserved.is_some() && self.reserved_coverage.is_some() && self.strict_source.is_some() {
             RESERVED_SUBMITTED_UPLOAD_BYTES.fetch_add(self.staging.bytes, std::sync::atomic::Ordering::Relaxed);
             self.staging.full_upload_traffic().publish(&RESERVED_LOGICAL_UPLOAD);
@@ -1792,6 +1838,9 @@ impl PreludeUpload {
         tiled.invalidate_snapshot();
         let Some(held) = coverage.mapping(self.copy.serial, tiled.every_level()) else { return };
         if !self.reserved_current(recording) {
+            if self.reserved_transfer.is_some() {
+                crate::host::fail(format_args!("reserved texture transfer identity changed during submission"));
+            }
             return;
         }
         let waiting = recording.on_demand.uploaded(held, self.staging.memory as u64);
@@ -1800,6 +1849,14 @@ impl PreludeUpload {
         }
         if waiting {
             crate::descriptor::host::levels_waiting(self.staging.memory as u64);
+        }
+        if let Some(transfer) = &self.reserved_transfer {
+            let Some(mapped) = tiled.mapped_mask_checked() else {
+                crate::host::fail(format_args!("reserved texture mapping ownership is uncertain"));
+            };
+            // A partial mapping retains the normal direct-queue upload.
+            // Only full mapping may cross to the COPY queue.
+            transfer.send(!waiting && mapped == tiled.every_level());
         }
     }
 

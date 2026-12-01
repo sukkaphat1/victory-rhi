@@ -23,6 +23,162 @@ use super::Staging;
 use crate::object::This;
 use crate::resource::HostTexture;
 
+/// Native admission remains closed independently of the ordinary ahead
+/// switch. This is a separate transfer path, not a speculative allocation.
+pub(crate) const RESERVED_COPY_QUEUE: bool = false;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReservedSend {
+    DirectFallback,
+    Alias,
+    SignalMapping,
+    WaitMapping,
+    Copy,
+    SignalCopy,
+    WaitCopy,
+}
+
+/// Only the direct queue may map the resource. Its alias barrier follows
+/// that mapping, and the COPY queue's wait follows the alias signal.
+/// The final direct wait orders the consumer AND its ordinary flight fence.
+/// A failed step must not fall through to the consumer or retry the copy.
+fn send_reserved<E>(fully_mapped: bool, mut step: impl FnMut(ReservedSend) -> Result<(), E>) -> Result<(), E> {
+    use ReservedSend::*;
+    if !fully_mapped {
+        return step(DirectFallback);
+    }
+    for op in [Alias, SignalMapping, WaitMapping, Copy, SignalCopy, WaitCopy] {
+        step(op)?;
+    }
+    Ok(())
+}
+
+struct ClosedTransferList {
+    _allocator: ID3D12CommandAllocator,
+    list: ID3D12CommandList,
+}
+
+impl ClosedTransferList {
+    fn record(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE,
+        record: impl FnOnce(&ID3D12GraphicsCommandList)) -> windows::core::Result<Self>
+    {
+        // SAFETY: newly created allocator/list, never reset or reused.
+        unsafe {
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None)?;
+            record(&list);
+            list.Close()?;
+            Ok(Self { _allocator: allocator, list: list.cast()? })
+        }
+    }
+}
+
+/// All three lists are prepared before this occurrence is removed from its
+/// ordinary prelude. The recording retains this owner and its immutable
+/// upload reservation until the direct queue's transitive completion fence.
+pub(crate) struct ReservedTransfer {
+    direct: ID3D12CommandQueue,
+    copy: ID3D12CommandQueue,
+    mapping_fence: ID3D12Fence,
+    copy_fence: ID3D12Fence,
+    alias: ClosedTransferList,
+    fallback: ClosedTransferList,
+    transfer: ClosedTransferList,
+    submitted: AtomicBool,
+    // Hold the exact source, destination, guest identity and mapping owner.
+    // The HostList separately owns the exclusive upload-ring range.
+    _upload: super::PreludeUpload,
+}
+
+// SAFETY: the closed D3D12 lists and fences are free-threaded, never reset,
+// and this occurrence is only sent by the serialized host submission.
+unsafe impl Send for ReservedTransfer {}
+unsafe impl Sync for ReservedTransfer {}
+
+impl ReservedTransfer {
+    pub(crate) fn prepare(host: &crate::host::Host, upload: &super::PreludeUpload) -> Option<Self> {
+        if !RESERVED_COPY_QUEUE { return None; }
+        struct Queue(ID3D12CommandQueue);
+        // SAFETY: queue methods are free-threaded.
+        unsafe impl Send for Queue {}
+        unsafe impl Sync for Queue {}
+        static QUEUE: OnceLock<Option<Queue>> = OnceLock::new();
+        // SAFETY: ordinary host device, same device as the native destination.
+        let copy = QUEUE.get_or_init(|| unsafe {
+            host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default()
+            }).ok().map(Queue)
+        }).as_ref()?.0.clone();
+        let alias = ClosedTransferList::record(&host.device, D3D12_COMMAND_LIST_TYPE_DIRECT, |list| {
+            // SAFETY: the mapping is ordered before this alias barrier at send.
+            unsafe { list.ResourceBarrier(&[crate::host::aliasing_barrier(&upload.copy)]) };
+        }).ok()?;
+        let fallback = ClosedTransferList::record(&host.device, D3D12_COMMAND_LIST_TYPE_DIRECT, |list| {
+            // SAFETY: same queue and incoming COMMON state, as on the
+            // selected path. Explicitly restore COMMON for the next list.
+            unsafe {
+                list.ResourceBarrier(&[crate::host::aliasing_barrier(&upload.copy)]);
+                list.ResourceBarrier(&[crate::host::transition(&upload.copy.texture,
+                    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            }
+            upload.record(list);
+            unsafe { list.ResourceBarrier(&[crate::host::transition(&upload.copy.texture,
+                D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]) };
+        }).ok()?;
+        let transfer = ClosedTransferList::record(&host.device, D3D12_COMMAND_LIST_TYPE_COPY, |list| {
+            // COMMON implicitly promotes to COPY_DEST and decays after
+            // completion of a COPY queue execution. No shader state is
+            // legal on this queue; the direct prelude does those transitions.
+            upload.record(list);
+        }).ok()?;
+        // SAFETY: new, private fences, each signalled exactly once.
+        let (mapping_fence, copy_fence) = unsafe {
+            (host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?,
+             host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?)
+        };
+        // The submitting PreludeUpload owns the RefreshPermit until the
+        // ordinary signal; the fenced snapshot prevents new publication
+        // before that signal completes. The list's long-lived retention
+        // must not indefinitely block later descriptor pins.
+        let mut retained = upload.clone();
+        retained.reserved_refresh = None;
+        Some(Self { direct: host.queue().clone(), copy, mapping_fence, copy_fence,
+            alias, fallback, transfer, submitted: AtomicBool::new(false), _upload: retained })
+    }
+
+    pub(crate) fn submitted(&self) -> bool {
+        self.submitted.load(Acquire)
+    }
+
+    pub(crate) fn send(&self, fully_mapped: bool) {
+        use ReservedSend::*;
+        if self.submitted() {
+            crate::host::fail(format_args!("reserved texture transfer occurrence was sent twice"));
+        }
+        // SAFETY: these lists are closed and uniquely owned per occurrence.
+        // The direct mapping callback is serialized with the ordinary send.
+        let result = send_reserved(fully_mapped, |op| unsafe {
+            match op {
+                DirectFallback => self.direct.ExecuteCommandLists(&[Some(self.fallback.list.clone())]),
+                Alias => self.direct.ExecuteCommandLists(&[Some(self.alias.list.clone())]),
+                SignalMapping => self.direct.Signal(&self.mapping_fence, 1)?,
+                WaitMapping => self.copy.Wait(&self.mapping_fence, 1)?,
+                Copy => self.copy.ExecuteCommandLists(&[Some(self.transfer.list.clone())]),
+                SignalCopy => self.copy.Signal(&self.copy_fence, 1)?,
+                WaitCopy => self.direct.Wait(&self.copy_fence, 1)?,
+            }
+            Ok::<(), windows::core::Error>(())
+        });
+        if let Err(error) = result {
+            // No ordinary execution, publication, or resource reuse can
+            // follow an uncertain cross-queue submission. This is the same
+            // terminal convention as an ordinary failed queue signal.
+            crate::host::fail(format_args!("reserved texture queue handoff failed ({error})"));
+        }
+        self.submitted.store(true, Release);
+    }
+}
+
 /// [`HostTexture::ahead`]: no upload was asked for yet; one is on its way
 /// here; it has run; one was recorded into a list.
 pub(crate) const NONE: u8 = 0;
@@ -860,6 +1016,34 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_reserved_copy21_orders_mapping_alias_copy_and_consumer() {
+        use ReservedSend::*;
+        let mut seen = Vec::new();
+        send_reserved(true, |op| { seen.push(op); Ok::<(), ()>(()) }).unwrap();
+        assert_eq!(seen, [Alias, SignalMapping, WaitMapping, Copy, SignalCopy, WaitCopy]);
+        seen.clear();
+        send_reserved(false, |op| { seen.push(op); Ok::<(), ()>(()) }).unwrap();
+        assert_eq!(seen, [DirectFallback]);
+        assert!(!RESERVED_COPY_QUEUE);
+    }
+
+    #[test]
+    fn cpu_reserved_copy21_failure_never_retries_or_reaches_consumer() {
+        use ReservedSend::*;
+        let order = [Alias, SignalMapping, WaitMapping, Copy, SignalCopy, WaitCopy];
+        for failed in order {
+            let mut seen = Vec::new();
+            assert_eq!(send_reserved(true, |op| {
+                seen.push(op);
+                if op == failed { Err(op) } else { Ok(()) }
+            }), Err(failed));
+            let at = order.iter().position(|op| *op == failed).unwrap();
+            assert_eq!(seen, order[..=at]);
+            assert!(!seen.contains(&DirectFallback));
+        }
+    }
 
     #[test]
     fn cpu_prefetch19_retained_charge_checks_alignment_and_cap() {
