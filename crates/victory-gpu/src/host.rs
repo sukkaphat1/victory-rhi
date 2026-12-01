@@ -10741,16 +10741,20 @@ impl Meter {
             PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
         });
         #[cfg(feature = "diagnostics")]
-        if self.benchmark.is_some() {
+        if let Some((_, count)) = self.benchmark {
             let memory = host().and_then(|h| h.video_memory());
             let [local_budget, local_used, nonlocal_budget, nonlocal_used] = memory.unwrap_or_default();
             tracing::info!(
                 target: "victory_gpu::virtual_texture_benchmark",
+                present_end = count.saturating_sub(1),
                 presents = frames as u64,
                 elapsed_ns = elapsed.as_nanos() as u64,
                 cpu_prepare_us = (cpu * frames * 1e3).round() as u64,
                 cpu_texture_prepare_us = (texture_ms * frames * 1e3).round() as u64,
                 texture_prepared_bytes = (texture_mb * frames * 1e6).round() as u64,
+                reserved_submitted_bytes_total = crate::texture::reserved_submitted_upload_bytes(),
+                ahead_completed_bytes_total = crate::texture::ahead::completed_upload_bytes(),
+                virtual_policy = crate::tiles::virtual_streaming(),
                 dxgi_valid = memory.is_some(),
                 local_budget, local_used, nonlocal_budget, nonlocal_used,
                 "presentation window"

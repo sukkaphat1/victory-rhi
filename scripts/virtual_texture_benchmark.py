@@ -1,0 +1,162 @@
+"""Summarize matched renderer presentation intervals; never launches a title.
+
+Use logs from the same executable and settings, with the benchmark switch
+set for both runs. A range is an inclusive start:end of present_sample IDs.
+Only complete one-second metric windows inside that range are included.
+"""
+
+import argparse
+import json
+import math
+import re
+import statistics
+from pathlib import Path
+
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+FIELD = re.compile(r"\b([a-z_][a-z_0-9]*)=(\d+|true|false)\b")
+TARGET = "victory_gpu::virtual_texture_benchmark"
+
+
+def parse(text):
+    samples, windows = {}, []
+    for raw in text.splitlines():
+        line = ANSI.sub("", raw)
+        if TARGET not in line:
+            continue
+        fields = {
+            k: (v == "true" if v in ("true", "false") else int(v))
+            for k, v in FIELD.findall(line)
+        }
+        if "presentation interval" in line:
+            sample, ns = fields["present_sample"], fields["interval_ns"]
+            if sample in samples or ns <= 0:
+                raise ValueError("duplicate sample or invalid interval; use one process per log")
+            samples[sample] = ns
+        elif "presentation window" in line:
+            windows.append(fields)
+    if not samples:
+        raise ValueError("no presentation interval samples; enable benchmark diagnostics")
+    start = min(samples)
+    if any(sample != start + offset for offset, sample in enumerate(samples)):
+        raise ValueError("presentation samples are out of order or missing")
+    if any(b["present_end"] <= a["present_end"] for a, b in zip(windows, windows[1:])):
+        raise ValueError("metric windows are out of order")
+    return samples, windows
+
+
+def percentile(sorted_values, fraction):
+    # Nearest rank, with 0 < fraction <= 1.
+    return sorted_values[max(0, math.ceil(len(sorted_values) * fraction) - 1)]
+
+
+def summarize(text, bounds):
+    samples, windows = parse(text)
+    first, last = bounds
+    if first < min(samples) or last > max(samples) or first > last:
+        raise ValueError("requested sample range is not fully captured")
+    values = sorted(samples[i] for i in range(first, last + 1))
+    seconds = sum(values) / 1e9
+    slow_count = max(1, math.ceil(len(values) / 100))
+    result = {
+        "samples": len(values),
+        "duration_seconds": seconds,
+        "average_fps": len(values) / seconds,
+        "one_percent_low_fps": 1e9 / statistics.mean(values[-slow_count:]),
+        "median_frame_ms": statistics.median(values) / 1e6,
+        "p95_frame_ms": percentile(values, 0.95) / 1e6,
+        "p99_frame_ms": percentile(values, 0.99) / 1e6,
+        "max_frame_ms": values[-1] / 1e6,
+        "complete_metric_windows": 0,
+    }
+    selected = [
+        (i, w) for i, w in enumerate(windows)
+        if w["presents"] > 0
+        and w["elapsed_ns"] > 0
+        and first <= w["present_end"] - w["presents"] + 1
+        and w["present_end"] <= last
+    ]
+    result["complete_metric_windows"] = len(selected)
+    if not selected:
+        return result
+    rows = [w for _, w in selected]
+    elapsed = sum(w["elapsed_ns"] for w in rows) / 1e9
+    presents = sum(w["presents"] for w in rows)
+    result.update({
+        "metric_window_seconds": elapsed,
+        "cpu_prepare_ms_per_present": sum(w["cpu_prepare_us"] for w in rows) / 1000 / presents,
+        "cpu_texture_prepare_ms_per_present": sum(w["cpu_texture_prepare_us"] for w in rows) / 1000 / presents,
+        "texture_prepared_MiB_per_second": sum(w["texture_prepared_bytes"] for w in rows) / (1 << 20) / elapsed,
+        "virtual_policy": rows[0]["virtual_policy"],
+    })
+    if any(w["virtual_policy"] != result["virtual_policy"] for w in rows):
+        raise ValueError("virtual policy changed during selected windows")
+    valid = [w for w in rows if w.get("dxgi_valid")]
+    if valid:
+        result["dxgi_samples"] = len(valid)
+        for field in ("local_used", "nonlocal_used", "local_budget", "nonlocal_budget"):
+            result[field + "_mean_MiB"] = statistics.mean(w[field] for w in valid) / (1 << 20)
+            result[field + "_max_MiB"] = max(w[field] for w in valid) / (1 << 20)
+    # Cumulative counters are differenced against the preceding window,
+    # not the beginning of the process. Never infer a missing baseline.
+    for field in (
+        "reserved_submitted_bytes_total", "ahead_completed_bytes_total",
+        "ordinary_submitted_payload_total", "reserved_submitted_payload_total",
+        "ahead_completed_payload_total", "unmeasured_copy_boxes_total",
+    ):
+        deltas, elapsed_ns = [], 0
+        for i, w in selected:
+            if i == 0 or field not in w or field not in windows[i - 1]:
+                continue
+            delta = w[field] - windows[i - 1][field]
+            if delta < 0:
+                raise ValueError("cumulative counter reset: " + field)
+            deltas.append(delta)
+            elapsed_ns += w["elapsed_ns"]
+        if elapsed_ns:
+            result[field.replace("_total", "")] = sum(deltas)
+            if field != "unmeasured_copy_boxes_total":
+                result[field.replace("_total", "_MiB_per_second")] = sum(deltas) / (1 << 20) / (elapsed_ns / 1e9)
+    return result
+
+
+def bounds(value):
+    try:
+        first, last = map(int, value.split(":"))
+        if first < 1 or last < first:
+            raise ValueError
+        return first, last
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected inclusive positive start:end sample IDs") from exc
+
+
+def read_log(path):
+    data = path.read_bytes()
+    # Windows PowerShell redirection can use UTF-16, whereas the renderer
+    # itself writes UTF-8 to stderr.
+    encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    return data.decode(encoding, errors="replace")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("disabled", type=Path)
+    parser.add_argument("enabled", type=Path)
+    parser.add_argument("--disabled-range", type=bounds, required=True)
+    parser.add_argument("--enabled-range", type=bounds, required=True)
+    args = parser.parse_args()
+    disabled = summarize(read_log(args.disabled), args.disabled_range)
+    enabled = summarize(read_log(args.enabled), args.enabled_range)
+    if disabled.get("virtual_policy") is not False or enabled.get("virtual_policy") is not True:
+        raise ValueError("selected windows must prove disabled and enabled policies")
+    print(json.dumps({
+        "disabled": disabled, "enabled": enabled,
+        "comparison": {
+            "average_fps_change_percent": (enabled["average_fps"] / disabled["average_fps"] - 1) * 100,
+            "one_percent_low_change_percent": (enabled["one_percent_low_fps"] / disabled["one_percent_low_fps"] - 1) * 100,
+        },
+        "limitations": "Presentation intervals, CPU preparation and logical copy traffic, not GPU execution/PCIe counters. Verify matched scene, visual correctness and sparse admission separately.",
+    }, indent=2))
+
+
+if __name__ == "__main__":
+    main()
