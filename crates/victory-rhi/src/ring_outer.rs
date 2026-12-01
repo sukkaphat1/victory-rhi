@@ -60,7 +60,7 @@ const COMPUTE: &[Fingerprint] = &[
     Fingerprint(0x555DF00, 0xC, 0x15ad888606a7653c),
 ];
 
-fn fingerprint(bytes: &[u8]) -> u64 {
+pub(super) fn fingerprint(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
     })

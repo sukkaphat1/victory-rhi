@@ -129,6 +129,16 @@ No ring base or backing changes. Unsupported arguments use the original
 outer function before any mutations. The installer checks the relevant
 code fingerprints before enabling either path.
 
+The original shared node hand-out at 0x5C280 has a separate default-off
+VICTORY_HOOK_RING_HANDOUT=1 replacement. It takes the existing title lock,
+validates the node table/list topology before polling, and preserves the
+original traversal-index reserve rule, fence-token tests, unlink, owner
+and generation updates. It does not change the reference count, fence
+token or old list-serial chain. The original graphics/compute callers still
+wait on that chain and perform the remaining hand-out and credit transitions.
+Unrecognized layouts fall back after releasing the lock, before polling or
+node mutation. This does not authorize independent native backing reuse.
+
 - The mapping at `0x1E86440` and sizing at `0x5C5FF00` share one reservation
   across A, B, C and the trailing regions. The mapped allocation interface,
   resource `[0x75DF108]`, trailing regions `[0x75DF148]`/`[0x75DF150]` and
