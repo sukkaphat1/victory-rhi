@@ -1123,17 +1123,11 @@ fn reserve_predictive_bytes(spent: &AtomicU64, charge: u64, limit: u64) -> bool 
 }
 
 const MAX_PREDICTIVE_BYTES: u64 = 2 << 20;
-// The old ahead::take may discover/create a different native identity
-// after preflight if a racing worker abandoned this one. Do not enable
-// predictive admission until the exact-existing-copy worker entry point
-// can atomically refuse that change and enforce the retained-byte bound.
-const PREDICTIVE_EXACT_ADMISSION: bool = false;
-
 fn predictive_charge(source: u64, footprint: u64, allocation: u64) -> Option<u64> {
     if source == 0 || footprint == 0 || allocation == 0 {
         return None;
     }
-    footprint.checked_add(allocation)
+    footprint.checked_next_multiple_of(512)?.checked_add(allocation)
         .filter(|&charge| charge >= source && charge <= MAX_PREDICTIVE_BYTES)
 }
 
@@ -3935,7 +3929,7 @@ impl State {
         // No early/bake pass may spend a required draw's budget. Only an
         // ordinary pass that exhausted its due work can try prediction;
         // the queue is checked again for newly due work inside the helper.
-        if PREDICTIVE_EXACT_ADMISSION && prioritize && served && room && kind == 0 && !required
+        if crate::tiles::virtual_streaming() && prioritize && served && room && kind == 0 && !required
             && census[1] == on_time as u64
         {
             Self::predict_texture(heap, host, frame, began, span, &SPENT, bytes_at_most);
@@ -4035,7 +4029,7 @@ impl State {
         // pass use the worker's completed cache or recover on refusal.
         // Never take a job without sending it, even if the slot changed.
         if let Some(crate::texture::ahead::Taken::New(job)) =
-            crate::texture::ahead::take(resource, 0, bytes)
+            crate::texture::ahead::take_existing_exact(resource, &copy, 0, bytes, charge)
         {
             crate::texture::ahead::send(&job);
         }
@@ -6679,8 +6673,9 @@ mod tests {
     fn texture_predictive_prefetch_bounds_charge_and_attempt() {
         use super::*;
         let limit = MAX_PREDICTIVE_BYTES;
-        assert_eq!(predictive_charge(100, 128, 128), Some(256));
-        assert_eq!(predictive_charge(300, 128, 128), None);
+        assert_eq!(predictive_charge(100, 128, 128), Some(640));
+        assert_eq!(predictive_charge(641, 128, 128), None);
+        assert_eq!(predictive_charge(100, 513, 128), Some(1152));
         assert_eq!(predictive_charge(0, 128, 128), None);
         assert_eq!(predictive_charge(1, 0, 128), None);
         assert_eq!(predictive_charge(1, 128, 0), None);
