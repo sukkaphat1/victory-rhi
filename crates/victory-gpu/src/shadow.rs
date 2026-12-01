@@ -5147,8 +5147,7 @@ pub(crate) fn pin_buffer(address: u64, len: Option<u64>) -> Option<BufferKey> {
         key
     })?;
     let entry = map.get(&(key.start, key.resource))?;
-    let port_candidate = crate::port::wanted(key.start, entry.end.checked_sub(key.start)?);
-    if entry.committed || entry.shadow.is_some() && (port_candidate || section_backed_entry(entry)) {
+    if entry.committed || section_backed_entry(entry) {
         // The Resource unregisters before its Box storage is freed. The lock
         // prevents that removal; try_add_live_ref cannot resurrect refcount 0.
         return unsafe { crate::object::try_add_live_ref(key.resource as crate::object::This) }.then_some(key);
@@ -5168,7 +5167,7 @@ pub(crate) fn pin_buffer(address: u64, len: Option<u64>) -> Option<BufferKey> {
             return None;
         }
     }
-    if !entry.committed && !crate::port::wanted(key.start, len) && !section_backed_entry(entry) {
+    if !entry.committed && !section_backed_entry(entry) {
         return None;
     }
     // SAFETY: the write lock still prevents unregister/free of the Resource.
@@ -5179,8 +5178,16 @@ fn section_backed_entry(entry: &Entry) -> bool {
     entry.shadow.as_ref().is_some_and(|shadow| shadow.place.as_ref().is_some_and(|place| place.2))
 }
 
-fn pin_eligible(entry: &Entry, port_candidate: bool) -> bool {
+/// A port candidate may be selected for materialization, but it is not an
+/// owner until its exact section-backed placement exists.
+fn buffer_owner_candidate(entry: &Entry, port_candidate: bool) -> bool {
     entry.committed || port_candidate || section_backed_entry(entry)
+}
+
+/// Whether a previously pinned identity still has backing that recorded
+/// consumers can safely name. A configured address range alone is not it.
+fn owned_entry(entry: &Entry) -> bool {
+    entry.committed || section_backed_entry(entry)
 }
 
 /// Materializes only renderer port 1's exact native section backing. A
@@ -5199,7 +5206,7 @@ fn buffer_owner(map: &BTreeMap<(u64, usize), Entry>, address: u64, end: u64, roo
         .filter(|((start, _), e)| e.end > *start && e.end >= end);
     let (&(start, resource), entry) = candidates.next()?;
     if candidates.next().is_some()
-        || !pin_eligible(entry, crate::port::wanted(start, entry.end.checked_sub(start)?))
+        || !buffer_owner_candidate(entry, crate::port::wanted(start, entry.end.checked_sub(start)?))
     { return None; }
     let (lo, hi) = if root { (start, entry.end) } else { (address, end) };
     // No bounded lookback: a containing/overlapping allocation could begin
@@ -5310,14 +5317,14 @@ pub(crate) fn find_bound(key: Option<BufferKey>, address: u64, len: u64, any: bo
         let map = buffers_read();
         let entry = map.get(&key)?;
         if entry.end < end
-            || !pin_eligible(entry, crate::port::wanted(key.0, entry.end.checked_sub(key.0)?))
+            || !owned_entry(entry)
         { return None; }
         if let Some(shadow) = &entry.shadow { return Some(shadow.clone()); }
     }
     let mut map = buffers();
     let entry = map.get_mut(&key)?;
     if entry.end < end
-        || !pin_eligible(entry, crate::port::wanted(key.0, entry.end.checked_sub(key.0)?))
+        || !owned_entry(entry)
     { return None; }
     make_buffer_shadow(key, entry)
 }
@@ -6165,7 +6172,7 @@ mod remap_tests {
     }
 
     #[test]
-    fn native26_address_resource_identity_requires_a_live_section_owner_or_port_candidate() {
+    fn native26_address_resource_identity_requires_section_backing_after_port_candidate() {
         let start = 0x20_0000;
         let make = |section_backed| {
             // Metadata-only COM values: this test never calls or releases
@@ -6185,11 +6192,13 @@ mod remap_tests {
         let private_entry = Entry { end: start + 0x2000 + 1024, shadow: Some(private), committed: false };
         let address_entry = Entry { end: start + 0x4000 + 1024, shadow: None, committed: false };
 
-        assert!(pin_eligible(&committed, false));
-        assert!(pin_eligible(&section_entry, false));
-        assert!(!pin_eligible(&private_entry, false), "private in-place memory is not a section owner");
-        assert!(!pin_eligible(&address_entry, false), "an address alone is not ownership");
-        assert!(pin_eligible(&address_entry, true), "the opt-in section placement may materialize an exact owner");
+        assert!(owned_entry(&committed));
+        assert!(owned_entry(&section_entry));
+        assert!(!owned_entry(&private_entry), "private in-place memory is not a section owner");
+        assert!(!owned_entry(&address_entry), "an address alone is not ownership");
+        assert!(buffer_owner_candidate(&address_entry, true), "the opt-in section placement may materialize an exact owner");
+        assert!(buffer_owner_candidate(&private_entry, true), "a port candidate may be selected for placement, not pinned yet");
+        assert!(!owned_entry(&private_entry), "an existing private shadow must not be pinned as section backing");
 
         let map = BTreeMap::from([
             ((start, 1), section_entry),
