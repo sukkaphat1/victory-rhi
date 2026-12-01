@@ -78,6 +78,12 @@ fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     ticket
 }
 
+#[cfg(test)]
+pub(crate) fn test_ticket_validity(owner: usize, at: usize, end: usize) -> impl Fn() -> bool {
+    let ticket = track(owner, at, end);
+    move || ticket.valid.load(Ordering::Acquire)
+}
+
 fn invalidate(matches: impl Fn(&Ticket) -> bool) {
     if !TRACKING.load(Ordering::Relaxed) {
         return;

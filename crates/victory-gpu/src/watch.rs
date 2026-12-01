@@ -2855,6 +2855,13 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     crate::shadow::write_combined_freed(at, len);
+    // Address-backed textures and pending readbacks can exist without any
+    // guard notes. Invalidate their exact freed range before that early return.
+    // An unknown extent (len == 0) is left to the original guard-only path.
+    if len != 0 && at.checked_add(len).is_some() {
+        crate::texback::remapped(at, len);
+        crate::resource::forget_address_aliases(at, len);
+    }
     let mut g = guards();
     let first = at / BLOCK;
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
@@ -2883,6 +2890,16 @@ pub fn title_memory_freed(at: usize, len: usize) {
     // (Memory that is still a view is not freed by that call, which fails:
     // it must not stay read-only.)
     open(&mut g, at, end * BLOCK);
+}
+
+#[cfg(test)]
+pub(crate) fn no_guard_notes(at: usize, len: usize) -> bool {
+    let g = guards();
+    let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+    g.protected.range(range.clone()).next().is_none()
+        && g.clean.range(range.clone()).next().is_none()
+        && g.absent.range(range.clone()).next().is_none()
+        && g.foreign.range(range).next().is_none()
 }
 
 /// The end of the allocation at `at`, if `inside` lies in it; else `at`.

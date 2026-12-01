@@ -3939,6 +3939,48 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
+    fn free_notify29_unguarded_extent_invalidates_only_overlapping_alias_and_readback() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE};
+        type At = extern "system" fn(This, u64, *const ResourceDesc, u32,
+            *const c_void, *const Iid, *mut This) -> HRESULT;
+        let device = crate::device::device();
+        let create = slot::<At>(device, 0x428);
+        let null: This = std::ptr::null();
+        let d = texture(64, 64, 28, 1);
+        let target = ResourceDesc { flags: 4, ..d };
+        let bytes = footprint(&target).unwrap().size as usize;
+        // A fresh allocation, independent of any existing guarded address.
+        let memory = unsafe { VirtualAlloc(std::ptr::null(), 2 * bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!memory.is_null());
+        let at = memory as usize;
+        let mut sources = [null; 2];
+        let mut views = [null; 2];
+        for i in 0..2 {
+            let address = (at + i * bytes) as u64;
+            assert_eq!(create(device, address, &target, 0, null.cast(), &RESOURCE_IIDS[0], &mut sources[i]), S_OK);
+            assert_eq!(create(device, address, &d, 0, null.cast(), &RESOURCE_IIDS[0], &mut views[i]), S_OK);
+            resource(views[i]).host.placed.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(has_alias_target(views[i]));
+        }
+        let first = crate::texback::test_ticket_validity(sources[0] as usize, at, at + bytes);
+        let adjacent = crate::texback::test_ticket_validity(sources[1] as usize, at + bytes, at + 2 * bytes);
+        assert!(first() && adjacent());
+        assert!(crate::watch::no_guard_notes(at, 2 * bytes));
+        // Notify of a partial free ending exactly at the adjacent texture.
+        // The old guard-only path returned without invalidating either owner.
+        crate::watch::title_memory_freed(at + bytes - 1, 1);
+        let overlapping = (has_alias_target(views[0]), first());
+        let neighboring = (has_alias_target(views[1]), adjacent());
+        for resource in sources.into_iter().chain(views) {
+            assert_eq!(slot::<Release>(resource, 0x10)(resource), 0);
+        }
+        assert_ne!(unsafe { VirtualFree(memory, 0, MEM_RELEASE) }, 0);
+        assert_eq!(overlapping, (false, false));
+        assert_eq!(neighboring, (true, true));
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn native19_address_alias_pin_release_remap_and_failed_probe() {
         type At = extern "system" fn(This, u64, *const ResourceDesc, u32,
             *const c_void, *const Iid, *mut This) -> HRESULT;
