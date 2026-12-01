@@ -1787,7 +1787,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
         let mut base = 0;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && !has_alias_target(this) {
+        if tiled.is_none() && shape_fits && r.host.placed.load(Relaxed) && held_only() && !has_alias_target(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -2447,9 +2447,19 @@ pub(crate) fn let_go_idle() {
         if let Some((host, _)) = gone {
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
-            KINDS[3].fetch_add(host.bytes, Relaxed);
+            // Reserved textures report zero committed resource bytes. Count
+            // their actually mapped tiles toward this sweep's retirement
+            // target, rather than evicting every idle reserved texture.
+            // This is retired texture payload, not an assertion that the
+            // native heap has already been released or its fence completed.
+            let retired_bytes = if crate::tiles::virtual_streaming() {
+                host.tiled.as_ref().map_or(host.bytes, |tiled| tiled.given_bytes())
+            } else {
+                host.bytes
+            };
+            KINDS[3].fetch_add(retired_bytes, Relaxed);
             went += 1;
-            bytes += host.bytes;
+            bytes = bytes.saturating_add(retired_bytes);
             if first.is_none() {
                 first = Some(at);
             }
@@ -2814,7 +2824,7 @@ fn host_texture_as(
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel).
-    if fills(desc)
+    if !reserved && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())

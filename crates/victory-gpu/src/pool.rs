@@ -146,7 +146,7 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
 /// a second, with up to 18 submissions in the air.)
 const REST: u64 = 2500;
 
-fn fence_reclaim() -> bool {
+pub(crate) fn fence_reclaim() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| fence_switch_enabled(std::env::var_os("VICTORY_POOL_FENCED_RECLAIM")))
 }

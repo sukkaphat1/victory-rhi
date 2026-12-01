@@ -293,20 +293,32 @@ impl<B> TilePool<B> {
 
 static POOL: Mutex<TilePool<ID3D12Heap>> = Mutex::new(TilePool::new());
 static TRIM_IDLE: AtomicBool = AtomicBool::new(false);
+// Cumulative successful heap creations, never reduced by heap destruction.
+// This is separate from the current live heap count used for diagnostics.
+static HEAP_GROWTH: AtomicU64 = AtomicU64::new(0);
 
 // The new policy is opt-in and requires fenced reclamation. The existing
 // sparse texture capability switch remains separate until its full lifecycle
 // has been validated.
-fn virtual_streaming() -> bool {
+pub(crate) fn virtual_streaming() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_VIRTUAL_TEXTURE_STREAMING")
-        .is_some_and(|v| v == "1"))
+        .is_some_and(|v| v == "1") && crate::pool::fence_reclaim())
 }
 
 fn trim_under_pressure(memory: Option<[u64; 4]>, pressure: bool) -> bool {
     pressure || memory.is_some_and(|[budget, used, ..]| {
         budget != 0 && used >= crate::resource::room_line(budget)
     })
+}
+
+// A heap is charged at its full physical size, not at the number of tiles
+// requested. Do not spend the renderer's reserve for non-texture allocations.
+// Additional heaps created since the sample are conservatively charged again
+// if DXGI has already counted them. Never credit concurrent heap destruction.
+fn growth_room(line: u64, used: u64, reserve: u64, extra: u64) -> bool {
+    line.saturating_sub(used).saturating_sub(reserve).saturating_sub(extra)
+        >= u64::from(HEAP_TILES) * TILE
 }
 
 /// Follow the renderer's existing DXGI budget tick, including decreases.
@@ -343,17 +355,46 @@ pub(crate) fn completed(finished: u64) {
 /// tiles first (single free tiles are used up before a long run is cut):
 /// the heap, its place in the pool and the runs (first tile, tiles). A new
 /// heap is made when no heap has that many free.
-fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, TileLease)> {
+fn take(device: &ID3D12Device, count: u32, required: bool) -> Option<(ID3D12Heap, TileLease)> {
     if count == 0 || count > HEAP_TILES {
         return None;
     }
+    // Fast path: reuse already committed tiles without another DXGI query.
     let mut held = POOL.lock().unwrap_or_else(|e| e.into_inner());
     account_return(held.reclaim(crate::host::submissions().1));
+    if let Some(index) = held.heaps.iter().position(|h| h.as_ref().is_some_and(|h| h.free_tiles() >= count)) {
+        let heap = held.heaps[index].as_ref()?.heap.clone();
+        let lease = held.take_runs(index, count)?;
+        return Some((heap, lease));
+    }
+    // Query outside POOL: the renderer's budget and reserve queries may use
+    // other subsystem locks. Recheck the free list after reacquiring POOL.
+    let budget = if virtual_streaming() && !required {
+        let before = HEAP_GROWTH.load(Ordering::Relaxed);
+        drop(held);
+        let memory = host().and_then(|h| h.video_memory());
+        let terms = memory.map(|[budget, used, ..]| {
+            let reserve = crate::shadow::card_room_kept().saturating_add(crate::resource::targets_room_kept(budget));
+            (crate::resource::room_line(budget), used, reserve, before)
+        });
+        held = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        account_return(held.reclaim(crate::host::submissions().1));
+        Some(terms)
+    } else {
+        None
+    };
+    let current = HEAP_GROWTH.load(Ordering::Relaxed);
     let pool = &mut held.heaps;
     let found = pool.iter().position(|h| h.as_ref().is_some_and(|h| h.free_tiles() >= count));
     let index = match found {
         Some(index) => index,
         None => {
+            if let Some(terms) = budget {
+                if !terms.is_some_and(|(line, used, reserve, before)|
+                    growth_room(line, used, reserve, current.saturating_sub(before))) {
+                    return None;
+                }
+            }
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: u64::from(HEAP_TILES) * TILE,
                 Properties: D3D12_HEAP_PROPERTIES {
@@ -374,6 +415,7 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, TileLease)> {
                 free: vec![(0, HEAP_TILES)],
             };
             STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
+            HEAP_GROWTH.fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
             match pool.iter().position(Option::is_none) {
                 Some(index) => {
                     pool[index] = Some(fresh);
@@ -450,6 +492,11 @@ impl Tiled {
     /// the texture the old way.
     pub(crate) fn make(device: &ID3D12Device, texture: &ID3D12Resource, levels: u32) -> Option<Arc<Tiled>> {
         if levels == 0 || levels > 16 {
+            return None;
+        }
+        // GetResourceTiling must never be queried for a committed/placed
+        // resource accidentally returned by the ordinary allocation path.
+        if unsafe { texture.GetDesc() }.Layout != D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE {
             return None;
         }
         let mut total = 0u32;
@@ -561,7 +608,7 @@ impl Tiled {
         let named = held | card;
         // The levels the card itself writes are few and are not kept
         // waiting: a write of the card's into no memory is lost.
-        let changed = self.give_locked(&mut given, queue, device, texture, named, if room { named } else { card });
+        let changed = self.give_locked(&mut given, queue, device, texture, named, if room { named } else { card }, card);
         let missing = self.without_locked(&given, named) != 0;
         (changed, missing)
     }
@@ -597,6 +644,7 @@ impl Tiled {
             device,
             texture,
             prev | levels | self.held.load(Ordering::Relaxed),
+            levels,
             levels,
         );
         // Only levels that actually received tiles (or already had them) saw
@@ -687,7 +735,7 @@ impl Tiled {
         may: u32,
     ) -> bool {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        self.give_locked(&mut given, queue, device, texture, named, may)
+        self.give_locked(&mut given, queue, device, texture, named, may, may)
     }
 
     fn give_locked(
@@ -698,6 +746,7 @@ impl Tiled {
         texture: &ID3D12Resource,
         named: u32,
         may: u32,
+        required: u32,
     ) -> bool {
         let has = |level: u32| level < 32 && named & (1 << level) != 0;
         let now = |level: u32| level < 32 && named & may & (1 << level) != 0;
@@ -712,8 +761,15 @@ impl Tiled {
         if self.packed > 0 && !given.packed && (first_packed..self.levels).any(now) {
             wanted.push((first_packed, self.packed, None));
         }
+        if virtual_streaming() {
+            // Required GPU writes first; then coarse levels first, so new
+            // detail cannot exhaust the pool before the small mip tail.
+            wanted.sort_by_key(|&(subresource, _, _)| {
+                (required & self.with_level(subresource) == 0, std::cmp::Reverse(subresource))
+            });
+        }
         for (subresource, tiles, level) in wanted {
-            let Some((heap, lease)) = take(device, tiles) else {
+            let Some((heap, lease)) = take(device, tiles, required & self.with_level(subresource) != 0) else {
                 continue;
             };
             let runs = &lease.runs;
@@ -1535,7 +1591,7 @@ void look() {
         rig.step = "step 4, a level on several ranges of the heap";
         // Three single tiles; the first and the last go back, the middle
         // one stays taken.
-        let singles: Vec<_> = (0..3).map(|_| take(&rig.device, 1).expect("a tile")).collect();
+        let singles: Vec<_> = (0..3).map(|_| take(&rig.device, 1, true).expect("a tile")).collect();
         give_back(singles[0].1.clone());
         give_back(singles[2].1.clone());
         let desc = Rig::desc(DXGI_FORMAT_BC7_UNORM, SIDE, LEVELS, true);
@@ -1827,6 +1883,23 @@ void look() {
         assert!(!trim_under_pressure(None, false));
         assert!(trim_under_pressure(None, true));
         assert!(!trim_under_pressure(Some([0, 8*gib, 0, 0]), false));
+    }
+
+    #[test]
+    fn virtual_tile_growth_accounts_for_full_heap_and_reserve() {
+        let gib = 1u64 << 30;
+        let heap = u64::from(HEAP_TILES) * TILE;
+        for budget in [8*gib, 12*gib, 16*gib, 24*gib] {
+            let line = crate::resource::room_line(budget);
+            let reserve = gib;
+            let used = line - reserve - heap;
+            assert!(growth_room(line, used, reserve, 0));
+            assert!(!growth_room(line, used+1, reserve, 0));
+            assert!(!growth_room(line, used, reserve, heap));
+            assert!(!growth_room(line, budget, reserve, 0));
+        }
+        assert!(!growth_room(0, 0, 0, 0));
+        assert!(!growth_room(u64::MAX, u64::MAX, u64::MAX, u64::MAX));
     }
 
     #[test]
