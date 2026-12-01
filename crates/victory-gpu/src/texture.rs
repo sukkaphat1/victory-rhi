@@ -2415,10 +2415,11 @@ impl Staging {
             && self.serial == copy.serial && copy.serial != 0
             && self.first == 0 && self.level0 == 0 && copy.base == 0
             && self.read as u64 == self.layout.size && self.layout.addressable()
-            && self.footprints.len() == self.mips as usize
+            && reserved_subresource_count(&self.layout) == Some(self.footprints.len())
             && self.rows.len() == self.footprints.len()
-            && mip_mask(self.footprints.len()).is_some_and(|mask|
-                on_demand.tiled().is_some_and(|tiled| tiled.every_level() == mask))
+            && mip_mask(self.mips as usize).is_some_and(|mask|
+                on_demand.tiled().is_some_and(|tiled| tiled.every_level() == mask
+                    && tiled.layers() == self.layout.slices))
             && on_demand.matches_resource(&copy.texture)
     }
 
@@ -3601,12 +3602,14 @@ fn make_staging_bounded(resource: This, copy: &crate::resource::HostTexture, fir
     if strict || on_demand {
         if level0 != 0 || first != 0
             || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-            || d.DepthOrArraySize != 1 || d.SampleDesc.Count != 1
-            || layout.slices != 1 || layout.mips.len() != mips as usize
+            || d.SampleDesc.Count != 1
+            || (strict && d.DepthOrArraySize != 1)
+            || layout.slices != u32::from(d.DepthOrArraySize) || layout.mips.len() != mips as usize
+            || reserved_subresource_count(&layout) != Some(count as usize)
             || (on_demand && (mip_mask(mips as usize).is_none() || layout.size != read as u64))
             || !strict_footprints_cover(
                 total,
-                layout.mips.iter().zip(footprints.iter().zip(rows.iter().zip(row_bytes.iter())))
+                layout.mips.iter().cycle().zip(footprints.iter().zip(rows.iter().zip(row_bytes.iter())))
                     .map(|(mip, (footprint, (&rows, &row_bytes)))| StrictFootprint {
                         offset: footprint.Offset,
                         pitch: u64::from(footprint.Footprint.RowPitch),
@@ -3617,7 +3620,7 @@ fn make_staging_bounded(resource: This, copy: &crate::resource::HostTexture, fir
                         source_depth: mip.depth,
                         source_row_bytes: u64::from(mip.width) * u64::from(layout.desc.element_bytes),
                     }),
-                mips as usize,
+                count as usize,
             )
         {
             return None;
@@ -3730,6 +3733,22 @@ fn mip_mask(count: usize) -> Option<u32> {
     }
 }
 
+/// Whole mip groups are shared across slices by the tile owner. Limit
+/// coverage to the same 2D single-plane shape accepted by that owner.
+fn reserved_subresource_count(layout: &victory_formats::texture::Layout) -> Option<usize> {
+    use victory_formats::texture::Dimension;
+    if layout.desc.dimension != Dimension::Tex2d || layout.thick
+        || !(1..=64).contains(&layout.slices)
+        || !(1..=16).contains(&layout.mips.len())
+        || layout.slice_size == 0
+        || layout.slice_size.checked_mul(u64::from(layout.slices))? != layout.size
+        || layout.first_tail_mip as usize > layout.mips.len()
+    {
+        return None;
+    }
+    layout.mips.len().checked_mul(layout.slices as usize)
+}
+
 /// Read individual console mip ranges rather than interpreting an aggregate
 /// count of readable bytes as proof that particular levels were read.
 /// The console tail shares one source block; host packing is independent.
@@ -3742,17 +3761,19 @@ fn reserved_source_levels(
 ) -> Option<u32> {
     let mips = &layout.mips;
     let all = mip_mask(mips.len())?;
-    if layout.slices != 1 || layout.thick || layout.size != source.len() as u64
-        || layout.slice_size != layout.size || layout.first_tail_mip as usize > mips.len() {
+    reserved_subresource_count(layout)?;
+    if layout.size != source.len() as u64 {
         return None;
     }
     source.fill(0);
     let tail = layout.first_tail_mip as usize;
-    let mut held = 0u32;
-    let mut sample = |from: u64, to: u64, eligible: bool| -> Option<bool> {
-        if to <= from || to > layout.size {
+    let mut held = all;
+    let mut sample = |base: u64, from: u64, to: u64, eligible: bool| -> Option<bool> {
+        if to <= from || to > layout.slice_size {
             return None;
         }
+        let from = base.checked_add(from)?;
+        let to = base.checked_add(to)?;
         if !eligible || to > limit {
             return Some(false);
         }
@@ -3768,22 +3789,29 @@ fn reserved_source_levels(
             Some(false)
         }
     };
-    for (level, m) in mips.iter().enumerate().take(tail) {
-        let end = if level == 0 { layout.slice_size } else { mips[level - 1].offset };
-        if sample(m.offset, end, level as u64 >= first)? {
-            held |= 1 << level;
+    for slice in 0..layout.slices {
+        let base = u64::from(slice).checked_mul(layout.slice_size)?;
+        let mut slice_held = 0u32;
+        for (level, m) in mips.iter().enumerate().take(tail) {
+            let end = if level == 0 { layout.slice_size } else { mips[level - 1].offset };
+            if sample(base, m.offset, end, level as u64 >= first)? {
+                slice_held |= 1 << level;
+            }
         }
-    }
-    if tail < mips.len() {
-        let end = layout.alignment.min(layout.slice_size);
-        // The source tail must not overlap the first standard mip.
-        if tail != 0 && mips[tail - 1].offset < end {
-            return None;
+        if tail < mips.len() {
+            let end = layout.alignment.min(layout.slice_size);
+            // The source tail must not overlap the first standard mip.
+            if tail != 0 && mips[tail - 1].offset < end {
+                return None;
+            }
+            let requested = all & !((1u64 << tail.max(first.min(mips.len() as u64) as usize)) - 1) as u32;
+            if sample(base, 0, end, requested != 0)? {
+                slice_held |= requested;
+            }
         }
-        let requested = all & !((1u64 << tail.max(first.min(mips.len() as u64) as usize)) - 1) as u32;
-        if sample(0, end, requested != 0)? {
-            held |= requested;
-        }
+        // A bit authorizes a whole mip across every slice, never just
+        // one readable face of an array.
+        held &= slice_held;
     }
     Some(held)
 }
@@ -3799,29 +3827,32 @@ fn detile_reserved(
     dest: &mut [u8],
 ) -> Option<u32> {
     let all = mip_mask(layout.mips.len())?;
+    let count = reserved_subresource_count(layout)?;
     if source.len() as u64 != layout.size || !layout.addressable()
-        || held & !all != 0 || footprints.len() != layout.mips.len() || rows.len() != footprints.len()
+        || held & !all != 0 || footprints.len() != count || rows.len() != footprints.len()
         || !strict_footprints_cover(dest.len() as u64,
-            layout.mips.iter().zip(footprints.iter().zip(rows)).map(|(mip, (footprint, &rows))| {
+            layout.mips.iter().cycle().zip(footprints.iter().zip(rows)).map(|(mip, (footprint, &rows))| {
                 let row_bytes = u64::from(mip.width) * u64::from(layout.desc.element_bytes);
                 StrictFootprint {
                     offset: footprint.Offset, pitch: u64::from(footprint.Footprint.RowPitch),
                     rows, depth: footprint.Footprint.Depth, row_bytes,
                     source_rows: mip.height, source_depth: mip.depth, source_row_bytes: row_bytes,
                 }
-            }), layout.mips.len()) {
+            }), count) {
         return None;
     }
     dest.fill(0);
     for (i, (footprint, &rows)) in footprints.iter().zip(rows).enumerate() {
-        if held & (1 << i) == 0 {
+        let mip = i % layout.mips.len();
+        let slice = i / layout.mips.len();
+        if held & (1 << mip) == 0 {
             continue;
         }
         let offset = usize::try_from(footprint.Offset).ok()?;
         let pitch = footprint.Footprint.RowPitch as usize;
         let depth_pitch = pitch.checked_mul(rows as usize)?;
         let len = depth_pitch.min(dest.len().checked_sub(offset)?);
-        layout.detile(source, i as u32, 0, dest.get_mut(offset..offset.checked_add(len)?)?, pitch, depth_pitch).ok()?;
+        layout.detile(source, mip as u32, slice as u32, dest.get_mut(offset..offset.checked_add(len)?)?, pitch, depth_pitch).ok()?;
     }
     Some(all)
 }
@@ -4020,26 +4051,35 @@ mod ahead_staging_reuse_tests {
     /// synthetic D3D12 footprints. No D3D device or host is initialized.
     fn reserved_fixture() -> (victory_formats::texture::Layout, Vec<u8>,
         Vec<super::D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, Vec<u32>, usize) {
+        reserved_array_fixture(1, 1, 4)
+    }
+
+    fn reserved_array_fixture(layers: u32, block: u32, element_bytes: u32)
+        -> (victory_formats::texture::Layout, Vec<u8>,
+        Vec<super::D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, Vec<u32>, usize) {
         use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
         let layout = Layout::new(&Desc {
-            dimension: Dimension::Tex2d, width: 512, height: 512, depth: 1,
-            mips: 10, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_S,
+            dimension: Dimension::Tex2d, width: 512, height: 512, depth: layers,
+            mips: 10, element_bytes, block, samples: 1, swizzle: Swizzle::SW_64KB_S,
         }).unwrap();
         assert!(layout.first_tail_mip > 0 && layout.first_tail_mip + 1 < layout.desc.mips);
         let mut source = vec![0u8; layout.size as usize];
         let mut footprints = Vec::new();
         let mut rows = Vec::new();
         let mut total = 0usize;
-        for (i, mip) in layout.mips.iter().enumerate() {
+        for (subresource, mip) in layout.mips.iter().cycle().take(layout.mips.len() * layers as usize).enumerate() {
+            let i = subresource % layout.mips.len();
+            let slice = subresource / layout.mips.len();
             let row = mip.width as usize * layout.desc.element_bytes as usize;
             let pitch = row.next_multiple_of(256);
-            let linear = vec![i as u8 + 1; row * mip.height as usize];
-            layout.tile(&mut source, i as u32, 0, &linear, row, linear.len()).unwrap();
+            let linear = vec![subresource as u8 + 1; row * mip.height as usize];
+            layout.tile(&mut source, i as u32, slice as u32, &linear, row, linear.len()).unwrap();
             let offset = total.next_multiple_of(512);
             footprints.push(super::D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: offset as u64,
                 Footprint: super::D3D12_SUBRESOURCE_FOOTPRINT {
-                    Width: mip.width, Height: mip.height, Depth: 1, RowPitch: pitch as u32,
+                    Width: (layout.desc.width >> i).max(1),
+                    Height: (layout.desc.height >> i).max(1), Depth: 1, RowPitch: pitch as u32,
                     ..Default::default()
                 },
             });
@@ -4047,6 +4087,68 @@ mod ahead_staging_reuse_tests {
             total = offset + pitch * (mip.height as usize - 1) + row;
         }
         (layout, source, footprints, rows, total)
+    }
+
+    #[test]
+    fn cpu_reserved_array_compressed_every_slice_and_packed_mip() {
+        use super::{detile_reserved, mip_mask, reserved_source_levels, reserved_subresource_count};
+        // Four slices x ten mips: more than 32 native subresources. The
+        // residency mask still names ten complete cross-slice mip groups.
+        for element_bytes in [8, 16] {
+            let (layout, source, footprints, rows, total) = reserved_array_fixture(4, 4, element_bytes);
+            assert_eq!(reserved_subresource_count(&layout), Some(40));
+            let all = mip_mask(layout.mips.len()).unwrap();
+            let mut scratch = vec![0x55; source.len()];
+            let held = reserved_source_levels(&layout, [0, u64::MAX], &mut scratch, |at, out| {
+                out.copy_from_slice(&source[at..at + out.len()]);
+                Some(true)
+            }).unwrap();
+            assert_eq!(held, all);
+            let mut frozen = vec![0x77; total];
+            assert_eq!(detile_reserved(&layout, &scratch, held, &footprints, &rows, &mut frozen), Some(all));
+            for (i, footprint) in footprints.iter().enumerate() {
+                let mip = &layout.mips[i % layout.mips.len()];
+                let row = mip.width as usize * element_bytes as usize;
+                for y in 0..mip.height as usize {
+                    let at = footprint.Offset as usize + y * footprint.Footprint.RowPitch as usize;
+                    assert!(frozen[at..at + row].iter().all(|&b| b == i as u8 + 1));
+                }
+            }
+            assert!(detile_reserved(&layout, &scratch, held, &footprints[..39], &rows[..39], &mut frozen).is_none());
+        }
+    }
+
+    #[test]
+    fn cpu_reserved_array_missing_slice_never_proves_whole_mip() {
+        use super::{detile_reserved, mip_mask, reserved_source_levels};
+        let (layout, source, footprints, rows, total) = reserved_array_fixture(2, 4, 8);
+        let all = mip_mask(layout.mips.len()).unwrap();
+        let mut scratch = vec![0x55; source.len()];
+        let missing = layout.slice_size as usize + layout.mips[0].offset as usize;
+        let held = reserved_source_levels(&layout, [0, u64::MAX], &mut scratch, |at, out| {
+            if at == missing { return Some(false); }
+            out.copy_from_slice(&source[at..at + out.len()]);
+            Some(true)
+        }).unwrap();
+        assert_eq!(held, all & !1);
+        let mut frozen = vec![0x77; total];
+        assert_eq!(detile_reserved(&layout, &scratch, held, &footprints, &rows, &mut frozen), Some(all));
+        for slice in 0..2 {
+            let at = footprints[slice * layout.mips.len()].Offset as usize;
+            assert_eq!(frozen[at], 0);
+            assert_eq!(frozen[footprints[slice * layout.mips.len() + 1].Offset as usize],
+                (slice * layout.mips.len() + 2) as u8);
+        }
+        let held = reserved_source_levels(&layout, [0, layout.slice_size], &mut scratch, |at, out| {
+            out.copy_from_slice(&source[at..at + out.len()]);
+            Some(true)
+        }).unwrap();
+        assert_eq!(held, 0);
+        assert!(reserved_source_levels(&layout, [0, u64::MAX], &mut scratch, |at, out| {
+            if at == missing { return None; }
+            out.copy_from_slice(&source[at..at + out.len()]);
+            Some(true)
+        }).is_none());
     }
 
     #[test]
