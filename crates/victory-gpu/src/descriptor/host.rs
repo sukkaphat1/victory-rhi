@@ -317,6 +317,7 @@ static RESHOWN_AFTER: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 /// Slots that show a placed texture from another level than the title's view
 /// in them says now, and are made from that view when the upload it needs
 /// has run ([`HostHeap::texture_slot_flip`]).
+#[derive(Clone, Copy)]
 struct Flip {
     /// The submission to wait for.
     after: u64,
@@ -530,11 +531,21 @@ static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 /// promote them out of the `neutral()` gray stand-in before sampling them.
 pub(crate) struct PendingListFlip {
     id: u64,
+    origin: (usize, u64),
+    flip: Flip,
+    loaned: bool,
+}
+
+/// A bake may inspect/promote a pending flip while its original list is
+/// submitted or abandoned on another thread. Keep the registry entry until
+/// the loan is resolved; a failed bake must never reinsert a dead list's flip.
+pub(crate) struct PendingListFlipLoan {
+    id: Option<u64>,
     pub(crate) origin: (usize, u64),
     flip: Flip,
 }
 
-impl PendingListFlip {
+impl PendingListFlipLoan {
     pub(crate) fn index(&self) -> u32 {
         self.flip.index
     }
@@ -545,6 +556,32 @@ impl PendingListFlip {
 
     pub(crate) fn key(&self) -> u64 {
         self.flip.key
+    }
+
+    fn restore(mut self) {
+        let Some(id) = self.id.take() else { return };
+        let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pos) = pending.iter().position(|p| p.id == id && p.loaned) else {
+            return; // original list was abandoned while the bake held the loan
+        };
+        if pending[pos].flip.after == 0 {
+            pending[pos].loaned = false;
+        } else {
+            // The original list entered submission during the bake. Keep
+            // its reserved serial and the existing FINISHED publication gate.
+            let entry = pending.swap_remove(pos);
+            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(entry.flip);
+        }
+        PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Drop for PendingListFlipLoan {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            // Successful promotion or a stale slot consumes the old request.
+            remove_pending_list_flip(id);
+        }
     }
 }
 
@@ -565,6 +602,50 @@ fn take_pending_list_flip(id: u64) -> Option<Flip> {
 
 fn remove_pending_list_flip(id: u64) {
     let _ = take_pending_list_flip(id);
+}
+
+fn loan_pending_list_flips(heap: usize) -> Vec<PendingListFlipLoan> {
+    if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+    pending.iter_mut().filter_map(|p| {
+        if p.flip.heap != heap || p.loaned { return None; }
+        p.loaned = true;
+        Some(PendingListFlipLoan { id: Some(p.id), origin: p.origin, flip: p.flip })
+    }).collect()
+}
+
+struct PendingFlipGuard(std::sync::atomic::AtomicU64);
+
+impl PendingFlipGuard {
+    fn submitted(&self, submission: u64) {
+        let id = self.0.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if id == 0 { return; }
+        let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pos) = pending.iter().position(|p| p.id == id) else { return };
+        if submission == 0 {
+            pending.swap_remove(pos);
+        } else if pending[pos].loaned {
+            // The bake will either consume this request or restore it with
+            // the actual submission serial, never the old zero placeholder.
+            pending[pos].flip.after = submission;
+        } else {
+            let mut entry = pending.swap_remove(pos);
+            entry.flip.after = submission;
+            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(entry.flip);
+        }
+        PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Drop for PendingFlipGuard {
+    fn drop(&mut self) {
+        let id = *self.0.get_mut();
+        if id != 0 {
+            remove_pending_list_flip(id);
+        }
+    }
 }
 
 /// Makes the slots whose new texture's upload has run
@@ -2901,31 +2982,14 @@ impl HostHeap {
                 id,
                 origin,
                 flip: Flip { after: 0, heap, index, handle, key, late },
+                loaned: false,
             });
             PENDING_LIST_COUNT.store(pending.len(), Release);
         }
-        struct PendingGuard(u64);
-        impl PendingGuard {
-            fn id(&self) -> u64 {
-                self.0
-            }
-        }
-        impl Drop for PendingGuard {
-            fn drop(&mut self) {
-                remove_pending_list_flip(self.0);
-            }
-        }
-        let guard = PendingGuard(id);
-        list.defer_host(move || {
-            // Call a `&self` method so Rust 2021+ moves the whole `guard`
-            // into this closure rather than copying `guard.0` and dropping
-            // `guard` immediately at the end of `flip()`.
-            let Some(mut flip) = take_pending_list_flip(guard.id()) else {
-                return;
-            };
-            flip.after = crate::host::submissions().0;
-            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
-        });
+        let guard = PendingFlipGuard(std::sync::atomic::AtomicU64::new(id));
+        // Existing deferred-host callback runs under the submission lock.
+        // Keep its original serial and FINISHED gate; do not publish on loan restoration.
+        list.defer_host(move || guard.submitted(crate::host::submissions().0));
     }
 
     /// Whether any deferred slot flip or view remake for this heap requires
@@ -2950,30 +3014,19 @@ impl HostHeap {
         after.iter().any(|&(at, _)| at > finished)
     }
 
-    /// Drains deferred flips still sitting in unsubmitted command lists for
+    /// Borrows deferred flips still sitting in unsubmitted command lists for
     /// this heap so a decoration bake can mirror them out of `neutral()`.
     /// Entries that cannot be promoted yet (unmapped memory or deferred
     /// staging) must be returned via [`HostHeap::restore_pending_list_flip`].
-    pub(crate) fn take_pending_list_flips(&self) -> Vec<PendingListFlip> {
-        if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
-            return Vec::new();
-        }
-        let own = std::ptr::from_ref(self) as usize;
-        let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-        let (mine, rest): (Vec<PendingListFlip>, Vec<PendingListFlip>) =
-            pending.drain(..).partition(|p| p.flip.heap == own);
-        *pending = rest;
-        PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
-        mine
+    pub(crate) fn take_pending_list_flips(&self) -> Vec<PendingListFlipLoan> {
+        loan_pending_list_flips(std::ptr::from_ref(self) as usize)
     }
 
     /// Re-queues an unpromoted deferred flip drained by
     /// [`HostHeap::take_pending_list_flips`] so its originating command list
     /// still flips it out of `neutral()` once submitted.
-    pub(crate) fn restore_pending_list_flip(&self, item: PendingListFlip) {
-        let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-        pending.push(item);
-        PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
+    pub(crate) fn restore_pending_list_flip(&self, item: PendingListFlipLoan) {
+        item.restore();
     }
 
     /// Whether title descriptor slot `handle` still holds record `key`.
@@ -7052,6 +7105,96 @@ pub(crate) fn list_views() -> bool {
 mod bake_flip_tests {
     use super::*;
 
+    fn loan_fixture() -> (usize, u64, PendingFlipGuard) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        let id = NEXT_PENDING_FLIP.fetch_add(1, Relaxed);
+        // Distinct authored heap identity for each fixture; no real heap
+        // or GPU object is accessed by the pending registry.
+        let heap = usize::MAX - id as usize;
+        let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+        pending.push(PendingListFlip {
+            id,
+            origin: (0x1234, 9),
+            flip: Flip { after: 0, heap, index: 17, handle: 0, key: 22,
+                late: Some(3) },
+            loaned: false,
+        });
+        PENDING_LIST_COUNT.store(pending.len(), Release);
+        (heap, id, PendingFlipGuard(std::sync::atomic::AtomicU64::new(id)))
+    }
+
+    fn fixture_flips(heap: usize) -> Vec<Flip> {
+        let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+        let (mine, rest) = flips.drain(..).partition(|f| f.heap == heap);
+        *flips = rest;
+        mine
+    }
+
+    #[test]
+    fn pending_list_flip_loan33_submission_during_failed_bake_keeps_exact_serial() {
+        let (heap, id, guard) = loan_fixture();
+        let mut loans = loan_pending_list_flips(heap);
+        assert_eq!(loans.len(), 1);
+        let loan = loans.pop().unwrap();
+        assert_eq!(loan.origin, (0x1234, 9));
+        assert!(loan_pending_list_flips(heap).is_empty(), "another bake cannot borrow it");
+        // Actual deferred-host guard, fired while the request is borrowed.
+        guard.submitted(81);
+        guard.submitted(999); // an Fn callback must remain one-shot
+        drop(guard); // disarmed guard must not cancel the loan
+        assert!(fixture_flips(heap).is_empty());
+        loan.restore();
+        let ready = fixture_flips(heap);
+        assert_eq!(ready.len(), 1);
+        assert_eq!((ready[0].after, ready[0].index, ready[0].key), (81, 17, 22));
+        assert!(take_pending_list_flip(id).is_none());
+        assert!(loan_pending_list_flips(heap).is_empty());
+    }
+
+    #[test]
+    fn pending_list_flip_loan33_abandoned_origin_is_not_resurrected() {
+        let (heap, id, guard) = loan_fixture();
+        let loan = loan_pending_list_flips(heap).pop().unwrap();
+        drop(guard);
+        loan.restore();
+        assert!(take_pending_list_flip(id).is_none());
+        assert!(fixture_flips(heap).is_empty());
+        assert!(loan_pending_list_flips(heap).is_empty());
+    }
+
+    #[test]
+    fn pending_list_flip_loan33_restore_before_submission_or_consume_once() {
+        let (heap, id, guard) = loan_fixture();
+        loan_pending_list_flips(heap).pop().unwrap().restore();
+        guard.submitted(82);
+        let ready = fixture_flips(heap);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].after, 82);
+        assert!(take_pending_list_flip(id).is_none());
+        for submit_first in [false, true] {
+            let (heap, id, guard) = loan_fixture();
+            let loan = loan_pending_list_flips(heap).pop().unwrap();
+            if submit_first {
+                guard.submitted(83);
+                drop(loan); // successful bake consumes the obsolete request
+            } else {
+                drop(loan);
+                guard.submitted(83);
+            }
+            assert!(take_pending_list_flip(id).is_none());
+            assert!(fixture_flips(heap).is_empty(), "no duplicate promotion");
+        }
+    }
+
+    #[test]
+    fn pending_list_flip_loan33_zero_submission_cancels_request() {
+        let (heap, id, guard) = loan_fixture();
+        let loan = loan_pending_list_flips(heap).pop().unwrap();
+        guard.submitted(0);
+        loan.restore();
+        assert!(take_pending_list_flip(id).is_none());
+        assert!(fixture_flips(heap).is_empty());
+    }
     #[test]
     fn pending_list_flips_promote_once_and_clean_up() {
         let heap = 0xdead_beefusize;
@@ -7063,11 +7206,13 @@ mod bake_flip_tests {
                 id: id1,
                 origin: (1, 1),
                 flip: Flip { after: 0, heap, index: 7, handle: 0, key: 11, late: Some(1) },
+                loaned: false,
             });
             pending.push(PendingListFlip {
                 id: id2,
                 origin: (2, 1),
                 flip: Flip { after: 0, heap, index: 8, handle: 0, key: 12, late: Some(1) },
+                loaned: false,
             });
             PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
         }
@@ -7090,6 +7235,7 @@ mod bake_flip_tests {
                     id,
                     origin: (3, 1),
                     flip: Flip { after: 0, heap, index: idx, handle: 0, key: 20, late: Some(1) },
+                    loaned: false,
                 });
             }
             PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
