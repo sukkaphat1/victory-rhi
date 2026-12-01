@@ -47,6 +47,7 @@ static REPLACE_CBV_RECORD: AtomicBool = AtomicBool::new(false);
 static REPLACE_PLACED_BUF: AtomicBool = AtomicBool::new(false);
 static REPLACE_TARGET_VIEW: AtomicBool = AtomicBool::new(false);
 static REPLACE_SCRATCH_COPY: AtomicBool = AtomicBool::new(false);
+static SCRATCH_TRANSACTION: AtomicBool = AtomicBool::new(false);
 static SCRATCH_TLS_INDEX: AtomicUsize = AtomicUsize::new(usize::MAX);
 static SCRATCH_TLS_BLOCK_SIZE: AtomicUsize = AtomicUsize::new(0);
 static SCRATCH_COPY_REPLACED: AtomicU64 = AtomicU64::new(0);
@@ -688,7 +689,7 @@ fn scratch_snapshot(owner: usize, packed_ptr: usize, ptr: usize, tls_array: usiz
 
 /// Executes only the device-backed `CreatePlacedSRV` + `CopyDescriptorsSimple`
 /// branch. Unsupported/raw-copy cases are rejected before this point.
-fn try_scratch_copy(snapshot: ScratchSnapshot) {
+fn try_scratch_copy(snapshot: ScratchSnapshot) -> Option<bool> {
     let (resource, view) = batch3::buffer_srv_words(
         1,
         0x7FC,
@@ -700,6 +701,15 @@ fn try_scratch_copy(snapshot: ScratchSnapshot) {
         0x7FC,
         0,
     );
+    if SCRATCH_TRANSACTION.load(Relaxed) {
+        // The synthetic transaction publishes both slots and their
+        // notifications; on refusal it has not modified either record.
+        return unsafe {
+            victory_gpu::descriptor::scratch_placed_copy(
+                snapshot.device, resource, view, snapshot.handle, snapshot.destination,
+            )
+        }.then_some(true);
+    }
     // SAFETY: the snapshot captured the live device and vtable functions,
     // per-thread scratch handle, and destination before the first write.
     unsafe {
@@ -732,6 +742,7 @@ fn try_scratch_copy(snapshot: ScratchSnapshot) {
         snapshot.owner_table,
         snapshot.packed_index,
     );
+    Some(false)
 }
 
 fn scratch_destination(owner: usize, packed_ptr: usize) -> Option<usize> {
@@ -756,11 +767,12 @@ extern "win64" fn w_scratch(owner: usize, packed_ptr: usize, ptr: usize) {
     let enabled = REPLACE_SCRATCH_COPY.load(Relaxed) && !CHECKING.load(Relaxed);
     let pre_call_destination = scratch_destination(owner, packed_ptr);
     let snapshot = enabled.then(|| scratch_snapshot(owner, packed_ptr, ptr, current_tls_array())).flatten();
-    let notified_destination = if let Some(snapshot) = snapshot {
-        let destination = snapshot.destination;
-        try_scratch_copy(snapshot);
+    let handled = snapshot.and_then(|snapshot| {
+        try_scratch_copy(snapshot).map(|notified| (snapshot.destination, notified))
+    });
+    let notified_destination = if let Some((destination, notified)) = handled {
         SCRATCH_COPY_REPLACED.fetch_add(1, Relaxed);
-        Some(destination)
+        (!notified).then_some(destination)
     } else {
         if enabled {
             SCRATCH_COPY_FALLBACK.fetch_add(1, Relaxed);
@@ -1296,6 +1308,11 @@ pub(super) fn install(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
             && std::env::var_os("VICTORY_LAYER_SCRATCH_COPY").is_some_and(|v| v == "1"),
         Relaxed,
     );
+    SCRATCH_TRANSACTION.store(
+        mode == Mode::On
+            && std::env::var_os("VICTORY_LAYER_SCRATCH_TRANSACTION").is_some_and(|v| v == "1"),
+        Relaxed,
+    );
     INSTALLED.store(true, Relaxed);
     eprintln!(
         "VIctory: VICTORY_LAYER_DESCRIPTORS={}: {} functions replaced and {} wrapped; {}",
@@ -1667,6 +1684,7 @@ mod tests {
         let tls_size = SCRATCH_TLS_BLOCK_SIZE.swap(0x1480, Relaxed);
         let tls_array_old = TEST_TLS_ARRAY.swap(tls_array.as_ptr() as usize, Relaxed);
         let replace = REPLACE_SCRATCH_COPY.swap(true, Relaxed);
+        let transaction = SCRATCH_TRANSACTION.swap(false, Relaxed);
         let checking = CHECKING.swap(false, Relaxed);
         let original = ORIG[W_SCRATCH].swap(original_scratch as *const () as usize, Relaxed);
         let wrapped = WRAPPED_CALLS[W_SCRATCH].load(Relaxed);
@@ -1712,6 +1730,7 @@ mod tests {
         ORIG[W_SCRATCH].store(original, Relaxed);
         CHECKING.store(checking, Relaxed);
         REPLACE_SCRATCH_COPY.store(replace, Relaxed);
+        SCRATCH_TRANSACTION.store(transaction, Relaxed);
         TEST_TLS_ARRAY.store(tls_array_old, Relaxed);
         SCRATCH_TLS_BLOCK_SIZE.store(tls_size, Relaxed);
         SCRATCH_TLS_INDEX.store(tls_index, Relaxed);
@@ -1780,6 +1799,24 @@ mod tests {
             assert_eq!(&dest[offset..offset+32], &[0xA5; 32]);
             assert_eq!(tls_block[0x1294], 6, "fake CreatePlacedSRV changed live TLS after snapshot");
             assert_eq!(unsafe { (gp(SCRATCH_SLOT_BASE + 3 * 8) as *const usize).read() }, other);
+        });
+    }
+
+    #[test]
+    fn scratch_srv53_transaction_refusal_calls_original_before_any_write() {
+        scratch_fixture(|_, tls_block, dest, dest_at, scratch, _, owner, packed, _| {
+            tls_block[0x1294] = 2;
+            tls_block[0x12D8..0x12DC].copy_from_slice(&0b100u32.to_le_bytes());
+            unsafe { (gp(SCRATCH_SLOT_BASE + 3 * 8) as *mut usize).write(scratch) };
+            SCRATCH_TRANSACTION.store(true, Relaxed);
+            let before = dest.to_vec();
+            w_scratch(owner, packed, 0x8000_0100);
+            assert_eq!(RAW_ORIGINAL.load(Relaxed), 1);
+            assert_eq!(RAW_DEVICE.load(Relaxed), 0);
+            assert_eq!(SCRATCH_COPY_REPLACED.load(Relaxed), 0);
+            assert_eq!(SCRATCH_COPY_FALLBACK.load(Relaxed), 1);
+            assert_eq!(dest, before.as_slice());
+            assert_eq!(*SCRATCH_NOTIFIED.lock().unwrap(), vec![dest_at + 5 * 32]);
         });
     }
 

@@ -400,6 +400,21 @@ trampoline before any replacement write. The original raw 32-byte copy path rema
 replacement is therefore an opt-in device-backed scratch-copy slice, not a replacement of the title's TLS
 allocator, scratch-slot allocator, ring, or the descriptor layer as a whole.
 
+With the scratch-copy switch also on, `VICTORY_LAYER_SCRATCH_TRANSACTION=1`
+selects the synthetic-device transaction for the same supported entry
+0x4E31BB0. It admits two whole writable records in the same live placed,
+notification-covered view heap, pins the mapping and heap and takes the
+existing handoff lock before writing. It produces the exact three-word
+placed SRV and copies the complete resulting 32-byte scratch record, including
+its unchanged tail. Both records are notified; immediate host mirroring
+uses the captured record words after dropping the mapping guard. It does
+not call reentrant device methods under the transaction locks. A foreign
+device, ambiguous heap, remapping, contention, ring slot, first use or
+unsupported input retains the original before either record is changed.
+The switch is default-off, and comparison mode still retains the original.
+This does not prove ownership for other scratch writers, original TLS
+initialization, native address generations or physical GPU execution.
+
 Not replaced in this step: ring allocation (`0x2484AA0`, `0x4D9F3E0` and the rest of rhi-map 11.2), the init and
 shutdown blocks (`0x2478440`, `0x248B570`), heap object creation. Writers outside the list are not notified:
 `0x4D9F200`, `0x4D9F510`, `0x4EECB40`, `0x4EECCB0` (ring copy plus a view, which go through device methods and are
