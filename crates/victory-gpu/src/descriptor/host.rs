@@ -5102,7 +5102,7 @@ fn make_twinned(
                 // and has memory, if the title's view starts before it (a
                 // level without memory reads zeros: a black texture). The
                 // title's own view mostly starts there already.
-                if let Some(first) = crate::resource::first_shown(resource)
+                if let Some(first) = copy.tiled.as_ref().and_then(|tiled| tiled.first_shown())
                     && first > 0
                 {
                     // SAFETY: a live resource.

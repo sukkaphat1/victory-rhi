@@ -922,7 +922,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             };
             staging.expected.store(there, Relaxed);
         }
-        let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
+        let on_demand = crate::resource::OnDemand::from_copy(&copy);
         list.defer_prelude_upload(PreludeUpload { staging, copy, on_demand });
         return;
     }
@@ -971,7 +971,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // memory if they have none. The list copies every level, so each one
     // given here is written whole by it (the rest are copies into no
     // memory, which the card drops).
-    let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
+    let on_demand = crate::resource::OnDemand::from_copy(&copy);
     let Some(on_demand) = on_demand else {
         // Once per submission however many of its lists sample the texture.
         list.defer_texture(staging);
@@ -1300,7 +1300,9 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
 /// other order than recorded, lose the first one's write under the zeros
 /// of the other; so does an upload recorded and not yet submitted.
 pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resource, level: Option<u32>) {
-    let Some(on_demand) = crate::resource::host_tiled(resource) else {
+    let Some(on_demand) = crate::resource::made_copy(resource)
+        .and_then(|copy| crate::resource::OnDemand::from_copy(&copy))
+        .filter(|copy| copy.matches_resource(texture)) else {
         return;
     };
     let Some(tiled) = on_demand.tiled() else {
@@ -2453,9 +2455,8 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 /// The staging state of a title texture, made on first use.
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
-    // Asked before the table is locked: the sweep lets go of a staging
-    // buffer with its texture's host side locked, in that order.
-    let on_demand = crate::resource::host_tiled(resource).is_some();
+    // Derive sparse staging from the exact copy, not a second lookup.
+    let on_demand = copy.tiled.is_some();
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
     if let Some(s) = map.get(&(resource as usize))
@@ -2482,7 +2483,10 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     let d = unsafe { texture.GetDesc() };
     let level0 = copy.base;
     let mips = level0 + u32::from(d.MipLevels);
-    let first = crate::resource::read_from(&layout, first).max(level0).min(mips - 1);
+    // A packed group can be mapped when any constituent mip is held.
+    // Its initialization must include every mip, including zero-filled
+    // missing source levels. Sparse copies retain their full chain.
+    let first = if on_demand { level0 } else { crate::resource::read_from(&layout, first).max(level0).min(mips - 1) };
     let read = layout.bytes_from(first) as usize;
     let count = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
         mips - first

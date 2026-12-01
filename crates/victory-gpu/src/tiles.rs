@@ -485,6 +485,64 @@ impl Given {
     }
 }
 
+// Single-layer 2D layout supported by the current mapping recorder.
+// GetResourceTiling returns offsets in the *whole resource*, not offsets
+// relative to the requested subresource. Validate every physical interval
+// before attaching the lifetime owner or making a mapping.
+fn tile_layout(
+    total: u32,
+    levels: u32,
+    packed: D3D12_PACKED_MIP_INFO,
+    count: u32,
+    tilings: &[D3D12_SUBRESOURCE_TILING],
+) -> Option<(Vec<u32>, u32)> {
+    let standard_levels = u32::from(packed.NumStandardMips);
+    let packed_levels = u32::from(packed.NumPackedMips);
+    if total == 0 || levels == 0 || levels > 16
+        || standard_levels.checked_add(packed_levels)? != levels
+        || standard_levels > count || count > levels
+    {
+        return None;
+    }
+    let mut standard = Vec::with_capacity(standard_levels as usize);
+    let mut ranges = Vec::with_capacity(standard_levels as usize + 1);
+    for tiling in tilings.get(..standard_levels as usize)? {
+        let tiles = tiling.WidthInTiles.checked_mul(u32::from(tiling.HeightInTiles))?;
+        let start = tiling.StartTileIndexInOverallResource;
+        let end = start.checked_add(tiles)?;
+        if tiling.DepthInTiles != 1 || tiles == 0 || tiles > HEAP_TILES
+            || start == D3D12_PACKED_TILE || end > total
+        {
+            return None;
+        }
+        standard.push(tiles);
+        ranges.push((start, end));
+    }
+    let packed_tiles = packed.NumTilesForPackedMips;
+    if packed_levels == 0 {
+        if packed_tiles != 0 { return None; }
+    } else {
+        let start = packed.StartTileIndexInOverallResource;
+        let end = start.checked_add(packed_tiles)?;
+        if packed_tiles == 0 || packed_tiles > HEAP_TILES
+            || start == D3D12_PACKED_TILE || end > total
+        {
+            return None;
+        }
+        ranges.push((start, end));
+    }
+    // This recorder maps the complete linear extent of each mip group.
+    // Refuse unexplained gaps or overlaps; an unsupported layout gets the
+    // ordinary resource, not guessed mapping coordinates.
+    ranges.sort_unstable();
+    let mut next = 0;
+    for (start, end) in ranges {
+        if start != next { return None; }
+        next = end;
+    }
+    (next == total).then_some((standard, packed_tiles))
+}
+
 impl Tiled {
     /// For `texture`, just made reserved with `levels` levels and one
     /// layer: how the card cuts it into tiles. `None` if the card will not
@@ -496,7 +554,12 @@ impl Tiled {
         }
         // GetResourceTiling must never be queried for a committed/placed
         // resource accidentally returned by the ordinary allocation path.
-        if unsafe { texture.GetDesc() }.Layout != D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE {
+        let desc = unsafe { texture.GetDesc() };
+        if desc.Layout != D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE
+            || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1
+            || u32::from(desc.MipLevels) != levels || desc.Flags.0 & 0x7 != 0
+        {
             return None;
         }
         let mut total = 0u32;
@@ -516,26 +579,7 @@ impl Tiled {
                 tilings.as_mut_ptr(),
             );
         }
-        let standard_levels = u32::from(packed.NumStandardMips);
-        if total == 0 || standard_levels + u32::from(packed.NumPackedMips) != levels || standard_levels > count {
-            return None;
-        }
-        let mut standard = Vec::with_capacity(standard_levels as usize);
-        for tiling in &tilings[..standard_levels as usize] {
-            let tiles = tiling
-                .WidthInTiles
-                .checked_mul(u32::from(tiling.HeightInTiles))
-                .and_then(|n| n.checked_mul(u32::from(tiling.DepthInTiles)))
-                .unwrap_or(0);
-            if tiles == 0 || tiles > HEAP_TILES || tiling.StartTileIndexInOverallResource == D3D12_PACKED_TILE {
-                return None;
-            }
-            standard.push(tiles);
-        }
-        let packed_tiles = if packed.NumPackedMips > 0 { packed.NumTilesForPackedMips } else { 0 };
-        if (packed.NumPackedMips > 0 && packed_tiles == 0) || packed_tiles > HEAP_TILES {
-            return None;
-        }
+        let (standard, packed_tiles) = tile_layout(total, levels, packed, count, &tilings)?;
         let full = u64::from(total) * TILE;
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(full, Ordering::Relaxed);
@@ -1900,6 +1944,40 @@ void look() {
         }
         assert!(!growth_room(0, 0, 0, 0));
         assert!(!growth_room(u64::MAX, u64::MAX, u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn virtual_tile_layout_validates_packed_tail_and_rejects_bad_geometry() {
+        let normal = D3D12_SUBRESOURCE_TILING {
+            WidthInTiles: 4, HeightInTiles: 2, DepthInTiles: 1,
+            StartTileIndexInOverallResource: 0,
+        };
+        let next = D3D12_SUBRESOURCE_TILING {
+            WidthInTiles: 2, HeightInTiles: 1, DepthInTiles: 1,
+            StartTileIndexInOverallResource: 8,
+        };
+        let packed = D3D12_PACKED_MIP_INFO {
+            NumStandardMips: 2, NumPackedMips: 3,
+            NumTilesForPackedMips: 1, StartTileIndexInOverallResource: 10,
+        };
+        assert_eq!(tile_layout(11, 5, packed, 2, &[normal, next]), Some((vec![8, 2], 1)));
+        assert!(tile_layout(10, 5, packed, 2, &[normal, next]).is_none());
+        assert!(tile_layout(11, 5, packed, 1, &[normal, next]).is_none());
+        assert!(tile_layout(11, 5, packed, 6, &[normal, next]).is_none());
+        assert!(tile_layout(12, 5, packed, 2, &[normal, next]).is_none());
+        let overlaps = D3D12_SUBRESOURCE_TILING { StartTileIndexInOverallResource: 7, ..next };
+        assert!(tile_layout(11, 5, packed, 2, &[normal, overlaps]).is_none());
+        let no_tail = D3D12_PACKED_MIP_INFO { NumTilesForPackedMips: 0, ..packed };
+        assert!(tile_layout(10, 5, no_tail, 2, &[normal, next]).is_none());
+        let overflow = D3D12_SUBRESOURCE_TILING { WidthInTiles: u32::MAX, ..normal };
+        assert!(tile_layout(11, 5, packed, 2, &[overflow, next]).is_none());
+        let array = D3D12_SUBRESOURCE_TILING { DepthInTiles: 2, ..normal };
+        assert!(tile_layout(11, 5, packed, 2, &[array, next]).is_none());
+        let all_tail = D3D12_PACKED_MIP_INFO {
+            NumStandardMips: 0, NumPackedMips: 5,
+            NumTilesForPackedMips: 2, StartTileIndexInOverallResource: 0,
+        };
+        assert_eq!(tile_layout(2, 5, all_tail, 0, &[]), Some((vec![], 2)));
     }
 
     #[test]
