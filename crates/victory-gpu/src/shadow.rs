@@ -5007,13 +5007,16 @@ mod land_tests {
 struct Entry {
     end: u64,
     shadow: Option<Arc<Shadow>>,
-    // Only committed Resource objects own their allocation. Other entries
-    // include upload arenas (whose keys are not Object pointers at all).
+    // Whether this Resource object owns its allocation. Address-backed
+    // resources can also have a stable identity when renderer port 1 has
+    // already placed their exact section-backed range.
     committed: bool,
 }
 
-/// A registered allocation's identity, not an arbitrary address. Thin
+/// A registered resource's identity, not an arbitrary address. Thin
 /// recordings keep the corresponding live Resource referenced separately.
+/// Non-owning address resources are admitted only by an existing section
+/// backing or the opt-in port path that can create one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct BufferKey {
     pub(crate) start: u64,
@@ -5118,10 +5121,12 @@ fn register_entry(resource: usize, start: u64, len: u64, committed: bool) {
     );
 }
 
-/// Find a unique live committed allocation for an address binding and take
-/// one reference before releasing the registry lock. A root address has no
-/// declared byte count: identify its owner by containment, rejecting aliases
-/// anywhere in the allocation. This does not infer a shader access range.
+/// Find a unique live resource for an address binding and take one reference
+/// before releasing the registry lock. Committed allocations are always
+/// eligible; non-owning address resources require an existing section-backed
+/// shadow or the opt-in port path. A root address has no declared byte count:
+/// identify its owner by containment, rejecting aliases anywhere in the
+/// allocation. This does not infer a shader access range.
 pub(crate) fn pin_buffer(address: u64, len: Option<u64>) -> Option<BufferKey> {
     if address == 0 || len == Some(0) { return None; }
     let end = address.checked_add(len.unwrap_or(1))?;
@@ -5141,19 +5146,61 @@ pub(crate) fn pin_buffer(address: u64, len: Option<u64>) -> Option<BufferKey> {
         *slot = Some((address, size, changed, key));
         key
     })?;
-    // The Resource unregisters before its Box storage is freed. The lock
-    // prevents that removal; try_add_live_ref cannot resurrect refcount 0.
-    if !unsafe { crate::object::try_add_live_ref(key.resource as crate::object::This) } {
+    let entry = map.get(&(key.start, key.resource))?;
+    let port_candidate = crate::port::wanted(key.start, entry.end.checked_sub(key.start)?);
+    if entry.committed || entry.shadow.is_some() && (port_candidate || section_backed_entry(entry)) {
+        // The Resource unregisters before its Box storage is freed. The lock
+        // prevents that removal; try_add_live_ref cannot resurrect refcount 0.
+        return unsafe { crate::object::try_add_live_ref(key.resource as crate::object::This) }.then_some(key);
+    }
+    drop(map);
+
+    // A first draw may be the first use of an address-backed buffer in the
+    // title's 32-bit graphics heap. Materialize only the native section view
+    // here: if it cannot be placed, leave the ordinary address lookup and its
+    // copy fallback untouched. Do not allocate a second intermediate copy
+    // merely to manufacture an owner key.
+    let mut map = buffers();
+    let entry = map.get_mut(&(key.start, key.resource))?;
+    let len = entry.end.checked_sub(key.start)?;
+    if !entry.committed && entry.shadow.is_none() {
+        if !crate::port::wanted(key.start, len) || make_section_shadow(key, entry).is_none() {
+            return None;
+        }
+    }
+    if !entry.committed && !crate::port::wanted(key.start, len) && !section_backed_entry(entry) {
         return None;
     }
-    Some(key)
+    // SAFETY: the write lock still prevents unregister/free of the Resource.
+    unsafe { crate::object::try_add_live_ref(key.resource as crate::object::This) }.then_some(key)
+}
+
+fn section_backed_entry(entry: &Entry) -> bool {
+    entry.shadow.as_ref().is_some_and(|shadow| shadow.place.as_ref().is_some_and(|place| place.2))
+}
+
+fn pin_eligible(entry: &Entry, port_candidate: bool) -> bool {
+    entry.committed || port_candidate || section_backed_entry(entry)
+}
+
+/// Materializes only renderer port 1's exact native section backing. A
+/// normal copied shadow is deliberately not created from this owner path.
+fn make_section_shadow(key: BufferKey, entry: &mut Entry) -> Option<Arc<Shadow>> {
+    if entry.shadow.is_none() {
+        let len = entry.end.checked_sub(key.start)?;
+        let placed = crate::port::place_for(key.start, len, false)?;
+        entry.shadow = Some(Arc::new(Shadow::placed(placed, key.start, len, false)));
+    }
+    entry.shadow.as_ref().filter(|shadow| shadow.place.as_ref().is_some_and(|place| place.2)).cloned()
 }
 
 fn buffer_owner(map: &BTreeMap<(u64, usize), Entry>, address: u64, end: u64, root: bool) -> Option<BufferKey> {
     let mut candidates = map.range(..=(address, usize::MAX))
         .filter(|((start, _), e)| e.end > *start && e.end >= end);
     let (&(start, resource), entry) = candidates.next()?;
-    if candidates.next().is_some() || !entry.committed { return None; }
+    if candidates.next().is_some()
+        || !pin_eligible(entry, crate::port::wanted(start, entry.end.checked_sub(start)?))
+    { return None; }
     let (lo, hi) = if root { (start, entry.end) } else { (address, end) };
     // No bounded lookback: a containing/overlapping allocation could begin
     // arbitrarily far before the requested address.
@@ -5250,7 +5297,7 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, false)
 }
 
-/// Resolve a previously pinned allocation without selecting a newer alias
+/// Resolve a previously pinned resource without selecting a newer alias
 /// at the same address. No fallback to a different allocation on failure.
 pub(crate) fn find_bound(key: Option<BufferKey>, address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let Some(key) = key else {
@@ -5262,12 +5309,16 @@ pub(crate) fn find_bound(key: Option<BufferKey>, address: u64, len: u64, any: bo
     {
         let map = buffers_read();
         let entry = map.get(&key)?;
-        if !entry.committed || entry.end < end { return None; }
+        if entry.end < end
+            || !pin_eligible(entry, crate::port::wanted(key.0, entry.end.checked_sub(key.0)?))
+        { return None; }
         if let Some(shadow) = &entry.shadow { return Some(shadow.clone()); }
     }
     let mut map = buffers();
     let entry = map.get_mut(&key)?;
-    if !entry.committed || entry.end < end { return None; }
+    if entry.end < end
+        || !pin_eligible(entry, crate::port::wanted(key.0, entry.end.checked_sub(key.0)?))
+    { return None; }
     make_buffer_shadow(key, entry)
 }
 
@@ -6111,6 +6162,55 @@ mod remap_tests {
         map.get_mut(&(start, 1)).unwrap().shadow = None;
         assert!(section_source(&map, 1, start, start, 1).is_none());
         assert!(Arc::ptr_eq(&selected, &native));
+    }
+
+    #[test]
+    fn native26_address_resource_identity_requires_a_live_section_owner_or_port_candidate() {
+        let start = 0x20_0000;
+        let make = |section_backed| {
+            // Metadata-only COM values: this test never calls or releases
+            // either fake interface.
+            let buffer = unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+            let heap = unsafe { std::mem::transmute::<usize, windows::Win32::Graphics::Direct3D12::ID3D12Heap>(8) };
+            let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), 0, start, 1024);
+            shadow.place = Some((heap, 128, section_backed));
+            let shadow = Arc::new(shadow);
+            std::mem::forget(shadow.clone());
+            shadow
+        };
+        let section = make(true);
+        let private = make(false);
+        let committed = Entry { end: start + 0x6000 + 1024, shadow: None, committed: true };
+        let section_entry = Entry { end: start + 1024, shadow: Some(section), committed: false };
+        let private_entry = Entry { end: start + 0x2000 + 1024, shadow: Some(private), committed: false };
+        let address_entry = Entry { end: start + 0x4000 + 1024, shadow: None, committed: false };
+
+        assert!(pin_eligible(&committed, false));
+        assert!(pin_eligible(&section_entry, false));
+        assert!(!pin_eligible(&private_entry, false), "private in-place memory is not a section owner");
+        assert!(!pin_eligible(&address_entry, false), "an address alone is not ownership");
+        assert!(pin_eligible(&address_entry, true), "the opt-in section placement may materialize an exact owner");
+
+        let map = BTreeMap::from([
+            ((start, 1), section_entry),
+            ((start + 0x2000, 2), private_entry),
+            ((start + 0x4000, 3), address_entry),
+            ((start + 0x6000, 4), committed),
+        ]);
+        assert_eq!(
+            buffer_owner(&map, start + 32, start + 48, false),
+            Some(BufferKey { start, resource: 1 }),
+            "an existing section-backed address resource has an exact stable identity"
+        );
+        assert!(buffer_owner(&map, start + 0x2000 + 32, start + 0x2000 + 48, false).is_none());
+        assert!(buffer_owner(&map, start + 0x4000 + 32, start + 0x4000 + 48, false).is_none());
+        assert_eq!(
+            buffer_owner(&map, start + 0x6000 + 32, start + 0x6000 + 48, false),
+            Some(BufferKey { start: start + 0x6000, resource: 4 })
+        );
+        let mut aliased = map;
+        aliased.insert((start + 40, 9), Entry { end: start + 512, shadow: None, committed: true });
+        assert!(buffer_owner(&aliased, start + 48, start + 64, false).is_none(), "overlapping owners remain ambiguous");
     }
 
     #[test]
