@@ -695,6 +695,32 @@ This does not replace the original allocator, callback, or every
 compute flush body. The Xbox mesh gate remains independently required.
 Keep continuation disabled pending runtime comparison.
 
+### Observed queue waits and deferred fence ownership
+
+`VICTORY_STRICT_WAIT_EVIDENCE=1` enables a separate experimental
+ordering policy. Require the existing per-wait list cuts and their
+shared recording owners, even when legacy wait/force settings would
+disable them. Do not pass a memory comparison on a null, misaligned,
+overflowing, unreadable or unknown address/comparison. Preserve the
+known explicit never/always comparisons and exact 32/64-bit widths.
+An overlapping declared shader/texture write or explicit pipe write
+in an admitted or landing host flight prevents an observed wait from
+passing on stale CPU memory. Inspect the line without waiting for
+the GPU; unrelated ranges do not block this check. Do not predict
+future pipe writes or join across wait and signal boundaries, and
+never force held work at a present. A failed list cut is terminal
+instead of moving a wait before its preceding work.
+
+Fence waits and deferred signals in both queue schedulers and the
+host landing line now retain actual fence references, independent
+of the policy switch. The synchronous held-queue registry pins live
+queue objects under its lock and removes final membership before
+storage is reclaimed. These ownership fixes do not establish the
+original allocator serial, asynchronous queue-address generation,
+native wait-memory pinning or ring pressure wake contract. No
+runtime validation is implied; the stricter scheduling policy
+remains disabled by default.
+
 ### Guarded close-thread tracker operations
 
 Four independent default-off switches add the original packet and chain

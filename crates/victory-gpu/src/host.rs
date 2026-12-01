@@ -3098,7 +3098,7 @@ enum Late {
     /// A bottom-of-pipe write of the flight before it: address, what, bytes.
     Write(usize, crate::queue::Written, usize),
     /// A fence (its address) signalled behind the flights before it.
-    Signal(usize, u64),
+    Signal(crate::fence::FenceRef, u64),
 }
 
 struct Line {
@@ -3179,6 +3179,44 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
     }
     let at = ranges.partition_point(|r| r.1 <= from);
     ranges.get(at).is_some_and(|r| r.0 < to)
+}
+
+/// A CPU value can be stale while an earlier flight will overwrite it.
+/// Refuse only overlapping declared or explicit writes, not all flights.
+/// The line lock covers both the observation and the landing publication.
+fn wait_write_pending(
+    from: usize, to: usize, ranges: &[(usize, usize)],
+    mut writes: impl Iterator<Item = (usize, usize)>,
+) -> bool {
+    touches(ranges, from, to) || writes.any(|(at, n)| {
+        n != 0 && at < to && at.checked_add(n).is_none_or(|end| from < end)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn wait47_pending_writes_block_only_overlapping_ranges() {
+    let ranges=[(0x1000,0x1008),(0x3000,0x3100)];
+    let writes=[(0x2000,8),(0x4000,4)];
+    for (from,to,pending) in [
+        (0x1004,0x1008,true),(0x2004,0x2008,true),(0x2ffc,0x3004,true),
+        (0x1008,0x1010,false),(0x2008,0x2010,false),(0x4004,0x4008,false),
+    ]{
+        assert_eq!(wait_write_pending(from,to,&ranges,writes.into_iter()),pending);
+    }
+    assert!(wait_write_pending(usize::MAX-4,usize::MAX,&[],[(usize::MAX-8,16)].into_iter()));
+}
+
+pub(crate) fn read_wait_observed(src: *const u8, dst: &mut [u8]) -> bool {
+    let from=src as usize;
+    let Some(to)=from.checked_add(dst.len()) else {return false;};
+    let Ok(state)=LINE.try_lock() else {return false;};
+    let writes=state.in_hand.iter().map(|&(at,_,n)|(at,n))
+        .chain(state.line.iter().filter_map(|item|match item {
+            Late::Write(at,_,n)=>Some((*at,*n)),_=>None
+        }));
+    if wait_write_pending(from,to,&state.written,writes){return false;}
+    read_into(src,dst)
 }
 
 /// `ranges` with `more`, in order, joined where they overlap or touch.
@@ -3607,7 +3645,7 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     if line.line.is_empty() && !line.settling {
         return false;
     }
-    line.line.push(Late::Signal(fence, value));
+    line.line.push(Late::Signal(crate::fence::FenceRef::new(fence as crate::object::This), value));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -5440,7 +5478,7 @@ impl Host {
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
                 Late::Signal(fence, value) => {
-                    crate::fence::set(fence as crate::object::This, value);
+                    crate::fence::set(fence.this(), value);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
             };
@@ -5813,12 +5851,23 @@ impl Host {
                 let mut line = line();
                 if line.line.is_empty() {
                     line.settling = false;
+                    line.written.clear();
+                    line.in_hand.clear();
                     break;
                 }
                 line.settling = true;
-                line.written.clear();
                 line.lists = 0;
-                std::mem::take(&mut line.line)
+                let items=std::mem::take(&mut line.line);
+                // Keep the exact ranges visible until all memory effects
+                // have landed, even without the relay.
+                if crate::queue::strict_wait_evidence() {
+                    line.in_hand.extend(items.iter().filter_map(|item|match item {
+                        Late::Write(at,what,n)=>Some((*at,*what,*n)),_=>None
+                    }));
+                } else {
+                    line.written.clear();
+                }
+                items
             };
             let flights = items.iter().filter(|i| matches!(i, Late::Run(_))).count();
             if !counted {
@@ -5907,7 +5956,7 @@ impl Host {
                         landed.push((flight.lists, flight.order));
                     }
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
-                    Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                    Late::Signal(fence, value) => crate::fence::set(fence.this(), value),
                 }
             }
             if last > 0 {

@@ -48,14 +48,14 @@ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 #[cfg(windows)]
 enum Held {
     /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    Wait(crate::fence::FenceRef, u64),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
     /// (which it may reset meanwhile), and the order they run in.
     Run(Vec<crate::list::Detached>, Vec<usize>),
     /// A signal of the queue's, due after what it holds before it.
-    Signal(usize, u64),
+    Signal(crate::fence::FenceRef, u64),
 }
 
 /// The queues that hold something (their addresses).
@@ -98,10 +98,18 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Experimental policy: only observed completion can pass waits.
+/// No prediction, forced execution, or disabled wait/cut path.
+pub(crate) fn strict_wait_evidence() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STRICT_WAIT_EVIDENCE").is_some_and(|v| v == "1"))
+}
+
 /// Whether queues wait for fences. `VICTORY_QUEUE_WAIT=0`: they do not,
 /// and every submission runs when it is made (as before).
 #[cfg(windows)]
 fn waits() -> bool {
+    if strict_wait_evidence() { return true; }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_WAIT").is_none_or(|v| v != "0"))
 }
@@ -121,6 +129,7 @@ fn waits() -> bool {
 /// before.
 #[cfg(windows)]
 fn split() -> bool {
+    if strict_wait_evidence() { return true; }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SPLIT_WAITS").is_none_or(|v| v != "0"))
 }
@@ -140,6 +149,7 @@ fn split() -> bool {
 /// `VICTORY_CUT_WAITS=0` holds whole lists, as before.
 #[cfg(windows)]
 pub(crate) fn cuts() -> bool {
+    if strict_wait_evidence() { return true; }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     waits() && split() && *ON.get_or_init(|| std::env::var_os("VICTORY_CUT_WAITS").is_none_or(|v| v != "0"))
 }
@@ -150,6 +160,7 @@ pub(crate) fn cuts() -> bool {
 /// wait nothing ever meets then stops the title for good.
 #[cfg(windows)]
 fn forces() -> bool {
+    if strict_wait_evidence() { return false; }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_FORCE").is_none_or(|v| v != "0"))
 }
@@ -341,6 +352,7 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 /// one.
 #[cfg(windows)]
 pub(crate) fn release_held(all: bool) {
+    let all = all && !strict_wait_evidence();
     if behind::on() {
         // What queues stand at is looked at by the thread that runs them.
         behind::wake();
@@ -364,8 +376,8 @@ pub(crate) fn release_held(all: bool) {
             loop {
                 match held.first() {
                     None => break,
-                    Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::completed(fence as This) < value =>
+                    Some(Held::Wait(fence, value))
+                        if !all && crate::fence::completed(fence.this()) < *value =>
                     {
                         break;
                     }
@@ -447,8 +459,8 @@ pub(crate) fn release_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence, value) {
-                            crate::fence::set(fence as This, value);
+                        if !crate::host::late_signal(fence.this() as usize, value) {
+                            crate::fence::set(fence.this(), value);
                         }
                     }
                 }
@@ -512,7 +524,7 @@ pub(crate) fn behind_line(frames: f64) {
 /// will once those in the air have run.
 #[cfg(windows)]
 fn value_met(wait: &crate::list::ValueWait) -> bool {
-    wait.met() || (crate::host::late() && crate::host::late_met(wait))
+    wait.met() || (!strict_wait_evidence() && crate::host::late() && crate::host::late_met(wait))
 }
 
 fn queue<'a>(this: This) -> &'a Queue {
@@ -768,7 +780,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     // A queue that waits signals after what it holds.
     #[cfg(windows)]
-    if hold(this, || Held::Signal(fence as usize, value)) {
+    if hold(this, || Held::Signal(crate::fence::FenceRef::new(fence), value)) {
         return S_OK;
     }
     // Behind the submissions sent to the card and not waited for: the
@@ -812,7 +824,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
             if behind && waits() {
-                held.push(Held::Wait(fence as usize, value));
+                held.push(Held::Wait(crate::fence::FenceRef::new(fence), value));
             }
             behind
         };

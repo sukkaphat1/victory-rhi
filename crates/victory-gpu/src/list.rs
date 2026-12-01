@@ -330,6 +330,7 @@ impl<H, U, S> CutRecording<H, U, S> {
 
 #[cfg(windows)]
 fn cut_recording_owners() -> bool {
+    if crate::queue::strict_wait_evidence() { return true; }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CUT_RECORDING_OWNERS").is_some_and(|v| v == "1"))
 }
@@ -568,6 +569,9 @@ fn cut(this: This, wait: ValueWait) {
         return;
     }
     let Some(fresh) = fresh_list() else {
+        if crate::queue::strict_wait_evidence() {
+            crate::host::fail(format_args!("cannot split a recording at its actual memory wait"));
+        }
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -2586,6 +2590,14 @@ impl ValueWait {
     }
 
     fn holds(&self) -> bool {
+        if crate::queue::strict_wait_evidence() {
+            #[cfg(windows)]
+            return self.holds_observed(|address,out|
+                crate::host::read_wait_observed(address as *const u8,out));
+            #[cfg(not(windows))]
+            return self.holds_observed(|address,out|
+                crate::host::read_into(address as *const u8,out));
+        }
         let bytes = if self.wide { 8 } else { 4 };
         if self.address == 0 {
             return true;
@@ -2602,6 +2614,23 @@ impl ValueWait {
             return true;
         }
         self.holds_for(u64::from_le_bytes(raw))
+    }
+
+    /// Exact observation of the requested width. An unreadable or
+    /// unknown wait is not proof that the value was produced. Explicit
+    /// NEVER/ALWAYS retain their documented unconditional semantics.
+    fn holds_observed(&self,read:impl FnOnce(u64,&mut [u8])->bool)->bool{
+        match self.comparison{
+            1=>return false,
+            8=>return true,
+            2..=7=>{},
+            _=>return false,
+        }
+        let bytes=if self.wide{8}else{4};
+        if self.address==0 || self.address%bytes as u64!=0
+            || self.address.checked_add(bytes as u64).is_none(){return false;}
+        let mut raw=[0u8;8];
+        read(self.address,&mut raw[..bytes]) && self.holds_for(u64::from_le_bytes(raw))
     }
 
     /// Where the value waited for is: address and bytes.
@@ -2629,6 +2658,27 @@ impl ValueWait {
             _ => true,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn wait47_observed_comparisons_require_readable_exact_width() {
+    let mut wait=ValueWait{address:0x1000,comparison:3,reference:0x100000007,wide:false};
+    assert!(wait.holds_observed(|at,out|{
+        assert_eq!((at,out.len()),(0x1000,4));
+        out.copy_from_slice(&7u32.to_le_bytes());
+        true
+    }));
+    assert!(!wait.holds_observed(|_,out|{out.copy_from_slice(&7u32.to_le_bytes());false}));
+    wait.wide=true;
+    assert!(!wait.holds_observed(|_,out|{out.copy_from_slice(&7u64.to_le_bytes());true}));
+    assert!(wait.holds_observed(|_,out|{out.copy_from_slice(&0x100000007u64.to_le_bytes());true}));
+    for (address,comparison) in [(0,3),(0x1004,3),(u64::MAX-7,3),(0x1000,0),(0x1000,9),(0x1000,1)] {
+        wait.address=address;wait.comparison=comparison;
+        assert!(!wait.holds_observed(|_,_|panic!("invalid wait must not read")));
+    }
+    wait.comparison=8;
+    assert!(wait.holds_observed(|_,_|panic!("unconditional wait must not read")));
 }
 
 /// The waits lists recorded since their last reset, by list.

@@ -82,6 +82,32 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
+
+/// A queued Wait or Signal owns the exact fence until the operation
+/// is consumed or abandoned. The live caller supplies the initial
+/// reference; subsequent copies retain that same object.
+#[cfg(windows)]
+pub(crate) struct FenceRef(usize);
+
+#[cfg(windows)]
+impl FenceRef {
+    pub(crate) fn new(this: This) -> Self {
+        assert!(!this.is_null());
+        object::add_ref(this);
+        Self(this as usize)
+    }
+    pub(crate) fn this(&self) -> This { self.0 as This }
+}
+
+#[cfg(windows)]
+impl Clone for FenceRef {
+    fn clone(&self) -> Self { Self::new(self.this()) }
+}
+
+#[cfg(windows)]
+impl Drop for FenceRef {
+    fn drop(&mut self) { release(self.this()); }
+}
 pub(crate) extern "system" fn completed(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
@@ -208,6 +234,25 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn wait47_delayed_fence_owns_exact_object_until_landing() {
+        let mut f=std::ptr::null();
+        assert_eq!(create(std::ptr::null(),1,0,&FENCE_IIDS[0],&mut f),S_OK);
+        let held=FenceRef::new(f);
+        let flight=held.clone();
+        assert_eq!(release(f),2);
+        drop(held);
+        assert_eq!(completed(flight.this()),1);
+        set(flight.this(),9);
+        assert_eq!(completed(flight.this()),9);
+        // Take a final reference to verify that dropping the flight
+        // releases exactly its one ownership obligation.
+        assert_eq!(object::add_ref(flight.this()),2);
+        drop(flight);
+        assert_eq!(release(f),0);
+    }
 
     #[cfg(windows)]
     #[test]
