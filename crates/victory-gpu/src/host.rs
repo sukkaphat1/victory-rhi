@@ -5,8 +5,8 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -68,6 +68,88 @@ pub(crate) struct Host {
 unsafe impl Send for Host {}
 // SAFETY: as above.
 unsafe impl Sync for Host {}
+
+/// A box of one texture subresource written by a command in this list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TextureWriteRegion {
+    pub(crate) subresource: u32,
+    pub(crate) left: u32,
+    pub(crate) top: u32,
+    pub(crate) front: u32,
+    pub(crate) right: u32,
+    pub(crate) bottom: u32,
+    pub(crate) back: u32,
+}
+
+/// What a recorded host command wrote into a native texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextureWrite {
+    Whole,
+    Subresource(u32),
+    /// A write touched this subresource, but its exact box could not be
+    /// proved. Preserve the entire subresource during a later upload.
+    UnknownSubresource(u32),
+    Region(TextureWriteRegion),
+}
+
+/// The per-list generation attached to a pending host-written publication.
+/// A later title-memory step invalidates every publication from that list.
+#[derive(Clone)]
+pub(crate) struct TextureWriteEpoch {
+    pub(crate) epoch: Arc<AtomicU64>,
+    pub(crate) generation: u64,
+}
+
+#[derive(Default)]
+struct TextureWrites {
+    whole: bool,
+    subresources: std::collections::HashSet<u32>,
+    unknown_subresources: std::collections::HashSet<u32>,
+    regions: Vec<TextureWriteRegion>,
+}
+
+impl TextureWrites {
+    fn note(&mut self, write: TextureWrite) {
+        match write {
+            TextureWrite::Whole => {
+                self.whole = true;
+                self.subresources.clear();
+                self.unknown_subresources.clear();
+                self.regions.clear();
+            }
+            TextureWrite::Subresource(subresource) if !self.whole => {
+                self.subresources.insert(subresource);
+                self.unknown_subresources.remove(&subresource);
+                self.regions.retain(|region| region.subresource != subresource);
+            }
+            TextureWrite::UnknownSubresource(subresource)
+                if !self.whole && !self.subresources.contains(&subresource) =>
+            {
+                self.unknown_subresources.insert(subresource);
+                self.regions.retain(|region| region.subresource != subresource);
+            }
+            TextureWrite::Region(region)
+                if !self.whole && !self.subresources.contains(&region.subresource)
+                    && !self.unknown_subresources.contains(&region.subresource) =>
+            {
+                self.regions.push(region);
+            }
+            _ => {}
+        }
+    }
+
+    fn subresource_written(&self, subresource: u32) -> bool {
+        self.whole || self.subresources.contains(&subresource) || self.unknown_subresources.contains(&subresource)
+    }
+
+    fn regions(&self, subresource: u32) -> Vec<TextureWriteRegion> {
+        if self.subresource_written(subresource) {
+            Vec::new()
+        } else {
+            self.regions.iter().copied().filter(|region| region.subresource == subresource).collect()
+        }
+    }
+}
 
 /// Host objects the title let go of while a submission may still use them
 /// (a texture its descriptors name, a descriptor slot's old resource), by
@@ -433,6 +515,8 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 /// host copies of textures the title fills).
 /// `VICTORY_SWEEP=0` keeps everything, as before.
 fn sweep() {
+    // Fence-proven retirement is correctness, not an optional cache sweep.
+    crate::texture::ahead::collect_quarantine();
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
     static ON: OnceLock<bool> = OnceLock::new();
@@ -2670,6 +2754,22 @@ struct Deferred {
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
+    /// Successfully prepared mip ranges, keyed by native identity rather
+    /// than the title address (which can acquire a replacement).
+    texture_prepared: std::collections::HashMap<u64, u32>,
+    /// Native serials written by this recording. Exact boxes and subresources
+    /// let a later upload preserve those writes while refreshing the rest.
+    texture_written: std::collections::HashMap<u64, TextureWrites>,
+    /// Cancels host-write publication recorded before a later title-memory
+    /// write in this list.
+    texture_write_epoch: Arc<AtomicU64>,
+    /// Alias source/destination serial pairs already copied in this list.
+    alias_pairs: std::collections::HashSet<(u64, u64)>,
+    /// Visibility commits that must run only after ExecuteCommandLists.
+    after_submit: Vec<Box<dyn FnOnce(u64) + Send>>,
+    /// Baselines and other state captured after deferred CPU steps, before
+    /// the command lists are sent to the queue.
+    before_submit: Vec<Box<dyn FnOnce() + Send>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -2703,12 +2803,77 @@ impl Deferred {
         self.uploads.push(buffer);
     }
 
-    /// The steps recorded last write title memory: what was brought up to
-    /// date before them is not any more.
-    fn title_written(&mut self) {
+    fn title_written_range(&mut self, _range: Option<(usize, usize)>) {
         self.refreshed.clear();
         self.gpu_written.clear();
         self.filled.clear();
+        self.texture_prepared.clear();
+        self.texture_written.clear();
+        self.texture_write_epoch.fetch_add(1, Ordering::AcqRel);
+        let generation = self.texture_write_epoch.load(Ordering::Acquire);
+        // Recording is not execution. Cancel earlier pending writes in
+        // this list, not submitted results from earlier lists. A discarded
+        // recording must leave those results intact.
+        crate::texture::invalidate_host_written_list(&self.texture_write_epoch, generation);
+        self.alias_pairs.clear();
+    }
+
+    fn texture_prepared(&self, serial: u64, first: u32) -> bool {
+        self.texture_prepared.get(&serial).is_some_and(|&from| from <= first)
+    }
+
+    fn note_texture_prepared(&mut self, serial: u64, first: u32) {
+        self.texture_prepared.entry(serial).and_modify(|from| *from = (*from).min(first)).or_insert(first);
+    }
+
+    fn first_alias_pair(&mut self, source: u64, destination: u64) -> bool {
+        self.alias_pairs.insert((source, destination))
+    }
+
+    fn note_texture_written(&mut self, serial: u64, write: TextureWrite) {
+        self.texture_written.entry(serial).or_default().note(write);
+    }
+
+    fn note_texture_written_generation(&mut self, serial: u64, write: TextureWrite) -> TextureWriteEpoch {
+        self.note_texture_written(serial, write);
+        TextureWriteEpoch {
+            epoch: self.texture_write_epoch.clone(),
+            generation: self.texture_write_epoch.load(Ordering::Acquire),
+        }
+    }
+
+    fn texture_written(&self, serial: u64) -> bool {
+        self.texture_written.get(&serial).is_some_and(|writes| writes.whole)
+    }
+
+    fn texture_subresource_written(&self, serial: u64, subresource: u32) -> bool {
+        self.texture_written.get(&serial).is_some_and(|writes| writes.subresource_written(subresource))
+    }
+
+    fn texture_write_regions(&self, serial: u64, subresource: u32) -> Vec<TextureWriteRegion> {
+        self.texture_written.get(&serial).map_or_else(Vec::new, |writes| writes.regions(subresource))
+    }
+
+    fn defer_after_texture_write(&mut self, recorded: TextureWriteEpoch, work: impl FnOnce(u64) + Send + 'static) {
+        let epoch = recorded.epoch;
+        let generation = recorded.generation;
+        self.after_submit.push(Box::new(move |submission| {
+            if submission != 0 && epoch.load(Ordering::Acquire) == generation {
+                work(submission);
+            }
+        }));
+    }
+
+    fn take_after_submit(&mut self) -> Vec<Box<dyn FnOnce(u64) + Send>> {
+        std::mem::take(&mut self.after_submit)
+    }
+
+    fn defer_before_submit(&mut self, work: impl FnOnce() + Send + 'static) {
+        self.before_submit.push(Box::new(work));
+    }
+
+    fn take_before_submit(&mut self) -> Vec<Box<dyn FnOnce() + Send>> {
+        std::mem::take(&mut self.before_submit)
     }
 }
 
@@ -2983,6 +3148,188 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
 #[cfg(test)]
 mod relay_tests {
     use super::{completion_confirmed, flagged_pieces, landable};
+
+    #[test]
+    fn cpu_cross_consumer_alias_barrier_is_once_per_native_serial_and_submission() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut planned = std::collections::HashSet::new();
+        let non_pooled = AtomicBool::new(false);
+        assert!(!super::plan_aliasing_barrier(false, &non_pooled, 10, &mut planned));
+        assert!(!non_pooled.load(Ordering::Acquire));
+        let first = AtomicBool::new(false);
+        assert!(super::plan_aliasing_barrier(true, &first, 11, &mut planned));
+        assert!(!super::plan_aliasing_barrier(true, &first, 11, &mut planned));
+        assert!(!first.load(Ordering::Acquire), "assembly is not submission");
+        let replacement = AtomicBool::new(false);
+        assert!(super::plan_aliasing_barrier(true, &replacement, 12, &mut planned));
+        // Discarded assembly leaves the barrier available. Only a successful
+        // submission's callback sets the persistent bit.
+        planned.clear();
+        assert!(super::plan_aliasing_barrier(true, &first, 11, &mut planned));
+        super::commit_aliasing_barrier(&first);
+        planned.clear();
+        assert!(!super::plan_aliasing_barrier(true, &first, 11, &mut planned));
+        assert!(super::plan_aliasing_barrier(true, &replacement, 12, &mut planned));
+    }
+
+    #[test]
+    fn cpu_cross_consumer_alias_pair_tracks_source_and_destination_serials() {
+        let mut deferred = super::Deferred::default();
+        assert!(deferred.first_alias_pair(11, 21));
+        assert!(!deferred.first_alias_pair(11, 21));
+        assert!(deferred.first_alias_pair(11, 22));
+        assert!(deferred.first_alias_pair(12, 21));
+        deferred.title_written_range(Some((usize::MAX - 0x1000, 0x100)));
+        assert!(deferred.first_alias_pair(11, 21));
+    }
+
+    #[test]
+    fn cpu_cross_consumer_recovery_refresh_precedes_prelude_finish_and_note_held() {
+        let order = std::cell::RefCell::new(Vec::new());
+        let copies = super::after_texture_refresh(
+            || order.borrow_mut().push("Step::Texture refresh"),
+            || {
+                order.borrow_mut().push("PreludeUpload::finish_refresh / note_held");
+                vec![17]
+            },
+        );
+        assert_eq!(copies, vec![17]);
+        assert_eq!(order.into_inner(), ["Step::Texture refresh", "PreludeUpload::finish_refresh / note_held"]);
+    }
+
+    #[test]
+    fn cpu_cross_consumer_list_preparation_tracks_serial_and_mip() {
+        let mut steps = super::Deferred::default();
+        assert!(!steps.texture_prepared(11, 0));
+        steps.note_texture_prepared(11, 2);
+        assert!(steps.texture_prepared(11, 2));
+        assert!(!steps.texture_prepared(11, 1));
+        assert!(!steps.texture_prepared(12, 2));
+        steps.note_texture_prepared(11, 0);
+        assert!(steps.texture_prepared(11, 0));
+        steps.title_written_range(Some((usize::MAX - 0x1000, 0x100)));
+        assert!(!steps.texture_prepared(11, 0));
+    }
+
+    #[test]
+    fn cpu_cross_consumer_host_write_is_local_until_successful_submission() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let committed = Arc::new(AtomicBool::new(false));
+        let mut recording = super::Deferred::default();
+        let epoch = recording.note_texture_written_generation(31, super::TextureWrite::Whole);
+        assert!(recording.texture_written(31));
+        assert!(!recording.texture_written(32));
+        let prepared = Arc::new(AtomicBool::new(false));
+        let before = prepared.clone();
+        recording.defer_before_submit(move || before.store(true, Ordering::Release));
+        let submitted = committed.clone();
+        let after_preparation = prepared.clone();
+        recording.defer_after_texture_write(epoch, move |submission| {
+            assert!(after_preparation.load(Ordering::Acquire)); assert_eq!(submission, 7);
+            submitted.store(true, Ordering::Release);
+        });
+        assert!(!committed.load(Ordering::Acquire));
+        for callback in recording.take_before_submit() {
+            callback();
+        }
+        assert!(prepared.load(Ordering::Acquire));
+        for callback in recording.take_after_submit() {
+            callback(7);
+        }
+        assert!(committed.load(Ordering::Acquire));
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let pending_dropped = Arc::new(AtomicBool::new(false));
+        let mut abandoned = super::Deferred::default();
+        let epoch = abandoned.note_texture_written_generation(33, super::TextureWrite::Whole);
+        let not_submitted = dropped.clone();
+        struct Pending(Arc<AtomicBool>);
+        impl Drop for Pending {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let pending = Arc::new(std::sync::Mutex::new(Pending(pending_dropped.clone())));
+        let before = pending.clone();
+        abandoned.defer_before_submit(move || {
+            let _pending = before.lock().unwrap_or_else(|e| e.into_inner());
+        });
+        let after = pending.clone();
+        abandoned.defer_after_texture_write(epoch, move |_| {
+            let _pending = after.lock().unwrap_or_else(|e| e.into_inner());
+            not_submitted.store(true, Ordering::Release);
+        });
+        drop(pending);
+        drop(abandoned);
+        assert!(!dropped.load(Ordering::Acquire));
+        assert!(pending_dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn cpu_title_write_cancels_earlier_host_write_and_later_write_reestablishes_it() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let committed = Arc::new(AtomicBool::new(false));
+        let mut recording = super::Deferred::default();
+        let epoch = recording.note_texture_written_generation(41, super::TextureWrite::Whole);
+        let earlier = committed.clone();
+        recording.defer_after_texture_write(epoch, move |_| earlier.store(true, Ordering::Release));
+
+        // The later title step invalidates list-local writes and the pending
+        // callback. Running after-submit work cannot publish the stale write.
+        recording.title_written_range(Some((usize::MAX - 0x1000, 0x100)));
+        assert!(!recording.texture_written(41));
+        for callback in recording.take_after_submit() {
+            callback(8);
+        }
+        assert!(!committed.load(Ordering::Acquire));
+
+        // A host write recorded after the title step belongs to the new epoch.
+        let epoch = recording.note_texture_written_generation(41, super::TextureWrite::Whole);
+        assert!(recording.texture_written(41));
+        let later = committed.clone();
+        recording.defer_after_texture_write(epoch, move |_| later.store(true, Ordering::Release));
+        for callback in recording.take_after_submit() {
+            callback(9);
+        }
+        assert!(committed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn cpu_cross_consumer_tracks_texture_write_subresources_and_regions() {
+        let mut recording = super::Deferred::default();
+        recording.note_texture_written(51, super::TextureWrite::Region(super::TextureWriteRegion {
+            subresource: 0,
+            left: 4,
+            top: 8,
+            front: 0,
+            right: 20,
+            bottom: 24,
+            back: 1,
+        }));
+        assert!(!recording.texture_written(51));
+        assert!(!recording.texture_subresource_written(51, 0));
+        assert!(!recording.texture_subresource_written(51, 1));
+        assert_eq!(recording.texture_write_regions(51, 0).len(), 1);
+        assert!(recording.texture_write_regions(51, 1).is_empty());
+
+        recording.note_texture_written(51, super::TextureWrite::Subresource(0));
+        assert!(recording.texture_subresource_written(51, 0));
+        assert!(!recording.texture_subresource_written(51, 1));
+        assert!(recording.texture_write_regions(51, 0).is_empty());
+        recording.note_texture_written(51, super::TextureWrite::Whole);
+        assert!(recording.texture_written(51));
+        assert!(recording.texture_subresource_written(51, 1));
+        recording.title_written_range(Some((usize::MAX - 0x1000, 0x100)));
+        assert!(!recording.texture_written(51));
+        assert!(!recording.texture_subresource_written(51, 0));
+        assert!(recording.texture_write_regions(51, 0).is_empty());
+
+        recording.note_texture_written(52, super::TextureWrite::UnknownSubresource(0));
+        assert!(!recording.texture_written(52));
+        assert!(recording.texture_subresource_written(52, 0));
+        assert!(!recording.texture_subresource_written(52, 1));
+        assert!(recording.texture_write_regions(52, 0).is_empty());
+    }
 
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
@@ -6362,6 +6709,7 @@ impl Host {
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
+        let mut aliasing_planned = std::collections::HashSet::new();
         let mut batch = Batch::reused();
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
@@ -6416,15 +6764,21 @@ impl Host {
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
-            if let Some(prelude) = list.prelude(&uploads) {
+            if let Some(prelude) = list.prelude(&uploads, &mut aliasing_planned) {
                 lists.push(Some(prelude));
             }
-            lists.push(list.list.cast().ok());
+            lists.push(Some(list.list.cast().unwrap_or_else(|e| fail(format_args!("host main list interface unavailable ({e})")))));
         }
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();
         crate::watch::ask_once_end();
+        // A host-written output follows this list's deferred title-memory
+        // steps. Capture its dirty-page baseline after those writes, before
+        // the GPU command lists execute.
+        for list in runs {
+            list.run_before_submit();
+        }
         split.part(2);
         stage.next("submit: snapshots");
         // The snapshots of the ranges shaders may write, if they were left
@@ -6518,6 +6872,11 @@ impl Host {
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
+            // ExecuteCommandLists and its following signal succeeded. Only
+            // now may later recordings skip title uploads for these serials.
+            for list in runs {
+                list.run_after_submit(this_submission);
+            }
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
@@ -6564,6 +6923,10 @@ impl Host {
                 self.card_sent();
                 if let Err(e) = self.queue.Signal(&self.fence, *submitted) {
                     fail(format_args!("host submission could not be followed by a signal ({e})"));
+                }
+                let range = if groups.len() == runs.len() { i..i + 1 } else { 0..runs.len() };
+                for list in &runs[range] {
+                    list.run_after_submit(this_submission);
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
@@ -6973,6 +7336,44 @@ impl Host {
             })
             .as_ref()
     }
+}
+
+/// Keep submission-time texture refresh ahead of PreludeUpload's claim and
+/// note-held callback. This also applies when wide-texture batching defers
+/// the actual refresh until all list steps have run.
+fn after_texture_refresh<T>(refresh: impl FnOnce(), finish: impl FnOnce() -> T) -> T {
+    refresh();
+    finish()
+}
+
+fn aliasing_barrier(
+    copy: &crate::resource::HostTexture,
+) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER {
+    use windows::Win32::Graphics::Direct3D12::*;
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                pResourceBefore: std::mem::ManuallyDrop::new(None),
+                // SAFETY: a borrowed pointer the barrier never releases.
+                pResourceAfter: unsafe { std::mem::transmute_copy(&copy.texture) },
+            }),
+        },
+    }
+}
+
+fn plan_aliasing_barrier(
+    pooled: bool,
+    done: &std::sync::atomic::AtomicBool,
+    serial: u64,
+    planned: &mut std::collections::HashSet<u64>,
+) -> bool {
+    pooled && !done.load(Ordering::Acquire) && planned.insert(serial)
+}
+
+fn commit_aliasing_barrier(done: &std::sync::atomic::AtomicBool) {
+    done.store(true, Ordering::Release);
 }
 
 impl HostList {
@@ -7548,10 +7949,11 @@ impl HostList {
     /// `crate::texture::prelude_uploads`) are copied into their host copies
     /// here, right before the list runs (Belobug/VIctory-Belobug-AMD
     /// 5d6bd84).
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
+    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)], planned: &mut std::collections::HashSet<u64>) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
+        let mut aliasing = Vec::new();
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         // The copies (depth texture, twin, whether into the twin); the
         // sides are then as this list leaves them.
@@ -7571,6 +7973,20 @@ impl HostList {
             u.twin.behind.store(left, Ordering::Relaxed);
         }
         drop(twins);
+        // Every first use (including an upload or a twin sync) is preceded
+        // by the alias barrier, before any transition in this prelude.
+        // Assembly is serialized, and a submission-local set prevents a
+        // second list from resetting an allocation already used by its first.
+        for copy in states.values().map(|(_, _, copy)| copy)
+            .chain(uploads.iter().map(|(upload, _)| &upload.copy))
+            .chain(syncs.iter().flat_map(|(depth, twin, _)| [depth, &twin.colour]))
+        {
+            if plan_aliasing_barrier(copy.pooled, &copy.aliasing_done, copy.serial, planned) {
+                aliasing.push(aliasing_barrier(copy));
+                let copy = copy.clone();
+                self.defer_after_submit(move |_| commit_aliasing_barrier(&copy.aliasing_done));
+            }
+        }
         // A copy runs with its textures in the copy states: each moves
         // there from its real state, and from there to the state the list
         // starts with (back to its real state if the list does not use it).
@@ -7606,26 +8022,9 @@ impl HostList {
         // The uploads decided at submission: each host copy to the copy
         // destination state, and from there to the state the list starts
         // with (back to its real state if the list does not use it).
-        let mut aliasing = Vec::new();
-        for (upload, first_upload) in uploads {
+        for (upload, _first_upload) in uploads {
             let copy = &upload.copy;
             let key = std::sync::Arc::as_ptr(copy) as usize;
-            // A texture cut from a block may lie where another did: what the
-            // card holds of that one is done with before the first upload
-            // into this one.
-            if crate::pool::on() && *first_upload {
-                aliasing.push(D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                        Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
-                            pResourceBefore: std::mem::ManuallyDrop::new(None),
-                            // SAFETY: a borrowed pointer the barrier never releases.
-                            pResourceAfter: unsafe { std::mem::transmute_copy(&copy.texture) },
-                        }),
-                    },
-                });
-            }
             let real = copying.get(&key).copied().unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
             if real != COPY_DEST {
                 to_copy.push(transition(&copy.texture, host_state(real), host_state(COPY_DEST)));
@@ -7641,7 +8040,7 @@ impl HostList {
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
+        if barriers.is_empty() && aliasing.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
         let Some((allocator, list)) = self
@@ -7677,7 +8076,7 @@ impl HostList {
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
-        list.cast().ok()
+        Some(list.cast().unwrap_or_else(|e| fail(format_args!("host prelude interface unavailable ({e})"))))
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -7802,7 +8201,7 @@ impl HostList {
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
-        deferred.title_written();
+        deferred.title_written_range(Some((dst as usize, len)));
         self.changed_something();
     }
 
@@ -8242,10 +8641,71 @@ impl HostList {
         self.deferred().textures.insert(key)
     }
 
+    /// Whether this exact native alias pair is new in the recording. Guest
+    /// resource addresses can survive a host-copy replacement, so neither
+    /// address alone is an adequate cache key.
+    pub(crate) fn first_alias_pair(&self, source: u64, destination: u64) -> bool {
+        self.deferred().first_alias_pair(source, destination)
+    }
+
     /// Whether `key` was asked about ([`HostList::first_use`]) since the
     /// reset.
     pub(crate) fn used(&self, key: usize) -> bool {
         self.deferred().textures.contains(&key)
+    }
+
+    pub(crate) fn texture_prepared(&self, serial: u64, first: u32) -> bool {
+        self.deferred().texture_prepared(serial, first)
+    }
+
+    pub(crate) fn note_texture_prepared(&self, serial: u64, first: u32) {
+        self.deferred().note_texture_prepared(serial, first);
+    }
+
+    pub(crate) fn note_texture_written(&self, serial: u64, write: TextureWrite) {
+        self.deferred().note_texture_written(serial, write);
+    }
+
+    pub(crate) fn note_texture_written_generation(&self, serial: u64, write: TextureWrite) -> TextureWriteEpoch {
+        self.deferred().note_texture_written_generation(serial, write)
+    }
+
+    pub(crate) fn has_whole_texture_write(&self, serial: u64) -> bool {
+        self.deferred().texture_written(serial)
+    }
+
+    pub(crate) fn texture_subresource_written(&self, serial: u64, subresource: u32) -> bool {
+        self.deferred().texture_subresource_written(serial, subresource)
+    }
+
+    pub(crate) fn texture_write_regions(&self, serial: u64, subresource: u32) -> Vec<TextureWriteRegion> {
+        self.deferred().texture_write_regions(serial, subresource)
+    }
+
+    pub(crate) fn defer_after_texture_write(&self, recorded: TextureWriteEpoch, work: impl FnOnce(u64) + Send + 'static) {
+        self.deferred().defer_after_texture_write(recorded, work);
+    }
+
+    pub(crate) fn defer_before_submit(&self, work: impl FnOnce() + Send + 'static) {
+        self.deferred().defer_before_submit(work);
+    }
+
+    pub(crate) fn defer_after_submit(&self, f: impl FnOnce(u64) + Send + 'static) {
+        self.deferred().after_submit.push(Box::new(f));
+    }
+
+    fn run_after_submit(&self, submission: u64) {
+        let callbacks = self.deferred().take_after_submit();
+        for callback in callbacks {
+            callback(submission);
+        }
+    }
+
+    fn run_before_submit(&self) {
+        let callbacks = self.deferred().take_before_submit();
+        for callback in callbacks {
+            callback();
+        }
     }
 
     /// The list recorded upscaling `id` (`crate::streamline`).
@@ -8279,7 +8739,7 @@ impl HostList {
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
-        deferred.title_written();
+        deferred.title_written_range(None);
         drop(deferred);
         self.changed_something();
     }
@@ -8320,11 +8780,12 @@ impl HostList {
         if waiting.is_empty() {
             return Vec::new();
         }
-        batch.refresh_textures();
-        waiting
-            .into_iter()
-            .filter_map(|upload| upload.finish_refresh().map(|first| (upload, first)))
-            .collect()
+        after_texture_refresh(
+            || batch.refresh_textures(),
+            || waiting.into_iter()
+                .filter_map(|mut upload| upload.finish_refresh(self).map(|first| (upload, first)))
+                .collect(),
+        )
     }
 
     /// A copy source owned exclusively by this list until reset after its
@@ -8369,6 +8830,14 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
         for (i, step) in self.deferred().copies.iter().enumerate() {
+            // Invalidate committed results only once the recording is being
+            // submitted. Copy steps taken by the card also write this range.
+            match step {
+                Step::Copy(dst, _, len) => crate::texture::invalidate_committed_host_written_range(*dst, *len),
+                Step::Placed(p) => crate::texture::invalidate_committed_host_written_range(p.dst, p.len),
+                Step::Run(_) => crate::texture::invalidate_committed_all_host_written(),
+                _ => {}
+            }
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
             }

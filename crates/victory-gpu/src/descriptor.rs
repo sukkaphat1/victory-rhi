@@ -1665,7 +1665,10 @@ fn wait_for(resource: usize, handle: u64) {
         slots.len() > MOST
     };
     if many {
-        // Makes it, and notes it made.
+        // This only admits/creates a native identity; it does not expose its
+        // contents. make_waiting -> HostHeap::mirror uses static_copy, which
+        // rejects REFUSED/PENDING until the ordinary list's fence completes.
+        // Actual shader reads go through draw::readable and its upload gate.
         let _ = crate::resource::host_copy(resource as This);
     } else if !crate::resource::host_waits(resource as This) {
         // Made by another thread since the slot was looked at: that making

@@ -118,6 +118,12 @@ pub(crate) struct Target {
 
 impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
+        // Texture back is a UAV write/readback path (ALLOW_UNORDERED_ACCESS),
+        // which is excluded from ahead eligibility. Refuse an anomalous
+        // deferred identity rather than copying its unfinished contents.
+        if crate::resource::ahead_publication_deferred(resource) {
+            return None;
+        }
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
         let _mapping = crate::watch::title_memory_reading();

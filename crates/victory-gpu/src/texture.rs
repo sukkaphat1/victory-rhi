@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use crate::host::{HostList, host};
+use crate::host::{HostList, TextureWrite, TextureWriteRegion, host};
 use crate::object::This;
 
 macro_rules! once {
@@ -76,6 +76,9 @@ pub(crate) struct Staging {
     /// of 1,120 textures in one frame of run 18.)
     dirty: std::sync::atomic::AtomicBool,
     uploaded: std::sync::atomic::AtomicBool,
+    /// A completed copy-queue snapshot, transferred into the ordinary
+    /// serial-keyed cache but not yet validated by its first list consumer.
+    ahead_snapshot: std::sync::atomic::AtomicBool,
     /// When a list last recorded a use of it (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
     /// How many bytes of the texture's memory were mapped when a list last
@@ -189,6 +192,17 @@ pub(crate) fn alias(list: &HostList, placed: This, source: crate::resource::Alia
     let Some(destination) = crate::resource::host_copy(placed) else {
         return false;
     };
+    let Some(current_source) = crate::resource::made_copy(source.owner as This) else {
+        return false;
+    };
+    if !Arc::ptr_eq(&current_source, &source.native) {
+        return false;
+    }
+    if ahead::publication_deferred(&source.native)
+        && !upload(list, source.owner as This, &source.native.texture)
+    {
+        return false;
+    }
     let to = &destination.texture;
     let from = &source.native.texture;
     if windows::core::Interface::as_raw(to) == windows::core::Interface::as_raw(from) {
@@ -284,11 +298,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: crate::resource::Alia
             }
         }
     };
-    list.first_use(placed as usize);
-    // A newly acquired native source/destination pair must copy even
-    // when its source was already in COPY_SOURCE and the guest address
-    // was seen before. The list retains this buffer after recording.
-    let first = list.first_use(windows::core::Interface::as_raw(&through.buffer) as usize);
+    // The native serial pair, not the guest resource address or a temporary
+    // Through buffer pointer, determines whether this generation was copied.
+    let first = list.first_alias_pair(source.native.serial, destination.serial);
+    let recovering = ahead::publication_deferred(&destination);
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
     // shows as a change of state.
@@ -303,7 +316,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: crate::resource::Alia
         unsafe { list.list.ResourceBarrier(&[barrier]) };
         before
     });
-    if !first && before.is_none() {
+    if !first && before.is_none() && !recovering {
         return true;
     }
     card_writes(list, placed, to, None);
@@ -355,6 +368,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: crate::resource::Alia
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
     list.keep(&through.buffer);
+    if crate::resource::texture_subresources(placed) == Some(through.parts.len() as u32) {
+        full_host_write(list, placed, &destination);
+    } else {
+        for subresource in 0..through.parts.len() as u32 {
+            host_written_on_list(list, placed, &destination, TextureWrite::Subresource(subresource));
+        }
+    }
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.
@@ -620,36 +640,521 @@ pub(crate) fn let_go_idle() {
     }
 }
 
-/// Textures the host GPU wrote by a copy or resolve: their contents are on
-/// the host, not in title memory, which stays as it was.
-static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HostWrittenInfo {
+    at: u64,
+    bytes: u64,
+    width: u32,
+    height: u32,
+    layers_levels: u32,
+    format: u32,
+    resource: usize,
+}
 
-/// A host copy or resolve writes `resource`.
-pub(crate) fn host_written(resource: This) {
-    let new = {
-        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-        set.get_or_insert_with(Default::default).insert(resource as usize)
-    };
-    // Diagnostics (run 177): where its title memory is, for placed views
-    // the title reads that memory through ([`placed_in_host_written`]).
-    if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
-        // SAFETY: 56 bytes in the description's layout.
-        let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
-        let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
-        if !at.is_null() && bytes > 0 {
-            HOST_WRITTEN_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
+struct HostWrittenRecord {
+    info: HostWrittenInfo,
+    token: u64,
+    generation: u64,
+    baseline: u64,
+    submission: u64,
+    list_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    list_generation: u64,
+    copy: std::sync::Weak<crate::resource::HostTexture>,
+}
+
+fn pending_host_write_matches(
+    record: Option<&HostWrittenRecord>,
+    token: u64,
+    generation: u64,
+    list_epoch: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+    list_generation: u64,
+    current_generation: u64,
+) -> bool {
+    record.is_some_and(|record| {
+        record.submission == 0
+            && record.token == token
+            && record.generation == generation
+            && std::sync::Arc::ptr_eq(&record.list_epoch, list_epoch)
+            && record.list_generation == list_generation
+            && list_epoch.load(std::sync::atomic::Ordering::Acquire) == list_generation
+            && current_generation == generation
+    })
+}
+
+// Each recording has its own token. A pending replacement must not evict
+// the last submitted output before the replacement is actually submitted.
+static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<(u64, u64), HostWrittenRecord>> =
+    Mutex::new(std::collections::BTreeMap::new());
+static HOST_WRITTEN_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn host_written_info(resource: This) -> Option<HostWrittenInfo> {
+    let (at, desc) = crate::resource::texture_memory(resource)?;
+    // SAFETY: 56 bytes in the description's layout.
+    let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
+    let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
+    (!at.is_null() && bytes > 0).then_some(HostWrittenInfo {
+        at: at as u64,
+        bytes,
+        width: words[4],
+        height: words[6],
+        layers_levels: words[7],
+        format: words[8],
+        resource: resource as usize,
+    })
+}
+
+fn host_written_range_overlaps(info: HostWrittenInfo, at: u64, bytes: u64) -> bool {
+    let end = at.saturating_add(bytes);
+    info.at < end && at < info.at.saturating_add(info.bytes)
+}
+
+fn host_write_watch_valid(baseline: u64, written: Option<&[(usize, u64)]>) -> bool {
+    written.is_some_and(|pages| pages.iter().all(|&(_, asking)| asking <= baseline))
+}
+
+fn invalidate_host_written_state(flag: &std::sync::atomic::AtomicBool, generation: &std::sync::atomic::AtomicU64) {
+    generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    flag.store(false, std::sync::atomic::Ordering::Release);
+}
+
+struct PendingHostWrite {
+    info: HostWrittenInfo,
+    token: u64,
+    generation: u64,
+    baseline: u64,
+    list_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    list_generation: u64,
+    copy: Arc<crate::resource::HostTexture>,
+    _pin: crate::resource::TextureIdentityPin,
+    prepared: bool,
+    committed: bool,
+}
+
+impl PendingHostWrite {
+    fn new(
+        info: HostWrittenInfo,
+        copy: Arc<crate::resource::HostTexture>,
+        expected_generation: u64,
+        list_epoch: crate::host::TextureWriteEpoch,
+    ) -> Option<Self> {
+        let pin = crate::resource::pin_texture_identity(info.resource as This, &copy)?;
+        if copy.host_written_generation.load(std::sync::atomic::Ordering::Acquire) != expected_generation {
+            return None;
         }
+        if !crate::resource::existing_copy(info.resource as This)
+            .is_some_and(|current| Arc::ptr_eq(&current, &copy))
+            || host_written_info(info.resource as This) != Some(info)
+        {
+            return None;
+        }
+        let generation = expected_generation;
+        let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if copy.host_written_generation.load(std::sync::atomic::Ordering::Acquire) != generation
+            || list_epoch.epoch.load(std::sync::atomic::Ordering::Acquire) != list_epoch.generation
+        {
+            return None;
+        }
+        let token = HOST_WRITTEN_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        map.insert((info.at, token), HostWrittenRecord {
+            info,
+            token,
+            generation,
+            baseline: 0,
+            submission: 0,
+            list_epoch: list_epoch.epoch.clone(),
+            list_generation: list_epoch.generation,
+            copy: Arc::downgrade(&copy),
+        });
+        let pending = Self {
+            info,
+            token,
+            generation,
+            baseline: 0,
+            list_epoch: list_epoch.epoch,
+            list_generation: list_epoch.generation,
+            copy,
+            _pin: pin,
+            prepared: false,
+            committed: false,
+        };
+        Some(pending)
+    }
+
+    /// Captures the write-watch baseline after this list's deferred title
+    /// steps have run, but before its GPU commands are sent.
+    fn prepare(&mut self) {
+        use std::sync::atomic::Ordering::Acquire;
+        if self.prepared
+            || self.copy.host_written_generation.load(Acquire) != self.generation
+            || self.list_epoch.load(Acquire) != self.list_generation
+        {
+            return;
+        }
+        let Ok(start) = usize::try_from(self.info.at) else { return };
+        let Some(end) = usize::try_from(self.info.bytes).ok().and_then(|bytes| start.checked_add(bytes)) else { return };
+        let Some((baseline, _)) = crate::watch::writes_fresh(start, end, true) else {
+            invalidate_host_written_range(start, end - start);
+            return;
+        };
+        if !crate::resource::existing_copy(self.info.resource as This)
+            .is_some_and(|current| Arc::ptr_eq(&current, &self.copy))
+            || host_written_info(self.info.resource as This) != Some(self.info)
+        {
+            invalidate_host_written_range(start, end - start);
+            invalidate_host_written_resource(self.info.resource);
+            return;
+        }
+        let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(record) = map.get_mut(&(self.info.at, self.token)) else { return };
+        if !pending_host_write_matches(
+            Some(record),
+            self.token,
+            self.generation,
+            &self.list_epoch,
+            self.list_generation,
+            self.copy.host_written_generation.load(Acquire),
+        ) {
+            return;
+        }
+        record.baseline = baseline;
+        self.baseline = baseline;
+        self.prepared = true;
+    }
+
+    fn commit(&mut self, submission: u64) {
+        use std::sync::atomic::Ordering::Acquire;
+        if submission == 0 || !self.prepared
+            || self.copy.host_written_generation.load(Acquire) != self.generation
+            || self.list_epoch.load(Acquire) != self.list_generation
+        {
+            return;
+        }
+        let Ok(start) = usize::try_from(self.info.at) else { return };
+        let Some(end) = usize::try_from(self.info.bytes).ok().and_then(|bytes| start.checked_add(bytes)) else { return };
+        // Persistent skipping is safe only while the title's exact backing
+        // range can be watched. Otherwise the next consumer must upload it.
+        let Some((_, written)) = crate::watch::writes_fresh(start, end, true) else {
+            invalidate_host_written_range(start, end - start);
+            return;
+        };
+        if !host_write_watch_valid(self.baseline, Some(&written)) {
+            invalidate_host_written_range(start, end - start);
+            return;
+        }
+        if !crate::resource::existing_copy(self.info.resource as This)
+            .is_some_and(|current| Arc::ptr_eq(&current, &self.copy))
+            || host_written_info(self.info.resource as This) != Some(self.info)
+        {
+            invalidate_host_written_range(start, end - start);
+            invalidate_host_written_resource(self.info.resource);
+            return;
+        }
+        let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (self.info.at, self.token);
+        let Some(record) = map.get(&key) else { return };
+        if !pending_host_write_matches(
+            Some(record),
+            self.token,
+            self.generation,
+            &self.list_epoch,
+            self.list_generation,
+            self.copy.host_written_generation.load(Acquire),
+        ) {
+            return;
+        }
+        // Submission order, not recording order, determines which output
+        // supersedes earlier committed overlapping outputs.
+        if !commit_pending_host_write(&mut map, key, submission) {
+            return;
+        }
+        self.copy.host_written.store(true, std::sync::atomic::Ordering::Release);
+        self.committed = true;
+    }
+}
+
+impl Drop for PendingHostWrite {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+        cancel_pending_host_write(&mut map, (self.info.at, self.token));
+    }
+}
+
+fn cancel_pending_host_write(
+    map: &mut std::collections::BTreeMap<(u64, u64), HostWrittenRecord>,
+    key: (u64, u64),
+) {
+    if map.get(&key).is_some_and(|record| record.submission == 0) {
+        map.remove(&key);
+    }
+}
+
+fn commit_pending_host_write(
+    map: &mut std::collections::BTreeMap<(u64, u64), HostWrittenRecord>,
+    key: (u64, u64),
+    submission: u64,
+) -> bool {
+    if submission == 0 { return false; }
+    let Some(record) = map.get(&key).filter(|record| record.submission == 0) else {
+        return false;
+    };
+    let info = record.info;
+    let copy = record.copy.clone();
+    let keys: Vec<_> = map.iter()
+        .filter(|(other, record)| **other != key && record.submission != 0
+            && host_written_range_overlaps(record.info, info.at, info.bytes))
+        .map(|(&other, _)| other)
+        .collect();
+    // Never let a delayed callback supersede a newer ordered write.
+    if keys.iter().any(|key| map[key].submission > submission) { return false; }
+    for other in keys {
+        if let Some(record) = map.remove(&other)
+            && let Some(old) = record.copy.upgrade()
+            && !std::sync::Weak::ptr_eq(&record.copy, &copy)
+        {
+            // Do not invalidate other pending recordings of that identity:
+            // their own later submission can establish a new valid output.
+            old.host_written.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    map.get_mut(&key).expect("validated pending write").submission = submission;
+    true
+}
+
+/// Invalidates host-written output when title memory in `[at, at + len)` is
+/// written or remapped. The recorded address range is exact; the native copy
+/// is cleared before a later consumer can skip its upload.
+pub(crate) fn invalidate_host_written_range(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let start = at as u64;
+    let Some(end) = start.checked_add(len as u64) else {
+        invalidate_all_host_written();
+        return;
+    };
+    let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let keys: Vec<_> = map.iter()
+        .filter(|(_, record)| host_written_range_overlaps(record.info, start, end.saturating_sub(start)))
+        .map(|(&base, _)| base)
+        .collect();
+    for key in keys {
+        if let Some(record) = map.remove(&key)
+            && let Some(copy) = record.copy.upgrade()
+        {
+            invalidate_host_written_state(&copy.host_written, &copy.host_written_generation);
+        }
+    }
+}
+
+/// A deferred title-memory step runs before the GPU command lists in its
+/// submission. It invalidates committed outputs from earlier submissions;
+/// pending outputs in other lists will execute after the step and survive.
+pub(crate) fn invalidate_committed_host_written_range(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let start = at as u64;
+    let Some(end) = start.checked_add(len as u64) else {
+        invalidate_committed_all_host_written();
+        return;
+    };
+    let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let keys: Vec<_> = map.iter()
+        .filter(|(_, record)| record.submission != 0
+            && host_written_range_overlaps(record.info, start, end.saturating_sub(start)))
+        .map(|(&base, _)| base)
+        .collect();
+    for key in keys {
+        if let Some(record) = map.remove(&key)
+            && let Some(copy) = record.copy.upgrade()
+        {
+            // Pending writes execute after this step. Do not invalidate
+            // their generation merely because the earlier output is gone.
+            copy.host_written.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Cancels pending host-written publications from earlier
+/// generations of one list. A write recorded after the title step carries
+/// the new generation and remains eligible for publication.
+pub(crate) fn invalidate_host_written_list(
+    epoch: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+    generation: u64,
+) {
+    let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let keys: Vec<_> = map.iter()
+        .filter(|(_, record)| {
+            record.submission == 0 && std::sync::Arc::ptr_eq(&record.list_epoch, epoch)
+                && record.list_generation != generation
+        })
+        .map(|(&base, _)| base)
+        .collect();
+    for key in keys {
+        cancel_pending_host_write(&mut map, key);
+    }
+}
+
+/// A write whose destination cannot be identified invalidates every
+/// persistent host-written result because no safe range can be proved.
+pub(crate) fn invalidate_all_host_written() {
+    let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, record) in std::mem::take(&mut *map) {
+        if let Some(copy) = record.copy.upgrade() {
+            invalidate_host_written_state(&copy.host_written, &copy.host_written_generation);
+        }
+    }
+}
+
+/// Unknown deferred writes cancel committed outputs from earlier submissions;
+/// pending outputs in other lists still execute after the deferred step.
+pub(crate) fn invalidate_committed_all_host_written() {
+    let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let keys: Vec<_> = map.iter()
+        .filter(|(_, record)| record.submission != 0)
+        .map(|(&base, _)| base)
+        .collect();
+    for key in keys {
+        if let Some(record) = map.remove(&key)
+            && let Some(copy) = record.copy.upgrade()
+        {
+            copy.host_written.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+pub(crate) fn invalidate_host_written_resource(resource: usize) {
+    let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let keys: Vec<_> = map.iter()
+        .filter(|(_, record)| record.info.resource == resource)
+        .map(|(&base, _)| base)
+        .collect();
+    for key in keys {
+        if let Some(record) = map.remove(&key)
+            && let Some(copy) = record.copy.upgrade()
+        {
+            invalidate_host_written_state(&copy.host_written, &copy.host_written_generation);
+        }
+    }
+}
+
+/// A list-local GPU write is visible to reads in that same list immediately,
+/// but its native serial becomes globally host-written only at submission.
+pub(crate) fn host_written_on_list(
+    list: &HostList,
+    resource: This,
+    copy: &std::sync::Arc<crate::resource::HostTexture>,
+    write: TextureWrite,
+) {
+    let list_epoch = list.note_texture_written_generation(copy.serial, write);
+    if write != TextureWrite::Whole {
+        return;
+    }
+    let identity_generation = copy.host_written_generation.load(std::sync::atomic::Ordering::Acquire);
+    let Some(info) = host_written_info(resource) else {
+        return;
+    };
+    if copy.host_written_generation.load(std::sync::atomic::Ordering::Acquire) != identity_generation {
+        return;
+    }
+    let Some(pending) = PendingHostWrite::new(info, copy.clone(), identity_generation, list_epoch.clone()) else {
+        return;
+    };
+    let pending = Arc::new(Mutex::new(pending));
+    let prepare = pending.clone();
+    list.defer_before_submit(move || {
+        prepare.lock().unwrap_or_else(|e| e.into_inner()).prepare();
+    });
+    list.defer_after_texture_write(list_epoch, move |submission| {
+        pending.lock().unwrap_or_else(|e| e.into_inner()).commit(submission);
+    });
+}
+
+/// Whether this exact current native serial has a host write from a list
+/// that was submitted. Unlike the old title-address set, this cannot be
+/// poisoned by a dropped recording or a replaced native resource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostWriteVisibility {
+    Missing,
+    Ordered(u64),
+    GpuComplete(u64),
+}
+
+fn host_write_visibility_at(submission: u64, finished: u64) -> HostWriteVisibility {
+    if submission == 0 {
+        HostWriteVisibility::Missing
+    } else if submission <= finished {
+        HostWriteVisibility::GpuComplete(submission)
+    } else {
+        HostWriteVisibility::Ordered(submission)
+    }
+}
+
+// Ordered output is safe to retain and to consume on the same direct queue.
+// It is not proof of completion for a different queue or CPU reader.
+pub(crate) fn host_wrote(resource: usize) -> bool {
+    host_write_visibility(resource) != HostWriteVisibility::Missing
+}
+
+pub(crate) fn host_wrote_exact(resource: usize, expected: &Arc<crate::resource::HostTexture>) -> bool {
+    host_write_visibility_exact(resource, expected) != HostWriteVisibility::Missing
+}
+
+pub(crate) fn host_write_visibility(resource: usize) -> HostWriteVisibility {
+    let Some(copy) = crate::resource::existing_copy(resource as This) else { return HostWriteVisibility::Missing };
+    host_write_visibility_exact(resource, &copy)
+}
+
+fn host_write_visibility_exact(resource: usize, expected: &Arc<crate::resource::HostTexture>) -> HostWriteVisibility {
+    use std::sync::atomic::Ordering::Acquire;
+    let record = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).values()
+        .find(|record| record.info.resource == resource && record.submission != 0
+            && record.copy.as_ptr() == Arc::as_ptr(expected))
+        .and_then(|record| record.copy.upgrade().map(|copy| (
+            record.info,
+            record.baseline,
+            record.generation,
+            record.token,
+            record.submission,
+            copy,
+        )));
+    let Some((info, baseline, generation, token, submission, copy)) = record else { return HostWriteVisibility::Missing };
+    if !copy.host_written.load(Acquire) || copy.host_written_generation.load(Acquire) != generation {
+        return HostWriteVisibility::Missing;
+    }
+    let Ok(start) = usize::try_from(info.at) else {
+        invalidate_host_written_resource(resource);
+        return HostWriteVisibility::Missing;
+    };
+    let Some(end) = usize::try_from(info.bytes).ok().and_then(|bytes| start.checked_add(bytes)) else {
+        invalidate_host_written_resource(resource);
+        return HostWriteVisibility::Missing;
+    };
+    let Some((_, written)) = crate::watch::writes_fresh(start, end, true) else {
+        invalidate_host_written_range(start, end - start);
+        return HostWriteVisibility::Missing;
+    };
+    if !host_write_watch_valid(baseline, Some(&written)) {
+        invalidate_host_written_range(start, end - start);
+        return HostWriteVisibility::Missing;
+    }
+    if copy.host_written.load(Acquire)
+        && copy.host_written_generation.load(Acquire) == generation
+        && HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner())
+            .get(&(info.at, token)).is_some_and(|record| record.submission == submission)
+    {
+        host_write_visibility_at(submission, crate::host::submissions().1)
+    } else {
+        HostWriteVisibility::Missing
     }
 }
 
 /// The title memory of textures the host copied into, by address: bytes
 /// and description words 4, 6, 7 and 8 (width, height, layers and levels,
 /// format).
-static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>> =
-    Mutex::new(std::collections::BTreeMap::new());
 
 /// A texture the title placed at `address` (description words `desc`) was
 /// made: says so once if it lies in the memory of a texture the host
@@ -660,12 +1165,15 @@ static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u3
 pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
     let hit = {
         let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
-        map.range(..=address)
-            .next_back()
-            .filter(|(at, d)| address < **at + d.0)
-            .map(|(at, d)| (*at, *d))
+        map.range(..=(address, u64::MAX))
+            .rev()
+            .find(|((at, _), record)| {
+                record.submission != 0
+                    && address < at.saturating_add(record.info.bytes)
+            })
+            .map(|((at, _), record)| (*at, record.info))
     };
-    if let Some((at, (bytes, width, height, layers_levels, format, _))) = hit {
+    if let Some((at, info)) = hit {
         static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
             tracing::warn!(
@@ -676,41 +1184,28 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
                 view_layers_levels = format_args!("{:#x}", desc[7]),
                 view_format = desc[8],
                 copied_address = format_args!("{at:#x}"),
-                copied_bytes = bytes,
-                copied_width = width,
-                copied_height = height,
-                copied_layers_levels = format_args!("{layers_levels:#x}"),
-                copied_format = format,
+                copied_bytes = info.bytes,
+                copied_width = info.width,
+                copied_height = info.height,
+                copied_layers_levels = format_args!("{:#x}", info.layers_levels),
+                copied_format = info.format,
                 "HERO LEAD: a placed texture view lies in the memory of a texture the host copied into: it is filled from title memory, which the copy never reached"
             );
         }
     }
 }
 
-/// Whether the host GPU wrote `resource` by a copy or resolve
-/// ([`host_written`]): its host copy cannot be made again from title
-/// memory.
-pub(crate) fn host_wrote(resource: usize) -> bool {
-    HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(&resource))
-}
-
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
+    // Releasing a view is not a notification that its backing allocation
+    // was freed. Only invalidate this resource's own record here.
+    invalidate_host_written_resource(resource);
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
     }
-    let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(set) = set.as_mut() {
-        set.remove(&resource);
-    }
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
-    HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
@@ -725,12 +1220,31 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
     unsafe { texture.GetDesc() }.Flags.0 & TARGET_DEPTH_UNORDERED == 0
 }
 
+fn host_write_ready(list_written: bool, submitted_written: bool) -> bool {
+    list_written || submitted_written
+}
+
 /// Records, once per list, the copy of `resource`'s staging buffer into
 /// its host copy, and the detiling that refreshes the staging buffer at
 /// submission if the memory changed. Leaves the texture in the copy
 /// destination state.
-pub(crate) fn upload(list: &HostList, resource: This, _texture: &ID3D12Resource) {
-    upload_from(list, resource, 0);
+pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) -> bool {
+    use windows::core::Interface;
+    let Some(copy) = crate::resource::host_copy(resource) else { return false };
+    if copy.texture.as_raw() != texture.as_raw() {
+        return false;
+    }
+    upload_from_copy(list, resource, 0, copy.clone());
+    list.texture_prepared(copy.serial, 0)
+        || (!ahead::publication_deferred(&copy)
+            && host_write_ready(list.has_whole_texture_write(copy.serial), host_wrote_exact(resource as usize, &copy)))
+}
+
+/// A recorded whole-resource write establishes an exact ordinary recovery.
+pub(crate) fn full_host_write(list: &HostList, resource: This, copy: &std::sync::Arc<crate::resource::HostTexture>) {
+    list.note_texture_prepared(copy.serial, 0);
+    ahead::recovery_recorded(list, copy);
+    host_written_on_list(list, resource, copy, TextureWrite::Whole);
 }
 
 thread_local! {
@@ -811,12 +1325,7 @@ pub(crate) struct Digest(u128);
 /// from level `first` (or been asked to: see [`UPLOAD_STAGED`]).
 pub(crate) fn upload_listed(list: &HostList, resource: This, first: u32) -> bool {
     let first = if crate::resource::held_only() { first } else { 0 };
-    list.used(upload_key(resource, first))
-}
-
-/// The key [`upload_from`] asks `HostList::first_use` with.
-fn upload_key(resource: This, first: u32) -> usize {
-    1 << 63 | (resource as usize) << 4 | first as usize & 15
+    crate::resource::made_copy(resource).is_some_and(|copy| list.texture_prepared(copy.serial, first))
 }
 
 thread_local! {
@@ -827,35 +1336,98 @@ thread_local! {
 }
 
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
-    let first = if crate::resource::held_only() { first } else { 0 };
-    let host_written = HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(&(resource as usize)));
-    // shortcut: a texture the host copied into keeps the host's contents
-    // even if the title later writes its memory too.
-    if host_written {
-        return;
-    }
-    // Once a list for each first level; not again for one that the list's
-    // upload of larger ones held too.
-    if !list.first_use(upload_key(resource, first)) {
-        return;
-    }
-    if !list.first_use(resource as usize) && staged_from(resource) <= first {
-        return;
-    }
     let Some(copy) = crate::resource::host_copy(resource) else {
+        crate::residency::note_staging_deferred();
         return;
     };
-    let texture = &copy.texture;
-    ahead::listed(&copy);
+    upload_from_copy(list, resource, first, copy);
+}
+
+pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy: Arc<crate::resource::HostTexture>) {
+    let first = if crate::resource::held_only() { first } else { 0 };
+    if !ahead::ordinary_upload_allowed(&copy.ahead)
+        || !crate::resource::existing_copy(resource).is_some_and(|current| Arc::ptr_eq(&current, &copy))
+    {
+        crate::residency::note_staging_deferred();
+        return;
+    }
+    if list.texture_prepared(copy.serial, first) {
+        UPLOAD_STAGED.set(true);
+        return;
+    }
+    // Same-list writes are visible to later reads in this recording. A
+    // submitted write is visible to later lists on the same ordered queue.
+    // Neither shortcut is allowed to bypass a refused ahead recovery.
+    if !ahead::publication_deferred(&copy)
+        && host_write_ready(list.has_whole_texture_write(copy.serial), host_wrote_exact(resource as usize, &copy))
+    {
+        return;
+    }
+    // An ahead refusal must never expose an uninitialized native texture.
+    // Recover through the ordinary staging cache and submission prelude.
+    if ahead::publication_deferred(&copy) {
+        let Some(staging) = staging(resource, &copy, 0)
+            .filter(|s| s.first == s.level0 && s.serial == copy.serial && !s.on_demand)
+        else {
+            crate::residency::note_staging_deferred();
+            return;
+        };
+        use std::sync::atomic::Ordering::Relaxed;
+        staging.once.store(false, std::sync::atomic::Ordering::Relaxed);
+        staging.used.store(crate::host::moment(), std::sync::atomic::Ordering::Relaxed);
+        if no_wait() && fill_unlocked() {
+            let there = match PICKING.get() {
+                Some(there) if there != u64::MAX => there,
+                _ => mapped_bytes(staging.memory, staging.read),
+            };
+            staging.expected.store(there, Relaxed);
+        }
+        // Refresh at submission, after all preceding title-memory writes.
+        // The prelude records this upload before the list executes and notes
+        // exactly the bytes it copied, even when wide texture refresh is on.
+        staging.ahead_snapshot.store(true, std::sync::atomic::Ordering::Release);
+        list.defer_prelude_upload(PreludeUpload { staging: staging.clone(), copy: copy.clone(), on_demand: None, strict: true, strict_source: None });
+        list.note_texture_prepared(copy.serial, 0);
+        list.first_use(resource as usize);
+        UPLOAD_STAGED.set(true);
+        return;
+    }
+    // host_copy admitted this exact identity to ordinary consumers before
+    // exposing it. Never bypass that gate using a native pointer.
     let Some(staging) = staging(resource, &copy, first) else {
+        crate::residency::note_staging_deferred();
         return;
     };
-    UPLOAD_STAGED.set(true);
+    let prepared = || {
+        list.note_texture_prepared(copy.serial, first);
+        list.first_use(resource as usize);
+        UPLOAD_STAGED.set(true);
+    };
     use std::sync::atomic::Ordering::Relaxed;
+    if staging.ahead_snapshot.load(std::sync::atomic::Ordering::Acquire) {
+        // Validate coverage here, and compare the actual source bytes only
+        // after all preceding CPU steps at submission. A recording-time
+        // change can be reverted before the list is submitted.
+        if !ahead_snapshot_covers(resource, &copy, &staging, first) {
+            crate::residency::note_staging_deferred();
+            return;
+        }
+        staging.once.store(false, Relaxed);
+        staging.used.store(crate::host::moment(), Relaxed);
+        if no_wait() && fill_unlocked() {
+            let there = match PICKING.get() {
+                Some(there) if there != u64::MAX => there,
+                _ => mapped_bytes(staging.memory, staging.read),
+            };
+            staging.expected.store(there, Relaxed);
+        }
+        // The submission-time refresh catches writes after this comparison.
+        // A clean snapshot produces no second copy; a changed one is copied
+        // by the prelude before this list executes.
+        list.defer_prelude_upload(PreludeUpload { staging: staging.clone(), copy: copy.clone(), on_demand: None, strict: true, strict_source: None });
+        prepared();
+        return;
+    }
     let baking = BAKING.get();
     if baking {
         staging.exact.store(true, Relaxed);
@@ -905,12 +1477,15 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             fill_plane(&plane.layout, at, len, dst, bytes, pitch);
         }) else {
             once!("no upload buffer for a CPU-written movie plane");
+            crate::residency::note_staging_deferred();
             return;
         };
-        record_upload(list, resource, texture, &staging, &source, base);
+        record_upload(list, resource, &copy, &staging, &source, base);
         staging.uploaded.store(true, Relaxed);
+        prepared();
         return;
     }
+    prepared();
     // With `VICTORY_PRELUDE_UPLOADS=1`: whether to upload is decided when
     // the list is submitted, after the check that refreshes the staging
     // buffer, and the copy goes on the list's prelude ([`PreludeUpload`]).
@@ -923,7 +1498,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             staging.expected.store(there, Relaxed);
         }
         let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
-        list.defer_prelude_upload(PreludeUpload { staging, copy, on_demand });
+        list.defer_prelude_upload(PreludeUpload { staging, copy, on_demand, strict: false, strict_source: None });
         return;
     }
     // The host texture has the staging buffer's contents: only the check
@@ -947,7 +1522,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         };
         staging.expected.store(there, Relaxed);
     }
-    record_upload(list, resource, texture, &staging, &staging.buffer, staging.base);
+    record_upload(list, resource, &copy, &staging, &staging.buffer, staging.base);
     // When the list is submitted, its copy takes what the staging buffer
     // holds by then: noted before the check below, which sets `dirty`
     // again if it detiles (the next list then uploads once more).
@@ -1036,6 +1611,10 @@ pub(crate) struct PreludeUpload {
     staging: Arc<Staging>,
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     on_demand: Option<crate::resource::OnDemand>,
+    /// A worker/recovery handoff is re-read at submission, and any changed
+    /// upload has its own fence-retained immutable source.
+    strict: bool,
+    strict_source: Option<(ID3D12Resource, u64)>,
 }
 
 impl PreludeUpload {
@@ -1049,13 +1628,32 @@ impl PreludeUpload {
     /// list's prelude records the copy into the host texture, with what the
     /// list's own upload noted when it was recorded (a host copy grown, the
     /// levels on demand given memory, what the host copy holds).
-    pub(crate) fn finish_refresh(&self) -> Option<bool> {
+    pub(crate) fn finish_refresh(&mut self, list: &HostList) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
+        if self.strict {
+            let held = self.staging.refresh_ahead_for_list();
+            // Capture the digest now, not from mutable staging later.
+            let staging = self.staging.clone();
+            list.defer_after_submit(move |_| {
+                *staging.holds.lock().unwrap_or_else(|e| e.into_inner()) = held;
+                clear_ahead_snapshot(&staging.ahead_snapshot);
+            });
+            ahead::recovery_recorded(list, &self.copy);
+        }
         let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
             return None;
         };
+        if self.strict {
+            let host = host().unwrap_or_else(|| crate::host::fail(format_args!("no host for texture recovery")));
+            let (buffer, base, data) = list.copy_upload(host, self.staging.bytes)
+                .unwrap_or_else(|| crate::host::fail(format_args!("no immutable texture recovery upload")));
+            // SAFETY: each allocation covers staging.bytes and the regions
+            // are distinct. Freeze the bytes before another refresh can run.
+            unsafe { std::ptr::copy_nonoverlapping(self.staging.data, data, self.staging.bytes as usize) };
+            self.strict_source = Some((buffer, base));
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexUploads, 1);
         // A host copy that took the place of one with fewer levels: the slots
@@ -1077,7 +1675,8 @@ impl PreludeUpload {
                     crate::descriptor::host::levels_waiting(self.staging.memory as u64);
                 }
             }
-            None => self.staging.note_held(),
+            None if !self.strict => self.staging.note_held(),
+            None => {},
         }
         Some(first_upload)
     }
@@ -1086,6 +1685,16 @@ impl PreludeUpload {
     /// `list` (the prelude), the host texture in the copy destination state.
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
         let texture = &self.copy.texture;
+        // A later list can refresh the same cache object before the queue
+        // runs this prelude. Retain a private copy of the detiled bytes for
+        // each changed worker/recovery upload through the list's fence.
+        let (buffer, base) = if self.strict {
+            let (buffer, base) = self.strict_source.as_ref()
+                .expect("strict upload must retain its frozen source");
+            (buffer.clone(), *base)
+        } else {
+            (self.staging.buffer.clone(), self.staging.base)
+        };
         // The staging buffer lives as long as `self.staging`, which the
         // list's steps hold until it is reset.
         for (i, footprint) in self.staging.footprints.iter().enumerate() {
@@ -1099,11 +1708,11 @@ impl PreludeUpload {
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above.
-                pResource: unsafe { std::mem::transmute_copy(&self.staging.buffer) },
+                pResource: unsafe { std::mem::transmute_copy(&buffer) },
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: self.staging.base + footprint.Offset,
+                        Offset: base + footprint.Offset,
                         ..*footprint
                     },
                 },
@@ -1114,39 +1723,129 @@ impl PreludeUpload {
     }
 }
 
+fn clear_ahead_snapshot(state: &std::sync::atomic::AtomicBool) {
+    state.store(false, std::sync::atomic::Ordering::Release);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UploadBox {
+    left: u32,
+    top: u32,
+    front: u32,
+    right: u32,
+    bottom: u32,
+    back: u32,
+}
+
+fn subtract_upload_box(source: UploadBox, written: UploadBox) -> Vec<UploadBox> {
+    let left = source.left.max(written.left);
+    let top = source.top.max(written.top);
+    let front = source.front.max(written.front);
+    let right = source.right.min(written.right);
+    let bottom = source.bottom.min(written.bottom);
+    let back = source.back.min(written.back);
+    if left >= right || top >= bottom || front >= back {
+        return vec![source];
+    }
+    let mut rest = Vec::with_capacity(6);
+    if source.front < front {
+        rest.push(UploadBox { back: front, ..source });
+    }
+    if back < source.back {
+        rest.push(UploadBox { front: back, ..source });
+    }
+    if source.top < top {
+        rest.push(UploadBox { top: source.top, bottom: top, front, back, ..source });
+    }
+    if bottom < source.bottom {
+        rest.push(UploadBox { top: bottom, bottom: source.bottom, front, back, ..source });
+    }
+    if source.left < left {
+        rest.push(UploadBox { left: source.left, right: left, top, bottom, front, back });
+    }
+    if right < source.right {
+        rest.push(UploadBox { left: right, right: source.right, top, bottom, front, back });
+    }
+    rest
+}
+
+/// The portions of a staging subresource that remain safe to upload after
+/// the list has written one or more exact boxes into that subresource.
+fn upload_boxes(
+    width: u32,
+    height: u32,
+    depth: u32,
+    written: &[TextureWriteRegion],
+    block: u32,
+) -> Vec<UploadBox> {
+    let whole = UploadBox { left: 0, top: 0, front: 0, right: width, bottom: height, back: depth };
+    if written.is_empty() {
+        return vec![whole];
+    }
+    if written.len() > 32 || block == 0 || written.iter().any(|region| {
+        region.left > region.right || region.top > region.bottom || region.front > region.back
+            || region.right > width || region.bottom > height || region.back > depth
+            || region.left % block != 0
+            || region.top % block != 0
+            || (region.right != width && region.right % block != 0)
+            || (region.bottom != height && region.bottom % block != 0)
+    }) {
+        // An unrepresentable union must not overwrite any bytes the GPU wrote.
+        return Vec::new();
+    }
+    let mut remaining = vec![whole];
+    for region in written {
+        let cut = UploadBox {
+            left: region.left,
+            top: region.top,
+            front: region.front,
+            right: region.right,
+            bottom: region.bottom,
+            back: region.back,
+        };
+        remaining = remaining.into_iter().flat_map(|piece| subtract_upload_box(piece, cut)).collect();
+        if remaining.is_empty() {
+            break;
+        }
+        if remaining.len() > 128 {
+            return Vec::new();
+        }
+    }
+    remaining
+}
+
 fn record_upload(
     list: &HostList,
     resource: This,
-    texture: &ID3D12Resource,
+    copy: &std::sync::Arc<crate::resource::HostTexture>,
     staging: &Staging,
     source: &ID3D12Resource,
     base: u64,
 ) {
-    use std::sync::atomic::Ordering::Relaxed;
     const COPY_DEST: u32 = 0x400;
-    // A texture cut from a block may lie where another did: what the card
-    // holds of that one is done with before the first upload into this one.
-    if crate::pool::on() && !staging.uploaded.load(Relaxed) {
-        let aliasing = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
-                    pResourceBefore: std::mem::ManuallyDrop::new(None),
-                    // SAFETY: a borrowed pointer the barrier never releases.
-                    pResourceAfter: unsafe { std::mem::transmute_copy(texture) },
-                }),
-            },
-        };
-        // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[aliasing]) };
-    }
-    crate::list::ensure_state(list, resource, COPY_DEST);
+    let texture = &copy.texture;
+    crate::list::ensure_state_copy(list, copy.clone(), COPY_DEST);
     // The staging/plane upload buffer lives until the list is reset.
     for (i, footprint) in staging.footprints.iter().enumerate() {
+        let subresource = staging.first - staging.level0 + i as u32;
+        if list.texture_subresource_written(copy.serial, subresource) {
+            continue;
+        }
+        let f = footprint.Footprint;
+        let written = list.texture_write_regions(copy.serial, subresource);
+        let boxes = if written.is_empty() {
+            upload_boxes(f.Width, f.Height, f.Depth, &[], 1)
+        } else {
+            crate::resource::element(f.Format.0 as u32).map_or_else(
+                Vec::new,
+                |(_, block)| upload_boxes(f.Width, f.Height, f.Depth, &written, block as u32),
+            )
+        };
+        if boxes.is_empty() {
+            continue;
+        }
         #[cfg(feature = "diagnostics")]
         {
-            let f = footprint.Footprint;
             // SAFETY: live resources.
             let (gpu, d) = unsafe { (source.GetGPUVirtualAddress(), texture.GetDesc()) };
             let len = u64::from(f.RowPitch) * u64::from(staging.rows[i]) * u64::from(f.Depth);
@@ -1176,7 +1875,7 @@ fn record_upload(
             pResource: unsafe { std::mem::transmute_copy(texture) },
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: staging.first - staging.level0 + i as u32,
+                SubresourceIndex: subresource,
             },
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1190,8 +1889,33 @@ fn record_upload(
                 },
             },
         };
-        // SAFETY: an open list; both locations name live resources.
-        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        for region in boxes {
+            if region == (UploadBox { left: 0, top: 0, front: 0, right: f.Width, bottom: f.Height, back: f.Depth }) {
+                // SAFETY: an open list; both locations name live resources.
+                unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            } else {
+                let source_box = D3D12_BOX {
+                    left: region.left,
+                    top: region.top,
+                    front: region.front,
+                    right: region.right,
+                    bottom: region.bottom,
+                    back: region.back,
+                };
+                // SAFETY: the box lies within the staging footprint and the
+                // matching destination subresource; written regions are excluded.
+                unsafe {
+                    list.list.CopyTextureRegion(
+                        &to,
+                        region.left,
+                        region.top,
+                        region.front,
+                        &from,
+                        Some(&raw const source_box),
+                    )
+                };
+            }
+        }
     }
 }
 
@@ -1248,7 +1972,28 @@ impl Drop for Claimed {
 
 /// Records copies of zeros into every subresource of `texture`, which is in
 /// the copy destination state.
-pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12Resource) {
+pub(crate) fn zeros(
+    list: &HostList,
+    host: &crate::host::Host,
+    resource: This,
+    copy: &std::sync::Arc<crate::resource::HostTexture>,
+) {
+    let Some(count) = zeros_native(list, host, &copy.texture) else { return };
+    if crate::resource::texture_subresources(resource) == Some(count) {
+        full_host_write(list, resource, copy);
+    } else {
+        for subresource in 0..count {
+            list.note_texture_written(copy.serial, TextureWrite::Subresource(subresource));
+        }
+    }
+}
+
+/// Record the actual zero copies; return coverage only if recording succeeds.
+pub(crate) fn zeros_native(
+    list: &HostList,
+    host: &crate::host::Host,
+    texture: &ID3D12Resource,
+) -> Option<u32> {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
     let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize) };
@@ -1261,11 +2006,9 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
             .GetCopyableFootprints(&d, 0, count, 0, Some(footprints.as_mut_ptr()), None, None, Some(&mut bytes));
     }
     if bytes == 0 || bytes == u64::MAX {
-        return;
+        return None;
     }
-    let Some((buffer, base, data)) = list.copy_upload(host, bytes) else {
-        return;
-    };
+    let (buffer, base, data) = list.copy_upload(host, bytes)?;
     // SAFETY: a mapped buffer of `bytes` bytes, just made.
     unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
     for (i, footprint) in footprints.iter().enumerate() {
@@ -1286,6 +2029,7 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
+    Some(count)
 }
 
 /// Levels on demand (`crate::tiles`): the card itself is about to write
@@ -1465,6 +2209,12 @@ impl Staging {
     /// Detiles the texture memory into the staging buffer if it changed
     /// since the last time (and is mapped at all).
     pub(crate) fn refresh(&self) {
+        // Strict handoffs are read after the list's deferred CPU steps, not
+        // by an earlier speculative/wide refresh. Step::Texture still names
+        // the source range for ordering against previous GPU writes.
+        if self.ahead_snapshot.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
@@ -1472,6 +2222,61 @@ impl Staging {
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
+    }
+
+    /// Ahead work has no list to retry an incomplete snapshot. Only submit
+    /// a fully read, successfully detiled private staging allocation.
+    fn refresh_ahead(&self) -> bool {
+        with_read(self.read, |read| {
+            if stable_source(|| crate::host::read_there(self.memory, read)) != Some(read.len()) {
+                return false;
+            }
+            if !self.detile_snapshot(read, None) {
+                return false;
+            }
+            self.last.lock().unwrap_or_else(|e| e.into_inner()).hash = Some(digest(read));
+            true
+        })
+    }
+
+    // The fence proves what arrived on the GPU, not that the title still
+    // requests those bytes. Refuse publication if the full source changed.
+    fn worker_snapshot_current(&self) -> bool {
+        let Some(held) = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash else {
+            return false;
+        };
+        with_read(self.read, |read| {
+            let got = stable_source(|| crate::host::read_there(self.memory, read));
+            got.is_some_and(|got| ahead_snapshot_matches(read, got, held, self.read, self.read))
+        })
+    }
+
+    /// The ordinary queue owns the copy now. Read the full footprint under
+    /// the mapping lock, zeroing absent pages as the ordinary sparse path
+    /// does. Only a full, byte-equal snapshot may avoid a second GPU copy.
+    fn refresh_ahead_for_list(&self) -> Option<(u32, Digest)> {
+        use std::sync::atomic::Ordering::Acquire;
+        let _mapped = crate::watch::title_memory_reading();
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        with_read(self.read, |read| {
+            let got = crate::host::read_there(self.memory, read);
+            let hash = digest(read);
+            let same = self.uploaded.load(Acquire) && !self.dirty.load(Acquire)
+                && last.hash.is_some_and(|held| ahead_snapshot_matches(read, got, held, self.read, self.read));
+            if !same {
+                // Do not expose an uninitialized or partially detiled buffer
+                // to a command list whose descriptor was already recorded.
+                if !self.detile_snapshot(read, None) {
+                    crate::host::fail(format_args!("texture recovery detile failed"));
+                }
+                last.hash = Some(hash);
+            }
+            last.asked = 0;
+            last.partial = (got != read.len()).then(crate::frame::current);
+            // A sparse fallback is fully initialized but is not evidence
+            // of unchanged title content; leave it eligible for a retry.
+            (got == read.len()).then_some((self.first, hash))
+        })
     }
 
     fn movie_plane(&self) -> bool {
@@ -1797,7 +2602,7 @@ impl Staging {
         })
     }
 
-    fn detile_snapshot(&self, tiled: &[u8], levels: Option<([u64; 2], u32)>) {
+    fn detile_snapshot(&self, tiled: &[u8], levels: Option<([u64; 2], u32)>) -> bool {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
@@ -1842,9 +2647,10 @@ impl Staging {
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
-                return;
+                return false;
             }
         }
+        true
     }
 }
 
@@ -1914,15 +2720,6 @@ pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
     Some((staging.uploaded.load(Relaxed), staging.dirty.load(Relaxed)))
 }
 
-/// The first level a title texture's staging buffer holds; `u32::MAX`
-/// without one.
-fn staged_from(resource: This) -> u32 {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    map.as_ref()
-        .and_then(|map| map.get(&(resource as usize)))
-        .map_or(u32::MAX, |s| s.first)
-}
-
 /// Whether the levels from `first` on of `resource`'s host copy were filled
 /// from the bytes title memory holds now: an upload would bring nothing new.
 /// (Of 787 repeated uploads of a frame that streams 398 were equal in every
@@ -1941,6 +2738,14 @@ pub(crate) fn unchanged_recheck(resource: This, first: u32, recheck: bool) -> Op
         return None;
     }
     let copy = crate::resource::made_copy(resource)?;
+    // A worker's first ordinary consumer must compare after deferred CPU
+    // steps, not skip staging on a recording-time digest.
+    if ahead::publication_deferred(&copy) || STAGING.lock().unwrap_or_else(|e| e.into_inner())
+        .as_ref().and_then(|map| map.get(&(resource as usize)))
+        .is_some_and(|s| s.serial == copy.serial && s.ahead_snapshot.load(std::sync::atomic::Ordering::Acquire))
+    {
+        return None;
+    }
     let (from, held) = (*copy.holds.lock().unwrap_or_else(|e| e.into_inner()))?;
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     let layout = crate::resource::texture_layout(&desc)?;
@@ -2452,7 +3257,6 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 
 /// The staging state of a title texture, made on first use.
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
-    let texture = &copy.texture;
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
     let on_demand = crate::resource::host_tiled(resource).is_some();
@@ -2464,6 +3268,16 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     {
         return Some(s.clone());
     }
+    let s = make_staging(resource, copy, first, on_demand)?;
+    map.insert(resource as usize, s.clone());
+    Some(s)
+}
+
+/// Build staging without putting it in the ordinary upload cache. A
+/// speculative copy can be abandoned while an ordinary list takes another
+/// host-copy identity; the two must never share a staging allocation.
+fn make_staging(resource: This, copy: &crate::resource::HostTexture, first: u32, on_demand: bool) -> Option<Arc<Staging>> {
+    let texture = &copy.texture;
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
     else {
@@ -2551,6 +3365,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         last: Mutex::default(),
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),
+        ahead_snapshot: std::sync::atomic::AtomicBool::new(false),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),
         on_demand,
@@ -2559,8 +3374,473 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
     });
-    map.insert(resource as usize, s.clone());
     Some(s)
+}
+
+/// Whether the worker's full staging range is still the current title
+/// memory. A partial read cannot prove reuse.
+fn ahead_snapshot_matches(read: &[u8], got: usize, held: Digest, covered: usize, requested: usize) -> bool {
+    covered == read.len()
+        && got == read.len()
+        && requested > 0
+        && requested <= covered
+        && digest(read) == held
+}
+
+fn ahead_snapshot_covers(
+    resource: This,
+    copy: &crate::resource::HostTexture,
+    staging: &Staging,
+    first: u32,
+) -> bool {
+    if staging.serial != copy.serial
+        || staging.first != staging.level0
+        || staging.level0 != copy.base
+        || staging.on_demand
+        || copy.ahead.load(std::sync::atomic::Ordering::Acquire) != ahead::DONE
+    {
+        return false;
+    }
+    let Some((memory, desc)) = crate::resource::texture_memory(resource) else { return false };
+    if memory != staging.memory {
+        return false;
+    }
+    let Some(layout) = crate::resource::texture_layout(&desc).filter(|layout| layout.planes.len() == 1)
+        .map(|layout| layout.planes[0].layout.clone())
+    else { return false };
+    let requested = crate::resource::read_from(&layout, first).max(copy.base);
+    let requested_bytes = layout.bytes_from(requested) as usize;
+    let covered = layout.bytes_from(staging.first) as usize;
+    let count = staging.mips.saturating_sub(staging.first) as usize;
+    if staging.read != covered
+        || staging.footprints.len() != count
+        || staging.rows.len() != count
+        || requested < staging.first
+        || requested_bytes == 0
+        || requested_bytes > staging.read
+    {
+        return false;
+    }
+    true
+}
+
+/// An initial worker publication must still name the bytes that the
+/// completed copy owns. Use its held digest, not a mutable staging digest
+/// that a later ordinary submission may already be preparing.
+pub(crate) fn worker_publication_current(resource: This, copy: &crate::resource::HostTexture) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    if copy.ahead.load(Acquire) != ahead::DONE {
+        return true;
+    }
+    let staging = STAGING.lock().unwrap_or_else(|e| e.into_inner())
+        .as_ref().and_then(|map| map.get(&(resource as usize))).cloned();
+    if let Some(staging) = staging.filter(|s| s.serial == copy.serial) {
+        if !staging.ahead_snapshot.load(Acquire) {
+            return true;
+        }
+    }
+    // Also handle eviction of the worker's staging before its first flip.
+    let Some((first, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return false;
+    };
+    let Some((memory, desc)) = crate::resource::texture_memory(resource) else { return false };
+    let Some(layout) = crate::resource::texture_layout(&desc).filter(|layout| layout.planes.len() == 1) else { return false };
+    let size = layout.planes[0].layout.bytes_from(first) as usize;
+    with_read(size, |read| {
+        stable_source(|| crate::host::read_there(memory, read))
+            .is_some_and(|got| ahead_snapshot_matches(read, got, held, size, size))
+    })
+}
+
+/// Installs the exact worker staging object in the ordinary cache before
+/// the ownership state changes from PENDING to DONE.
+pub(crate) fn cache_ahead_staging(resource: usize, serial: u64, staging: Arc<Staging>) -> bool {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    if !ahead_staging_cacheable(
+        serial,
+        staging.serial,
+        staging.first,
+        staging.level0,
+        staging.uploaded.load(Acquire),
+        staging.dirty.load(Acquire),
+    ) {
+        return false;
+    }
+    staging.ahead_snapshot.store(true, Release);
+    staging.used.store(crate::host::moment(), Release);
+    STAGING.lock().unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(resource, staging);
+    true
+}
+
+fn ahead_staging_cacheable(
+    expected: u64,
+    actual: u64,
+    first: u32,
+    level0: u32,
+    uploaded: bool,
+    dirty: bool,
+) -> bool {
+    expected == actual && first == level0 && uploaded && !dirty
+}
+
+#[cfg(test)]
+mod ahead_staging_reuse_tests {
+    use super::{
+        UploadBox, HostWrittenInfo, ahead_snapshot_matches, ahead_staging_cacheable,
+        claim_upload, clear_ahead_snapshot, digest, host_write_ready,
+        host_write_watch_valid, host_written_range_overlaps, invalidate_host_written_state,
+        invalidate_host_written_list, pending_host_write_matches, upload_boxes,
+    };
+    use std::sync::{Arc, Weak};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, AcqRel, Relaxed}};
+
+    #[test]
+    fn unchanged_full_snapshot_is_reused_but_changed_or_partial_is_uploaded() {
+        let source = b"the exact complete texture snapshot";
+        let held = digest(source);
+        assert!(ahead_snapshot_matches(source, source.len(), held, source.len(), 8));
+
+        let mut changed = source.to_vec();
+        changed[5] ^= 0x80;
+        assert!(!ahead_snapshot_matches(&changed, changed.len(), held, changed.len(), 8));
+        assert!(!ahead_snapshot_matches(source, source.len() - 1, held, source.len(), 8));
+        assert!(!ahead_snapshot_matches(source, source.len(), held, source.len() - 1, 8));
+        assert!(!ahead_snapshot_matches(source, source.len(), held, source.len(), source.len() + 1));
+    }
+
+    #[test]
+    fn ahead_snapshot_prelude_skips_duplicate_and_copies_changed_content() {
+        // Worker already uploaded this exact serial: clean and uploaded.
+        let uploaded = AtomicBool::new(true);
+        let dirty = AtomicBool::new(false);
+        assert_eq!(claim_upload(&uploaded, &dirty), None);
+
+        // A changed source marks the same staging dirty; PreludeUpload's
+        // finish_refresh then claims a copy in this submission's prelude.
+        dirty.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(claim_upload(&uploaded, &dirty), Some(false));
+        assert_eq!(claim_upload(&uploaded, &dirty), None);
+    }
+
+    #[test]
+    fn promotion_requires_exact_serial_full_base_and_successful_clean_upload() {
+        assert!(ahead_staging_cacheable(9, 9, 0, 0, true, false));
+        assert!(!ahead_staging_cacheable(9, 10, 0, 0, true, false));
+        assert!(!ahead_staging_cacheable(9, 9, 1, 0, true, false));
+        assert!(!ahead_staging_cacheable(9, 9, 0, 0, false, false));
+        assert!(!ahead_staging_cacheable(9, 9, 0, 0, true, true));
+    }
+
+    #[test]
+    fn ahead_snapshot_stays_retryable_until_a_submission_finishes_refresh() {
+        let marker = AtomicBool::new(true);
+        // Recording a list does not consume the marker; dropping that list
+        // leaves it available to the next ordinary consumer.
+        assert!(marker.load(Acquire));
+        // PreludeUpload::finish_refresh clears it only after Step::Texture
+        // ran at submission, whether that refresh found a copy or a skip.
+        clear_ahead_snapshot(&marker);
+        assert!(!marker.load(Acquire));
+    }
+
+    #[test]
+    fn host_write_skip_requires_same_list_or_submitted_native_serial() {
+        assert!(host_write_ready(true, false));
+        assert!(host_write_ready(false, true));
+        assert!(!host_write_ready(false, false));
+    }
+
+    #[test]
+    fn title_writes_and_remaps_invalidate_only_overlapping_host_written_ranges() {
+        let written = HostWrittenInfo {
+            at: 0x10_000,
+            bytes: 0x2000,
+            width: 256,
+            height: 256,
+            layers_levels: 0x10001,
+            format: 28,
+            resource: 1,
+        };
+        assert!(host_written_range_overlaps(written, 0x11_000, 0x100));
+        assert!(host_written_range_overlaps(written, 0x11_fff, 1)); // remap at the final byte
+        assert!(!host_written_range_overlaps(written, 0x12_000, 0x100)); // unrelated range
+
+        let flag = AtomicBool::new(true);
+        let generation = AtomicU64::new(5);
+        if host_written_range_overlaps(written, 0x11_000, 0x100) {
+            invalidate_host_written_state(&flag, &generation);
+        }
+        assert!(!flag.load(Acquire));
+        assert_eq!(generation.load(Relaxed), 6);
+
+        // A page changed after the committed baseline invalidates the result;
+        // an unchanged range remains reusable. An unavailable watch is unsafe.
+        assert!(host_write_watch_valid(7, Some(&[(0x10, 7), (0x11, 4)])));
+        assert!(!host_write_watch_valid(7, Some(&[(0x10, 8)])));
+        assert!(!host_write_watch_valid(7, None));
+
+        // A range outside the committed texture leaves its flag and generation intact.
+        flag.store(true, Relaxed);
+        if host_written_range_overlaps(written, 0x12_000, 0x100) {
+            invalidate_host_written_state(&flag, &generation);
+        }
+        assert!(flag.load(Acquire));
+        assert_eq!(generation.load(Relaxed), 6);
+    }
+
+    #[test]
+    fn host_write_visibility_requires_nonzero_submission_and_completion() {
+        use super::{host_write_visibility_at, HostWriteVisibility::*};
+        assert_eq!(host_write_visibility_at(0, 99), Missing);
+        assert_eq!(host_write_visibility_at(8, 7), Ordered(8));
+        assert_eq!(host_write_visibility_at(8, 8), GpuComplete(8));
+        assert_eq!(host_write_visibility_at(8, 9), GpuComplete(8));
+    }
+
+    #[test]
+    fn abandoned_replacement_preserves_committed_output_and_submission_order() {
+        let info = HostWrittenInfo {
+            at: 0x10000, bytes: 0x2000, width: 64, height: 64,
+            layers_levels: 0x10001, format: 28, resource: 1,
+        };
+        let epoch = Arc::new(AtomicU64::new(1));
+        let make = |token, info, committed| super::HostWrittenRecord {
+            info, token, generation: 1, baseline: 0, submission: if committed { 1 } else { 0 },
+            list_epoch: epoch.clone(), list_generation: 1, copy: Weak::new(),
+        };
+        let mut map = std::collections::BTreeMap::new();
+        let a = (info.at, 1);
+        let b = (info.at, 2);
+        let c = (info.at, 3);
+        let d = (info.at, 4);
+        let adjacent = (info.at + info.bytes, 5);
+        map.insert(a, make(1, info, true));
+        map.insert(b, make(2, info, false));
+        map.insert(c, make(3, info, false));
+        map.insert(d, make(4, info, false));
+        map.insert(adjacent, make(5, HostWrittenInfo { at: adjacent.0, ..info }, true));
+        super::cancel_pending_host_write(&mut map, b);
+        assert_ne!(map[&a].submission, 0);
+        assert!(!map.contains_key(&b));
+        assert!(!super::commit_pending_host_write(&mut map, d, 0)); assert!(super::commit_pending_host_write(&mut map, d, 3));
+        assert!(!map.contains_key(&a));
+        assert_eq!(map[&c].submission, 0);
+        assert_ne!(map[&d].submission, 0);
+        assert!(!super::commit_pending_host_write(&mut map, c, 2)); assert_eq!(map[&d].submission, 3); assert_eq!(map[&c].submission, 0); assert!(super::commit_pending_host_write(&mut map, c, 4));
+        assert!(!map.contains_key(&d));
+        assert_ne!(map[&c].submission, 0);
+        assert_ne!(map[&adjacent].submission, 0);
+        super::cancel_pending_host_write(&mut map, c);
+        assert_ne!(map[&c].submission, 0);
+        assert!(!super::commit_pending_host_write(&mut map, b, 5));
+        assert!(!super::commit_pending_host_write(&mut map, c, 4));
+    }
+
+    #[test]
+    fn later_title_step_cancels_pending_but_preserves_committed_until_submission() {
+        let info = HostWrittenInfo {
+            at: 0xf000_0000_0000_0000,
+            bytes: 0x2000,
+            width: 64,
+            height: 64,
+            layers_levels: 0x10001,
+            format: 28,
+            resource: 0x1234,
+        };
+        let epoch = Arc::new(AtomicU64::new(3));
+        let pending = super::HostWrittenRecord {
+            info,
+            token: 41,
+            generation: 9,
+            baseline: 7,
+            submission: 0,
+            list_epoch: epoch.clone(),
+            list_generation: 3,
+            copy: Weak::new(),
+        };
+        assert!(pending_host_write_matches(Some(&pending), 41, 9, &epoch, 3, 9));
+        epoch.fetch_add(1, AcqRel);
+        let later_generation = epoch.load(Relaxed);
+        assert!(!pending_host_write_matches(Some(&pending), 41, 9, &epoch, 3, 9));
+
+        let committed = super::HostWrittenRecord {
+            submission: 1,
+            ..pending
+        };
+        let other_epoch = Arc::new(AtomicU64::new(1));
+        let other = super::HostWrittenRecord {
+            info: HostWrittenInfo { at: info.at + 0x4000, resource: 0x5678, ..info },
+            token: 42,
+            generation: 10,
+            baseline: 8,
+            submission: 1,
+            list_epoch: other_epoch.clone(),
+            list_generation: 1,
+            copy: Weak::new(),
+        };
+        let unrelated = super::HostWrittenRecord {
+            info: HostWrittenInfo { at: info.at + 0x8000, resource: 0x9abc, ..info },
+            token: 43,
+            generation: 11,
+            baseline: 9,
+            submission: 1,
+            list_epoch: other_epoch.clone(),
+            list_generation: 1,
+            copy: Weak::new(),
+        };
+        let pending_other = super::HostWrittenRecord {
+            info: HostWrittenInfo { at: info.at + 0x5000, resource: 0xdef0, ..info },
+            token: 45,
+            generation: 13,
+            baseline: 11,
+            submission: 0,
+            list_epoch: other_epoch.clone(),
+            list_generation: 1,
+            copy: Weak::new(),
+        };
+        let later = super::HostWrittenRecord {
+            info: HostWrittenInfo { at: info.at + 0x10000, resource: 0x8888, ..info },
+            token: 44,
+            generation: 12,
+            baseline: 10,
+            submission: 0,
+            list_epoch: epoch.clone(),
+            list_generation: later_generation,
+            copy: Weak::new(),
+        };
+        {
+            let mut map = super::HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+            map.insert((info.at, 40), super::HostWrittenRecord {
+                info, token: 40, generation: 9, baseline: 7, submission: 0,
+                list_epoch: epoch.clone(), list_generation: 3, copy: Weak::new(),
+            });
+            map.insert((info.at, 41), committed);
+            map.insert((other.info.at, 42), other);
+            map.insert((unrelated.info.at, 43), unrelated);
+            map.insert((pending_other.info.at, 45), pending_other);
+            map.insert((later.info.at, 44), later);
+        }
+        invalidate_host_written_list(&epoch, later_generation);
+        {
+            let map = super::HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!map.contains_key(&(info.at, 40)));
+            assert!(map.contains_key(&(info.at, 41)));
+            assert!(map.contains_key(&(info.at + 0x4000, 42)));
+            assert!(map.contains_key(&(info.at + 0x8000, 43)));
+            assert!(map.contains_key(&(info.at + 0x5000, 45)));
+            assert!(map.contains_key(&(info.at + 0x10000, 44)));
+        }
+        super::invalidate_committed_host_written_range(info.at as usize, info.bytes as usize);
+        assert!(!super::HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&(info.at, 41)));
+        super::invalidate_committed_host_written_range((info.at + 0x4100) as usize, 0x1000);
+        let mut map = super::HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!map.contains_key(&(info.at + 0x4000, 42)));
+        assert!(map.contains_key(&(info.at + 0x8000, 43)));
+        assert!(map.contains_key(&(info.at + 0x5000, 45)));
+        assert!(map.contains_key(&(info.at + 0x10000, 44)));
+        drop(map);
+        super::invalidate_host_written_range((info.at + 0x5100) as usize, 0x100);
+        let mut map = super::HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!map.contains_key(&(info.at + 0x5000, 45)));
+        map.remove(&(info.at + 0x8000, 43));
+        map.insert((info.at + 0xc000, 46), super::HostWrittenRecord {
+            info: HostWrittenInfo { at: info.at + 0xc000, resource: 0x1357, ..info },
+            token: 46,
+            generation: 14,
+            baseline: 12,
+            submission: 1,
+            list_epoch: other_epoch.clone(),
+            list_generation: 1,
+            copy: Weak::new(),
+        });
+        map.insert((info.at + 0xe000, 47), super::HostWrittenRecord {
+            info: HostWrittenInfo { at: info.at + 0xe000, resource: 0x2468, ..info },
+            token: 47,
+            generation: 15,
+            baseline: 13,
+            submission: 0,
+            list_epoch: other_epoch,
+            list_generation: 1,
+            copy: Weak::new(),
+        });
+        drop(map);
+        super::invalidate_committed_all_host_written();
+        let mut map = super::HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!map.contains_key(&(info.at + 0xc000, 46)));
+        assert!(map.contains_key(&(info.at + 0xe000, 47)));
+        map.remove(&(info.at + 0xe000, 47));
+        assert!(pending_host_write_matches(map.get(&(info.at + 0x10000, 44)), 44, 12, &epoch, later_generation, 12));
+        map.remove(&(info.at + 0x10000, 44));
+        map.insert((info.at + 0x12000, 48), super::HostWrittenRecord {
+            info: HostWrittenInfo { at: info.at + 0x12000, resource: 0x3579, ..info },
+            token: 48,
+            generation: 16,
+            baseline: 14,
+            submission: 1,
+            list_epoch: Arc::new(AtomicU64::new(1)),
+            list_generation: 1,
+            copy: Weak::new(),
+        });
+        map.insert((info.at + 0x14000, 49), super::HostWrittenRecord {
+            info: HostWrittenInfo { at: info.at + 0x14000, resource: 0x468a, ..info },
+            token: 49,
+            generation: 17,
+            baseline: 15,
+            submission: 0,
+            list_epoch: Arc::new(AtomicU64::new(1)),
+            list_generation: 1,
+            copy: Weak::new(),
+        });
+        drop(map);
+        super::invalidate_host_written_range(usize::MAX - 4, 16);
+        assert!(super::HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    }
+
+    #[test]
+    fn partial_texture_copy_preserves_its_box_and_uploads_the_rest_of_each_mip() {
+        let written = [super::TextureWriteRegion {
+            subresource: 0,
+            left: 16,
+            top: 16,
+            front: 0,
+            right: 32,
+            bottom: 32,
+            back: 1,
+        }];
+        let boxes = upload_boxes(64, 64, 1, &written, 1);
+        let area: u32 = boxes.iter().map(|piece| {
+            (piece.right - piece.left) * (piece.bottom - piece.top) * (piece.back - piece.front)
+        }).sum();
+        assert_eq!(area, 64 * 64 - 16 * 16);
+        assert!(!boxes.iter().any(|piece| {
+            piece.left < 32 && 16 < piece.right
+                && piece.top < 32 && 16 < piece.bottom
+                && piece.front < 1 && 0 < piece.back
+        }));
+
+        // The next mip has no write record, so its complete footprint uploads.
+        assert_eq!(upload_boxes(32, 32, 1, &[], 1), vec![UploadBox {
+            left: 0, top: 0, front: 0, right: 32, bottom: 32, back: 1,
+        }]);
+    }
+
+    #[test]
+    fn overlapping_write_boxes_are_subtracted_and_unaligned_blocks_fail_closed() {
+        let written = [
+            super::TextureWriteRegion { subresource: 0, left: 8, top: 8, front: 0, right: 24, bottom: 24, back: 1 },
+            super::TextureWriteRegion { subresource: 0, left: 16, top: 16, front: 0, right: 32, bottom: 32, back: 1 },
+        ];
+        let boxes = upload_boxes(64, 64, 1, &written, 1);
+        let area: u32 = boxes.iter().map(|piece| (piece.right - piece.left) * (piece.bottom - piece.top)).sum();
+        assert_eq!(area, 64 * 64 - (16 * 16 + 16 * 16 - 8 * 8));
+
+        let unaligned = [super::TextureWriteRegion {
+            subresource: 0, left: 2, top: 0, front: 0, right: 10, bottom: 8, back: 1,
+        }];
+        assert!(upload_boxes(64, 64, 1, &unaligned, 4).is_empty());
+    }
 }
 
 #[cfg(test)]

@@ -92,6 +92,10 @@ impl Slots {
 /// (profile thin-2).
 struct Made {
     keys: Vec<std::sync::atomic::AtomicU64>,
+    /// The native host-copy serial actually held by each made texture slot.
+    /// Record keys alone survive host-resource replacement at the same title
+    /// descriptor address.
+    serials: Vec<std::sync::atomic::AtomicU64>,
     locks: [Mutex<()>; Self::LOCKS],
 }
 
@@ -101,7 +105,9 @@ impl Made {
     fn new(count: usize) -> Self {
         let mut keys = Vec::new();
         keys.resize_with(count, Default::default);
-        Made { keys, locks: [const { Mutex::new(()) }; Self::LOCKS] }
+        let mut serials = Vec::new();
+        serials.resize_with(count, Default::default);
+        Made { keys, serials, locks: [const { Mutex::new(()) }; Self::LOCKS] }
     }
 
     /// The lock slot `index` is made under. Neighbours have different ones.
@@ -119,6 +125,17 @@ impl Made {
             k.store(key, std::sync::atomic::Ordering::Release);
         }
     }
+
+    fn get_serial(&self, index: u32) -> Option<u64> {
+        Some(self.serials.get(index as usize)?.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Under the slot's lock.
+    fn set_serial(&self, index: u32, serial: u64) {
+        if let Some(s) = self.serials.get(index as usize) {
+            s.store(serial, std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -128,7 +145,8 @@ pub(crate) struct HostHeap {
     /// list resetting after a title heap was replaced at the same address does
     /// not free slots belonging to the new heap.
     id: u64,
-    // Worker callbacks can outlive this heap; they own only the token.
+    // Worker callbacks may outlive the title heap. They own this token,
+    // never a pointer to the heap or a reference to its descriptor memory.
     flip_alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
@@ -329,6 +347,9 @@ struct Flip {
     index: u32,
     handle: u64,
     key: u64,
+    /// Only an ahead flip is tied to a particular worker-owned native
+    /// texture. An older completion must not publish a replacement.
+    ahead_serial: Option<(u64, bool)>,
     /// The frame it was asked in, of a slot that shows nothing of the
     /// texture until then ([`HostHeap::texture_slot_show_after`]).
     late: Option<u64>,
@@ -390,8 +411,8 @@ fn begun_before(view: &View) -> Option<u64> {
     let View::Shader(resource, _) = shader else {
         return None;
     };
-    let texture = crate::resource::host_resource(resource as crate::object::This)?;
-    crate::pool::begun_before(texture)
+    let copy = crate::resource::static_copy(resource as crate::object::This)?;
+    crate::pool::begun_before(&copy.texture)
 }
 
 /// Slots shown late ([`show_after`]), the frames they waited, the longest;
@@ -569,8 +590,8 @@ impl PendingListFlipLoan {
         if pending[pos].flip.after == 0 {
             pending[pos].loaned = false;
         } else {
-            // The original list entered submission during the bake. Keep
-            // its reserved serial and the existing FINISHED publication gate.
+            // The original submitted during the bake. Transfer its exact
+            // fence-qualified flip, rather than restoring an unsubmitted one.
             let entry = pending.swap_remove(pos);
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(entry.flip);
         }
@@ -650,7 +671,9 @@ impl Drop for PendingFlipGuard {
     }
 }
 
-// Serialize late worker completion with retirement of the exact heap.
+// Serialize late worker completion with destruction of the exact heap.
+// Failed jobs still enqueue a retry request for a live heap; the existing
+// serial-qualified publication gate refuses their unproved texture.
 fn enqueue_worker_flip(alive: &std::sync::atomic::AtomicBool, flip: Flip) {
     let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
     if alive.load(std::sync::atomic::Ordering::Acquire) {
@@ -659,7 +682,8 @@ fn enqueue_worker_flip(alive: &std::sync::atomic::AtomicBool, flip: Flip) {
 }
 
 fn retire_flip_heap(heap: u64, alive: &std::sync::atomic::AtomicBool) {
-    // Same lock order as submission and loan restoration.
+    // Same lock order as submission and loan restoration. A pending
+    // callback cannot promote an entry once this heap has retired.
     let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
     pending.retain(|p| p.flip.heap != heap);
     PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
@@ -1599,6 +1623,23 @@ impl TextureQueue {
         SERVED[which + 1].fetch_add(frames, Relaxed);
         SERVED[which + 2].fetch_max(frames, Relaxed);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cpu_cross_consumer_flip_retry_has_new_generation() {
+    let mut queue = TextureQueue::default();
+    queue.written(7, 10, 10, false);
+    let old = queue.due(10, 1)[0].1;
+    queue.done(7, old);
+    queue.written(7, 11, 12, false);
+    assert!(queue.due(11, 1).is_empty());
+    let new = queue.due(12, 1)[0].1;
+    assert_ne!(old, new);
+    queue.done(7, old);
+    assert_eq!(queue.due(12, 1), vec![(7, new)]);
+    queue.done(7, new);
+    assert!(queue.due(12, 1).is_empty());
 }
 
 /// Slots of textures picked by index the pass served for the first time,
@@ -2742,8 +2783,11 @@ impl HostHeap {
         if key == 0 || self.made.get(index) != Some(key) {
             return false;
         }
+        let expected = view_at(i, generation).and_then(|view| descriptor_candidate_serial(&view)).unwrap_or(0);
         let _made = self.made.lock(index);
-        self.made.get(index) == Some(key) && self.kept_in(index).is_some()
+        self.made.get(index) == Some(key)
+            && self.made.get_serial(index) == Some(expected)
+            && self.kept_in(index).is_some()
     }
 
     /// Levels on demand (`crate::tiles`): makes again the host slots of the
@@ -2843,9 +2887,10 @@ impl HostHeap {
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
-            if let Some(kept) = make(&view, self.at(slot)) {
+            if let Some((kept, serial)) = make_twinned_capture_for(&view, self.at(slot), None, None, true) {
                 self.put(slot);
                 self.keep(slot, kept);
+                self.made.set_serial(slot, serial.unwrap_or(0));
                 remade += 1;
             }
         }
@@ -2912,33 +2957,37 @@ impl HostHeap {
     /// until then it shows what it showed. (Made at once, the frames on the
     /// card read the new view before its levels were filled.)
     pub(crate) fn texture_slot_flip(&self, list: &crate::host::HostList, index: u32, handle: u64) {
-        self.flip(list, index, handle, None);
+        self.flip(list, index, handle, record_key(handle), None);
     }
 
     /// The same of a slot that shows nothing of the texture the record at
     /// `handle` views, or something else: until then it shows the neutral
     /// texture ([`show_after`]).
     pub(crate) fn texture_slot_show_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
-        if self.show_later(index, handle) {
-            self.flip(list, index, handle, Some(crate::frame::current()));
+        let key = record_key(handle);
+        let serial = view_at(key as u32, (key >> 32) as u32).and_then(|view| descriptor_candidate_serial(&view));
+        if self.show_later(index, handle, key, serial) {
+            self.flip(list, index, handle, key, Some(crate::frame::current()));
         }
     }
 
     /// What slot `index` shows until the texture the record at `handle` views
     /// is shown. False: it shows it, or there is none.
-    fn show_later(&self, index: u32, handle: u64) -> bool {
+    fn show_later(&self, index: u32, handle: u64, key: u64, expected_serial: Option<u64>) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        let key = record_key(handle);
         let view = view_at(key as u32, (key >> 32) as u32);
         let (true, Some(view)) = (key != 0, view) else {
             return false;
         };
         let stale = {
             let _made = self.made.lock(index);
+            if record_key(handle) != key {
+                return false;
+            }
             let Some(shown) = self.made.get(index) else {
                 return false;
             };
-            if shown == key {
+            if descriptor_identity_matches(shown, key, self.made.get_serial(index), expected_serial) {
                 return false;
             }
             // (As `mirror`.)
@@ -2953,6 +3002,7 @@ impl HostHeap {
                 note_before(index, shown, "neutral");
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
+                self.made.set_serial(index, 0);
                 let kept = neutral_for(&view, self.at(index));
                 self.put(index);
                 self.clear_twin(index);
@@ -2967,15 +3017,16 @@ impl HostHeap {
 
     /// [`HostHeap::texture_slot_show_after`] of a texture whose upload `job`
     /// makes: shown when that has run.
-    pub(crate) fn texture_slot_show_ahead(&self, job: &crate::texture::ahead::Job, index: u32, handle: u64) {
-        if !self.show_later(index, handle) {
+    pub(crate) fn texture_slot_show_ahead(&self, job: &crate::texture::ahead::Job, index: u32, handle: u64, key: u64) {
+        if !self.show_later(index, handle, key, Some(job.serial())) {
             return;
         }
-        let (heap, key) = (self.id, record_key(handle));
+        let heap = self.id;
         let late = Some(crate::frame::current());
+        let serial = job.serial();
         let alive = self.flip_alive.clone();
-        job.then(move || {
-            let flip = Flip { after: 0, heap, index, handle, key, late };
+        job.then_for(Some((heap, index, key)), move |_success| {
+            let flip = Flip { after: 0, heap, index, handle, key, late, ahead_serial: Some((serial, true)) };
             enqueue_worker_flip(&alive, flip);
         });
     }
@@ -2984,6 +3035,11 @@ impl HostHeap {
     /// a moment ago is shown after the draw's list ([`show_after`]; the draw
     /// reads the table's dynamic slots).
     pub(crate) fn mirror_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
+        if let Some(view) = super::view(handle)
+            && deferred_ahead_view(&view)
+        {
+            return self.texture_slot_show_after(list, index, handle);
+        }
         if show_after()
             && !crate::texture::BAKING.get()
             && index < self.count
@@ -2999,9 +3055,22 @@ impl HostHeap {
         self.mirror(index, handle, true);
     }
 
-    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, late: Option<u64>) {
+    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, late: Option<u64>) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
-        let (heap, key) = (self.id, record_key(handle));
+        let heap = self.id;
+        if key == 0 || record_key(handle) != key {
+            return;
+        }
+        let publication = view_at(key as u32, (key >> 32) as u32).and_then(|view| {
+            let first = view_first_mip(&view);
+            let View::Shader(resource, _) = placed_texture(&view).unwrap_or(view) else { return None };
+            let copy = crate::resource::existing_copy(resource as crate::object::This)?;
+            (list.texture_prepared(copy.serial, first)).then_some((copy.serial, false))
+        });
+        if publication.is_none() && view_at(key as u32, (key >> 32) as u32).is_some_and(|v| deferred_ahead_view(&v)) {
+            self.retry_publication(index, handle, key);
+            return;
+        }
         let id = NEXT_PENDING_FLIP.fetch_add(1, Relaxed);
         let origin = (std::ptr::from_ref(list) as usize, list.epoch());
         {
@@ -3009,15 +3078,13 @@ impl HostHeap {
             pending.push(PendingListFlip {
                 id,
                 origin,
-                flip: Flip { after: 0, heap, index, handle, key, late },
+                flip: Flip { after: 0, heap, index, handle, key, late, ahead_serial: publication },
                 loaned: false,
             });
             PENDING_LIST_COUNT.store(pending.len(), Release);
         }
         let guard = PendingFlipGuard(std::sync::atomic::AtomicU64::new(id));
-        // Existing deferred-host callback runs under the submission lock.
-        // Keep its original serial and FINISHED gate; do not publish on loan restoration.
-        list.defer_host(move || guard.submitted(crate::host::submissions().0));
+        list.defer_after_submit(move |submission| guard.submitted(submission));
     }
 
     /// Whether any deferred slot flip or view remake for this heap requires
@@ -3078,27 +3145,31 @@ impl HostHeap {
     /// Exposes the real host descriptor for slot `index` after its synchronous
     /// bake upload has completed on the GPU, updating `Spans`/stride tracking
     /// without re-queuing the slot in `TextureQueue`.
-    pub(crate) fn publish_uploaded_slot(&self, index: u32, handle: u64, key: u64) -> bool {
+    pub(crate) fn publish_uploaded_slot(&self, index: u32, handle: u64, key: u64, serial: Option<u64>) -> bool {
         if index >= self.count || key == 0 {
             return false;
         }
         let (published, stale) = {
             let _made = self.made.lock(index);
-            if self.made.get(index) == Some(key) {
-                return false;
-            }
             if record_key(handle) != key {
                 return false;
             }
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 return false;
             };
+            let expected_serial = serial.or_else(|| descriptor_candidate_serial(&view));
+            if descriptor_identity_matches(
+                self.made.get(index).unwrap_or(0), key, self.made.get_serial(index), expected_serial,
+            ) {
+                return false;
+            }
             let stale = self.note_buffer(index, Some(&view), true);
-            if let Some(kept) = make(&view, self.at(index)) {
+            if let Some((kept, made_serial)) = make_twinned_capture_for(&view, self.at(index), None, serial.map(|s| (s, false)), true) {
                 self.put(index);
                 self.quick_is(index, 0);
                 self.clear_twin(index);
                 self.made.set(index, key);
+                self.made.set_serial(index, made_serial.unwrap_or(0));
                 self.keep(index, kept);
                 (true, stale)
             } else {
@@ -3106,7 +3177,20 @@ impl HostHeap {
             }
         };
         self.unmake_stale(index, stale);
+        if !published {
+            self.retry_publication(index, handle, key);
+        }
         published
+    }
+
+    /// A failed or stale serial is never retried with its old proof.
+    /// Return the current descriptor record to the original texture pass
+    /// for a new admission, snapshot and completion.
+    fn retry_publication(&self, index: u32, handle: u64, key: u64) {
+        if record_key(handle) == key && key != 0 {
+            let frame = crate::frame::current();
+            self.queue(super::queue_site::WRITE).written(index, frame, frame + 1, false);
+        }
     }
 
     /// Makes the slots whose new view's upload has run
@@ -3144,9 +3228,6 @@ impl HostHeap {
             let Some(shown) = self.made.get(f.index) else {
                 continue;
             };
-            if shown == f.key {
-                continue;
-            }
             // Written again since, or made null: that write is in the queue.
             // (A slot shown late is null until now.)
             let view = view_at(f.key as u32, (f.key >> 32) as u32);
@@ -3156,6 +3237,11 @@ impl HostHeap {
                 LATE[4].fetch_add(u64::from(f.late.is_some()), Relaxed);
                 continue;
             };
+            let expected_serial = f.ahead_serial.map(|(serial, _)| serial)
+                .or_else(|| descriptor_candidate_serial(&view));
+            if descriptor_identity_matches(shown, f.key, self.made.get_serial(f.index), expected_serial) {
+                continue;
+            }
             // Its memory went meanwhile: the texture pass finds that.
             if f.late.is_some()
                 && let View::Placed(_, resource, desc) = &view
@@ -3164,10 +3250,11 @@ impl HostHeap {
                 let len = crate::resource::placed_bytes(resource).unwrap_or(1);
                 if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
                     LATE[4].fetch_add(1, Relaxed);
+                    self.retry_publication(f.index, f.handle, f.key);
                     continue;
                 }
             }
-            if let Some(kept) = make(&view, self.at(f.index)) {
+            if let Some((kept, serial)) = make_twinned_capture_for(&view, self.at(f.index), None, f.ahead_serial, true) {
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
                 self.put(f.index);
@@ -3175,6 +3262,7 @@ impl HostHeap {
                 let was = shown;
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
+                self.made.set_serial(f.index, serial.unwrap_or(0));
                 self.keep(f.index, kept);
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
@@ -3197,6 +3285,8 @@ impl HostHeap {
                 } else {
                     flipped += 1;
                 }
+            } else {
+                self.retry_publication(f.index, f.handle, f.key);
             }
         }
         FLIPPED[0].fetch_add(flipped as u64, Relaxed);
@@ -3220,6 +3310,7 @@ impl HostHeap {
             return;
         };
         self.made.set(index, 0);
+        self.made.set_serial(index, 0);
         if key == 0 {
             return;
         }
@@ -3576,8 +3667,12 @@ impl HostHeap {
 
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
-    pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
+    pub(crate) fn make_at(&self, index: u32, view: &View) -> Option<u64> {
+        let made = make_twinned_capture(view, self.at(index), self.twin(index));
+        let (kept, serial) = match made {
+            Some((kept, serial)) => (Some(kept), serial),
+            None => (None, None),
+        };
         if kept.is_none() {
             null_for(view, self.at(index));
         }
@@ -3585,6 +3680,7 @@ impl HostHeap {
         self.twin_made(index, kept.is_some() && twinned(view));
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
         self.keep(index, kept.flatten());
+        serial
     }
 
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
@@ -3615,17 +3711,27 @@ impl HostHeap {
                     return None;
                 }
                 let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                let (kept, serial) = make_twinned_capture(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                if !list_local_descriptor_matches(serial, descriptor_serial(&view)) {
+                    return None;
+                }
                 let stride_word = view_stride_word(&view);
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
+                    serial,
                     ready: (0, 0, false),
                     tabled: None,
                 };
                 views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
             }
             let made = &views.made[&words];
+            if !list_local_descriptor_matches(made.listed.serial, descriptor_serial(&made.view)) {
+                // The native resource was replaced after this list-local
+                // descriptor was cached. Let the caller make a fresh
+                // dynamic descriptor instead of copying the stale one.
+                return None;
+            }
             self.copy_from(index, views.slot(made.at));
             if made.twin && twins {
                 self.copy_from(self.raw + index, views.slot(made.at + 1));
@@ -3660,8 +3766,18 @@ impl HostHeap {
             self.put(index);
             self.write_stride(index, 0);
         }
+        self.made.set_serial(index, 0);
         self.clear_twin(index);
         self.keep(index, None);
+    }
+
+    pub(crate) fn make_null_like(&self, index: u32, view: &View) {
+        null_for(view, self.at(index));
+        self.put(index);
+        self.write_stride(index, 0);
+        self.clear_twin(index);
+        self.keep(index, None);
+        self.made.set_serial(index, 0);
     }
 
     /// Where the raw twin of slot `index` is made.
@@ -4063,6 +4179,17 @@ impl HostHeap {
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
+        // A quick hit must not bypass the pending/recovery gate merely
+        // because this record was mirrored before its host-copy identity
+        // changed. The locked path below repeats this check for races.
+        if tag == VIEW_TAG
+            && let Some(view) = view_at(i, generation)
+            && deferred_ahead_view(&view)
+        {
+            self.show_later(index, handle, key, descriptor_candidate_serial(&view));
+            self.retry_publication(index, handle, key);
+            return Some(view);
+        }
         // Made from this record, and nothing has changed it: most of the
         // asks, from five recording threads, behind one lock while another
         // held it to make a descriptor (15 % of a recording thread's time in
@@ -4071,6 +4198,7 @@ impl HostHeap {
             && quick_mirror()
             && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
             && let Some(view) = view_at(i, generation)
+            && self.made.get_serial(index) == Some(descriptor_candidate_serial(&view).unwrap_or(0))
         {
             return Some(view);
         }
@@ -4091,7 +4219,14 @@ impl HostHeap {
             }
             return None;
         };
-        if shown != key {
+        let candidate_serial = descriptor_candidate_serial(&view).unwrap_or(0);
+        if deferred_ahead_view(&view) {
+            drop(held);
+            self.show_later(index, handle, key, Some(candidate_serial));
+            self.retry_publication(index, handle, key);
+            return Some(view);
+        }
+        if shown != key || self.made.get_serial(index) != Some(candidate_serial) {
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
@@ -4165,13 +4300,14 @@ impl HostHeap {
                     note_before(index, shown, "neutral, new texture");
                     self.quick_is(index, 0);
                     self.made.set(index, 0);
+                    self.made.set_serial(index, 0);
                     let kept = neutral_for(&view, self.at(index));
                     self.put(index);
                     self.clear_twin(index);
                     self.keep(index, kept);
                 }
                 let late = Some(crate::frame::current());
-                let flip = Flip { after, heap: self.id, index, handle, key, late };
+                let flip = Flip { after, heap: self.id, index, handle, key, late, ahead_serial: None };
                 FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
                 NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 drop(held);
@@ -4183,12 +4319,23 @@ impl HostHeap {
                 note_before(index, shown, if later { "null, waits" } else { "at once" });
             }
             self.quick_is(index, 0);
-            self.made.set(index, if later { 0 } else { key });
-            let kept = if later {
+            let made = if later {
                 None
             } else {
-                make_twinned(&view, self.at(index), self.twin(index))
+                make_twinned_capture_for(&view, self.at(index), self.twin(index), None, true)
             };
+            let (kept, serial) = match made {
+                Some((kept, serial)) => (Some(kept), serial),
+                None => (None, None),
+            };
+            if kept.is_none() && deferred_ahead_view(&view) {
+                drop(held);
+                self.show_later(index, handle, key, descriptor_candidate_serial(&view));
+                self.retry_publication(index, handle, key);
+                return Some(view);
+            }
+            self.made.set(index, if later { 0 } else { key });
+            self.made.set_serial(index, if later { 0 } else { serial.unwrap_or(0) });
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
             }
@@ -5017,6 +5164,7 @@ fn constant_bytes(size: u32) -> u32 {
 
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
+#[cfg(test)]
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
     make_twinned(view, at, None)
 }
@@ -5029,6 +5177,111 @@ fn make_twinned(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
+    make_twinned_for(view, at, twin, None, false)
+}
+
+/// Makes a dynamic/list-local descriptor and returns the exact native
+/// texture serial it was built from, if it was a texture view.
+fn make_twinned_capture(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<(Kept, Option<u64>)> {
+    make_twinned_capture_for(view, at, twin, None, false)
+}
+
+fn make_twinned_capture_for(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    ahead_serial: Option<(u64, bool)>,
+    static_slot: bool,
+) -> Option<(Kept, Option<u64>)> {
+    let mut serial = None;
+    let kept = make_twinned_record(view, at, twin, ahead_serial, static_slot, &mut serial)?;
+    Some((kept, serial))
+}
+
+pub(crate) fn deferred_ahead_view(view: &View) -> bool {
+    let resource = match view {
+        View::Shader(resource, _) => Some(*resource as crate::object::This),
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            crate::resource::texture_at_made(address, resource)
+        }
+        _ => None,
+    };
+    resource.is_some_and(crate::resource::ahead_publication_deferred)
+}
+
+pub(crate) fn descriptor_serial(view: &View) -> Option<u64> {
+    descriptor_candidate_serial(view)
+}
+
+/// The current candidate serial without admitting it to an ordinary
+/// consumer. Used only to compare a prior static descriptor with the exact
+/// identity a worker or recovery is about to publish.
+fn descriptor_candidate_serial(view: &View) -> Option<u64> {
+    let resource = match view {
+        View::Shader(resource, _) => *resource as crate::object::This,
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            crate::resource::texture_at_made(address, resource)?
+        }
+        _ => return None,
+    };
+    crate::resource::existing_copy(resource).map(|copy| copy.serial)
+}
+
+fn descriptor_identity_matches(
+    shown_key: u64,
+    key: u64,
+    shown_serial: Option<u64>,
+    expected_serial: Option<u64>,
+) -> bool {
+    shown_key == key && expected_serial.is_some() && shown_serial == expected_serial
+}
+
+pub(crate) fn view_first_mip(view: &View) -> u32 {
+    let placed = placed_texture(view);
+    match placed.as_ref().unwrap_or(view) {
+        View::Shader(_, Some(desc)) => crate::resource::first_mip(desc),
+        View::Placed(_, _, desc) => crate::resource::first_mip(desc),
+        _ => 0,
+    }
+}
+
+fn list_local_descriptor_matches(cached: Option<u64>, current: Option<u64>) -> bool {
+    cached == current
+}
+
+pub(crate) fn dynamic_descriptor_ready(expected: Option<u64>, current: Option<u64>, prepared: bool) -> bool {
+    expected.is_some() && expected == current && prepared
+}
+
+fn make_twinned_for(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    ahead_serial: Option<(u64, bool)>,
+    static_slot: bool,
+) -> Option<Kept> {
+    make_twinned_record(view, at, twin, ahead_serial, static_slot, &mut None)
+}
+
+fn make_twinned_record(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    ahead_serial: Option<(u64, bool)>,
+    static_slot: bool,
+    made_serial: &mut Option<u64>,
+) -> Option<Kept> {
+    // Ahead completion applies only to a shader view of the exact texture,
+    // including a placed shader view which resolves to it.
+    if ahead_serial.is_some() && !matches!(view, View::Shader(..) | View::Placed(false, ..)) {
+        return None;
+    }
     let host = host()?;
     let device = &host.device;
     match view {
@@ -5057,7 +5310,13 @@ fn make_twinned(
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
-            if let Some(copy) = crate::resource::host_copy(resource) {
+            let copy = match ahead_serial {
+                Some((serial, worker)) => Some(crate::resource::publication_copy(resource, serial, worker)?),
+                None if static_slot => crate::resource::static_copy(resource),
+                None => crate::resource::host_copy(resource),
+            };
+            if let Some(copy) = copy {
+                *made_serial = Some(copy.serial);
                 let texture = &copy.texture;
                 // The title's views of textures with a stencil plane, as it
                 // describes them (format, dimension, component mapping, a
@@ -5209,7 +5468,10 @@ fn make_twinned(
         }
         View::Placed(unordered, resource, desc) => {
             if let Some(view) = placed_texture(view) {
-                return make(&view, at);
+                return make_twinned_record(&view, at, None, ahead_serial, static_slot, made_serial);
+            }
+            if ahead_serial.is_some() {
+                return None;
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
@@ -5774,6 +6036,19 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_dynamic_and_list_local_descriptors_require_exact_serial_and_preparation() {
+        assert!(dynamic_descriptor_ready(Some(11), Some(11), true));
+        assert!(!dynamic_descriptor_ready(Some(11), Some(11), false));
+        assert!(!dynamic_descriptor_ready(Some(11), Some(12), true));
+        assert!(list_local_descriptor_matches(Some(21), Some(21)));
+        assert!(!list_local_descriptor_matches(Some(21), Some(22)));
+        assert!(!list_local_descriptor_matches(None, Some(22)));
+        assert!(!descriptor_identity_matches(7, 7, Some(11), Some(12)));
+        assert!(descriptor_identity_matches(7, 7, Some(11), Some(11)));
+        assert!(!descriptor_identity_matches(7, 8, Some(11), Some(11)));
+    }
 
     fn rr(size: u64, offset: u64, len: u64) -> (Option<(u64, u32)>, Option<Cut>) {
         let (range, cut) = raw_range(size, offset, len);
@@ -7040,6 +7315,8 @@ mod tests {
 pub(crate) struct Listed {
     pub(crate) kind: Option<victory_shader::native::ResourceType>,
     pub(crate) texture: bool,
+    /// Exact host-copy identity the cached descriptor names.
+    pub(crate) serial: Option<u64>,
     /// Read at this epoch of the list ([`crate::host::HostList::epoch`]) with
     /// this depth target tested: up to date; and whether it is that target's.
     pub(crate) ready: (u64, usize, bool),
@@ -7147,7 +7424,7 @@ mod bake_flip_tests {
             id,
             origin: (0x1234, 9),
             flip: Flip { after: 0, heap, index: 17, handle: 0, key: 22,
-                late: Some(3) },
+                late: Some(3), ahead_serial: Some((42, false)) },
             loaned: false,
         });
         PENDING_LIST_COUNT.store(pending.len(), Release);
@@ -7168,13 +7445,17 @@ mod bake_flip_tests {
         let (new, new_id, new_guard) = loan_fixture();
         let alive = std::sync::Arc::new(AtomicBool::new(true));
         let replacement_alive = AtomicBool::new(true);
-        let flip = |heap| Flip { after: 0, heap, index: 17, handle: 0, key: 22, late: Some(3) };
+        let flip = |heap| Flip { after: 0, heap, index: 17, handle: 0, key: 22,
+            late: Some(3), ahead_serial: Some((42, true)) };
+        // Same descriptor index/key, different heap instance. A queued
+        // worker result and an outstanding list loan both belong to old.
         enqueue_worker_flip(&alive, flip(old));
         enqueue_worker_flip(&replacement_alive, flip(new));
         NEW_PENDING.lock().unwrap().extend([(old, 17, 22), (new, 17, 22)]);
         let loan = loan_pending_list_flips(old).pop().unwrap();
         retire_flip_heap(old, &alive);
         assert!(!alive.load(Ordering::Acquire));
+        // Actual originating submission and bake restoration arrive late.
         guard.submitted(81);
         loan.restore();
         enqueue_worker_flip(&alive, flip(old));
@@ -7213,7 +7494,7 @@ mod bake_flip_tests {
         let loan = loans.pop().unwrap();
         assert_eq!(loan.origin, (0x1234, 9));
         assert!(loan_pending_list_flips(heap).is_empty(), "another bake cannot borrow it");
-        // Actual deferred-host guard, fired while the request is borrowed.
+        // Actual after-submit guard, fired while the request is borrowed.
         guard.submitted(81);
         guard.submitted(999); // an Fn callback must remain one-shot
         drop(guard); // disarmed guard must not cancel the loan
@@ -7222,6 +7503,7 @@ mod bake_flip_tests {
         let ready = fixture_flips(heap);
         assert_eq!(ready.len(), 1);
         assert_eq!((ready[0].after, ready[0].index, ready[0].key), (81, 17, 22));
+        assert_eq!(ready[0].ahead_serial, Some((42, false)));
         assert!(take_pending_list_flip(id).is_none());
         assert!(loan_pending_list_flips(heap).is_empty());
     }
@@ -7270,6 +7552,7 @@ mod bake_flip_tests {
         assert!(take_pending_list_flip(id).is_none());
         assert!(fixture_flips(heap).is_empty());
     }
+
     #[test]
     fn pending_list_flips_promote_once_and_clean_up() {
         let heap = 0xdead_beefu64;
@@ -7280,13 +7563,13 @@ mod bake_flip_tests {
             pending.push(PendingListFlip {
                 id: id1,
                 origin: (1, 1),
-                flip: Flip { after: 0, heap, index: 7, handle: 0, key: 11, late: Some(1) },
+                flip: Flip { after: 0, heap, index: 7, handle: 0, key: 11, late: Some(1), ahead_serial: None },
                 loaned: false,
             });
             pending.push(PendingListFlip {
                 id: id2,
                 origin: (2, 1),
-                flip: Flip { after: 0, heap, index: 8, handle: 0, key: 12, late: Some(1) },
+                flip: Flip { after: 0, heap, index: 8, handle: 0, key: 12, late: Some(1), ahead_serial: None },
                 loaned: false,
             });
             PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
@@ -7309,7 +7592,7 @@ mod bake_flip_tests {
                 pending.push(PendingListFlip {
                     id,
                     origin: (3, 1),
-                    flip: Flip { after: 0, heap, index: idx, handle: 0, key: 20, late: Some(1) },
+                    flip: Flip { after: 0, heap, index: idx, handle: 0, key: 20, late: Some(1), ahead_serial: None },
                     loaned: false,
                 });
             }
@@ -7337,5 +7620,31 @@ mod bake_flip_tests {
         assert_eq!(cb1(), None);
         drop(cb2);
         assert!(take_pending_list_flip(id2).is_none(), "dropping uncalled closure cleans up entry");
+    }
+}
+
+#[cfg(test)]
+mod ahead_descriptor_admission_tests {
+    use super::{dynamic_descriptor_ready, list_local_descriptor_matches};
+
+    #[test]
+    fn dynamic_descriptor_requires_the_exact_serial_and_this_lists_preparation() {
+        assert!(dynamic_descriptor_ready(Some(41), Some(41), true));
+        assert!(!dynamic_descriptor_ready(Some(41), Some(41), false));
+        assert!(!dynamic_descriptor_ready(Some(41), Some(42), true));
+        assert!(!dynamic_descriptor_ready(Some(41), None, true));
+        assert!(!dynamic_descriptor_ready(None, None, true));
+    }
+
+    #[test]
+    fn list_local_cache_hit_rejects_replaced_copy_then_dynamic_fallback_can_recover() {
+        assert!(list_local_descriptor_matches(Some(41), Some(41)));
+        assert!(!list_local_descriptor_matches(Some(41), Some(42)));
+        assert!(!list_local_descriptor_matches(Some(41), None));
+        assert!(list_local_descriptor_matches(None, None));
+        // make_listed returns None on the mismatch; draw::prepare then makes
+        // a fresh dynamic descriptor from serial 42 and checks its own list.
+        assert!(dynamic_descriptor_ready(Some(42), Some(42), true));
+        assert!(!dynamic_descriptor_ready(Some(41), Some(42), true));
     }
 }

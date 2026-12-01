@@ -1106,7 +1106,14 @@ extern "system" fn present(
             None
         };
         let take_copy = |resource: This| {
-            crate::resource::host_copy(resource).map(|copy| {
+            let copy = crate::resource::host_copy(resource)?;
+            // The present worker has no ordinary HostList in which to
+            // recover a refused/abandoned title-memory upload. Do not hand
+            // it an uninitialized native texture.
+            if crate::resource::ahead_publication_deferred(resource) {
+                return None;
+            }
+            Some({
                 let state = crate::resource::host_transition(resource, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before);
                 crate::resource::host_transition(resource, state);
                 // (Lists not translated yet leave it in no state yet: the
@@ -1142,6 +1149,7 @@ extern "system" fn present(
         // SAFETY: the plane lists `count` resources.
         && let resource = unsafe { *plane.resources }
         && let Some(texture) = crate::resource::host_resource(resource)
+        && !crate::resource::ahead_publication_deferred(resource)
         && let Some(host) = crate::host::host()
     {
         const COPY_SOURCE: u32 = 0x800;
@@ -1152,11 +1160,13 @@ extern "system" fn present(
             .flatten()
             .filter(|&over_res| over_res != resource)
             .and_then(|over_res| {
-                crate::resource::host_resource(over_res).map(|over_tex| {
-                    let over_state = crate::resource::host_transition(over_res, COPY_SOURCE)
-                        .map_or(COPY_SOURCE, |(_, before)| before);
-                    (over_res, over_tex, over_state)
-                })
+                let over_tex = crate::resource::host_resource(over_res)?;
+                if crate::resource::ahead_publication_deferred(over_res) {
+                    return None;
+                }
+                let over_state = crate::resource::host_transition(over_res, COPY_SOURCE)
+                    .map_or(COPY_SOURCE, |(_, before)| before);
+                Some((over_res, over_tex, over_state))
             });
         show_planes(
             texture,

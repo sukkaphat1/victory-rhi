@@ -13,7 +13,7 @@
 //! it as any texture.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::{Acquire, AcqRel, Release, Relaxed}};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -26,9 +26,20 @@ use crate::resource::HostTexture;
 /// [`HostTexture::ahead`]: no upload was asked for yet; one is on its way
 /// here; it has run; one was recorded into a list.
 pub(crate) const NONE: u8 = 0;
-const PENDING: u8 = 1;
-const DONE: u8 = 2;
+pub(crate) const PENDING: u8 = 1;
+pub(crate) const DONE: u8 = 2;
 pub(crate) const LISTED: u8 = 3;
+/// This identity cannot be exposed to another queue. It may still be in
+/// use by a worker; ordinary users must create a different host copy.
+const ABANDONED: u8 = 4;
+/// No worker commands were submitted for this identity. A normal list may
+/// retry it, but static descriptors wait for ordinary completion.
+pub(crate) const REFUSED: u8 = 5;
+/// The worker's fence completed, but the snapshot/cache publication did not
+/// qualify; or this is a freshly allocated identity replacing an abandoned
+/// one. Ordinary initialization is a new refresh, not a retry of uncertain
+/// commands. Static descriptors still wait for completion.
+pub(crate) const RECOVERY_NEEDED: u8 = 6;
 
 /// Bytes of title memory on their way at most: past it uploads go into the
 /// lists, as before.
@@ -50,22 +61,82 @@ pub(crate) fn on() -> bool {
 pub(crate) struct Job {
     staging: Arc<Staging>,
     copy: Arc<HostTexture>,
+    /// Holds the guest Resource alive until cache promotion and retirement.
+    _resource: ResourcePin,
     asked: std::time::Instant,
-    /// What to do when it has run; `None`: it has.
-    then: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
+    charge: u64,
+    then: Mutex<Callbacks>,
+}
+
+struct ResourcePin(usize);
+
+impl Drop for ResourcePin {
+    fn drop(&mut self) {
+        crate::resource::resource_release(self.0 as This);
+    }
+}
+
+type Callback = (Option<(u64, u32, u64)>, Box<dyn FnOnce(bool) + Send>);
+
+enum Callbacks {
+    Pending(Vec<Callback>),
+    Completing(Vec<Callback>),
+    Complete(bool),
+}
+
+fn register_callback(then: &Mutex<Callbacks>, key: Option<(u64, u32, u64)>, f: impl FnOnce(bool) + Send + 'static) {
+    let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
+    match &mut *then {
+        Callbacks::Pending(queue) | Callbacks::Completing(queue) => {
+            if key.is_none() || !queue.iter().any(|(old, _)| *old == key) {
+                queue.push((key, Box::new(f)));
+            }
+        }
+        Callbacks::Complete(success) => {
+            let success = *success;
+            drop(then);
+            f(success);
+        }
+    }
+}
+
+// Keep the job registered until callbacks registered during completion have
+// also run. A second completion cannot replace the first terminal outcome.
+fn complete_callbacks(then: &Mutex<Callbacks>, success: bool) {
+    let mut callbacks = {
+        let mut state = then.lock().unwrap_or_else(|e| e.into_inner());
+        let Callbacks::Pending(queue) = &mut *state else { return };
+        let queue = std::mem::take(queue);
+        *state = Callbacks::Completing(Vec::new());
+        queue
+    };
+    loop {
+        for (_, callback) in callbacks {
+            callback(success);
+        }
+        let mut state = then.lock().unwrap_or_else(|e| e.into_inner());
+        let Callbacks::Completing(queue) = &mut *state else { unreachable!() };
+        if queue.is_empty() {
+            *state = Callbacks::Complete(success);
+            return;
+        }
+        callbacks = std::mem::take(queue);
+    }
 }
 
 impl Job {
     /// Calls `f` when the copy has run: now if it has.
+    #[cfg(test)]
     pub(crate) fn then(&self, f: impl FnOnce() + Send + 'static) {
-        let mut then = self.then.lock().unwrap_or_else(|e| e.into_inner());
-        match then.as_mut() {
-            Some(then) => then.push(Box::new(f)),
-            None => {
-                drop(then);
-                f();
-            }
-        }
+        self.then_for(None, move |success| if success { f() });
+    }
+
+    pub(crate) fn serial(&self) -> u64 {
+        self.copy.serial
+    }
+
+    pub(crate) fn then_for(&self, key: Option<(u64, u32, u64)>, f: impl FnOnce(bool) + Send + 'static) {
+        register_callback(&self.then, key, f);
     }
 }
 
@@ -83,6 +154,7 @@ static ON_THEIR_WAY: Mutex<Vec<(u64, Arc<Job>)>> = Mutex::new(Vec::new());
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static LANDED: Condvar = Condvar::new();
 static BYTES: AtomicU64 = AtomicU64::new(0);
+static DISABLED: AtomicBool = AtomicBool::new(false);
 /// Since the start: uploads, bytes, microseconds from the asking until the
 /// copy had run, the longest; askings turned down; waits of lists.
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
@@ -93,52 +165,91 @@ pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
     if on() { claim(resource, first, there) } else { None }
 }
 
+fn worker_allocation_eligible(committed: bool, pooled: bool) -> bool {
+    // The COPY worker is deliberately restricted to independent committed
+    // resources. Pooled placements use the ordinary HostList alias barrier.
+    committed && !pooled
+}
+
+fn worker_state_eligible(state: u32) -> bool {
+    // The worker's COPY list may only touch an independently committed
+    // resource that has never been transitioned or exposed by a HostList.
+    state == 0
+}
+
 fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     #[cfg(all(windows, feature = "diagnostics"))]
     let _census = crate::heapcensus::scope(crate::heapcensus::Sub::TextureQueue);
+    if DISABLED.load(Acquire) {
+        return None;
+    }
     workers()?;
     let turned_down = || {
         STATS[4].fetch_add(1, Relaxed);
         None
     };
-    let copy = crate::resource::host_copy(resource)?;
-    if copy.ahead.load(Relaxed) == PENDING {
+    let copy = crate::resource::ahead_candidate(resource)?;
+    if copy.ahead.load(Acquire) == PENDING {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
     }
     let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
+    // The footprint recorder is proven for a single-plane, single-layer
+    // ordinary 2D texture. Other shapes keep the normal path.
+    let shape = unsafe { copy.texture.GetDesc() };
+    let single_plane = crate::resource::texture_memory(resource)
+        .and_then(|(_, desc)| crate::resource::texture_layout(&desc))
+        .is_some_and(|layout| layout.planes.len() == 1);
     if !crate::residency::allow_staging_growth(false)
         || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
-        || copy.state.load(Relaxed) != 0
+        || !worker_state_eligible(copy.state.load(Relaxed))
         || copy.grown.load(Relaxed)
         || copy.tiled.is_some()
         || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-        || !crate::pool::fresh(&copy.texture)
-        || super::host_wrote(resource as usize)
+        || !worker_allocation_eligible(copy.ahead_committed, copy.pooled)
+        || copy.base != 0
+        || shape.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || shape.DepthOrArraySize != 1
+        || shape.SampleDesc.Count != 1
+        || !single_plane
+        || super::host_wrote_exact(resource as usize, &copy)
         || crate::resource::has_alias_target(resource)
     {
         return turned_down();
     }
-    if copy.ahead.compare_exchange(NONE, PENDING, Relaxed, Relaxed).is_err() {
+    if !reserve(&copy.ahead) {
         return turned_down();
     }
+    if !crate::resource::pin_ahead(resource, copy.serial) {
+        refuse(&copy.ahead);
+        return turned_down();
+    }
+    let resource_pin = ResourcePin(resource as usize);
     super::PICKING.set(Some(there));
-    let staging = super::staging(resource, &copy, first);
+    let staging = super::make_staging(resource, &copy, first, false);
     super::PICKING.set(None);
     let Some(staging) = staging.filter(|s| {
         !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
     }) else {
-        copy.ahead.store(LISTED, Relaxed);
+        refuse(&copy.ahead);
         return turned_down();
     };
-    if super::no_wait() && super::fill_unlocked() {
-        staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
-    }
-    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
-    BYTES.fetch_add(job.staging.read as u64, Relaxed);
+    // Charge actual retained storage, including the destination, before
+    // registering the job. Uncertain submissions retain their charge.
+    let charge = staging.bytes.checked_add(copy.ahead_bytes());
+    let Some(charge) = charge.filter(|&charge| charge_bytes(&BYTES, charge, most)) else {
+        refuse(&copy.ahead);
+        return turned_down();
+    };
+    let job = Arc::new(Job { staging, copy, _resource: resource_pin, charge, asked: std::time::Instant::now(), then: Mutex::new(Callbacks::Pending(Vec::new())) });
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        if DISABLED.load(Acquire) || job.copy.ahead.load(Acquire) != PENDING {
+            BYTES.fetch_sub(charge, AcqRel);
+            refuse(&job.copy.ahead);
+            return turned_down();
+        }
         way.push((job.copy.serial, job.clone()));
         IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
     }
@@ -147,16 +258,24 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
 
 /// Sends a job of [`take`] on its way.
 pub(crate) fn send(job: &Arc<Job>) {
-    QUEUE.0.lock().unwrap_or_else(|e| e.into_inner()).push_back(job.clone());
-    QUEUE.1.notify_one();
+    let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+    if DISABLED.load(Acquire) || job.copy.ahead.load(Acquire) != PENDING {
+        drop(queue);
+        reject(vec![job.clone()]);
+    } else {
+        queue.push_back(job.clone());
+        QUEUE.1.notify_one();
+    }
 }
 
 /// Waits until every upload currently on its way here has finished copying
 /// and run its completion callbacks (queuing slot flips into `FLIPS`).
-/// Returns how many jobs were waited for.
-pub(crate) fn drain() -> usize {
+/// Returns (jobs waited for, jobs without completion at the deadline).
+/// A timed-out identity is abandoned, never declared finished.
+pub(crate) fn drain() -> (usize, usize) {
+    collect_quarantine();
     if IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) == 0 {
-        return 0;
+        return (0, 0);
     }
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let waiting = way.len();
@@ -167,21 +286,156 @@ pub(crate) fn drain() -> usize {
             .unwrap_or_else(|e| e.into_inner())
             .0;
     }
-    waiting
+    let unresolved = way.len();
+    if unresolved != 0 {
+        for (_, job) in way.iter() {
+            abandon(&job.copy.ahead);
+        }
+        drop(way);
+        stop_admissions();
+        LANDED.notify_all();
+    }
+    (waiting, unresolved)
 }
 
-/// A list is about to record an upload into `copy`: one on its way here runs
-/// first, and no other is taken after it.
-pub(crate) fn listed(copy: &HostTexture) {
-    if copy.ahead.compare_exchange(NONE, LISTED, Relaxed, Relaxed) != Err(PENDING) {
+fn reserve(state: &AtomicU8) -> bool {
+    state.compare_exchange(NONE, PENDING, AcqRel, Acquire).is_ok()
+}
+
+fn charge_bytes(bytes: &AtomicU64, charge: u64, limit: u64) -> bool {
+    bytes.fetch_update(AcqRel, Acquire, |old| old.checked_add(charge).filter(|&sum| sum <= limit)).is_ok()
+}
+
+fn refuse(state: &AtomicU8) {
+    let _ = state.compare_exchange(PENDING, REFUSED, AcqRel, Acquire);
+    LANDED.notify_all();
+}
+
+fn completed(state: &AtomicU8) -> bool {
+    state.compare_exchange(PENDING, DONE, AcqRel, Acquire).is_ok()
+}
+
+fn completed_but_stale(state: &AtomicU8) {
+    let _ = state.compare_exchange(PENDING, RECOVERY_NEEDED, AcqRel, Acquire);
+    LANDED.notify_all();
+}
+
+pub(crate) fn finish_admission(state: &AtomicU8, cached: bool) -> bool {
+    if cached {
+        completed(state)
+    } else {
+        // A completed worker copy without a serial-qualified cache handoff
+        // is not exposed; the ordinary list can recover it instead.
+        completed_but_stale(state);
+        false
+    }
+}
+
+fn abandon(state: &AtomicU8) -> bool {
+    state.compare_exchange(PENDING, ABANDONED, AcqRel, Acquire).is_ok()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Admission {
+    Ordinary,
+    Wait,
+    DifferentIdentity,
+}
+
+fn ordinary_admission(state: &AtomicU8) -> Admission {
+    match state.compare_exchange(NONE, LISTED, AcqRel, Acquire) {
+        Ok(_) | Err(DONE | LISTED | REFUSED | RECOVERY_NEEDED) => Admission::Ordinary,
+        Err(PENDING) => Admission::Wait,
+        Err(ABANDONED) => Admission::DifferentIdentity,
+        _ => unreachable!("invalid texture ahead state"),
+    }
+}
+
+/// An already-admitted ordinary owner may record an upload. An inspection
+/// handle (including an abandoned worker's Arc) is not an admission.
+pub(crate) fn ordinary_upload_allowed(state: &AtomicU8) -> bool {
+    matches!(state.load(Acquire), DONE | LISTED | REFUSED | RECOVERY_NEEDED)
+}
+
+pub(crate) fn publication_deferred(copy: &HostTexture) -> bool {
+    ordinary_landed(copy);
+    matches!(copy.ahead.load(Acquire), PENDING | REFUSED | RECOVERY_NEEDED | ABANDONED)
+}
+
+/// Static descriptors must not wait or admit an unfinished recovery.
+pub(crate) fn static_admission(copy: &HostTexture) -> bool {
+    static_admission_state(&copy.ahead)
+}
+
+fn static_admission_state(state: &AtomicU8) -> bool {
+    matches!(state.compare_exchange(NONE, LISTED, AcqRel, Acquire), Ok(_) | Err(DONE | LISTED))
+}
+
+fn ordinary_published(state: &AtomicU8, after: u64, finished: u64) -> bool {
+    if after == 0 || after > finished { return false; }
+    let current = state.load(Acquire);
+    matches!(current, REFUSED | RECOVERY_NEEDED)
+        && state.compare_exchange(current, LISTED, AcqRel, Acquire).is_ok()
+}
+
+pub(crate) fn ordinary_landed(copy: &HostTexture) {
+    ordinary_published(&copy.ahead, copy.recovery_after.load(Acquire), crate::host::submissions().1);
+}
+
+/// Record a full initialization on the ordinary graphics queue. The list
+/// owns the exact copy; its submission number is assigned only on submit.
+pub(crate) fn recovery_recorded(list: &crate::host::HostList, copy: &Arc<HostTexture>) {
+    if !matches!(copy.ahead.load(Acquire), REFUSED | RECOVERY_NEEDED) {
         return;
+    }
+    let copy = copy.clone();
+    list.defer_after_submit(move |after| {
+        if after != 0 {
+            let _ = copy.recovery_after.compare_exchange(0, after, AcqRel, Acquire);
+        }
+    });
+}
+
+pub(crate) fn publication_matches(state: u8, current: u64, expected: u64, worker: bool) -> bool {
+    current == expected && if worker { state == DONE } else { matches!(state, DONE | LISTED) }
+}
+
+/// Reserve the ordinary-use side before exposing the exact host copy to a
+/// descriptor or list. A pending claim is protected even before its job
+/// has been registered. False requires a different host-copy identity.
+pub(crate) fn listed(copy: &HostTexture) -> bool {
+    let state = &copy.ahead;
+    match ordinary_admission(state) {
+        Admission::Ordinary => return true,
+        Admission::DifferentIdentity => return false,
+        Admission::Wait => {}
     }
     STATS[5].fetch_add(1, Relaxed);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
-    while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
+    while state.load(Acquire) == PENDING && started.elapsed().as_millis() < 1000 {
         way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
     }
+    let abandoned = abandon(state);
+    drop(way);
+    if abandoned {
+        // The job still owns this texture and its staging. Stop admission;
+        // ordinary users may only use a new copy, never the uncertain one.
+        stop_admissions();
+        return false;
+    }
+    ordinary_admission(state) == Admission::Ordinary
+}
+
+fn stop_admissions() {
+    DISABLED.store(true, Release);
+    let queued = {
+        let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+        let queued = queue.drain(..).collect();
+        QUEUE.1.notify_all();
+        queued
+    };
+    reject(queued);
 }
 
 /// The copy queue and its threads, made on first use.
@@ -205,11 +459,15 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                     })
                     .ok()?
             };
+            let mut started = 0;
             for n in 0..2 {
-                let worker = Worker::new(&host.device, queue.clone()).ok()?;
-                std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).ok()?;
+                let Ok(worker) = Worker::new(&host.device, queue.clone()) else { break };
+                if std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).is_err() {
+                    break;
+                }
+                started += 1;
             }
-            Some(Queue(queue))
+            (started != 0).then_some(Queue(queue))
         })
         .as_ref()
         .map(|q| &q.0)
@@ -220,6 +478,82 @@ struct Worker {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     fence: ID3D12Fence,
+}
+
+#[derive(Debug)]
+enum CopyFailure {
+    BeforeSubmit(windows::core::Error),
+    Uncertain(Option<windows::core::Error>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FenceState {
+    Pending,
+    Complete,
+    Removed,
+}
+
+fn fence_state(seen: u64, wanted: u64) -> FenceState {
+    if seen == u64::MAX {
+        FenceState::Removed
+    } else if wanted == 0 || wanted == u64::MAX {
+        FenceState::Pending
+    } else if seen >= wanted {
+        FenceState::Complete
+    } else {
+        FenceState::Pending
+    }
+}
+
+// A failed signal or wait is not evidence of completion. Keep the actual
+// queue, allocator, list, fence, staging and destination alive until this
+// exact submission's fence proves completion (or process teardown).
+// Admission is disabled; reclamation never publishes or retries a job.
+struct Quarantined {
+    worker: Worker,
+    jobs: Vec<Arc<Job>>,
+    value: u64,
+}
+
+static QUARANTINE: Mutex<Vec<Quarantined>> = Mutex::new(Vec::new());
+static QUARANTINED: AtomicBool = AtomicBool::new(false);
+
+fn take_completed<T>(pending: &mut Vec<T>, mut fence: impl FnMut(&T) -> (u64, u64)) -> Vec<T> {
+    let mut complete = Vec::new();
+    let mut i = 0;
+    while i < pending.len() {
+        let (seen, wanted) = fence(&pending[i]);
+        if fence_state(seen, wanted) == FenceState::Complete {
+            complete.push(pending.swap_remove(i));
+        } else {
+            i += 1;
+        }
+    }
+    complete
+}
+
+/// Called by the ordinary renderer's sweep, even if the worker was disabled
+/// or no further ahead jobs can be admitted. A removed device is not a
+/// completed fence. Drop outside the lock because a guest reference's final
+/// Release may acquire resource/descriptor registry locks.
+pub(crate) fn collect_quarantine() {
+    if !QUARANTINED.load(Acquire) { return; }
+    let completed = {
+        let mut pending = QUARANTINE.lock().unwrap_or_else(|e| e.into_inner());
+        let completed = take_completed(&mut pending, |entry| {
+            (unsafe { entry.worker.fence.GetCompletedValue() }, entry.value)
+        });
+        QUARANTINED.store(!pending.is_empty(), Release);
+        completed
+    };
+    for entry in completed {
+        let charge = entry.jobs.iter().map(|job| job.charge).sum::<u64>();
+        // Destroy the closed command list/allocator and their job owners
+        // only after the exact fence has landed. Their ABANDONED states
+        // and failed callback outcomes are deliberately left unchanged.
+        drop(entry);
+        BYTES.fetch_sub(charge, AcqRel);
+    }
 }
 
 // SAFETY: a worker's objects are its thread's own; the queue is free-threaded.
@@ -243,8 +577,11 @@ impl Worker {
             let mut jobs = Vec::new();
             {
                 let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
-                while queue.is_empty() {
+                while queue.is_empty() && !DISABLED.load(Acquire) {
                     queue = QUEUE.1.wait(queue).unwrap_or_else(|e| e.into_inner());
+                }
+                if DISABLED.load(Acquire) {
+                    return;
                 }
                 let mut bytes = 0;
                 while bytes < BATCH.0 && jobs.len() < BATCH.1
@@ -254,31 +591,66 @@ impl Worker {
                     jobs.push(job);
                 }
             }
-            value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
+            let (valid, invalid): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|job| {
+                job.copy.ahead.load(Acquire) == PENDING && job.staging.refresh_ahead()
+            });
+            reject(invalid);
+            let jobs = valid;
+            if jobs.is_empty() {
+                continue;
             }
-            finish(jobs);
+            if DISABLED.load(Acquire) {
+                reject(jobs);
+                return;
+            }
+            value += 1;
+            match self.copy(&jobs, value) {
+                Ok(()) => finish(jobs),
+                Err(CopyFailure::BeforeSubmit(error)) => {
+                    tracing::warn!(%error, "uploads ahead refused before submission");
+                    stop_admissions();
+                    reject(jobs);
+                    return;
+                }
+                Err(CopyFailure::Uncertain(error)) => {
+                    tracing::warn!(?error, "uploads ahead completion unproved; retaining submission");
+                    stop_admissions();
+                    for job in &jobs {
+                        abandon(&job.copy.ahead);
+                        set_callbacks(job, false);
+                    }
+                    retire(&jobs, false);
+                    let mut pending = QUARANTINE.lock().unwrap_or_else(|e| e.into_inner());
+                    pending.push(Quarantined { worker: self, jobs, value });
+                    QUARANTINED.store(true, Release);
+                    return;
+                }
+            }
         }
     }
 
-    fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
-        for job in jobs {
-            job.staging.refresh();
-        }
+    fn copy(&self, jobs: &[Arc<Job>], value: u64) -> Result<(), CopyFailure> {
         // SAFETY: this worker's allocator and list, whose last submission has
         // run; the jobs hold what the list names until after the wait.
         unsafe {
-            self.allocator.Reset()?;
-            self.list.Reset(&self.allocator, None)?;
+            self.allocator.Reset().map_err(CopyFailure::BeforeSubmit)?;
+            self.list.Reset(&self.allocator, None).map_err(CopyFailure::BeforeSubmit)?;
             for job in jobs {
                 job.record(&self.list);
             }
-            self.list.Close()?;
-            self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
-            self.queue.Signal(&self.fence, value)?;
-            // (Without an event: this waits.)
-            self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
+            self.list.Close().map_err(CopyFailure::BeforeSubmit)?;
+            let list = self.list.cast().map_err(CopyFailure::BeforeSubmit)?;
+            self.queue.ExecuteCommandLists(&[Some(list)]);
+            self.queue.Signal(&self.fence, value).map_err(|error| CopyFailure::Uncertain(Some(error)))?;
+            let started = std::time::Instant::now();
+            loop {
+                match fence_state(self.fence.GetCompletedValue(), value) {
+                    FenceState::Complete => break,
+                    FenceState::Removed => return Err(CopyFailure::Uncertain(None)),
+                    FenceState::Pending if started.elapsed().as_secs() >= 2 => return Err(CopyFailure::Uncertain(None)),
+                    FenceState::Pending => std::thread::sleep(std::time::Duration::from_millis(1)),
+                }
+            }
         }
         Ok(())
     }
@@ -288,6 +660,9 @@ impl Job {
     /// # Safety
     /// `list` is an open copy list, and the job lives until it has run.
     unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
+        // The COPY worker is admitted only for independently committed
+        // resources. Pooled placements stay on HostLists for their
+        // per-native-serial aliasing barrier.
         let (s, texture) = (&self.staging, &self.copy.texture);
         for (i, footprint) in s.footprints.iter().enumerate() {
             let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -312,14 +687,37 @@ impl Job {
 
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>) {
+    let mut publishable = Vec::with_capacity(jobs.len());
     for job in &jobs {
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
-        job.staging.note_held();
-        job.copy.ahead.store(DONE, Relaxed);
-        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        let current = job.staging.worker_snapshot_current();
+        // Drain uses the same registry lock when it abandons overdue jobs.
+        // Promotion and PENDING->DONE are one critical section: waiters can
+        // never observe DONE before this serial's cache entry exists.
+        let published = {
+            let _way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+            if current {
+                job.staging.note_held();
+                crate::resource::promote_ahead_staging(
+                    job._resource.0 as This,
+                    &job.copy,
+                    job.staging.clone(),
+                )
+            } else {
+                completed_but_stale(&job.copy.ahead);
+                false
+            }
+        };
+        // Release the ownership gate before a callback takes a descriptor
+        // lock which an ordinary consumer may already be holding.
+        LANDED.notify_all();
+        if !published {
+            set_callbacks(job, false);
+        }
+        publishable.push(published);
     }
-    for job in &jobs {
+    for (job, published) in jobs.iter().zip(publishable) {
         let us = job.asked.elapsed().as_micros() as u64;
         let n = STATS[0].fetch_add(1, Relaxed) + 1;
         let bytes = STATS[1].fetch_add(job.staging.read as u64, Relaxed) + job.staging.read as u64;
@@ -335,26 +733,52 @@ fn finish(jobs: Vec<Arc<Job>>) {
                 STATS[5].load(Relaxed)
             );
         }
-        let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
-        for f in then.into_iter().flatten() {
-            f();
+        if published {
+            set_callbacks(job, job.copy.ahead.load(Acquire) == DONE);
         }
     }
     // Remove from `ON_THEIR_WAY` only after `job.then` callbacks have queued
     // their `FLIPS` entries so `drain()` observes every flip ready to apply.
-    {
-        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
-        IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
-        LANDED.notify_all();
-    }
+    retire(&jobs, true);
     crate::descriptor::host::flip_now();
+}
+
+fn set_callbacks(job: &Job, success: bool) {
+    complete_callbacks(&job.then, success);
+}
+
+fn reject(jobs: Vec<Arc<Job>>) {
+    for job in &jobs {
+        refuse(&job.copy.ahead);
+        set_callbacks(job, false);
+    }
+    retire(&jobs, true);
+}
+
+fn retire(jobs: &[Arc<Job>], release_charge: bool) {
+    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    way.retain(|(_, job)| {
+        if jobs.iter().any(|retired| Arc::ptr_eq(job, retired)) {
+            if release_charge {
+                BYTES.fetch_sub(job.charge, AcqRel);
+            }
+            false
+        } else {
+            true
+        }
+    });
+    IN_FLIGHT.store(way.len(), Release);
+    LANDED.notify_all();
 }
 
 /// Whether `resource`'s host copy was filled here: no list still brings what
 /// it shows.
 pub(crate) fn there(resource: This) -> bool {
-    crate::resource::made_copy(resource).is_some_and(|copy| copy.ahead.load(Relaxed) == DONE)
+    crate::resource::ahead_finished(resource)
+}
+
+pub(crate) fn finished(copy: &HostTexture) -> bool {
+    copy.ahead.load(Acquire) == DONE
 }
 
 /// The state of [`HostTexture::ahead`] of a new host copy.
@@ -366,10 +790,206 @@ pub(crate) fn fresh() -> AtomicU8 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cpu_cross_consumer_quarantine_reclaims_only_exact_completed_fences() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Hold { id: u32, seen: u64, wanted: u64, bytes: u64 }
+        let mut pending = vec![
+            Hold { id: 1, seen: 3, wanted: 4, bytes: 16 },
+            Hold { id: 2, seen: 5, wanted: 5, bytes: 32 },
+            Hold { id: 3, seen: u64::MAX, wanted: 7, bytes: 64 },
+            Hold { id: 4, seen: 9, wanted: 8, bytes: 128 },
+        ];
+        let mut landed = take_completed(&mut pending, |h| (h.seen, h.wanted));
+        landed.sort_by_key(|h| h.id);
+        assert_eq!(landed.iter().map(|h| h.id).collect::<Vec<_>>(), [2, 4]);
+        assert_eq!(landed.iter().map(|h| h.bytes).sum::<u64>(), 160);
+        assert_eq!(pending.len(), 2);
+        assert!(take_completed(&mut pending, |h| (h.seen, h.wanted)).is_empty());
+        pending.iter_mut().find(|h| h.id == 1).unwrap().seen = 4;
+        assert_eq!(take_completed(&mut pending, |h| (h.seen, h.wanted))[0].id, 1);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, 3);
+    }
+
+    #[test]
+    fn cpu_cross_consumer_callbacks_drain_and_preserve_terminal_result() {
+        for success in [false, true] {
+            let then = Arc::new(Mutex::new(Callbacks::Pending(Vec::new())));
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let (nested, output) = (then.clone(), seen.clone());
+            register_callback(&then, None, move |value| {
+                output.lock().unwrap().push(value);
+                let output = output.clone();
+                register_callback(&nested, None, move |value| output.lock().unwrap().push(value));
+            });
+            complete_callbacks(&then, success);
+            complete_callbacks(&then, !success);
+            let output = seen.clone();
+            register_callback(&then, None, move |value| output.lock().unwrap().push(value));
+            assert_eq!(*seen.lock().unwrap(), vec![success; 3]);
+        }
+    }
+
+    #[test]
+    fn cpu_cross_consumer_ordinary_first_excludes_worker() {
+        let state = AtomicU8::new(NONE);
+        assert_eq!(ordinary_admission(&state), Admission::Ordinary);
+        assert!(!reserve(&state));
+        assert!(publication_matches(state.load(Acquire), 11, 11, false));
+        assert!(!publication_matches(state.load(Acquire), 11, 11, true));
+    }
+
+    #[test]
+    fn cpu_descriptor_writers_admit_before_a_same_serial_can_be_sampled() {
+        // HostHeap::make_at/make_listed use host_copy -> listed; static
+        // mirror/make_waiting use static_copy -> static_admission. Either
+        // path wins NONE before writing a descriptor, so the worker cannot
+        // reserve this same serial behind an already submitted/in-flight list.
+        let dynamic = AtomicU8::new(NONE);
+        assert_eq!(ordinary_admission(&dynamic), Admission::Ordinary);
+        assert!(!reserve(&dynamic));
+
+        let static_slot = AtomicU8::new(NONE);
+        assert!(static_admission_state(&static_slot));
+        assert!(!reserve(&static_slot));
+    }
+
+    #[test]
+    fn cpu_cross_consumer_pending_blocks_then_completed_identity_is_shared() {
+        let state = AtomicU8::new(NONE);
+        assert!(reserve(&state));
+        assert_eq!(ordinary_admission(&state), Admission::Wait);
+        assert!(!publication_matches(state.load(Acquire), 11, 11, true));
+        assert!(!publication_matches(state.load(Acquire), 11, 11, false));
+        assert!(completed(&state));
+        assert_eq!(ordinary_admission(&state), Admission::Ordinary);
+        assert!(publication_matches(state.load(Acquire), 11, 11, true));
+        assert!(!publication_matches(state.load(Acquire), 12, 11, true));
+    }
+
+    #[test]
+    fn cpu_cross_consumer_presubmit_refusal_allows_only_ordinary_retry() {
+        let state = AtomicU8::new(NONE);
+        assert!(reserve(&state));
+        refuse(&state);
+        assert_eq!(ordinary_admission(&state), Admission::Ordinary);
+        assert!(!reserve(&state));
+        assert!(!completed(&state));
+        assert!(!publication_matches(state.load(Acquire), 11, 11, true));
+        assert!(!publication_matches(state.load(Acquire), 11, 11, false));
+        assert!(ordinary_published(&state, 7, 7));
+        assert!(publication_matches(state.load(Acquire), 11, 11, false));
+        assert!(!publication_matches(state.load(Acquire), 12, 11, false));
+    }
+
+    #[test]
+    fn cpu_cross_consumer_unknown_never_reused_or_published() {
+        let state = AtomicU8::new(NONE);
+        assert!(reserve(&state));
+        assert!(abandon(&state));
+        refuse(&state);
+        assert!(!completed(&state));
+        assert_eq!(ordinary_admission(&state), Admission::DifferentIdentity);
+        assert!(!publication_matches(state.load(Acquire), 11, 11, false));
+        assert!(!publication_matches(state.load(Acquire), 11, 11, true));
+    }
+
+    #[test]
+    fn ordinary_upload_requires_admitted_identity_never_an_uncertain_arc() {
+        for (initial, allowed) in [(NONE, false), (PENDING, false), (ABANDONED, false),
+            (DONE, true), (LISTED, true), (REFUSED, true), (RECOVERY_NEEDED, true)] {
+            let state = AtomicU8::new(initial);
+            assert_eq!(ordinary_upload_allowed(&state), allowed);
+            assert_eq!(state.load(Acquire), initial);
+        }
+    }
+
+    #[test]
+    fn cpu_cross_consumer_fence_and_capacity_are_exact() {
+        assert_eq!(fence_state(3, 4), FenceState::Pending);
+        assert_eq!(fence_state(4, 4), FenceState::Complete);
+        assert_eq!(fence_state(u64::MAX, 4), FenceState::Removed);
+        assert_eq!(fence_state(5, 0), FenceState::Pending);
+        assert_eq!(fence_state(u64::MAX - 1, u64::MAX), FenceState::Pending);
+        let bytes = AtomicU64::new(8);
+        assert!(!charge_bytes(&bytes, u64::MAX, u64::MAX));
+        assert!(!charge_bytes(&bytes, 9, 16));
+        assert!(charge_bytes(&bytes, 8, 16));
+        assert_eq!(bytes.load(Acquire), 16);
+        assert!(!charge_bytes(&bytes, 1, 16));
+    }
+
+    #[test]
+    fn cpu_cross_consumer_static_admission_and_recovery_fence() {
+        for (initial, allowed) in [(NONE, true), (PENDING, false), (DONE, true),
+            (LISTED, true), (REFUSED, false), (RECOVERY_NEEDED, false), (ABANDONED, false)] {
+            let state = AtomicU8::new(initial);
+            assert_eq!(static_admission_state(&state), allowed);
+            assert_eq!(state.load(Acquire), if initial == NONE { LISTED } else { initial });
+        }
+        let state = AtomicU8::new(REFUSED);
+        assert!(!ordinary_published(&state, 0, 9));
+        assert!(!ordinary_published(&state, 10, 9));
+        assert!(!static_admission_state(&state));
+        assert!(ordinary_published(&state, 10, 10));
+        assert!(static_admission_state(&state));
+        assert!(!ordinary_published(&state, 10, 10));
+        assert!(!publication_matches(state.load(Acquire), 12, 11, false));
+        let unknown = AtomicU8::new(ABANDONED);
+        assert!(!ordinary_published(&unknown, 10, 10));
+    }
+
+    #[test]
+    fn cpu_cross_consumer_worker_never_owns_a_pooled_or_reserved_allocation() {
+        assert!(worker_allocation_eligible(true, false));
+        assert!(!worker_allocation_eligible(true, true));
+        assert!(!worker_allocation_eligible(false, false));
+        assert!(!worker_allocation_eligible(false, true));
+        assert!(worker_state_eligible(0));
+        assert!(!worker_state_eligible(0x400)); // COPY_DEST
+        assert!(!worker_state_eligible(0x800)); // COPY_SOURCE
+        assert!(!worker_state_eligible(0x80));  // PIXEL_SHADER_RESOURCE
+    }
+
+    #[test]
+    fn cpu_cross_consumer_done_follows_cache_and_never_overrides_abandonment() {
+        let ready = AtomicU8::new(PENDING);
+        assert!(finish_admission(&ready, true));
+        assert_eq!(ready.load(Acquire), DONE);
+
+        let no_cache = AtomicU8::new(PENDING);
+        assert!(!finish_admission(&no_cache, false));
+        assert_eq!(no_cache.load(Acquire), RECOVERY_NEEDED);
+
+        let abandoned = AtomicU8::new(ABANDONED);
+        assert!(!finish_admission(&abandoned, true));
+        assert_eq!(abandoned.load(Acquire), ABANDONED);
+    }
+
+    #[test]
+    fn cpu_cross_consumer_completed_stale_is_refresh_not_refusal_or_unknown_retry() {
+        let state = AtomicU8::new(PENDING);
+        completed_but_stale(&state);
+        assert_eq!(state.load(Acquire), RECOVERY_NEEDED);
+        assert_eq!(ordinary_admission(&state), Admission::Ordinary);
+        assert!(!reserve(&state));
+        assert!(!static_admission_state(&state));
+        assert!(!ordinary_published(&state, 8, 7));
+        assert!(ordinary_published(&state, 8, 8));
+        assert!(static_admission_state(&state));
+
+        let uncertain = AtomicU8::new(ABANDONED);
+        completed_but_stale(&uncertain);
+        assert_eq!(ordinary_admission(&uncertain), Admission::DifferentIdentity);
+        assert!(!ordinary_published(&uncertain, 8, 8));
+    }
+
     /// The texels of a placed texture arrive by the copy queue, all levels of
     /// them, and what waits for them is called then; a second asking finds the
     /// first on its way, and a later one is the list's.
     #[test]
+    #[ignore = "requires explicit physical D3D12 validation"]
     fn a_placed_texture_is_filled_ahead_of_the_lists() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         let Some(host) = crate::host::host() else { return };
@@ -382,8 +1002,8 @@ mod tests {
         unsafe { (0..whole).for_each(|i| at.add(i).write((i * 13 + i / 509) as u8)) };
         let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
         crate::resource::want_level(texture, 0);
-        let copy = crate::resource::host_copy(texture).unwrap();
-        if !crate::pool::fresh(&copy.texture) {
+        let copy = crate::resource::ahead_candidate(texture).unwrap();
+        if !copy.ahead_committed {
             return;
         }
         assert!(!there(texture));
@@ -447,6 +1067,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires explicit physical D3D12 validation"]
     fn drain_waits_until_then_callbacks_have_run() {
         use std::sync::atomic::AtomicBool;
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
@@ -459,8 +1080,8 @@ mod tests {
         unsafe { std::ptr::write_bytes(at, 0x5a, whole) };
         let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
         crate::resource::want_level(texture, 0);
-        let copy = crate::resource::host_copy(texture).unwrap();
-        if !crate::pool::fresh(&copy.texture) {
+        let copy = crate::resource::ahead_candidate(texture).unwrap();
+        if !copy.ahead_committed {
             return;
         }
         let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
@@ -468,8 +1089,10 @@ mod tests {
         let flag = ran.clone();
         job.then(move || flag.store(true, std::sync::atomic::Ordering::Release));
         send(&job);
-        assert!(drain() >= 1);
+        let (waited, unresolved) = drain();
+        assert!(waited >= 1);
+        assert_eq!(unresolved, 0);
         assert!(ran.load(std::sync::atomic::Ordering::Acquire), "job.then callback must run before drain() returns");
-        assert_eq!(drain(), 0);
+        assert_eq!(drain(), (0, 0));
     }
 }

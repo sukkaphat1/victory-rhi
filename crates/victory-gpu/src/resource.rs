@@ -574,14 +574,14 @@ fn twin_texture(
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
-            std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS))
+            std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS, false))
         })
     } else {
         None
     };
     TWINS[0].fetch_add(1, Relaxed);
     Some(std::sync::Arc::new(Twin {
-        colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS)),
+        colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS, false)),
         behind: std::sync::atomic::AtomicU32::new(0),
         through,
         plane,
@@ -755,6 +755,11 @@ pub(crate) struct PlacedFootprint {
 }
 
 impl PlacedFootprint {
+    /// The texel extent of this placed source/destination footprint.
+    pub(crate) fn dimensions(&self) -> (u32, u32, u32) {
+        (self.width, self.height, self.depth)
+    }
+
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;
@@ -1264,6 +1269,23 @@ pub(crate) struct HostTexture {
     pub(crate) holds: std::sync::Arc<Holds>,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
+    /// First submitted ordinary recovery for this exact native identity.
+    pub(crate) recovery_after: std::sync::atomic::AtomicU64,
+    /// Only an independently committed host texture has no placed-resource
+    /// activation/aliasing dependency on the normal graphics queue.
+    pub(crate) ahead_committed: bool,
+    /// This allocation came from the placed-resource pool and needs its
+    /// one-time aliasing barrier before its first native use.
+    pub(crate) pooled: bool,
+    /// Committed only when the submission/prelude containing that barrier
+    /// is being assembled; dropped recordings leave it clear.
+    pub(crate) aliasing_done: std::sync::atomic::AtomicBool,
+    /// Host-side copy/resolve output, committed only when its owning list is
+    /// submitted. A dropped recording must not suppress a later title upload.
+    pub(crate) host_written: std::sync::atomic::AtomicBool,
+    /// Changes whenever title memory or its mapping invalidates that output.
+    /// Pending submission callbacks compare this before publishing it.
+    pub(crate) host_written_generation: std::sync::atomic::AtomicU64,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
@@ -1311,6 +1333,9 @@ struct Hosted {
     wanted: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+    /// The next identity replaces one whose worker completion was
+    /// unproved; static publication requires an ordinary completion.
+    ahead_recover: std::sync::atomic::AtomicBool,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1492,6 +1517,7 @@ struct AliasTarget {
 pub(crate) struct AliasSource {
     pub(crate) owner: usize,
     pub(crate) native: std::sync::Arc<HostTexture>,
+    _pin: AliasPin,
 }
 
 #[cfg(windows)]
@@ -1505,7 +1531,7 @@ fn register_alias_target(this: This, r: &Resource) {
 }
 
 #[cfg(windows)]
-struct AliasPin(This);
+pub(crate) struct AliasPin(This);
 
 #[cfg(windows)]
 impl Drop for AliasPin {
@@ -1517,11 +1543,29 @@ impl Drop for AliasPin {
 /// HLE mappings can change underneath an address-backed resource.
 #[cfg(windows)]
 pub(crate) fn forget_address_aliases(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
     let start = at as u64;
-    let end = start.saturating_add(len as u64);
-    if start >= end { return; }
+    let Some(end) = start.checked_add(len as u64) else {
+        crate::texture::invalidate_all_host_written();
+        forget_all_address_aliases();
+        return;
+    };
+    crate::texture::invalidate_host_written_range(at, len);
+    // Range invalidation above already retires matching host-written
+    // records. Never dereference a removed registry owner's raw pointer
+    // after releasing the registry lock: its final Release may have run.
     TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner())
-        .retain(|&base, entry| !entry.address_backed || base >= end || entry.end <= start);
+        .retain(|&base, entry| !(entry.address_backed && base < end && start < entry.end));
+}
+
+/// Clears address-backed alias entries when a freed allocation has no
+/// discoverable extent. The caller also invalidates all host-written records.
+#[cfg(windows)]
+pub(crate) fn forget_all_address_aliases() {
+    TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner())
+        .retain(|_, entry| !entry.address_backed);
 }
 
 /// For `this`, a texture made for a view the title placed in memory
@@ -1555,7 +1599,7 @@ pub(crate) fn alias_of(this: This) -> Option<AliasSource> {
     let start = resource(this).data() as u64;
     let still_registered = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner())
         .get(&start).is_some_and(|entry| entry.owner == owner);
-    still_registered.then_some(AliasSource { owner, native })
+    still_registered.then_some(AliasSource { owner, native, _pin: pin })
 }
 
 #[cfg(windows)]
@@ -1730,7 +1774,7 @@ pub(crate) fn host_waits(this: This) -> bool {
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
-fn hosted(this: This, make: bool) -> Option<Made> {
+fn hosted_candidate(this: This, make: bool) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
     if r.desc.dimension == BUFFER {
@@ -1761,7 +1805,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             && r.desc.depth_or_array_size == 1
             && r.desc.mip_levels > 1
             && r.desc.sample_count <= 1;
-        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
+        let recovering = r.host.ahead_recover.load(Relaxed);
+        if !recovering && shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
             let start = r.data() as u64;
             // What the upload can read: a console layout, no XOR mode
@@ -1772,7 +1817,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
+            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true, false).map(|(texture, _, _)| texture) } else { None };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1787,7 +1832,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
         let mut base = 0;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && !has_alias_target(this) {
+        if !recovering && shape_fits && r.host.placed.load(Relaxed) && held_only() && !has_alias_target(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -1796,10 +1841,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         let texture = match texture {
-            Some(texture) => Some(texture),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
+            Some(texture) => Some((texture, false, false)),
+            None => host_texture(&r.desc.from_level(base), r.host.state, clear, recovering),
         };
-        let Some(texture) = texture else {
+        let Some((texture, committed, pooled)) = texture else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -1818,9 +1863,14 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
         let mut host = match tiled {
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
-            None => HostTexture::new(texture, state),
+            None => HostTexture::new(texture, state, pooled),
         };
         host.base = base;
+        host.ahead_committed = committed;
+        host.pooled = pooled;
+        if r.host.ahead_recover.swap(false, Relaxed) {
+            host.ahead.store(crate::texture::ahead::RECOVERY_NEEDED, Relaxed);
+        }
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
             HELD[0].fetch_add(1, Relaxed);
@@ -1847,6 +1897,173 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         r.host.used.store(now, Relaxed);
     }
     made.clone()
+}
+
+/// Every ordinary consumer reserves access before receiving a native
+/// identity. Pending work is waited for without holding the resource lock.
+/// An unproved worker submission can never be used by another queue.
+#[cfg(windows)]
+fn hosted(this: This, make: bool) -> Option<Made> {
+    loop {
+        let candidate = hosted_candidate(this, make)?;
+        let admitted = crate::texture::ahead::listed(&candidate.0);
+        let r = resource(this);
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        if !made.as_ref().is_some_and(|current| std::sync::Arc::ptr_eq(&current.0, &candidate.0)) {
+            continue;
+        }
+        if admitted {
+            return Some(candidate);
+        }
+        // ABANDONED can only be reached from PENDING. An ordinary
+        // consumer never received that identity; a worker retains its
+        // resources until proven completion or process teardown.
+        if let Some(old) = made.take() {
+            r.host.ahead_recover.store(true, std::sync::atomic::Ordering::Relaxed);
+            REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+        }
+        if !make {
+            return None;
+        }
+    }
+}
+
+/// The late bindless pass may inspect a candidate without admitting an
+/// ordinary consumer. It must never hand the candidate's native resource
+/// to a descriptor or list.
+#[cfg(windows)]
+pub(crate) fn ahead_candidate(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() || !at_title_address(this) {
+        return None;
+    }
+    hosted_candidate(this, true).map(|made| made.0)
+}
+
+/// Pins the guest Resource while an ahead job owns a staging snapshot. The
+/// texture registry protects storage against final Release; the serial check
+/// prevents pinning a replacement after the candidate was obtained.
+#[cfg(windows)]
+pub(crate) fn pin_ahead(this: This, serial: u64) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let all = textures();
+    if !all.contains(&(this as usize)) || !unsafe { object::try_add_live_ref(this) } {
+        return false;
+    }
+    let current = resource(this).host.made.lock().unwrap_or_else(|e| e.into_inner())
+        .as_ref().is_some_and(|(copy, _)| copy.serial == serial);
+    drop(all);
+    if !current {
+        resource_release(this);
+    }
+    current
+}
+
+/// Keeps the exact guest wrapper alive across submission callbacks. The
+/// address is opaque and may cross threads only while this reference exists.
+#[cfg(windows)]
+pub(crate) struct TextureIdentityPin(usize);
+
+#[cfg(windows)]
+impl Drop for TextureIdentityPin {
+    fn drop(&mut self) {
+        resource_release(self.0 as This);
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn pin_texture_identity(
+    this: This,
+    expected: &std::sync::Arc<HostTexture>,
+) -> Option<TextureIdentityPin> {
+    if !pin_ahead(this, expected.serial) {
+        return None;
+    }
+    let pin = TextureIdentityPin(this as usize);
+    existing_copy(this)
+        .is_some_and(|current| std::sync::Arc::ptr_eq(&current, expected))
+        .then_some(pin)
+}
+
+/// Under the Resource's made lock, install the exact completed job staging
+/// only while this same host-copy identity still owns the PENDING claim.
+#[cfg(windows)]
+pub(crate) fn promote_ahead_staging(
+    this: This,
+    copy: &std::sync::Arc<HostTexture>,
+    staging: std::sync::Arc<crate::texture::Staging>,
+) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let exact = copy.ahead_committed && !copy.pooled
+        && made.as_ref().is_some_and(|(current, _)| std::sync::Arc::ptr_eq(current, copy))
+        && copy.ahead.load(std::sync::atomic::Ordering::Acquire) == crate::texture::ahead::PENDING;
+    // Keep the Resource identity locked through both cache insertion and
+    // PENDING->DONE. want_level cannot replace it in the gap between them.
+    let cached = exact && crate::texture::cache_ahead_staging(this as usize, copy.serial, staging);
+    crate::texture::ahead::finish_admission(&copy.ahead, cached)
+}
+
+/// Non-exposing query, used only for completed-ahead status.
+#[cfg(windows)]
+pub(crate) fn ahead_finished(this: This) -> bool {
+    !this.is_null() && hosted_candidate(this, false).is_some_and(|made| {
+        crate::texture::ahead::finished(&made.0)
+            && crate::texture::worker_publication_current(this, &made.0)
+    })
+}
+
+/// A flip for an ahead upload must make its descriptor from precisely
+/// the completed host copy, not whatever replacement the title has now.
+#[cfg(windows)]
+pub(crate) fn publication_copy(this: This, serial: u64, worker: bool) -> Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() {
+        return None;
+    }
+    let (copy, _) = hosted_candidate(this, false)?;
+    crate::texture::ahead::ordinary_landed(&copy);
+    if !crate::texture::ahead::publication_matches(
+        copy.ahead.load(std::sync::atomic::Ordering::Acquire), copy.serial, serial, worker,
+    ) || !crate::texture::worker_publication_current(this, &copy) {
+        return None;
+    }
+    let made = resource(this).host.made.lock().unwrap_or_else(|e| e.into_inner());
+    made.as_ref().is_some_and(|(current, _)| std::sync::Arc::ptr_eq(current, &copy)).then_some(copy)
+}
+
+#[cfg(windows)]
+pub(crate) fn static_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() {
+        return None;
+    }
+    let (copy, _) = hosted_candidate(this, true)?;
+    crate::texture::ahead::ordinary_landed(&copy);
+    if !crate::texture::ahead::static_admission(&copy)
+        || !crate::texture::worker_publication_current(this, &copy) {
+        return None;
+    }
+    let made = resource(this).host.made.lock().unwrap_or_else(|e| e.into_inner());
+    made.as_ref().is_some_and(|(current, _)| std::sync::Arc::ptr_eq(current, &copy)).then_some(copy)
+}
+
+/// An ordinary list may record a recovery upload, but a static
+/// descriptor must not publish its native identity before that fence.
+#[cfg(windows)]
+pub(crate) fn ahead_publication_deferred(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return false;
+    }
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    r.host.ahead_recover.load(std::sync::atomic::Ordering::Relaxed)
+        || made.as_ref().is_some_and(|(copy, _)| crate::texture::ahead::publication_deferred(copy))
 }
 
 /// The host copy of title texture `this` if it is made, without making it
@@ -2437,6 +2654,9 @@ pub(crate) fn let_go_idle() {
             if idle {
                 // Under the lock: the next use must not find the staging
                 // state of the texture let go (it says "uploaded").
+                if made.as_ref().is_some_and(|(copy, _)| crate::texture::ahead::publication_deferred(copy)) {
+                    r.host.ahead_recover.store(true, Relaxed);
+                }
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
                 made.take()
@@ -2499,7 +2719,7 @@ pub(crate) fn targets_census() -> [u64; 12] {
         let Some((host, twin)) = made.as_ref() else {
             continue;
         };
-        let copied_into = host.filled && crate::texture::host_wrote(at);
+        let copied_into = host.filled && crate::texture::host_wrote_exact(at, host);
         if host.filled && !copied_into {
             continue;
         }
@@ -2609,11 +2829,15 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
 
 #[cfg(windows)]
 impl HostTexture {
+    pub(crate) fn ahead_bytes(&self) -> u64 {
+        self.bytes
+    }
+
     pub(crate) fn flags(&self) -> u32 {
         self.flags
     }
 
-    fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
+    fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32, pooled: bool) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
@@ -2631,6 +2855,12 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            recovery_after: std::sync::atomic::AtomicU64::new(0),
+            ahead_committed: false,
+            pooled,
+            aliasing_done: std::sync::atomic::AtomicBool::new(false),
+            host_written: std::sync::atomic::AtomicBool::new(false),
+            host_written_generation: std::sync::atomic::AtomicU64::new(0),
             flags,
         }
     }
@@ -2656,6 +2886,12 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            recovery_after: std::sync::atomic::AtomicU64::new(0),
+            ahead_committed: false,
+            pooled: false,
+            aliasing_done: std::sync::atomic::AtomicBool::new(false),
+            host_written: std::sync::atomic::AtomicBool::new(false),
+            host_written_generation: std::sync::atomic::AtomicU64::new(0),
             flags,
         }
     }
@@ -2738,6 +2974,17 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, false).map(|made| made.0)
 }
 
+/// Reads only an already-published native identity without admitting it to
+/// another consumer or waiting for an ahead worker.
+#[cfg(windows)]
+pub(crate) fn existing_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() || resource(this).desc.dimension == BUFFER {
+        return None;
+    }
+    let made = resource(this).host.made.lock().unwrap_or_else(|e| e.into_inner());
+    made.as_ref().map(|(copy, _)| copy.clone())
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags.
 #[cfg(windows)]
@@ -2745,8 +2992,9 @@ fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_texture_as(desc, state, clear, false)
+    independent: bool,
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool, bool)> {
+    host_texture_as(desc, state, clear, false, independent)
 }
 
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
@@ -2757,7 +3005,8 @@ fn host_texture_as(
     state: u32,
     clear: *const c_void,
     reserved: bool,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    independent: bool,
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool, bool)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -2814,7 +3063,7 @@ fn host_texture_as(
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel).
-    if fills(desc)
+    if !reserved && !independent && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
@@ -2830,7 +3079,7 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some(t);
+        return Some((t, false, true));
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
@@ -2882,7 +3131,7 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
     }
-    texture
+    texture.map(|texture| (texture, !reserved, false))
 }
 
 /// The host copy of title texture `this` if it is made and was made
@@ -2960,6 +3209,17 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     }
     let r = resource(this);
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
+}
+
+/// The native D3D subresources represented by a title texture. Unknown
+/// layouts return `None`, so callers cannot publish a partial write as whole.
+#[cfg(windows)]
+pub(crate) fn texture_subresources(this: This) -> Option<u32> {
+    let desc = resource(this).desc;
+    let layout = texture_layout(&desc)?;
+    let mips = layout.planes.first()?.layout.mips.len() as u32;
+    let layers = if desc.dimension == TEXTURE_3D { 1 } else { u32::from(desc.depth_or_array_size) };
+    mips.checked_mul(layers)?.checked_mul(layout.planes.len() as u32)
 }
 
 /// A deferred upload of a device-placed texture retains the actual heap
@@ -3053,6 +3313,7 @@ fn hand_out_resource(
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
+            ahead_recover: std::sync::atomic::AtomicBool::new(false),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -3373,16 +3634,24 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
     footprint(&d).map(|f| f.size)
 }
 
+#[cfg(windows)]
+fn placed_filler() -> bool {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1"))
+}
+
 /// The resource [`texture_at`] made for a texture placed at `address` with
 /// the description `desc`, if it has made one: never made here (for the
 /// frame listing, which must not count as a use).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
-    key[1] = 0;
-    key[13] = 0;
+    if !placed_filler() {
+        key[1] = 0;
+        key[13] = 0;
+    }
     let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    let found = map.get(&(address, key)).or_else(|| map.get(&(address, *desc)))?;
+    let found = map.get(&(address, key))?;
     Some(*found as This)
 }
 
@@ -3403,13 +3672,12 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // them each got a resource and a host copy of their own, on a card
     // that fills at world entry. They are not part of what a texture is.
     // `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
-    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Only the diagnostics-only filler-twins tracking below reads `raw`;
     // the functional cache key is `key` alone.
     #[cfg(feature = "diagnostics")]
     let raw = *desc;
     let mut key = *desc;
-    if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
+    if !placed_filler() {
         key[1] = 0;
         key[13] = 0;
     }
