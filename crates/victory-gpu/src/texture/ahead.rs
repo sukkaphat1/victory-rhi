@@ -73,6 +73,204 @@ impl ClosedTransferList {
     }
 }
 
+// A first-residency candidate is not in Resource::host.made yet. In
+// particular no descriptor or ordinary command list can name its native
+// identity. Its independent queue never has to wait for the main queue.
+const INITIAL_LIMIT: u64 = 64 << 20;
+static INITIAL_BYTES: AtomicU64 = AtomicU64::new(0);
+static INITIAL_DISABLED: AtomicBool = AtomicBool::new(false);
+
+struct InitialCharge(u64);
+impl Drop for InitialCharge {
+    fn drop(&mut self) { INITIAL_BYTES.fetch_sub(self.0, AcqRel); }
+}
+
+struct InitialFlight {
+    copy: HostTexture,
+    staging: Arc<Staging>,
+    digest: super::Digest,
+    _charge: InitialCharge,
+    _source: ID3D12Resource,
+    _command: ClosedTransferList,
+    _queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    signalled: bool,
+    began: std::time::Instant,
+}
+
+// SAFETY: these are independent free-threaded D3D objects and immutable
+// capture geometry. The upload allocation is never written after send.
+unsafe impl Send for InitialFlight {}
+
+static INITIAL_QUARANTINE: Mutex<Vec<InitialFlight>> = Mutex::new(Vec::new());
+
+pub(crate) struct InitialSparse {
+    flight: Option<InitialFlight>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InitialStatus {
+    Pending,
+    Complete,
+    Failed,
+}
+
+fn initial_status(signalled: bool, seen: u64, expired: bool) -> InitialStatus {
+    if !signalled || seen == u64::MAX { InitialStatus::Failed }
+    else if seen >= 1 { InitialStatus::Complete }
+    else if expired { InitialStatus::Failed }
+    else { InitialStatus::Pending }
+}
+
+fn initial_source_eligible(expected: super::Digest, actual: Option<super::Digest>, same_backing: bool, alias: bool) -> bool {
+    same_backing && !alias && actual == Some(expected)
+}
+
+impl InitialSparse {
+    /// Prepare and submit a PRIVATE full-chain candidate. All CPU-side
+    /// allocation and command recording happens before any GPU mutation.
+    /// The prefetch caller never waits for its fence.
+    pub(crate) fn start(resource: This, copy: HostTexture) -> Option<Self> {
+        if INITIAL_DISABLED.load(Acquire) || !crate::tiles::wanted()
+            || !crate::residency::allow_staging_growth(false) { return None; }
+        let host = crate::host::host_made()?;
+        let tiled = copy.tiled.as_ref()?;
+        let all = tiled.every_level();
+        let staging = super::make_staging_bounded(resource, &copy, 0, true, INITIAL_LIMIT)?;
+        if copy.state.load(Relaxed) != 0 || copy.base != 0 || copy.flags() & 0x7 != 0
+            || !super::reserved_transfer_shape(staging.layout.slices, tiled.layers(),
+                staging.mips, staging.footprints.len()) { return None; }
+        let bytes = tiled.full.checked_add(staging.bytes)?;
+        if !charge_bytes(&INITIAL_BYTES, bytes, INITIAL_LIMIT) { return None; }
+        let charge = InitialCharge(bytes);
+        let (source, digest) = staging.capture_initial(all, |read, digest| {
+            let (buffer, data) = host.upload_buffer(staging.bytes)?;
+            if data.is_null() { return None; }
+            // SAFETY: the dedicated upload allocation covers the whole
+            // validated footprint, and no GPU command has been issued.
+            let dest = unsafe { std::slice::from_raw_parts_mut(data, usize::try_from(staging.bytes).ok()?) };
+            let initialized = super::detile_reserved(&staging.layout, read, all,
+                &staging.footprints, &staging.rows, dest)?;
+            (initialized == all).then_some((buffer, digest))
+        })?;
+        struct Queue(Mutex<ID3D12CommandQueue>);
+        // SAFETY: the queue is free-threaded; lock serializes entire
+        // private mapping/copy/signal occurrences.
+        unsafe impl Send for Queue {}
+        unsafe impl Sync for Queue {}
+        static QUEUE: OnceLock<Option<Queue>> = OnceLock::new();
+        let queue = QUEUE.get_or_init(|| unsafe {
+            host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default()
+            }).ok().map(|queue| Queue(Mutex::new(queue)))
+        }).as_ref()?.0.lock().unwrap_or_else(|e| e.into_inner());
+        if INITIAL_DISABLED.load(Acquire) { return None; }
+        let command = ClosedTransferList::record(&host.device, D3D12_COMMAND_LIST_TYPE_DIRECT, |list| {
+            // SAFETY: the unpublished destination starts in COMMON,
+            // and the map on this queue precedes this alias barrier.
+            unsafe {
+                list.ResourceBarrier(&[crate::host::aliasing_barrier(&copy)]);
+                list.ResourceBarrier(&[crate::host::transition(&copy.texture,
+                    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            }
+            staging.record_full(list, &copy.texture, &source, 0);
+            unsafe { list.ResourceBarrier(&[crate::host::transition(&copy.texture,
+                D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]) };
+        }).ok()?;
+        let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()? };
+        use crate::tiles::RequiredMapping;
+        match tiled.map_required_checked_on(&queue, &host.device, &copy.texture, all, 0,
+            crate::resource::room(host.video_memory())) {
+            RequiredMapping::Ready { mapped, .. } if mapped == all => {}
+            RequiredMapping::Refused => return None,
+            _ => {
+                // The mapping flight itself owns the native resource
+                // until exact completion. No upload command was sent.
+                INITIAL_DISABLED.store(true, Release);
+                return None;
+            }
+        }
+        // All owners exist before execution; retain them even if Signal
+        // fails, because ExecuteCommandLists does not return a result.
+        let mut flight = InitialFlight { copy, staging, digest, _charge: charge,
+            _source: source, _command: command, _queue: queue.clone(), fence,
+            signalled: false, began: std::time::Instant::now() };
+        unsafe {
+            queue.ExecuteCommandLists(&[Some(flight._command.list.clone())]);
+            flight.signalled = queue.Signal(&flight.fence, 1).is_ok();
+        }
+        if !flight.signalled { INITIAL_DISABLED.store(true, Release); }
+        Some(Self { flight: Some(flight) })
+    }
+
+    pub(crate) fn status(&self) -> InitialStatus {
+        let Some(flight) = &self.flight else { return InitialStatus::Failed; };
+        initial_status(flight.signalled, unsafe { flight.fence.GetCompletedValue() },
+            flight.began.elapsed().as_secs() >= 2)
+    }
+
+    pub(crate) fn expired(&self) -> bool {
+        self.flight.as_ref().is_none_or(|flight| flight.began.elapsed().as_secs() >= 2)
+    }
+
+    /// A real consumer never waits on speculative work. Only a completed
+    /// exact source, still belonging to this resource, can be published.
+    pub(crate) fn finish(mut self, resource: This) -> Option<HostTexture> {
+        if self.status() != InitialStatus::Complete { return None; }
+        let flight = self.flight.take()?;
+        let tiled = flight.copy.tiled.as_ref()?;
+        let all = tiled.every_level();
+        let same = crate::resource::texture_memory(resource)
+            .is_some_and(|(memory, _)| memory == flight.staging.memory);
+        let actual = flight.staging.capture_initial(all, |_, digest| Some(digest));
+        if !initial_source_eligible(flight.digest, actual, same, crate::resource::has_alias_target(resource))
+            || !tiled.accept_initial_snapshot(all, flight.digest, &flight.fence, 1) {
+            return None;
+        }
+        flight.copy.aliasing_done.store(true, Release);
+        COMPLETED_UPLOAD_BYTES.fetch_add(flight.staging.bytes, Relaxed);
+        flight.staging.full_upload_traffic().publish(&COMPLETED_UPLOAD_PAYLOAD);
+        Some(flight.copy)
+    }
+}
+
+impl Drop for InitialSparse {
+    fn drop(&mut self) {
+        if let Some(flight) = self.flight.take() {
+            // A failed signal, device removal or pending fence is not
+            // proof of completion. Transfer every actual owner together.
+            if fence_state(unsafe { flight.fence.GetCompletedValue() }, 1) != FenceState::Complete {
+                INITIAL_QUARANTINE.lock().unwrap_or_else(|e| e.into_inner()).push(flight);
+            }
+        }
+    }
+}
+
+fn collect_initial_quarantine() {
+    let complete = {
+        let mut pending = INITIAL_QUARANTINE.lock().unwrap_or_else(|e| e.into_inner());
+        take_completed(&mut pending, |flight| (unsafe { flight.fence.GetCompletedValue() }, 1))
+    };
+    drop(complete);
+}
+
+#[test]
+fn cpu_sparse_initial_publication_requires_completed_exact_current_source() {
+    use InitialStatus::*;
+    assert_eq!(initial_status(true, 0, false), Pending);
+    assert_eq!(initial_status(true, 1, false), Complete);
+    assert_eq!(initial_status(true, u64::MAX, false), Failed);
+    assert_eq!(initial_status(false, 1, false), Failed);
+    assert_eq!(initial_status(true, 0, true), Failed);
+    let a = super::digest(b"initial authored bytes");
+    let b = super::digest(b"changed authored bytes");
+    assert!(initial_source_eligible(a, Some(a), true, false));
+    assert!(!initial_source_eligible(a, Some(b), true, false));
+    assert!(!initial_source_eligible(a, None, true, false));
+    assert!(!initial_source_eligible(a, Some(a), false, false));
+    assert!(!initial_source_eligible(a, Some(a), true, true));
+}
+
 /// All three lists are prepared before this occurrence is removed from its
 /// ordinary prelude. The recording retains this owner and its immutable
 /// upload reservation until the direct queue's transitive completion fence.
@@ -763,6 +961,7 @@ fn take_completed<T>(pending: &mut Vec<T>, mut fence: impl FnMut(&T) -> (u64, u6
 /// completed fence. Drop outside the lock because a guest reference's final
 /// Release may acquire resource/descriptor registry locks.
 pub(crate) fn collect_quarantine() {
+    collect_initial_quarantine();
     if !QUARANTINED.load(Acquire) { return; }
     let completed = {
         let mut pending = QUARANTINE.lock().unwrap_or_else(|e| e.into_inner());

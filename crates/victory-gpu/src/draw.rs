@@ -3741,6 +3741,13 @@ impl State {
                 _ => 0,
             };
             if late && !tabled && placed.is_some() && partly.is_none()
+                && first == 0 && rest(3, || crate::resource::sparse_prefetch_pending(resource))
+            {
+                outcome(slot_outcome::AHEAD);
+                tells.tell(index, write, Told::Later(frame, 1));
+                continue;
+            }
+            if late && !tabled && placed.is_some() && partly.is_none()
                 && let Some(ahead) = rest(3, || {
                     crate::texture::ahead::take(resource, first, there.unwrap_or(u64::MAX))
                 })

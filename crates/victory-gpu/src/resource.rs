@@ -2064,6 +2064,9 @@ struct Hosted {
     /// The host copy (and twin) once made. Taken out again only by
     /// [`let_go_idle`] and when the title releases the resource.
     made: std::sync::Mutex<Option<Made>>,
+    /// Speculative first residency is private until its exact fence and
+    /// current full source qualify. Access under the made lock.
+    pending_sparse: std::sync::Mutex<Option<Box<crate::texture::ahead::InitialSparse>>>,
     /// The state and clear value the title created the texture with.
     state: u32,
     clear: Option<[u32; 5]>,
@@ -2592,6 +2595,11 @@ fn cpu_review55_replacement_pressure_is_not_permanent_refusal() {
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
 fn hosted_candidate(this: This, make: bool) -> Option<Made> {
+    hosted_candidate_mode(this, make, false)
+}
+
+#[cfg(windows)]
+fn hosted_candidate_mode(this: This, make: bool, speculative: bool) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
     if r.desc.dimension == BUFFER {
@@ -2617,16 +2625,10 @@ fn hosted_candidate(this: This, make: bool) -> Option<Made> {
             .clear
             .as_ref()
             .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
-        // Levels on demand (`crate::tiles`): a texture the title places in
-        // memory and fills, of a megabyte or more, that does not hold all
-        // its levels now, is made without memory and given it level by
-        // level. It does not hold them all if its memory is not all
-        // mapped, if the next texture starts inside its span, or if a
-        // view of it starts below level 0. Every other texture, and this
-        // one if the card will not have it so, is made as before.
+        // Ordinary rebased copies retain their existing single-layer
+        // eligibility. Sparse first publication separately requires a
+        // complete source and completed private initialization.
         const TEXTURE_2D: u32 = 3;
-        let mut tiled = None;
-        let mut texture = None;
         let shape_fits = fills(&r.desc)
             && r.desc.dimension == TEXTURE_2D
             && r.desc.depth_or_array_size == 1
@@ -2637,37 +2639,57 @@ fn hosted_candidate(this: This, make: bool) -> Option<Made> {
             crate::residency::note_staging_deferred();
             return None;
         }
-        if !recovering && shape_fits && r.host.placed.load(Relaxed)
-            && crate::descriptor::host::RESERVED_VIEW_ADMISSION
-            && crate::tiles::wanted() && !has_alias_target(this)
-        {
-            let bytes = footprint(&r.desc).map_or(0, |f| f.size);
-            let start = r.data() as u64;
-            // What the upload can read: a console layout, no XOR mode
-            // (`crate::texture` `staging`).
-            let readable = texture_layout(&r.desc).is_some_and(|t| t.planes.len() == 1
-                && !t.planes[0].layout.desc.swizzle.xor());
-            let partly = readable
-                && bytes >= crate::tiles::floor()
-                && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
-                    || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
-                    || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true, false).ok().map(|(texture, _, _)| texture) } else { None };
-            let cut = reserved
-                .as_ref()
-                .zip(crate::host::host())
-                .and_then(|(t, host)| crate::tiles::Tiled::make(&host.device, t, u32::from(r.desc.mip_levels)));
-            // (Both or neither: a reserved texture the card will not cut
-            // into tiles is dropped here, and the old kind is made below.)
-            if cut.is_some() {
-                tiled = cut;
-                texture = reserved;
+        let mut initial = None;
+        if crate::tiles::sparse_policy_enabled() {
+            use crate::texture::ahead::InitialStatus;
+            let mut pending = r.host.pending_sparse.lock().unwrap_or_else(|e| e.into_inner());
+            let had_pending = pending.is_some();
+            if let Some(candidate) = pending.as_ref() {
+                match candidate.status() {
+                    InitialStatus::Pending if speculative => return None,
+                    InitialStatus::Complete if !recovering => {
+                        initial = pending.take().and_then(|candidate| candidate.finish(this));
+                    }
+                    _ => { drop(pending.take()); }
+                }
+            }
+            // Only a speculative request can begin a private candidate.
+            // Demand always receives the existing ordinary allocation
+            // path if the candidate was refused, stale or not complete.
+            if initial.is_none() && !had_pending && speculative && !recovering
+                && fills(&r.desc) && r.desc.dimension == TEXTURE_2D
+                && r.desc.depth_or_array_size != 0 && r.desc.mip_levels > 1
+                && r.desc.sample_count <= 1 && clear.is_null()
+                && r.host.placed.load(Relaxed) && crate::tiles::wanted()
+                && !has_alias_target(this)
+                && texture_layout(&r.desc).is_some_and(|t| t.planes.len() == 1
+                    && t.planes[0].layout.addressable() && !t.planes[0].layout.desc.swizzle.xor())
+            {
+                let bytes = footprint(&r.desc).map_or(0, |f| f.size);
+                let start = r.data() as u64;
+                let full = bytes >= crate::tiles::floor()
+                    && usize::try_from(bytes).ok().is_some_and(|len| crate::texture::committed(r.data().cast_const(), len))
+                    && crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_none()
+                    && crate::descriptor::host::first_viewed(start).is_none_or(|first| first == 0);
+                if full {
+                    let candidate = host_texture_as(&r.desc, 0, clear, true, false).ok()
+                        .and_then(|(texture, _, _)| {
+                            let host = crate::host::host_made()?;
+                            let tiled = crate::tiles::Tiled::make(&host.device, &texture, u32::from(r.desc.mip_levels))?;
+                            crate::texture::ahead::InitialSparse::start(this, HostTexture::new_tiled(texture, 0, tiled))
+                        });
+                    if candidate.is_some() {
+                        *pending = candidate.map(Box::new);
+                        r.host.used.store(crate::host::moment(), Relaxed);
+                        return None;
+                    }
+                }
             }
         }
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
         let mut base = 0;
-        if !recovering && tiled.is_none() && shape_fits && r.host.placed.load(Relaxed) && held_only() && !has_alias_target(this) {
+        if !recovering && initial.is_none() && shape_fits && r.host.placed.load(Relaxed) && held_only() && !has_alias_target(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -2675,11 +2697,10 @@ fn hosted_candidate(this: This, make: bool) -> Option<Made> {
                 base = base_level(&r.desc, first);
             }
         }
-        let texture = match texture {
-            Some(texture) => Ok((texture, false, false)),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear, recovering),
-        };
-        let (texture, committed, pooled) = match texture {
+        let (mut host, twin) = if let Some(initial) = initial {
+            (initial, None)
+        } else {
+            let (texture, committed, pooled) = match host_texture(&r.desc.from_level(base), r.host.state, clear, recovering) {
             Ok(texture) => texture,
             Err(failure) => {
                 // An abandoned copy requires a different identity, but a
@@ -2697,7 +2718,6 @@ fn hosted_candidate(this: This, make: bool) -> Option<Made> {
                 return None;
             }
         };
-        r.host.retry_at.store(0, Relaxed);
         let twin = twin_texture(&r.desc, &texture);
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
@@ -2711,13 +2731,13 @@ fn hosted_candidate(this: This, make: bool) -> Option<Made> {
             );
         }
         let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
-        let mut host = match tiled {
-            Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
-            None => HostTexture::new(texture, state, pooled),
-        };
+        let mut host = HostTexture::new(texture, state, pooled);
         host.base = base;
         host.ahead_committed = committed;
         host.pooled = pooled;
+        (host, twin)
+        };
+        r.host.retry_at.store(0, Relaxed);
         if r.host.ahead_recover.swap(false, Relaxed) {
             host.ahead.store(crate::texture::ahead::RECOVERY_NEEDED, Relaxed);
         }
@@ -2786,7 +2806,20 @@ pub(crate) fn ahead_candidate(this: This) -> Option<std::sync::Arc<HostTexture>>
     if this.is_null() || !at_title_address(this) {
         return None;
     }
-    hosted_candidate(this, true).map(|made| made.0)
+    hosted_candidate_mode(this, true, true).map(|made| made.0)
+}
+
+/// The descriptor sweep may defer its own speculative work, unlike a
+/// required draw. This keeps a private first upload from being immediately
+/// abandoned by the sweep's ordinary host_resource lookup.
+#[cfg(windows)]
+pub(crate) fn sparse_prefetch_pending(this: This) -> bool {
+    if !crate::tiles::wanted() || this.is_null() || !at_title_address(this) { return false; }
+    if hosted_candidate_mode(this, true, true).is_some() { return false; }
+    let r = resource(this);
+    let pending = r.host.pending_sparse.lock().unwrap_or_else(|e| e.into_inner());
+    pending.as_ref().is_some_and(|candidate|
+        candidate.status() == crate::texture::ahead::InitialStatus::Pending)
 }
 
 /// Pins the guest Resource while an ahead job owns a staging snapshot. The
@@ -3512,12 +3545,24 @@ pub(crate) fn let_go_idle() {
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
+        if crate::tiles::sparse_policy_enabled() {
+            // The candidate is not a published native identity. Drop
+            // abandoned/expired speculative work even when no consumer
+            // ever returns. Its exact pending fence retains all owners.
+            let expired = {
+                r.host.pending_sparse.try_lock().ok().and_then(|mut pending| {
+                    if pending.as_ref().is_some_and(|candidate| candidate.expired() || most != u64::MAX) {
+                        pending.take()
+                    } else { None }
+                })
+            };
+            drop(expired);
+        }
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
-        let mut trimmed = 0;
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
@@ -3526,19 +3571,6 @@ pub(crate) fn let_go_idle() {
                     && crate::host::references(&host.texture) == 1
             });
             if idle {
-                if most != u64::MAX && crate::tiles::virtual_streaming()
-                    && let Some((copy, _)) = made.as_ref()
-                    && let Some(tiled) = &copy.tiled
-                {
-                    trimmed = tiled.evict_unused(&copy.texture);
-                    if trimmed != 0 {
-                        // Its old staging state must not make a remapped
-                        // mip look already uploaded on the next use.
-                        crate::texture::unstage(at as This);
-                    }
-                }
-            }
-            if idle && trimmed == 0 {
                 // Under the lock: the next use must not find the staging
                 // state of the texture let go (it says "uploaded").
                 if made.as_ref().is_some_and(|(copy, _)| crate::texture::ahead::publication_deferred(copy)) {
@@ -3551,7 +3583,6 @@ pub(crate) fn let_go_idle() {
                 None
             }
         };
-        bytes = bytes.saturating_add(trimmed);
         if let Some((host, _)) = gone {
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
@@ -3585,6 +3616,69 @@ pub(crate) fn let_go_idle() {
                 first.unwrap_or(0)
             )
         });
+    }
+}
+
+/// Called only while the ordinary DIRECT submission lock is held.
+/// Keep the guest allocation alive across the registry unlock, then
+/// revalidate exact native ownership under the resource identity lock.
+/// Until all consumers have immutable range ownership, restrict this to
+/// quiescent live textures: no external native/Arc references. This
+/// preserves the existing raw-borrow aging constraint.
+#[cfg(windows)]
+pub(crate) fn evict_active_sparse() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    if !crate::tiles::wanted() || !crate::tiles::active_pressure() { return; }
+    const SCAN: usize = 128;
+    const LIMIT: u64 = 16 << 20;
+    static FROM: AtomicUsize = AtomicUsize::new(0);
+    let Ok(all) = TEXTURES.try_lock() else { return; };
+    let from = FROM.load(Relaxed);
+    let mut next = 0;
+    let mut candidates = Vec::new();
+    for &at in all.range(from..).take(SCAN) {
+        next = at.saturating_add(1);
+        let r = unsafe { &*(at as *const Resource) };
+        if !fills(&r.desc) || !crate::host::long_ago(r.host.used.load(Relaxed), 1000, 4) { continue; }
+        let Ok(made) = r.host.made.try_lock() else { continue; };
+        if made.as_ref().is_some_and(|(copy, _)| copy.tiled.is_some())
+            && unsafe { object::try_add_live_ref(at as This) } {
+            candidates.push(TextureIdentityPin(at));
+        }
+    }
+    if next == from || next == 0 || all.range(next..).next().is_none() { next = 0; }
+    FROM.store(next, Relaxed);
+    drop(all);
+    let mut remaining = LIMIT;
+    for pin in candidates {
+        if remaining == 0 || !crate::tiles::active_pressure() { break; }
+        let this = pin.0 as This;
+        let r = resource(this);
+        let Ok(made) = r.host.made.try_lock() else { continue; };
+        let Some((copy, _)) = made.as_ref() else { continue; };
+        let Some(tiled) = &copy.tiled else { continue; };
+        if !crate::host::long_ago(r.host.used.load(Relaxed), 1000, 4)
+            || std::sync::Arc::strong_count(copy) != 1
+            || crate::host::references(&copy.texture) != 1
+            || has_alias_target(this) || crate::texture::host_wrote(pin.0) {
+            continue;
+        }
+        let recoverable = crate::texture::recoverable_sparse_mask(this, copy);
+        if recoverable == 0 { continue; }
+        match tiled.evict_active(&copy.texture, recoverable, remaining) {
+            crate::tiles::ActiveEviction::Queued { bytes, .. } => {
+                remaining = remaining.saturating_sub(bytes);
+                // Geometry may be reused, but no previous upload flag
+                // can authorize the missing groups.
+                crate::texture::unstage(this);
+            }
+            crate::tiles::ActiveEviction::Refused => {}
+            crate::tiles::ActiveEviction::Uncertain => {
+                // The exact mapping flight quarantines issued leases.
+                // No more pressure operations in this submission.
+                break;
+            }
+        }
     }
 }
 
@@ -4232,6 +4326,7 @@ fn hand_out_resource(
         #[cfg(windows)]
         host: Hosted {
             made: std::sync::Mutex::new(None),
+            pending_sparse: std::sync::Mutex::new(None),
             state,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.

@@ -1810,6 +1810,21 @@ impl ReservedCoverage {
     }
 }
 
+fn reserved_transfer_shape(layers: u32, native_layers: u32, mips: u32, footprints: usize) -> bool {
+    layers != 0 && layers == native_layers && mips != 0
+        && layers.checked_mul(mips).and_then(|n| usize::try_from(n).ok()) == Some(footprints)
+}
+
+#[test]
+fn cpu_reserved_transfer_array_shape_requires_every_slice_and_mip() {
+    assert!(reserved_transfer_shape(4, 4, 10, 40));
+    assert!(reserved_transfer_shape(1, 1, 10, 10));
+    assert!(!reserved_transfer_shape(4, 4, 10, 39));
+    assert!(!reserved_transfer_shape(4, 3, 10, 40));
+    assert!(!reserved_transfer_shape(0, 0, 10, 0));
+    assert!(!reserved_transfer_shape(u32::MAX, u32::MAX, 2, 0));
+}
+
 impl PreludeUpload {
     /// The staging buffer, for the submission's check (`Step::Texture`).
     pub(crate) fn staging(&self) -> Arc<Staging> {
@@ -1837,7 +1852,8 @@ impl PreludeUpload {
             || coverage.mapping(self.copy.serial, all) != Some(all)
             || !self.reserved_refresh.as_ref().is_some_and(|permit| permit.matches(tiled, all))
             || *base % 512 != 0
-            || self.staging.layout.slices != 1
+            || !reserved_transfer_shape(self.staging.layout.slices, tiled.layers(),
+                self.staging.mips, self.staging.footprints.len())
             || !crate::resource::texture_memory(recording.resource as This)
                 .and_then(|(_, desc)| crate::resource::texture_layout(&desc))
                 .is_some_and(|layout| layout.planes.len() == 1)
@@ -2082,20 +2098,28 @@ impl PreludeUpload {
         } else {
             (self.staging.normal_buffer().clone(), self.staging.base)
         };
-        // The staging buffer lives as long as `self.staging`, which the
-        // list's steps hold until it is reset.
-        for (i, footprint) in self.staging.footprints.iter().enumerate() {
+        self.staging.record_full(list, texture, &buffer, base);
+    }
+}
+
+impl Staging {
+    /// Copy the exact validated full footprint from a retained immutable
+    /// upload allocation. Used by the private first-residency flight and
+    /// the ordinary queue prelude, never with an unowned source.
+    fn record_full(&self, list: &ID3D12GraphicsCommandList,
+        texture: &ID3D12Resource, buffer: &ID3D12Resource, base: u64) {
+        for (i, footprint) in self.footprints.iter().enumerate() {
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
                 pResource: unsafe { std::mem::transmute_copy(texture) },
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    SubresourceIndex: self.staging.first - self.staging.level0 + i as u32,
+                    SubresourceIndex: self.first - self.level0 + i as u32,
                 },
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above.
-                pResource: unsafe { std::mem::transmute_copy(&buffer) },
+                pResource: unsafe { std::mem::transmute_copy(buffer) },
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
@@ -2107,6 +2131,27 @@ impl PreludeUpload {
             // SAFETY: an open list; both locations name live resources.
             unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         }
+    }
+
+    /// A new sparse native identity may be initialized only from a
+    /// complete, currently owned chain. Partial source coverage remains
+    /// on the ordinary path; it is not evidence for arbitrary consumers.
+    fn capture_initial<R>(&self, all: u32, accept: impl FnOnce(&[u8], Digest) -> Option<R>) -> Option<R> {
+        with_reserved_read(self.read, |read| {
+            let held = {
+                let _mapped = crate::watch::title_memory_reading();
+                let judgement = self.judgement();
+                reserved_source_levels(&self.layout, judgement, read, |offset, slice| {
+                    let start = (self.memory as usize).checked_add(offset)?;
+                    start.checked_add(slice.len())?;
+                    let address = start as *const u8;
+                    if !committed(address, slice.len()) { return Some(false); }
+                    crate::host::read_into(address, slice).then_some(true)
+                })?
+            };
+            if held != all || all == 0 { return None; }
+            accept(read, digest(read))
+        })
     }
 }
 
@@ -3717,6 +3762,18 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     let s = make_staging(resource, copy, first, on_demand)?;
     map.insert(resource as usize, s.clone());
     Some(s)
+}
+
+/// A pressure eviction may discard only source-backed contents that can
+/// be reproduced. Do not infer recoverability from committed pages or
+/// mapping ownership alone. This conservative path verifies the entire
+/// existing completed snapshot; a changed/partial source refuses.
+pub(crate) fn recoverable_sparse_mask(resource: This, copy: &crate::resource::HostTexture) -> u32 {
+    let Some(tiled) = &copy.tiled else { return 0; };
+    let all = tiled.every_level();
+    let Some(staging) = staging(resource, copy, 0) else { return 0; };
+    if staging.serial != copy.serial || !staging.on_demand { return 0; }
+    staging.capture_initial(all, |_, hash| tiled.unchanged(all, hash).then_some(all)).unwrap_or(0)
 }
 
 /// Build staging without putting it in the ordinary upload cache. A
