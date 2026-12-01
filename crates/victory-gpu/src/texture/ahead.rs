@@ -1764,6 +1764,108 @@ mod tests {
 
     #[test]
     #[ignore = "requires explicit physical D3D12 validation"]
+    fn predictive_array_every_slice_and_mip_readback() {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, IDXGIFactory4, IDXGIAdapter1,
+            DXGI_CREATE_FACTORY_FLAGS, DXGI_ADAPTER_FLAG_SOFTWARE};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        assert!(crate::tiles::virtual_streaming() && on(),
+            "enable virtual streaming, fenced reclamation and ahead upload");
+        assert!(!crate::tiles::requested(), "fixture does not enable sparse admission");
+        assert_eq!(std::env::var("VICTORY_TEXTURE_POOL").as_deref(), Ok("0"),
+            "require independently committed allocation");
+        let host = crate::host::host().expect("physical D3D12 host required");
+        // Fail, rather than silently pass, if the requested hardware or
+        // debug validation is absent. No WARP fallback is accepted.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(host.device.GetAdapterLuid()).unwrap();
+            let info = adapter.GetDesc1().unwrap();
+            assert_eq!(info.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
+        }
+        let _debug = host.device.cast::<ID3D12InfoQueue>().expect("enable D3D12 debug layer");
+        assert!(host.log_messages().is_none());
+        // Four slices, nine mips, BC7. Deliberately more than 32 native
+        // subresources; each has independently generated source bytes.
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0004, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!at.is_null());
+        // The placed resource registry owns this test source until process
+        // teardown, as in the existing single-slice fixture.
+        let raw = unsafe { std::slice::from_raw_parts_mut(at, whole) };
+        let texture = crate::resource::texture_at(at as u64, &desc).expect("placed array");
+        let layout = crate::resource::texture_memory(texture)
+            .and_then(|(_, d)| crate::resource::texture_layout(&d).map(|t| t.planes[0].layout.clone()))
+            .unwrap();
+        assert_eq!(layout.slices, 4);
+        assert_eq!(layout.mips.len(), 9);
+        let mut expected = Vec::new();
+        for slice in 0..layout.slices {
+            for (mip, m) in layout.mips.iter().enumerate() {
+                let row = m.width as usize * layout.desc.element_bytes as usize;
+                let bytes = vec![(1 + slice * 9 + mip as u32) as u8; row * m.height as usize];
+                layout.tile(raw, mip as u32, slice, &bytes, row, bytes.len()).unwrap();
+                expected.push((row, bytes));
+            }
+        }
+        crate::resource::want_level(texture, 0);
+        let copy = crate::resource::ahead_candidate(texture).expect("native committed array");
+        assert!(copy.ahead_committed && !copy.pooled);
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("array refused") };
+        assert_eq!(job.staging.footprints.len(), 36);
+        let Some(Taken::Known(same)) = claim(texture, 0, u64::MAX) else { panic!("duplicate not coalesced") };
+        assert!(Arc::ptr_eq(&job, &same));
+        let (told, heard) = std::sync::mpsc::channel();
+        job.then(move || told.send(()).unwrap());
+        send(&job);
+        heard.recv_timeout(std::time::Duration::from_secs(20)).expect("array worker completed");
+        assert!(there(texture));
+        assert!(claim(texture, 0, u64::MAX).is_none());
+        let staging = &job.staging;
+        let back = host.read_back_buffer(staging.bytes).expect("readback buffer");
+        let list = host.new_list().unwrap();
+        list.close();
+        list.reset();
+        unsafe {
+            list.list.ResourceBarrier(&[crate::host::transition(&copy.texture,
+                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            for (i, footprint) in staging.footprints.iter().enumerate() {
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&back),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+                };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&copy.texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
+                };
+                list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            }
+            list.list.ResourceBarrier(&[crate::host::transition(&copy.texture,
+                D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+            list.close();
+            host.execute_sync_internal(&list);
+            let mut data = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut data)).unwrap();
+            let seen = std::slice::from_raw_parts(data.cast::<u8>(), staging.bytes as usize);
+            for (i, (row, bytes)) in expected.iter().enumerate() {
+                let f = &staging.footprints[i];
+                assert_eq!(staging.row_bytes[i], *row as u64);
+                for y in 0..staging.rows[i] as usize {
+                    let start = f.Offset as usize + y * f.Footprint.RowPitch as usize;
+                    assert_eq!(&seen[start..start + row], &bytes[y * row..(y + 1) * row],
+                        "subresource {i}, block row {y}");
+                }
+            }
+            back.Unmap(0, None);
+            host.device.GetDeviceRemovedReason().unwrap();
+        }
+        assert!(host.log_messages().is_none(), "D3D12 validation errors");
+    }
+
+    #[test]
+    #[ignore = "requires explicit physical D3D12 validation"]
     fn drain_waits_until_then_callbacks_have_run() {
         use std::sync::atomic::AtomicBool;
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
