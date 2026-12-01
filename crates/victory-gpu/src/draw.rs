@@ -325,7 +325,7 @@ struct BakeSync {
 impl BakeSync {
     fn queue(&mut self, list: &HostList, index: u32, handle: u64, key: u64, view: &View) {
         let resolved = crate::descriptor::host::placed_texture(view);
-        let first = if crate::tiles::requested() { 0 } else {
+        let first = if crate::tiles::ordinary_full_fallback() { 0 } else {
             crate::descriptor::host::view_first_mip(resolved.as_ref().unwrap_or(view))
         };
         let serial = match resolved.as_ref().unwrap_or(view) {
@@ -333,7 +333,7 @@ impl BakeSync {
                 let resource = *resource as This;
                 crate::resource::made_copy(resource).and_then(|copy| {
                     let prepared = list.texture_prepared(copy.serial, first)
-                        || (crate::tiles::requested() && (list.has_whole_texture_write(copy.serial)
+                        || (crate::tiles::ordinary_full_fallback() && (list.has_whole_texture_write(copy.serial)
                             || crate::texture::host_wrote_exact(resource as usize, &copy)));
                     let serial = copy.serial;
                     self.keep.push(copy);
@@ -595,7 +595,8 @@ pub(crate) struct State {
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
-    host_heaps: [usize; 2],
+    // Native heap identities, not the potentially recycled guest address.
+    host_heaps: [u64; 2],
     host_heaps_set: bool,
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
@@ -1531,7 +1532,15 @@ impl State {
                 self.heaps[usize::from(samplers)] = h as usize;
             }
         }
-        self.rebound(OTHERS, was != self.heaps);
+        // An explicit rebind can name a replacement heap at the same
+        // guest address. Do not merge indirect calls across that change.
+        let changed = was != self.heaps || (self.host_heaps_set
+            && self.host_heaps != self.heaps.map(|h| {
+                if h == 0 { 0 } else {
+                    crate::descriptor::heap(h as This).host().map_or(0, |host| host.id())
+                }
+            }));
+        self.rebound(OTHERS, changed);
     }
 
     /// The title changed (`changed`) what the next draw or dispatch binds:
@@ -2083,18 +2092,19 @@ impl State {
         }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them, with both a view heap and a sampler heap bound.
-        if !self.host_heaps_set || self.host_heaps != self.heaps {
+        let host_heaps = self.heaps.map(|h| {
+            if h == 0 { None } else { crate::descriptor::heap(h as This).host() }
+        });
+        let identities = host_heaps.map(|h| h.map_or(0, |h| h.id()));
+        if !self.host_heaps_set || self.host_heaps != identities {
             let mut view_heap: Option<ID3D12DescriptorHeap> = None;
             let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
-            for &h in &self.heaps {
-                if h == 0 {
-                    continue;
-                }
-                let title_heap = crate::descriptor::heap(h as This);
-                if let Some(host_heap) = title_heap.host() {
-                    if title_heap.samplers() {
+            for (kind, host_heap) in host_heaps.into_iter().enumerate() {
+                if let Some(host_heap) = host_heap {
+                    if kind == 1 {
                         sampler_heap = Some(host_heap.heap.clone());
                     } else {
+                        host_heap.keep_shared_views(list);
                         view_heap = Some(host_heap.heap.clone());
                     }
                 }
@@ -2118,7 +2128,7 @@ impl State {
                 // SAFETY: an open list and shader-visible heaps.
                 unsafe { l.SetDescriptorHeaps(&heaps) };
             }
-            self.host_heaps = self.heaps;
+            self.host_heaps = identities;
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
         }
@@ -5238,7 +5248,8 @@ impl State {
             // Record hashes are an index, not an identity proof. A host
             // copy may also change while the guest record stays identical.
             if self.fresh_tables.get(&key).is_some_and(|known| {
-                !table_identity_matches(&known.records, &known.serials, &records, &current_serials)
+                known.heap != host.id()
+                    || !table_identity_matches(&known.records, &known.serials, &records, &current_serials)
                     || current_serials.iter().enumerate().any(|(k, serial)| {
                         serial.is_some() && !crate::descriptor::view_record(records[k])
                             .and_then(|view| host.texture_pin(known.first + k as u32, &view))
@@ -5253,7 +5264,7 @@ impl State {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
-                let once = ready_once() && selected.is_empty() && !group.has_uav && !crate::tiles::requested();
+                let once = ready_once() && selected.is_empty() && !group.has_uav && !crate::tiles::ordinary_full_fallback();
                 if once
                     && known.epoch == list.epoch()
                     && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
@@ -5386,7 +5397,7 @@ impl State {
                     let was = (listed.ready, listed.tabled);
                     if let Some(kind) = kind {
                         let tested = TESTED_DEPTH.get();
-                        if !requires_preparation && !crate::tiles::requested() && kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
+                        if !requires_preparation && !crate::tiles::ordinary_full_fallback() && kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
@@ -5564,7 +5575,7 @@ impl State {
                 self.fresh_tables.remove(&key);
             } else if !native_snapshot {
                 self.fresh_tables.insert(key, FreshTable {
-                    first, epoch: 0, ready: Vec::new(), records, serials: made_serials,
+                    heap: host.id(), first, epoch: 0, ready: Vec::new(), records, serials: made_serials,
                 });
             }
             made.push((slot, if complete { first * 32 } else { u32::MAX }));
@@ -6453,6 +6464,7 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
 
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
+    heap: u64,
     first: u32,
     records: Vec<[u32; 3]>,
     serials: Vec<Option<u64>>,
@@ -6553,7 +6565,7 @@ fn read_bound_view(
     if !pin.current(view) || !recovery_ready(list, view, serial) {
         return false;
     }
-    if crate::tiles::requested() && kind == Some(ResourceType::Srv) && copy.flags() & 0x7 == 0 {
+    if crate::tiles::ordinary_full_fallback() && kind == Some(ResourceType::Srv) && copy.flags() & 0x7 == 0 {
         // The ordinary fallback has the original whole mip chain. Its
         // exact serial must have been prepared or written on the ordered
         // queue, including an explicit full native write.

@@ -136,6 +136,141 @@ struct SlotOwner {
     texture: Option<std::sync::Arc<TextureDescriptorPin>>,
 }
 
+/// A shared descriptor may be read by index, including a value not known
+/// until the GPU executes. Retain every displaced owner that a recording
+/// could have observed, even if the recording has not been submitted.
+/// Epochs belong to one heap instance, never to a recycled guest address.
+struct SharedUses<T> {
+    state: Mutex<SharedUseState<T>>,
+}
+
+struct SharedUseState<T> {
+    latest: u64,
+    active: std::collections::BTreeSet<u64>,
+    retired: std::collections::VecDeque<(u64, std::sync::Arc<T>)>,
+}
+
+impl<T> Default for SharedUses<T> {
+    fn default() -> Self {
+        Self { state: Mutex::new(SharedUseState {
+            latest: 0, active: Default::default(), retired: Default::default(),
+        }) }
+    }
+}
+
+struct SharedUse<T> {
+    owner: std::sync::Arc<SharedUses<T>>,
+    epoch: u64,
+}
+
+impl<T> SharedUses<T> {
+    fn begin(self: &std::sync::Arc<Self>) -> std::sync::Arc<SharedUse<T>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.latest = state.latest.checked_add(1).expect("descriptor heap recording epoch exhausted");
+        let epoch = state.latest;
+        state.active.insert(epoch);
+        std::sync::Arc::new(SharedUse { owner: self.clone(), epoch })
+    }
+
+    fn displace(&self, owner: std::sync::Arc<T>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.active.is_empty() {
+            let epoch = state.latest;
+            state.retired.push_back((epoch, owner));
+        }
+    }
+
+    fn finish(&self, epoch: u64) {
+        // Release outside the lock: an owner's destruction may enter
+        // resource or tile accounting, and may itself retire objects.
+        let released = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.active.remove(&epoch);
+            let oldest = state.active.first().copied();
+            let mut released = Vec::new();
+            while state.retired.front().is_some_and(|(after, _)|
+                oldest.is_none_or(|oldest| oldest > *after))
+            {
+                released.push(state.retired.pop_front().unwrap().1);
+            }
+            released
+        };
+        drop(released);
+    }
+}
+
+impl<T> Drop for SharedUse<T> {
+    fn drop(&mut self) { self.owner.finish(self.epoch); }
+}
+
+#[cfg(test)]
+mod shared_use71_tests {
+    use super::SharedUses;
+    use std::sync::Arc;
+
+    #[test]
+    fn cpu_static71_rewrite_before_submission_retains_original_owner() {
+        let heap = Arc::new(SharedUses::default());
+        let list = heap.begin();
+        let replay = list.clone();
+        let first = Arc::new(1);
+        let weak = Arc::downgrade(&first);
+        heap.displace(first);
+        assert!(weak.upgrade().is_some());
+        drop(list);
+        assert!(weak.upgrade().is_some(), "another execution retains the recording");
+        drop(replay);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn cpu_static71_overlapping_recordings_release_only_eligible_epochs() {
+        let heap = Arc::new(SharedUses::default());
+        let early = heap.begin();
+        let first = Arc::new(1);
+        let first_weak = Arc::downgrade(&first);
+        heap.displace(first);
+        let late = heap.begin();
+        let second = Arc::new(2);
+        let second_weak = Arc::downgrade(&second);
+        heap.displace(second);
+        drop(early);
+        assert!(first_weak.upgrade().is_none());
+        assert!(second_weak.upgrade().is_some());
+        drop(late);
+        assert!(second_weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn cpu_static71_heap_destruction_and_replacement_are_independent() {
+        let old = Arc::new(SharedUses::default());
+        let first_list = old.begin();
+        let owner = Arc::new(7);
+        let weak = Arc::downgrade(&owner);
+        // Same operation used to displace live owners at heap destruction.
+        old.displace(owner);
+        drop(old);
+        let replacement = Arc::new(SharedUses::<i32>::default());
+        let replacement_list = replacement.begin();
+        drop(replacement_list);
+        assert!(weak.upgrade().is_some());
+        drop(first_list);
+        assert!(weak.upgrade().is_none());
+        let unreferenced = Arc::new(8);
+        let weak = Arc::downgrade(&unreferenced);
+        replacement.displace(unreferenced);
+        assert!(weak.upgrade().is_none());
+    }
+}
+
+/// A displaced static view may own a suballocation as well as a resource.
+/// Retaining the COM resource alone is not sufficient for either case.
+struct SharedSlotOwner {
+    _resource: Option<ID3D12Resource>,
+    _upload: Option<std::sync::Arc<crate::host::UploadReservation>>,
+    _texture: Option<std::sync::Arc<TextureDescriptorPin>>,
+}
+
 impl Made {
     const LOCKS: usize = 512;
 
@@ -230,6 +365,7 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<SlotOwner>]>,
+    shared_uses: std::sync::Arc<SharedUses<SharedSlotOwner>>,
     /// Only opt-in ring-backed constant slots have a range owner. Keep it
     /// even after the recording resets: the old slot may still be read.
     upload_ranges: std::sync::OnceLock<Mutex<std::collections::BTreeMap<u32, std::sync::Arc<crate::host::UploadReservation>>>>,
@@ -2246,15 +2382,25 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
 impl Drop for HostHeap {
     fn drop(&mut self) {
         retire_flip_heap(self.id, &self.flip_alive);
-        let pins: Vec<_> = self.kept.iter_mut()
-            .filter_map(|slot| slot.get_mut().unwrap_or_else(|e| e.into_inner()).texture.take())
-            .collect();
-        if !pins.is_empty() { crate::host::retire(pins); }
-        if let Some(ranges) = self.upload_ranges.get_mut() {
-            let ranges = ranges.get_mut().unwrap_or_else(|e| e.into_inner());
-            if !ranges.is_empty() {
-                crate::host::retire(std::mem::take(ranges));
+        let mut ranges = self.upload_ranges.get_mut()
+            .map(|ranges| std::mem::take(ranges.get_mut().unwrap_or_else(|e| e.into_inner())))
+            .unwrap_or_default();
+        let mut owners = Vec::new();
+        for (index, slot) in self.kept.iter_mut().enumerate() {
+            let slot = std::mem::take(slot.get_mut().unwrap_or_else(|e| e.into_inner()));
+            let upload = ranges.remove(&(index as u32));
+            if slot.resource.is_some() || slot.texture.is_some() || upload.is_some() {
+                let owner = std::sync::Arc::new(SharedSlotOwner {
+                    _resource: slot.resource, _texture: slot.texture, _upload: upload,
+                });
+                // A heap wrapper can disappear before its recorded list
+                // executes. The list holds the COM heap and this ledger.
+                self.shared_uses.displace(owner.clone());
+                owners.push(owner);
             }
+        }
+        if !owners.is_empty() || !ranges.is_empty() {
+            crate::host::retire((owners, ranges));
         }
     }
 }
@@ -2371,6 +2517,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(SlotOwner::default())).collect(),
+            shared_uses: Default::default(),
             upload_ranges: Default::default(),
             native_constant_slots: Default::default(),
             next: Mutex::new((0, vec![false; extra as usize])),
@@ -3230,7 +3377,7 @@ impl HostHeap {
             let first = if full_fallback_view(&view) { 0 } else { view_first_mip(&view) };
             let View::Shader(resource, _) = placed_texture(&view).unwrap_or(view) else { return None };
             let copy = crate::resource::existing_copy(resource as crate::object::This)?;
-            (list.texture_prepared(copy.serial, first) || (crate::tiles::requested()
+            (list.texture_prepared(copy.serial, first) || (crate::tiles::ordinary_full_fallback()
                 && (list.has_whole_texture_write(copy.serial)
                     || crate::texture::host_wrote_exact(resource, &copy)))).then_some((copy.serial, false))
         });
@@ -3812,6 +3959,15 @@ impl HostHeap {
         self.id
     }
 
+    /// Register at actual heap binding, before any consuming command is
+    /// recorded. The deferred recording owns the token through repeated
+    /// execution, abandonment or the final detached flight.
+    pub(crate) fn keep_shared_views(&self, list: &crate::host::HostList) {
+        if !self.sampler {
+            list.keep_descriptor_pin(self.shared_uses.begin());
+        }
+    }
+
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
     /// returned), only if `id` matches this host heap.
     ///
@@ -4094,6 +4250,18 @@ impl HostHeap {
             let old_texture = std::mem::replace(&mut slot.texture, texture);
             (old_resource, old_range, old_texture)
         };
+        if index < self.count {
+            if old.0.is_some() || old.1.is_some() || old.2.is_some() {
+                let owner = std::sync::Arc::new(SharedSlotOwner {
+                    _resource: old.0, _upload: old.1, _texture: old.2,
+                });
+                self.shared_uses.displace(owner.clone());
+                // Preserve the existing submitted/queued retirement
+                // boundary as well as the earlier unsubmitted recording.
+                crate::host::retire(owner);
+            }
+            return;
+        }
         // A running submission may still read the old resource through
         // this slot.
         if let Some(old) = old.0 {
@@ -5542,7 +5710,7 @@ pub(crate) fn strict_ahead_view(view: &View) -> bool {
 }
 
 /// Explicitly null descriptors have no texture dependency. Other supported
-/// SRVs need a full ordinary copy when sparse streaming was requested.
+/// SRVs need a full ordinary copy when sparse streaming can be admitted.
 pub(crate) fn required_texture_view(view: &View) -> bool {
     match view {
         View::Shader(resource, _) => *resource != 0 && is_texture_view(view),
@@ -5552,13 +5720,13 @@ pub(crate) fn required_texture_view(view: &View) -> bool {
 }
 
 pub(crate) fn requires_texture_snapshot(view: &View) -> bool {
-    strict_ahead_view(view) || (crate::tiles::requested() && required_texture_view(view))
+    strict_ahead_view(view) || (crate::tiles::ordinary_full_fallback() && required_texture_view(view))
 }
 
 /// Static delayed publication of a title-filled fallback must carry the
 /// exact ordinary upload serial, rather than a later native replacement.
 fn full_fallback_view(view: &View) -> bool {
-    crate::tiles::requested() && required_texture_view(view)
+    crate::tiles::ordinary_full_fallback() && required_texture_view(view)
         && ahead_view_resource(view).and_then(crate::resource::existing_copy)
             .is_none_or(|copy| copy.flags() & 0x7 == 0)
 }
@@ -5932,7 +6100,7 @@ fn make_twinned_record(
                 } else {
                     // Requested sparse mode falls back to the ordinary
                     // full copy. Do not rebase explicit mip indices.
-                    if crate::tiles::requested() && copy.base != 0 {
+                    if crate::tiles::ordinary_full_fallback() && copy.base != 0 {
                         return None;
                     }
                     None
