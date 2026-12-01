@@ -65,7 +65,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         pool.reclaim(tick, staging_limit, true);
     }
     if fence_reclaim() {
-        crate::tiles::completed(crate::host::submissions().1);
+        let finished = crate::host::submissions().1;
+        crate::tiles::budget_tick(memory, pressure);
+        crate::tiles::completed(finished);
     }
     if native_uploads_on()
         && let Ok(mut pool) = NATIVE_UPLOADS.try_lock()
