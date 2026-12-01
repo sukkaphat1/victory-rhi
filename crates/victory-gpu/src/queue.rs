@@ -62,6 +62,37 @@ enum Held {
 #[cfg(windows)]
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
+// Remove weak registry entries before the allocation can be reused.
+#[cfg(windows)]
+impl Drop for Queue {
+    fn drop(&mut self) {
+        let at = std::ptr::from_ref(self) as usize;
+        lock(&WAITING).retain(|&q| q != at);
+        lock(&KINDS).retain(|k| k.0 != at);
+    }
+}
+
+#[cfg(windows)]
+struct WaitingPin(This);
+
+#[cfg(windows)]
+impl Drop for WaitingPin {
+    fn drop(&mut self) {
+        object::release_boxed::<Queue>(self.0);
+    }
+}
+
+#[cfg(windows)]
+fn waiting_snapshot() -> Vec<WaitingPin> {
+    let registry = lock(&WAITING);
+    registry.iter().filter_map(|&at| {
+        let this = at as This;
+        // SAFETY: Queue::drop removes membership while storage remains
+        // live, under this lock. A zero refcount cannot be resurrected.
+        unsafe { object::try_add_live_ref(this) }.then(|| WaitingPin(this))
+    }).collect()
+}
+
 #[cfg(windows)]
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -323,11 +354,12 @@ pub(crate) fn release_held(all: bool) {
     let _looking = crate::timeline::span("looking at what queues hold");
     let _one = lock(&RELEASING);
     loop {
-        let queues = lock(&WAITING).clone();
+        let queues = waiting_snapshot();
         let mut moved = false;
-        for q in queues {
-            // SAFETY: a live queue: one released is taken off the list.
-            let held = unsafe { &(*(q as *const Queue)).held };
+        for pin in queues {
+            let q = pin.0 as usize;
+            // Keep this exact queue alive until its held lock is released.
+            let held = &queue(pin.0).held;
             let mut held = lock(held);
             loop {
                 match held.first() {
@@ -579,13 +611,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
-    let left = object::release_boxed::<Queue>(this);
-    #[cfg(windows)]
-    if left == 0 {
-        lock(&WAITING).retain(|&q| q != this as usize);
-        lock(&KINDS).retain(|k| k.0 != this as usize);
-    }
-    left
+    object::release_boxed::<Queue>(this)
 }
 
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
@@ -1301,6 +1327,39 @@ static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn queue_snapshot47_keeps_exact_queue_live_through_title_release() {
+        let null = std::ptr::null();
+        let desc = QueueDesc { kind: 2, priority: 0, flags: 0, nodes: 0 };
+        let mut q = null;
+        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        lock(&WAITING).push(q as usize);
+        let pins = waiting_snapshot();
+        assert_eq!(pins.iter().filter(|p| p.0 == q).count(), 1);
+        assert_eq!(release(q), 1);
+        let pin = pins.iter().find(|p| p.0 == q).unwrap();
+        assert_eq!(queue(pin.0).kind, 2);
+        assert_eq!(kind_of(q as usize), Some(2));
+        drop(pins);
+        assert!(!lock(&WAITING).contains(&(q as usize)));
+        assert_eq!(kind_of(q as usize), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn queue_snapshot47_final_release_removes_weak_membership() {
+        let null = std::ptr::null();
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        let mut q = null;
+        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        lock(&WAITING).push(q as usize);
+        assert_eq!(release(q), 0);
+        assert!(!lock(&WAITING).contains(&(q as usize)));
+        assert!(!waiting_snapshot().iter().any(|p| p.0 == q));
+        assert_eq!(kind_of(q as usize), None);
+    }
 
     /// Where a queue's signal is: newer layouts have it two slots later.
     /// Another test may switch layouts while this one runs, so the queue's
