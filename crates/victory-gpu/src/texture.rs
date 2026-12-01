@@ -2167,18 +2167,13 @@ impl Staging {
         let mut raw = Vec::new();
         let raw = reserve_read(&mut raw, self.read)?;
         with_reserved_read(self.read, |canonical| {
-            let held = {
+            let (canonical_digest, raw_digest) = {
                 let _mapped = crate::watch::title_memory_reading();
                 if !committed(self.memory, self.read)
                     || !crate::host::read_into(self.memory, raw) { return None; }
-                reserved_source_levels(&self.layout, self.judgement(), canonical, |offset, piece| {
-                    let end = offset.checked_add(piece.len())?;
-                    piece.copy_from_slice(raw.get(offset..end)?);
-                    Some(true)
-                })?
+                full_replacement_source(&self.layout, self.judgement(), all, raw, canonical)?
             };
-            if held != all || all == 0 { return None; }
-            accept(canonical, digest(canonical), Some(digest(raw)))
+            accept(canonical, canonical_digest, Some(raw_digest))
         })
     }
 
@@ -3885,12 +3880,8 @@ fn make_staging_bounded(resource: This, copy: &crate::resource::HostTexture, fir
     }
     if strict || on_demand {
         if level0 != 0 || first != 0
-            || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-            || d.SampleDesc.Count != 1
-            || (strict && d.DepthOrArraySize != 1)
-            || layout.slices != u32::from(d.DepthOrArraySize) || layout.mips.len() != mips as usize
-            || reserved_subresource_count(&layout) != Some(count as usize)
-            || (on_demand && (mip_mask(mips as usize).is_none() || layout.size != read as u64))
+            || !full_snapshot_geometry(&layout, &d, read, count as usize)
+            || (on_demand && mip_mask(mips as usize).is_none())
             || !strict_footprints_cover(
                 total,
                 layout.mips.iter().cycle().zip(footprints.iter().zip(rows.iter().zip(row_bytes.iter())))
@@ -4032,6 +4023,37 @@ fn reserved_subresource_count(layout: &victory_formats::texture::Layout) -> Opti
         return None;
     }
     layout.mips.len().checked_mul(layout.slices as usize)
+}
+
+/// Both private replacement and later ordinary strict uploads must
+/// describe the same complete slice-major chain. A count of just one
+/// slice's mips cannot authorize a multi-slice native resource.
+fn full_snapshot_geometry(layout: &victory_formats::texture::Layout,
+    native: &D3D12_RESOURCE_DESC, read: usize, count: usize) -> bool {
+    native.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && native.SampleDesc.Count == 1
+        && native.Width == u64::from(layout.desc.width)
+        && native.Height == layout.desc.height
+        && u32::from(native.DepthOrArraySize) == layout.slices
+        && usize::from(native.MipLevels) == layout.mips.len()
+        && layout.addressable()
+        && layout.size == read as u64
+        && reserved_subresource_count(layout) == Some(count)
+}
+
+/// Hash both the complete raw ordinary source and its canonical sparse
+/// representation from the same owned bytes, including every slice.
+fn full_replacement_source(layout: &victory_formats::texture::Layout, judgement: [u64; 2],
+    all: u32, raw: &[u8], canonical: &mut [u8]) -> Option<(Digest, Digest)> {
+    if mip_mask(layout.mips.len()) != Some(all) || layout.size != raw.len() as u64 {
+        return None;
+    }
+    let held = reserved_source_levels(layout, judgement, canonical, |offset, piece| {
+        let end = offset.checked_add(piece.len())?;
+        piece.copy_from_slice(raw.get(offset..end)?);
+        Some(true)
+    })?;
+    (held == all).then(|| (digest(canonical), digest(raw)))
 }
 
 /// Read individual console mip ranges rather than interpreting an aggregate
@@ -4180,13 +4202,12 @@ fn ahead_snapshot_covers(
     let covered = layout.bytes_from(staging.first) as usize;
     // SAFETY: the admitted Arc owns the native texture.
     let desc = unsafe { copy.texture.GetDesc() };
-    let count = usize::from(desc.MipLevels);
-    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1
-        || count == 0 || staging.mips as usize != count
+    if layout != staging.layout
+        || !full_snapshot_geometry(&layout, &desc, staging.read, staging.footprints.len())
+        || staging.mips != u32::from(desc.MipLevels)
         || staging.read != covered
-        || staging.footprints.len() != count
-        || staging.rows.len() != count
+        || staging.rows.len() != staging.footprints.len()
+        || staging.row_bytes.len() != staging.footprints.len()
         || requested < staging.first
         || requested_bytes == 0
         || requested_bytes > staging.read
@@ -4372,6 +4393,52 @@ mod ahead_staging_reuse_tests {
             total = offset + pitch * (mip.height as usize - 1) + row;
         }
         (layout, source, footprints, rows, total)
+    }
+
+    #[test]
+    fn cpu_b76_committed_array_replacement_requires_full_geometry_and_source() {
+        use super::{full_snapshot_geometry, full_replacement_source, mip_mask, detile_reserved, digest, ahead_snapshot_matches};
+        let (layout, mut source, footprints, rows, total) = reserved_array_fixture(4, 4, 16);
+        let mut native = super::D3D12_RESOURCE_DESC {
+            Dimension: super::D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(layout.desc.width),
+            Height: layout.desc.height,
+            DepthOrArraySize: 4,
+            MipLevels: 10,
+            ..Default::default()
+        };
+        native.SampleDesc.Count = 1;
+        assert!(full_snapshot_geometry(&layout, &native, source.len(), 40));
+        assert!(!full_snapshot_geometry(&layout, &native, source.len(), 10));
+        assert!(!full_snapshot_geometry(&layout, &native, source.len() - 1, 40));
+        native.DepthOrArraySize = 3;
+        assert!(!full_snapshot_geometry(&layout, &native, source.len(), 40));
+        native.DepthOrArraySize = 4;
+        native.Width /= 2;
+        assert!(!full_snapshot_geometry(&layout, &native, source.len(), 40));
+        let all = mip_mask(layout.mips.len()).unwrap();
+        let mut canonical = vec![0; source.len()];
+        let (old_canonical, old_raw) = full_replacement_source(&layout, [0, u64::MAX], all, &source, &mut canonical).unwrap();
+        assert_eq!(old_raw, digest(&source));
+        assert!(ahead_snapshot_matches(&source, source.len(), old_raw, source.len(), source.len()));
+        assert!(full_replacement_source(&layout, [0, layout.slice_size], all, &source, &mut canonical).is_none());
+        assert!(full_replacement_source(&layout, [0, u64::MAX], all, &source[..source.len()-1], &mut canonical).is_none());
+        // A change exclusively in the final array slice's packed mip
+        // must invalidate both source proofs and appear in its native
+        // subresource, not another slice or mip.
+        let last = layout.mips.len() - 1;
+        let mip = &layout.mips[last];
+        let row = mip.width as usize * layout.desc.element_bytes as usize;
+        let linear = vec![0xD3; row * mip.height as usize];
+        layout.tile(&mut source, last as u32, 3, &linear, row, linear.len()).unwrap();
+        let (new_canonical, new_raw) = full_replacement_source(&layout, [0, u64::MAX], all, &source, &mut canonical).unwrap();
+        assert_ne!(old_canonical, new_canonical);
+        assert_ne!(old_raw, new_raw);
+        assert!(!ahead_snapshot_matches(&source, source.len(), old_raw, source.len(), source.len()));
+        let mut upload = vec![0; total];
+        assert_eq!(detile_reserved(&layout, &canonical, all, &footprints, &rows, &mut upload), Some(all));
+        assert_eq!(&upload[footprints[39].Offset as usize..footprints[39].Offset as usize + row], &linear[..row]);
+        assert_eq!(upload[footprints[29].Offset as usize], 30);
     }
 
     #[test]

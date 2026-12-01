@@ -186,17 +186,17 @@ impl InitialSparse {
         let host = crate::host::host_made()?;
         let tiled = copy.tiled.as_ref();
         let ordinary = tiled.is_none();
-        // The ordinary strict ownership path supports single-slice
-        // independently committed textures only. Never expose pooled
-        // placed memory through this private queue.
+        // Ordinary replacement uses independently committed textures.
+        // Never expose pooled placed memory through this private queue.
         if ordinary && (origin.is_none() || !copy.ahead_committed || copy.pooled) { return None; }
         let staging = super::make_staging_bounded(resource, &copy, 0, true, INITIAL_LIMIT)?;
         let all = super::mip_mask(staging.mips as usize)?;
+        // SAFETY: the private candidate owns this exact native resource.
+        let native_layers = u32::from(unsafe { copy.texture.GetDesc() }.DepthOrArraySize);
         if copy.state.load(Relaxed) != 0 || copy.base != 0 || copy.flags() & 0x7 != 0
             || copy.ahead.load(Acquire) != NONE || !staging.initial_source_current(resource)
-            || ordinary && staging.layout.slices != 1
-            || tiled.is_some_and(|tiled| tiled.every_level() != all)
-            || !super::reserved_transfer_shape(staging.layout.slices, tiled.map_or(1, |t| t.layers()),
+            || tiled.is_some_and(|tiled| tiled.every_level() != all || tiled.layers() != native_layers)
+            || !super::reserved_transfer_shape(staging.layout.slices, native_layers,
                 staging.mips, staging.footprints.len()) { return None; }
         let bytes = tiled.map_or_else(|| copy.ahead_bytes(), |t| t.full).checked_add(staging.bytes)?;
         if staging.read as u64 > INITIAL_LIMIT { return None; }
