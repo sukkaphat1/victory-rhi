@@ -6,7 +6,10 @@ use super::{
 };
 use std::sync::atomic::Ordering::Relaxed;
 
-const COUNT: usize = 6;
+#[path = "state_address/allocation.rs"]
+mod allocation;
+
+const COUNT: usize = 9;
 static STATS: [RingReplacement; COUNT] = [const { RingReplacement::new() }; COUNT];
 
 pub(super) fn replacement(s: &Shadow) -> Option<(usize, usize, usize)> {
@@ -17,6 +20,9 @@ pub(super) fn replacement(s: &Shadow) -> Option<(usize, usize, usize)> {
         "ADDR_SET_DA40" => (3, addr_da40 as *const () as usize, REMAP_GPU + 8),
         "GPU_TO_CPU" => (4, inverse_once as *const () as usize, REMAP_GPU + 8),
         "GPU_TO_CPU_TWICE" => (5, inverse_twice as *const () as usize, REMAP_GPU + 8),
+        "ALLOC_FLAG_TEST" => (6, allocation_test as *const () as usize, REMAP_GPU + 8),
+        "ALLOC_FLAG_BITS" => (7, allocation_bits as *const () as usize, REMAP_GPU + 8),
+        "ALLOC_BLOCK_INFO" => (8, allocation_info as *const () as usize, REMAP_GPU + 8),
         _ => return None,
     };
     Some((i, target, end))
@@ -260,9 +266,97 @@ extern "win64" fn inverse_twice(ptr: usize, obj: usize) -> usize {
     inverse_call(5, &super::GPU_TO_CPU_TWICE, ptr, obj, true)
 }
 
+extern "win64" fn allocation_test(ptr: usize) -> u8 {
+    run(&STATS[6], allocation::test(ptr, Mapping::live()), || {
+        let original: extern "win64" fn(usize) -> u8 =
+            unsafe { std::mem::transmute(super::ALLOC_FLAG_TEST.original()) };
+        original(ptr)
+    })
+}
+
+extern "win64" fn allocation_bits(ptr: usize, out: usize) -> u8 {
+    run(&STATS[7], allocation::bits(ptr, out, Mapping::live()), || {
+        let original: extern "win64" fn(usize, usize) -> u8 =
+            unsafe { std::mem::transmute(super::ALLOC_FLAG_BITS.original()) };
+        original(ptr, out)
+    })
+}
+
+extern "win64" fn allocation_info(out: usize, ptr: usize) -> usize {
+    run(&STATS[8], allocation::info(out, ptr, Mapping::live()), || {
+        let original: extern "win64" fn(usize, usize) -> usize =
+            unsafe { std::mem::transmute(super::ALLOC_BLOCK_INFO.original()) };
+        original(out, ptr)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allocation_queries21_actual_entrypoints_and_original_fallback() {
+        // Global hook fixtures are isolated from the other tests.
+        const CHILD: &str = "VICTORY_TEST_ALLOC_QUERIES21_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "batch2::state_address::tests::allocation_queries21_actual_entrypoints_and_original_fallback"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            return;
+        }
+        static ORIGINALS: super::super::AtomicU64 = super::super::AtomicU64::new(0);
+        extern "win64" fn original_test(_: usize) -> u8 {
+            ORIGINALS.fetch_add(1, Relaxed);
+            7
+        }
+        extern "win64" fn original_bits(_: usize, _: usize) -> u8 {
+            ORIGINALS.fetch_add(1, Relaxed);
+            8
+        }
+        extern "win64" fn original_info(_: usize, _: usize) -> usize {
+            ORIGINALS.fetch_add(1, Relaxed);
+            9
+        }
+        let mut globals = [0usize; 3];
+        let mut block = [0u8; 0x100];
+        let gpu = 0x40000;
+        put(&mut block, 0x20, 0x141);
+        put(&mut block, 0x28, 0x101);
+        block[0x40..0x44].copy_from_slice(&0x0104_0000u32.to_le_bytes());
+        globals[0] = block.as_ptr() as usize;
+        globals[1] = block.len();
+        globals[2] = gpu;
+        super::super::shadow::BASE.store(globals.as_ptr() as usize - super::super::REMAP_CPU, Relaxed);
+        super::super::ALLOC_FLAG_TEST.tramp.store(original_test as *const () as usize, Relaxed);
+        super::super::ALLOC_FLAG_BITS.tramp.store(original_bits as *const () as usize, Relaxed);
+        super::super::ALLOC_BLOCK_INFO.tramp.store(original_info as *const () as usize, Relaxed);
+        let mut out = [0xadu8; 16];
+        assert_eq!(allocation_test(gpu), 1);
+        assert_eq!(allocation_bits(gpu, out.as_mut_ptr() as usize), 1);
+        assert_eq!(out[0], 1);
+        assert!(out[1..].iter().all(|&b| b == 0xad));
+        assert_eq!(allocation_info(out.as_mut_ptr() as usize + 1, gpu), gpu + 0x40);
+        assert_eq!(usize::from_le_bytes(out[1..9].try_into().unwrap()), 0x200);
+        assert_eq!(ORIGINALS.load(Relaxed), 0);
+        let before = out;
+        // The same remap now ends before the header; originals are called
+        // instead of reading across it. Each original has a distinct result.
+        globals[1] = 0x30;
+        // Volatile read preserves the fake global update for the ABI calls.
+        assert_eq!(unsafe { std::ptr::read_volatile(&globals[1]) }, 0x30);
+        assert_eq!(allocation_test(gpu), 7);
+        assert_eq!(allocation_bits(gpu, out.as_mut_ptr() as usize), 8);
+        assert_eq!(allocation_info(out.as_mut_ptr() as usize, gpu), 9);
+        assert_eq!(ORIGINALS.load(Relaxed), 3);
+        assert_eq!(out, before);
+        for stat in &STATS[6..9] {
+            assert_eq!(stat.handled.load(Relaxed), 1);
+            assert_eq!(stat.fallback.load(Relaxed), 1);
+        }
+    }
 
     fn put(mem: &mut [u8], off: usize, value: usize) {
         mem[off..off + 8].copy_from_slice(&value.to_le_bytes());

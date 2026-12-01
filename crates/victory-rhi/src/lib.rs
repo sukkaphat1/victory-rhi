@@ -229,7 +229,7 @@ fn log_summary() {
         tracing::info!("title ring cursor replacements, since the start: {line}");
     }
     if let Some(line) = batch2::address_summary() {
-        tracing::info!("title context address replacements, since the start: {line}");
+        tracing::info!("title context address and allocator query replacements, since the start: {line}");
     }
     if let Some(line) = batch2::tracker_summary() {
         tracing::info!("title tracker range and usage replacements, since the start: {line}");

@@ -425,6 +425,18 @@ epochs, pending-node slots, nodes, pool, chain tails and heads, barrier groups a
 `0x4DA9930`, `0x57300` -> `0x1533190`) is not replaced and works on our data. The step replaces the whole per-call path;
 it is not yet a PC-style tracker (that comes when the resolver and the record lifetime are ours too).
 
+The existing byte-checked batch 2 allocator header entrypoints
+`0x308F00`, `0x4684B0`, and `0x4F9DD0` support explicit
+`VICTORY_HOOK_ALLOC_FLAG_TEST=1`, `VICTORY_HOOK_ALLOC_FLAG_BITS=1`,
+and `VICTORY_HOOK_ALLOC_BLOCK_INFO=1`. They use the current title remap
+interval and the original header offsets and flag widths. The info
+entrypoint returns the incoming address plus the header offset (not the
+translated CPU address), with the documented size rounding and unchanged
+output for null/bit-19 cases. Overflow, unsupported remap extents, and
+ambiguous output aliasing call the original before any write. These are
+allocation queries only, not replacement of the original allocator,
+release, residency, or ring ownership. All remain off by default.
+
 `VICTORY_TRACKER_BARRIER_GROUPS=1` (off by default) makes the host list's
 existing slot 0x490 consume the documented texture and buffer groups, rather
 than dropping their contents in the thin recording path. The recorder copies
