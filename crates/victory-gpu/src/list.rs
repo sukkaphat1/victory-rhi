@@ -2262,6 +2262,118 @@ pub unsafe fn single_dispatch_arguments_fit(
     .is_some()
 }
 
+/// The original graphics wrappers use the retail, newer list table and
+/// expect the inline put/limit area to be disabled. A foreign or older
+/// table must remain on the title's own path.
+///
+/// # Safety
+/// The caller owns a live recording-thread list, as for its draw methods.
+#[cfg(windows)]
+pub unsafe fn graphics_wrapper_list(address: usize) -> bool {
+    let this = address as This;
+    let mut table = [0; size_of::<usize>()];
+    if !crate::host::read_into(this.cast(), &mut table) { return false; }
+    let table = usize::from_ne_bytes(table);
+    if table != NEWER_LIST_FUNCTIONS.0.as_ptr() as usize
+        && table != NEWER_THIN_FUNCTIONS.0.as_ptr() as usize {
+        return false;
+    }
+    let list = unsafe { &*this.cast::<List>() };
+    list.kind == 0 && list.put.iter().all(|&v| v == 0)
+}
+
+/// Read the optional argument object for preflight without dereferencing
+/// a potentially unreadable pointer on a draw the title would suppress.
+#[cfg(windows)]
+pub fn graphics_wrapper_object(address: usize) -> Option<(u16, u32, usize)> {
+    let mut flags = [0; 2];
+    let mut extra = [0; 4];
+    let mut resource = [0; size_of::<usize>()];
+    address.checked_add(0x28)?;
+    if address == 0 || !crate::host::read_into((address + 0x10) as *const u8, &mut flags) {
+        return None;
+    }
+    let flags = u16::from_ne_bytes(flags);
+    if flags & 0x2040 != 0 && !crate::host::read_into((address + 0x14) as *const u8, &mut extra) {
+        return None;
+    }
+    if !crate::host::read_into((address + 0x20) as *const u8, &mut resource) {
+        return None;
+    }
+    Some((flags, u32::from_ne_bytes(extra), usize::from_ne_bytes(resource)))
+}
+
+/// Check a single original graphics indirect record without opening a
+/// list, reading argument bytes, or changing any descriptor state.
+///
+/// # Safety
+/// Both console objects are live through the original wrapper's call.
+#[cfg(windows)]
+pub unsafe fn single_graphics_arguments_fit(
+    signature: usize, buffer: usize, offset: u64, kind: u32,
+) -> bool {
+    let stride = match kind { 0 => 16, 1 => 20, 10 => 12, _ => return false };
+    let signature = signature as This;
+    let buffer = buffer as This;
+    if !crate::signature::is_signature(signature) || !crate::resource::is_resource(buffer) {
+        return false;
+    }
+    let Some((actual_stride, [[raw, ..]])) = crate::signature::layout(signature) else { return false; };
+    actual_stride == stride && *raw == kind
+        && prepare_indirect_inputs(stride, &[[kind, 0, 0, 0]], 1, buffer, offset, std::ptr::null(), 0).is_some()
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn graphics37_actual_signature_and_resource_preflight() {
+    let buffer = crate::resource::test_buffer(64);
+    let release = |o: This| crate::object::slot::<extern "system" fn(This)->u32>(o,0x10)(o);
+    for (kind, stride) in [(0,16), (1,20), (10,12)] {
+        let sig = crate::signature::test_single_signature(kind, stride);
+        let fit = |offset, wanted| unsafe {
+            single_graphics_arguments_fit(sig as usize, buffer as usize, offset, wanted)
+        };
+        assert!(fit(64-u64::from(stride), kind));
+        assert!(!fit(68-u64::from(stride), kind));
+        assert!(!fit(1, kind));
+        assert!(!fit(0, 2));
+        assert!(!unsafe { single_graphics_arguments_fit(sig as usize, 0, 0, kind) });
+        assert_eq!(release(sig), 0);
+        let padded = crate::signature::test_single_signature(kind, stride+4);
+        assert!(!unsafe { single_graphics_arguments_fit(padded as usize, buffer as usize, 0, kind) });
+        assert_eq!(release(padded), 0);
+    }
+    let xbox = crate::signature::test_single_signature(0x69,12);
+    assert!(!unsafe { single_graphics_arguments_fit(xbox as usize,buffer as usize,0,10) });
+    assert_eq!(release(xbox),0);
+    assert_eq!(release(buffer),0);
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn graphics37_live_list_and_object_preflight() {
+    let mut list = boxed(0, std::ptr::null(), true);
+    list.object = Object::new(&NEWER_THIN_FUNCTIONS);
+    let at = std::ptr::from_ref(&*list) as usize;
+    assert!(unsafe { graphics_wrapper_list(at) });
+    list.put[2] = 4;
+    assert!(!unsafe { graphics_wrapper_list(at) });
+    list.put[2] = 0;
+    list.kind = 2;
+    assert!(!unsafe { graphics_wrapper_list(at) });
+    list.kind = 0;
+    list.object = Object::new(&THIN_FUNCTIONS);
+    assert!(!unsafe { graphics_wrapper_list(at) });
+    let mut arg = [0u64; 5];
+    arg[2] = (24u64 << 32) | 0x40;
+    arg[4] = 0x1234;
+    assert_eq!(graphics_wrapper_object(arg.as_ptr() as usize), Some((0x40,24,0x1234)));
+    arg[2] = 24u64 << 32;
+    assert_eq!(graphics_wrapper_object(arg.as_ptr() as usize), Some((0,0,0x1234)));
+    assert_eq!(graphics_wrapper_object(0),None);
+    assert_eq!(graphics_wrapper_object(usize::MAX),None);
+}
+
 /// Indirect executions dropped since the last call.
 pub(crate) fn take_indirect() -> u64 {
     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)

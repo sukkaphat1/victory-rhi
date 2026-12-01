@@ -78,8 +78,13 @@ pub(crate) fn layout<'a>(this: This) -> Option<(u32, &'a [[u32; 4]])> {
 
 #[cfg(test)]
 pub(crate) fn test_recording_signature() -> This {
-    let arguments = [[2, 0, 0, 0]];
-    let desc = Desc { stride: 12, count: 1, arguments: arguments.as_ptr(), nodes: 0 };
+    test_single_signature(2, 12)
+}
+
+#[cfg(test)]
+pub(crate) fn test_single_signature(kind: u32, stride: u32) -> This {
+    let arguments = [[kind, 0, 0, 0]];
+    let desc = Desc { stride, count: 1, arguments: arguments.as_ptr(), nodes: 0 };
     let mut out = std::ptr::null();
     assert_eq!(create(std::ptr::null(), &desc, std::ptr::null(), &object::IUNKNOWN, &mut out), object::S_OK);
     out

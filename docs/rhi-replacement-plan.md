@@ -616,3 +616,33 @@ see fewer calls.
   own flash is real; with our tracker its recovery is starved, most likely by a missing or wrong transition in the
   calls the check could not judge. Next: make the plan cover those calls (print where ours wrote outside the
   bound), or log every barrier ours emits for the exposure/luminance textures around that cut.
+
+### Guarded graphics recording entrypoints
+
+The six retail graphics wrappers share the dirty-lane preparation, root/graphics
+flush selection, root re-dirty, barrier helper and final pipeline gate. Each
+entry has an independent, default-off `VICTORY_HOOK_GRAPHICS_*` switch:
+
+| RVA | Switch suffix | Final operation |
+|---|---|---|
+| 0x248CE00 | DRAW_INDEXED | indexed draw, first instance 0 |
+| 0x248D000 | DRAW_INDIRECT | draw from one object argument |
+| 0x248D1B0 | DRAW_INDIRECT_RING | draw from one ring argument |
+| 0x248D350 | INDEXED_INDIRECT | indexed draw from one object argument |
+| 0x248D500 | INDEXED_INDIRECT_RING | indexed draw from one ring argument |
+| 0x555E800 | MESH_INDIRECT_RING | standard mesh (kind 10) from one ring argument |
+
+The original code remains for lazy lists, active callback paths, foreign/older
+or census-instrumented list tables, inline packet room, and unsupported
+indirect records. Indirect preflight checks live resource/signature objects,
+one exact argument and stride, aligned bounds and the original ring base
+identity. No GPU bytes are read to make the admission decision. A successful
+call consumes the graphics (first) lane, retains the second lane and the
+original re-dirty mask, calls the original root/graphics and barrier helpers
+in order, then reads final arguments at the original draw position. Typed
+list methods still own command recording and resource retention. There is no
+fallback after committing context state. The callback and packet fast paths,
+original state-flush bodies, lazy initialization and native ring relocation
+are not replaced by these hooks. CPU fixtures establish supported control
+flow and admission; actual title execution and physical GPU validation are
+still required. This does not close the recording milestone.
