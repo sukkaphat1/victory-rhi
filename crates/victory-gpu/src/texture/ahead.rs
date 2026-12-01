@@ -40,6 +40,13 @@ pub(crate) const REFUSED: u8 = 5;
 /// one. Ordinary initialization is a new refresh, not a retry of uncertain
 /// commands. Static descriptors still wait for completion.
 pub(crate) const RECOVERY_NEEDED: u8 = 6;
+/// Ordinary full initialization/qualified reuse has genuinely landed. Keep the worker/recovery origin
+/// for the entire native identity's lifetime (including cache replacement).
+pub(crate) const RECOVERED: u8 = 7;
+
+pub(crate) fn snapshot_owned(state: u8) -> bool {
+    matches!(state, PENDING | DONE | REFUSED | RECOVERY_NEEDED | RECOVERED)
+}
 
 /// Bytes of title memory on their way at most: past it uploads go into the
 /// lists, as before.
@@ -344,7 +351,7 @@ enum Admission {
 
 fn ordinary_admission(state: &AtomicU8) -> Admission {
     match state.compare_exchange(NONE, LISTED, AcqRel, Acquire) {
-        Ok(_) | Err(DONE | LISTED | REFUSED | RECOVERY_NEEDED) => Admission::Ordinary,
+        Ok(_) | Err(DONE | LISTED | REFUSED | RECOVERY_NEEDED | RECOVERED) => Admission::Ordinary,
         Err(PENDING) => Admission::Wait,
         Err(ABANDONED) => Admission::DifferentIdentity,
         _ => unreachable!("invalid texture ahead state"),
@@ -354,7 +361,7 @@ fn ordinary_admission(state: &AtomicU8) -> Admission {
 /// An already-admitted ordinary owner may record an upload. An inspection
 /// handle (including an abandoned worker's Arc) is not an admission.
 pub(crate) fn ordinary_upload_allowed(state: &AtomicU8) -> bool {
-    matches!(state.load(Acquire), DONE | LISTED | REFUSED | RECOVERY_NEEDED)
+    matches!(state.load(Acquire), DONE | LISTED | REFUSED | RECOVERY_NEEDED | RECOVERED)
 }
 
 pub(crate) fn publication_deferred(copy: &HostTexture) -> bool {
@@ -368,36 +375,52 @@ pub(crate) fn static_admission(copy: &HostTexture) -> bool {
 }
 
 fn static_admission_state(state: &AtomicU8) -> bool {
-    matches!(state.compare_exchange(NONE, LISTED, AcqRel, Acquire), Ok(_) | Err(DONE | LISTED))
+    matches!(state.compare_exchange(NONE, LISTED, AcqRel, Acquire), Ok(_) | Err(DONE | LISTED | RECOVERED))
 }
 
 fn ordinary_published(state: &AtomicU8, after: u64, finished: u64) -> bool {
-    if after == 0 || after > finished { return false; }
+    if after == 0 || after == u64::MAX || after > finished { return false; }
     let current = state.load(Acquire);
-    matches!(current, REFUSED | RECOVERY_NEEDED)
-        && state.compare_exchange(current, LISTED, AcqRel, Acquire).is_ok()
+    matches!(current, DONE | REFUSED | RECOVERY_NEEDED)
+        && state.compare_exchange(current, RECOVERED, AcqRel, Acquire).is_ok()
 }
 
 pub(crate) fn ordinary_landed(copy: &HostTexture) {
     ordinary_published(&copy.ahead, copy.recovery_after.load(Acquire), crate::host::submissions().1);
 }
 
-/// Record a full initialization on the ordinary graphics queue. The list
-/// owns the exact copy; its submission number is assigned only on submit.
+fn record_recovery_signal(state: &AtomicU8, recovery_after: &AtomicU64, after: u64) -> bool {
+    after != 0 && after != u64::MAX
+        && matches!(state.load(Acquire), DONE | REFUSED | RECOVERY_NEEDED)
+        && recovery_after.compare_exchange(0, after, AcqRel, Acquire).is_ok()
+}
+
+/// Call only after a complete frozen upload or a qualified full snapshot
+/// reuse has been selected for this list. The submission number is assigned
+/// only after the real host queue signal.
 pub(crate) fn recovery_recorded(list: &crate::host::HostList, copy: &Arc<HostTexture>) {
-    if !matches!(copy.ahead.load(Acquire), REFUSED | RECOVERY_NEEDED) {
+    if !matches!(copy.ahead.load(Acquire), DONE | REFUSED | RECOVERY_NEEDED) {
         return;
     }
     let copy = copy.clone();
     list.defer_after_submit(move |after| {
-        if after != 0 {
-            let _ = copy.recovery_after.compare_exchange(0, after, AcqRel, Acquire);
-        }
+        record_recovery_signal(&copy.ahead, &copy.recovery_after, after);
     });
 }
 
+/// A native write to a worker-completed texture changes its content
+/// provenance, not its initialization status. Never promote a refused or
+/// recovery-needed texture using this path, even if a caller claims a write.
+fn native_write_handoff(state: &AtomicU8, recovery_after: &AtomicU64, after: u64) -> bool {
+    state.load(Acquire) == DONE && record_recovery_signal(state, recovery_after, after)
+}
+
+pub(crate) fn native_write_submitted(copy: &HostTexture, after: u64) {
+    native_write_handoff(&copy.ahead, &copy.recovery_after, after);
+}
+
 pub(crate) fn publication_matches(state: u8, current: u64, expected: u64, worker: bool) -> bool {
-    current == expected && if worker { state == DONE } else { matches!(state, DONE | LISTED) }
+    current == expected && if worker { state == DONE } else { matches!(state, DONE | LISTED | RECOVERED) }
 }
 
 /// Reserve the ordinary-use side before exposing the exact host copy to a
@@ -898,11 +921,60 @@ mod tests {
     #[test]
     fn ordinary_upload_requires_admitted_identity_never_an_uncertain_arc() {
         for (initial, allowed) in [(NONE, false), (PENDING, false), (ABANDONED, false),
-            (DONE, true), (LISTED, true), (REFUSED, true), (RECOVERY_NEEDED, true)] {
+            (DONE, true), (LISTED, true), (REFUSED, true), (RECOVERY_NEEDED, true), (RECOVERED, true)] {
             let state = AtomicU8::new(initial);
             assert_eq!(ordinary_upload_allowed(&state), allowed);
             assert_eq!(state.load(Acquire), initial);
         }
+    }
+
+    #[test]
+    fn cpu_snapshot54_origin_survives_recovery_signal_landing_and_new_cache() {
+        for initial in [DONE, REFUSED, RECOVERY_NEEDED] {
+            let state = AtomicU8::new(initial);
+            let after = AtomicU64::new(0);
+            assert!(snapshot_owned(state.load(Acquire)));
+            assert!(!record_recovery_signal(&state, &after, 0));
+            assert!(!record_recovery_signal(&state, &after, u64::MAX));
+            assert_eq!(after.load(Acquire), 0);
+            assert!(!ordinary_published(&state, after.load(Acquire), 99));
+            assert!(record_recovery_signal(&state, &after, 8));
+            assert!(!record_recovery_signal(&state, &after, 9));
+            assert!(!ordinary_published(&state, after.load(Acquire), 7));
+            assert!(ordinary_published(&state, after.load(Acquire), 8));
+            assert_eq!(state.load(Acquire), RECOVERED);
+            assert!(snapshot_owned(state.load(Acquire)));
+            assert!(ordinary_upload_allowed(&state));
+            assert!(static_admission_state(&state));
+            assert!(publication_matches(state.load(Acquire), 42, 42, false));
+            assert!(!publication_matches(state.load(Acquire), 42, 42, true));
+            assert!(!reserve(&state));
+        }
+        for initial in [NONE, LISTED, PENDING, ABANDONED, RECOVERED] {
+            let state = AtomicU8::new(initial);
+            let after = AtomicU64::new(0);
+            assert!(!record_recovery_signal(&state, &after, 8));
+            assert_eq!(after.load(Acquire), 0);
+        }
+        assert!(!snapshot_owned(NONE));
+        assert!(!snapshot_owned(LISTED));
+        assert!(!snapshot_owned(ABANDONED));
+    }
+
+    #[test]
+    fn cpu_snapshot54_native_write_handoff_never_initializes_refused_copy() {
+        for initial in [NONE, LISTED, PENDING, REFUSED, RECOVERY_NEEDED, ABANDONED, RECOVERED] {
+            let state = AtomicU8::new(initial);
+            let after = AtomicU64::new(0);
+            assert!(!native_write_handoff(&state, &after, 8));
+            assert_eq!(after.load(Acquire), 0);
+        }
+        let state = AtomicU8::new(DONE);
+        let after = AtomicU64::new(0);
+        assert!(native_write_handoff(&state, &after, 8));
+        assert!(!ordinary_published(&state, after.load(Acquire), 7));
+        assert!(ordinary_published(&state, after.load(Acquire), 8));
+        assert!(snapshot_owned(state.load(Acquire)));
     }
 
     #[test]
@@ -923,7 +995,7 @@ mod tests {
     #[test]
     fn cpu_cross_consumer_static_admission_and_recovery_fence() {
         for (initial, allowed) in [(NONE, true), (PENDING, false), (DONE, true),
-            (LISTED, true), (REFUSED, false), (RECOVERY_NEEDED, false), (ABANDONED, false)] {
+            (LISTED, true), (REFUSED, false), (RECOVERY_NEEDED, false), (ABANDONED, false), (RECOVERED, true)] {
             let state = AtomicU8::new(initial);
             assert_eq!(static_admission_state(&state), allowed);
             assert_eq!(state.load(Acquire), if initial == NONE { LISTED } else { initial });

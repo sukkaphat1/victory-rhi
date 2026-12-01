@@ -76,9 +76,9 @@ pub(crate) struct Staging {
     /// of 1,120 textures in one frame of run 18.)
     dirty: std::sync::atomic::AtomicBool,
     uploaded: std::sync::atomic::AtomicBool,
-    /// A completed copy-queue snapshot, transferred into the ordinary
-    /// serial-keyed cache but not yet validated by its first list consumer.
-    ahead_snapshot: std::sync::atomic::AtomicBool,
+    /// A worker/recovery-derived native identity always takes the strict
+    /// prelude path, including after its staging cache is replaced.
+    strict_snapshot: bool,
     /// When a list last recorded a use of it (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
     /// How many bytes of the texture's memory were mapped when a list last
@@ -200,6 +200,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: crate::resource::Alia
     }
     if ahead::publication_deferred(&source.native)
         && !upload(list, source.owner as This, &source.native.texture)
+    {
+        return false;
+    }
+    // A full native alias copy is not a title snapshot proof. A refused
+    // destination must first be initialized by the exact ordinary prelude.
+    if ahead::publication_deferred(&destination)
+        && !upload(list, placed, &destination.texture)
     {
         return false;
     }
@@ -1050,6 +1057,7 @@ pub(crate) fn host_written_on_list(
     write: TextureWrite,
 ) {
     let list_epoch = list.note_texture_written_generation(copy.serial, write);
+    list.note_snapshot_write(copy);
     if write != TextureWrite::Whole {
         return;
     }
@@ -1240,10 +1248,12 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
             && host_write_ready(list.has_whole_texture_write(copy.serial), host_wrote_exact(resource as usize, &copy)))
 }
 
-/// A recorded whole-resource write establishes an exact ordinary recovery.
+/// A recorded whole-resource write establishes list-local content, but
+/// cannot itself promote an uninitialized worker/recovery identity.
 pub(crate) fn full_host_write(list: &HostList, resource: This, copy: &std::sync::Arc<crate::resource::HostTexture>) {
-    list.note_texture_prepared(copy.serial, 0);
-    ahead::recovery_recorded(list, copy);
+    if !ahead::publication_deferred(copy) || list.texture_prepared(copy.serial, 0) {
+        list.note_texture_prepared(copy.serial, 0);
+    }
     host_written_on_list(list, resource, copy, TextureWrite::Whole);
 }
 
@@ -1363,11 +1373,11 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
     {
         return;
     }
-    // An ahead refusal must never expose an uninitialized native texture.
-    // Recover through the ordinary staging cache and submission prelude.
-    if ahead::publication_deferred(&copy) {
+    // Provenance belongs to the native identity, not a cache entry or its
+    // first ordinary consumer. Always take a full immutable snapshot.
+    if ahead::snapshot_owned(copy.ahead.load(std::sync::atomic::Ordering::Acquire)) {
         let Some(staging) = staging(resource, &copy, 0)
-            .filter(|s| s.first == s.level0 && s.serial == copy.serial && !s.on_demand)
+            .filter(|s| s.strict_snapshot && ahead_snapshot_covers(resource, &copy, s, first))
         else {
             crate::residency::note_staging_deferred();
             return;
@@ -1385,7 +1395,6 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
         // Refresh at submission, after all preceding title-memory writes.
         // The prelude records this upload before the list executes and notes
         // exactly the bytes it copied, even when wide texture refresh is on.
-        staging.ahead_snapshot.store(true, std::sync::atomic::Ordering::Release);
         list.defer_prelude_upload(PreludeUpload { staging: staging.clone(), copy: copy.clone(), on_demand: None, strict: true, strict_source: None });
         list.note_texture_prepared(copy.serial, 0);
         list.first_use(resource as usize);
@@ -1404,30 +1413,6 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
         UPLOAD_STAGED.set(true);
     };
     use std::sync::atomic::Ordering::Relaxed;
-    if staging.ahead_snapshot.load(std::sync::atomic::Ordering::Acquire) {
-        // Validate coverage here, and compare the actual source bytes only
-        // after all preceding CPU steps at submission. A recording-time
-        // change can be reverted before the list is submitted.
-        if !ahead_snapshot_covers(resource, &copy, &staging, first) {
-            crate::residency::note_staging_deferred();
-            return;
-        }
-        staging.once.store(false, Relaxed);
-        staging.used.store(crate::host::moment(), Relaxed);
-        if no_wait() && fill_unlocked() {
-            let there = match PICKING.get() {
-                Some(there) if there != u64::MAX => there,
-                _ => mapped_bytes(staging.memory, staging.read),
-            };
-            staging.expected.store(there, Relaxed);
-        }
-        // The submission-time refresh catches writes after this comparison.
-        // A clean snapshot produces no second copy; a changed one is copied
-        // by the prelude before this list executes.
-        list.defer_prelude_upload(PreludeUpload { staging: staging.clone(), copy: copy.clone(), on_demand: None, strict: true, strict_source: None });
-        prepared();
-        return;
-    }
     let baking = BAKING.get();
     if baking {
         staging.exact.store(true, Relaxed);
@@ -1601,6 +1586,54 @@ fn claim_upload(uploaded: &std::sync::atomic::AtomicBool, dirty: &std::sync::ato
     (!was_uploaded || was_dirty).then_some(!was_uploaded)
 }
 
+/// Full title-byte proof for one native identity, in ordinary queue order.
+/// A sparse (zero-filled) upload initializes the texture but is not reusable
+/// as evidence of unchanged title content.
+type SnapshotProof = Option<(u32, Digest)>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapshotDecision {
+    Copy(SnapshotProof),
+    Reuse((u32, Digest)),
+}
+
+fn snapshot_decision(prior: SnapshotProof, current: SnapshotProof) -> SnapshotDecision {
+    match current {
+        Some(proof) if prior == Some(proof) => SnapshotDecision::Reuse(proof),
+        _ => SnapshotDecision::Copy(current),
+    }
+}
+
+/// Assembly is serialized under the host submission lock. The prior
+/// submission's proof is committed only after its signal; within a batch
+/// earlier planned copies/writes override it in actual list order.
+#[derive(Default)]
+pub(crate) struct SnapshotPlan {
+    planned: HashMap<u64, SnapshotProof>,
+}
+
+impl SnapshotPlan {
+    fn prior(&self, serial: u64, submitted: SnapshotProof) -> SnapshotProof {
+        self.planned.get(&serial).copied().unwrap_or(submitted)
+    }
+
+    fn copied(&mut self, serial: u64, held: SnapshotProof) {
+        self.planned.insert(serial, held);
+    }
+
+    pub(crate) fn written(&mut self, serial: u64) {
+        self.planned.insert(serial, None);
+    }
+}
+
+pub(crate) fn commit_snapshot(copy: &crate::resource::HostTexture, submission: u64, held: SnapshotProof) {
+    if submission != 0 && submission != u64::MAX {
+        let mut proof = copy.holds.lock().unwrap_or_else(|e| e.into_inner());
+        *proof = held;
+        copy.snapshot_after.store(submission, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// A title texture a list samples, its upload decided at the list's
 /// submission ([`prelude_uploads`]): its staging buffer, its host copy (both
 /// held by the list until it is reset), and its levels on demand. (Ported
@@ -1628,32 +1661,46 @@ impl PreludeUpload {
     /// list's prelude records the copy into the host texture, with what the
     /// list's own upload noted when it was recorded (a host copy grown, the
     /// levels on demand given memory, what the host copy holds).
-    pub(crate) fn finish_refresh(&mut self, list: &HostList) -> Option<bool> {
+    pub(crate) fn finish_refresh(&mut self, list: &HostList, snapshots: &mut SnapshotPlan) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
-        if self.strict {
-            let held = self.staging.refresh_ahead_for_list();
-            // Capture the digest now, not from mutable staging later.
-            let staging = self.staging.clone();
-            list.defer_after_submit(move |_| {
-                *staging.holds.lock().unwrap_or_else(|e| e.into_inner()) = held;
-                clear_ahead_snapshot(&staging.ahead_snapshot);
-            });
-            ahead::recovery_recorded(list, &self.copy);
-        }
-        let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
+        let first_upload = if self.strict {
+            let submitted = *self.copy.holds.lock().unwrap_or_else(|e| e.into_inner());
+            let prior = snapshots.prior(self.copy.serial, submitted);
+            let decision = self.staging.refresh_ahead_for_list(prior);
+            match decision {
+                SnapshotDecision::Reuse(_) => {
+                    // Full source coverage and a matching native proof from
+                    // a real earlier signal or earlier list in this batch.
+                    ahead::recovery_recorded(list, &self.copy);
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::TexSkipped, 1);
+                    return None;
+                }
+                SnapshotDecision::Copy(held) => {
+                    let host = host().unwrap_or_else(|| crate::host::fail(format_args!("no host for texture recovery")));
+                    let (buffer, base, data) = list.copy_upload(host, self.staging.bytes)
+                        .unwrap_or_else(|| crate::host::fail(format_args!("no immutable texture recovery upload")));
+                    // SAFETY: each allocation covers staging.bytes and is
+                    // distinct. Only this submission thread detiles strict
+                    // staging; the list keeps the frozen range to its fence.
+                    unsafe { std::ptr::copy_nonoverlapping(self.staging.data, data, self.staging.bytes as usize) };
+                    self.strict_source = Some((buffer, base));
+                    snapshots.copied(self.copy.serial, held);
+                    let copy = self.copy.clone();
+                    list.defer_after_submit(move |submission| commit_snapshot(&copy, submission, held));
+                    // Only after a full detile and retained copy source,
+                    // never just because staging claims uploaded/clean.
+                    ahead::recovery_recorded(list, &self.copy);
+                    prior.is_none()
+                }
+            }
+        } else if let Some(first) = claim_upload(&self.staging.uploaded, &self.staging.dirty) {
+            first
+        } else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
             return None;
         };
-        if self.strict {
-            let host = host().unwrap_or_else(|| crate::host::fail(format_args!("no host for texture recovery")));
-            let (buffer, base, data) = list.copy_upload(host, self.staging.bytes)
-                .unwrap_or_else(|| crate::host::fail(format_args!("no immutable texture recovery upload")));
-            // SAFETY: each allocation covers staging.bytes and the regions
-            // are distinct. Freeze the bytes before another refresh can run.
-            unsafe { std::ptr::copy_nonoverlapping(self.staging.data, data, self.staging.bytes as usize) };
-            self.strict_source = Some((buffer, base));
-        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexUploads, 1);
         // A host copy that took the place of one with fewer levels: the slots
@@ -1721,10 +1768,6 @@ impl PreludeUpload {
             unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         }
     }
-}
-
-fn clear_ahead_snapshot(state: &std::sync::atomic::AtomicBool) {
-    state.store(false, std::sync::atomic::Ordering::Release);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1985,6 +2028,7 @@ pub(crate) fn zeros(
         for subresource in 0..count {
             list.note_texture_written(copy.serial, TextureWrite::Subresource(subresource));
         }
+        list.note_snapshot_write(copy);
     }
 }
 
@@ -2212,7 +2256,7 @@ impl Staging {
         // Strict handoffs are read after the list's deferred CPU steps, not
         // by an earlier speculative/wide refresh. Step::Texture still names
         // the source range for ordering against previous GPU writes.
-        if self.ahead_snapshot.load(std::sync::atomic::Ordering::Acquire) {
+        if self.strict_snapshot {
             return;
         }
         use std::sync::atomic::Ordering::Relaxed;
@@ -2254,16 +2298,15 @@ impl Staging {
     /// The ordinary queue owns the copy now. Read the full footprint under
     /// the mapping lock, zeroing absent pages as the ordinary sparse path
     /// does. Only a full, byte-equal snapshot may avoid a second GPU copy.
-    fn refresh_ahead_for_list(&self) -> Option<(u32, Digest)> {
-        use std::sync::atomic::Ordering::Acquire;
+    fn refresh_ahead_for_list(&self, prior: SnapshotProof) -> SnapshotDecision {
         let _mapped = crate::watch::title_memory_reading();
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         with_read(self.read, |read| {
             let got = crate::host::read_there(self.memory, read);
             let hash = digest(read);
-            let same = self.uploaded.load(Acquire) && !self.dirty.load(Acquire)
-                && last.hash.is_some_and(|held| ahead_snapshot_matches(read, got, held, self.read, self.read));
-            if !same {
+            let current = (got == read.len()).then_some((self.first, hash));
+            let decision = snapshot_decision(prior, current);
+            if matches!(decision, SnapshotDecision::Copy(_)) {
                 // Do not expose an uninitialized or partially detiled buffer
                 // to a command list whose descriptor was already recorded.
                 if !self.detile_snapshot(read, None) {
@@ -2275,7 +2318,7 @@ impl Staging {
             last.partial = (got != read.len()).then(crate::frame::current);
             // A sparse fallback is fully initialized but is not evidence
             // of unchanged title content; leave it eligible for a retry.
-            (got == read.len()).then_some((self.first, hash))
+            decision
         })
     }
 
@@ -2738,12 +2781,9 @@ pub(crate) fn unchanged_recheck(resource: This, first: u32, recheck: bool) -> Op
         return None;
     }
     let copy = crate::resource::made_copy(resource)?;
-    // A worker's first ordinary consumer must compare after deferred CPU
-    // steps, not skip staging on a recording-time digest.
-    if ahead::publication_deferred(&copy) || STAGING.lock().unwrap_or_else(|e| e.into_inner())
-        .as_ref().and_then(|map| map.get(&(resource as usize)))
-        .is_some_and(|s| s.serial == copy.serial && s.ahead_snapshot.load(std::sync::atomic::Ordering::Acquire))
-    {
+    // Every worker-derived ordinary upload must compare after deferred CPU
+    // steps, including after staging eviction and ordinary recovery.
+    if ahead::snapshot_owned(copy.ahead.load(std::sync::atomic::Ordering::Acquire)) {
         return None;
     }
     let (from, held) = (*copy.holds.lock().unwrap_or_else(|e| e.into_inner()))?;
@@ -3365,7 +3405,7 @@ fn make_staging(resource: This, copy: &crate::resource::HostTexture, first: u32,
         last: Mutex::default(),
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),
-        ahead_snapshot: std::sync::atomic::AtomicBool::new(false),
+        strict_snapshot: ahead::snapshot_owned(copy.ahead.load(std::sync::atomic::Ordering::Acquire)),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),
         on_demand,
@@ -3397,7 +3437,9 @@ fn ahead_snapshot_covers(
         || staging.first != staging.level0
         || staging.level0 != copy.base
         || staging.on_demand
-        || copy.ahead.load(std::sync::atomic::Ordering::Acquire) != ahead::DONE
+        || !ahead::snapshot_owned(copy.ahead.load(std::sync::atomic::Ordering::Acquire))
+        || !ahead::ordinary_upload_allowed(&copy.ahead)
+        || copy.base != 0
     {
         return false;
     }
@@ -3411,8 +3453,13 @@ fn ahead_snapshot_covers(
     let requested = crate::resource::read_from(&layout, first).max(copy.base);
     let requested_bytes = layout.bytes_from(requested) as usize;
     let covered = layout.bytes_from(staging.first) as usize;
-    let count = staging.mips.saturating_sub(staging.first) as usize;
-    if staging.read != covered
+    // SAFETY: the admitted Arc owns the native texture.
+    let desc = unsafe { copy.texture.GetDesc() };
+    let count = usize::from(desc.MipLevels);
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1
+        || count == 0 || staging.mips as usize != count
+        || staging.read != covered
         || staging.footprints.len() != count
         || staging.rows.len() != count
         || requested < staging.first
@@ -3432,24 +3479,24 @@ pub(crate) fn worker_publication_current(resource: This, copy: &crate::resource:
     if copy.ahead.load(Acquire) != ahead::DONE {
         return true;
     }
-    let staging = STAGING.lock().unwrap_or_else(|e| e.into_inner())
-        .as_ref().and_then(|map| map.get(&(resource as usize))).cloned();
-    if let Some(staging) = staging.filter(|s| s.serial == copy.serial) {
-        if !staging.ahead_snapshot.load(Acquire) {
-            return true;
+    let ((first, held), after) = {
+        let proof = copy.holds.lock().unwrap_or_else(|e| e.into_inner());
+        let after = copy.snapshot_after.load(Acquire);
+        if after > crate::host::submissions().1 {
+            return false;
         }
-    }
-    // Also handle eviction of the worker's staging before its first flip.
-    let Some((first, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
-        return false;
+        let Some(proof) = *proof else { return false };
+        (proof, after)
     };
     let Some((memory, desc)) = crate::resource::texture_memory(resource) else { return false };
     let Some(layout) = crate::resource::texture_layout(&desc).filter(|layout| layout.planes.len() == 1) else { return false };
     let size = layout.planes[0].layout.bytes_from(first) as usize;
-    with_read(size, |read| {
+    let current = with_read(size, |read| {
         stable_source(|| crate::host::read_there(memory, read))
             .is_some_and(|got| ahead_snapshot_matches(read, got, held, size, size))
-    })
+    });
+    let proof = copy.holds.lock().unwrap_or_else(|e| e.into_inner());
+    current && *proof == Some((first, held)) && copy.snapshot_after.load(Acquire) == after
 }
 
 /// Installs the exact worker staging object in the ordinary cache before
@@ -3466,7 +3513,9 @@ pub(crate) fn cache_ahead_staging(resource: usize, serial: u64, staging: Arc<Sta
     ) {
         return false;
     }
-    staging.ahead_snapshot.store(true, Release);
+    if !staging.strict_snapshot {
+        return false;
+    }
     staging.used.store(crate::host::moment(), Release);
     STAGING.lock().unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(HashMap::new)
@@ -3489,7 +3538,7 @@ fn ahead_staging_cacheable(
 mod ahead_staging_reuse_tests {
     use super::{
         UploadBox, HostWrittenInfo, ahead_snapshot_matches, ahead_staging_cacheable,
-        claim_upload, clear_ahead_snapshot, digest, host_write_ready,
+        SnapshotDecision, SnapshotPlan, snapshot_decision, digest, host_write_ready,
         host_write_watch_valid, host_written_range_overlaps, invalidate_host_written_state,
         invalidate_host_written_list, pending_host_write_matches, upload_boxes,
     };
@@ -3512,16 +3561,12 @@ mod ahead_staging_reuse_tests {
 
     #[test]
     fn ahead_snapshot_prelude_skips_duplicate_and_copies_changed_content() {
-        // Worker already uploaded this exact serial: clean and uploaded.
-        let uploaded = AtomicBool::new(true);
-        let dirty = AtomicBool::new(false);
-        assert_eq!(claim_upload(&uploaded, &dirty), None);
-
-        // A changed source marks the same staging dirty; PreludeUpload's
-        // finish_refresh then claims a copy in this submission's prelude.
-        dirty.store(true, std::sync::atomic::Ordering::Release);
-        assert_eq!(claim_upload(&uploaded, &dirty), Some(false));
-        assert_eq!(claim_upload(&uploaded, &dirty), None);
+        let a = (0, digest(b"worker snapshot"));
+        let b = (0, digest(b"changed ordinary snapshot"));
+        assert_eq!(snapshot_decision(Some(a), Some(a)), SnapshotDecision::Reuse(a));
+        assert_eq!(snapshot_decision(Some(a), Some(b)), SnapshotDecision::Copy(Some(b)));
+        assert_eq!(snapshot_decision(Some(b), Some(b)), SnapshotDecision::Reuse(b));
+        assert_eq!(snapshot_decision(Some(b), Some(a)), SnapshotDecision::Copy(Some(a)));
     }
 
     #[test]
@@ -3534,15 +3579,39 @@ mod ahead_staging_reuse_tests {
     }
 
     #[test]
-    fn ahead_snapshot_stays_retryable_until_a_submission_finishes_refresh() {
-        let marker = AtomicBool::new(true);
-        // Recording a list does not consume the marker; dropping that list
-        // leaves it available to the next ordinary consumer.
-        assert!(marker.load(Acquire));
-        // PreludeUpload::finish_refresh clears it only after Step::Texture
-        // ran at submission, whether that refresh found a copy or a skip.
-        clear_ahead_snapshot(&marker);
-        assert!(!marker.load(Acquire));
+    fn cpu_snapshot54_exact_proof_survives_cache_eviction_and_batch_order() {
+        let a = (0, digest(b"initial"));
+        let b = (0, digest(b"next"));
+        let serial = 9;
+        let mut plan = SnapshotPlan::default();
+        // First consumer reuses the completed native copy, irrespective of
+        // the cache object's uploaded/dirty flags. A replacement cache
+        // has no independent authority to skip or force a copy.
+        assert_eq!(snapshot_decision(plan.prior(serial, Some(a)), Some(a)), SnapshotDecision::Reuse(a));
+        assert_eq!(snapshot_decision(plan.prior(serial, Some(a)), Some(b)), SnapshotDecision::Copy(Some(b)));
+        plan.copied(serial, Some(b));
+        assert_eq!(snapshot_decision(plan.prior(serial, Some(a)), Some(b)), SnapshotDecision::Reuse(b));
+        assert_eq!(snapshot_decision(plan.prior(serial, Some(a)), Some(a)), SnapshotDecision::Copy(Some(a)));
+        // Another native identity cannot inherit that planned proof.
+        assert_eq!(snapshot_decision(plan.prior(10, None), Some(b)), SnapshotDecision::Copy(Some(b)));
+        // A native write after a prelude invalidates its title-byte proof.
+        plan.written(serial);
+        assert_eq!(snapshot_decision(plan.prior(serial, Some(a)), Some(b)), SnapshotDecision::Copy(Some(b)));
+        // Discarding a plan cannot mutate submitted evidence.
+        assert_eq!(SnapshotPlan::default().prior(serial, Some(a)), Some(a));
+    }
+
+    #[test]
+    fn cpu_snapshot54_refusal_and_sparse_refresh_cannot_skip_initialization() {
+        let a = (0, digest(b"complete source"));
+        let partial = (1, a.1);
+        assert_eq!(snapshot_decision(None, Some(a)), SnapshotDecision::Copy(Some(a)));
+        assert_eq!(snapshot_decision(None, None), SnapshotDecision::Copy(None));
+        assert_eq!(snapshot_decision(Some(a), None), SnapshotDecision::Copy(None));
+        assert_eq!(snapshot_decision(Some(partial), Some(a)), SnapshotDecision::Copy(Some(a)));
+        let mut plan = SnapshotPlan::default();
+        plan.copied(9, None);
+        assert_eq!(snapshot_decision(plan.prior(9, Some(a)), Some(a)), SnapshotDecision::Copy(Some(a)));
     }
 
     #[test]

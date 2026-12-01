@@ -963,7 +963,9 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
-    crate::external::output_written(host, up.resources[OUTPUT].0);
+    if let Some((texture, _)) = &textures[OUTPUT] {
+        crate::external::output_written(host, up.resources[OUTPUT].0, texture);
+    }
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
     if all == 1 || recorded.changed {

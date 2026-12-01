@@ -1231,7 +1231,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             let same = windows::core::Interface::as_raw(to) == windows::core::Interface::as_raw(from);
             // A source the title fills itself is uploaded first (upstream
             // PR #671): a copy read whatever the host texture held.
-            if (crate::resource::ahead_publication_deferred(src) || crate::texture::title_written(from))
+            if (crate::texture::ahead::publication_deferred(&from_copy) || crate::texture::title_written(from))
                 && !crate::texture::upload(list, src, from)
             {
                 return;
@@ -1252,6 +1252,11 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                         "a copy between two title textures that share one host texture is left out: the first one"
                     );
                 });
+                return;
+            }
+            if crate::texture::ahead::publication_deferred(&to_copy)
+                && !crate::texture::upload(list, dst, to)
+            {
                 return;
             }
             ensure_state_copy(list, to_copy.clone(), COPY_DEST);
@@ -1480,7 +1485,7 @@ extern "system" fn copy_texture_region(
                 && dst.kind != FOOTPRINT
                 && src.footprint.offset as u32 == dst.footprint.offset as u32;
             list.twin_use(src.resource, false, false);
-            if (crate::resource::ahead_publication_deferred(src.resource) || crate::texture::title_written(texture))
+            if (crate::texture::ahead::publication_deferred(&texture_copy) || crate::texture::title_written(texture))
                 && !crate::texture::upload(list, src.resource, texture)
             {
                 return;
@@ -1510,7 +1515,7 @@ extern "system" fn copy_texture_region(
             Ok("title") => 1,
             _ => 2,
         });
-        if crate::resource::ahead_publication_deferred(dst.resource)
+        if crate::texture::ahead::publication_deferred(&to_copy)
             && !crate::texture::upload(list, dst.resource, to)
         {
             return;
@@ -1644,7 +1649,7 @@ fn read_back(
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
     list.twin_use(src.resource, false, false);
-    if (crate::resource::ahead_publication_deferred(src.resource) || crate::texture::title_written(texture))
+    if (crate::texture::ahead::publication_deferred(&texture_copy) || crate::texture::title_written(texture))
         && !crate::texture::upload(list, src.resource, texture)
     {
         return Err("source texture upload not prepared");
@@ -1715,12 +1720,12 @@ extern "system" fn resolve(
         if unlike(dst, src) {
             return;
         }
-        if crate::resource::ahead_publication_deferred(dst)
+        if crate::texture::ahead::publication_deferred(&to_copy)
             && !crate::texture::upload(list, dst, to)
         {
             return;
         }
-        if (crate::resource::ahead_publication_deferred(src) || crate::texture::title_written(&from))
+        if (crate::texture::ahead::publication_deferred(&from_copy) || crate::texture::title_written(&from))
             && !crate::texture::upload(list, src, &from)
         {
             return;

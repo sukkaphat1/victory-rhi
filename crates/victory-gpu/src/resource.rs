@@ -1271,6 +1271,9 @@ pub(crate) struct HostTexture {
     pub(crate) ahead: std::sync::atomic::AtomicU8,
     /// First submitted ordinary recovery for this exact native identity.
     pub(crate) recovery_after: std::sync::atomic::AtomicU64,
+    /// Latest submitted ordinary snapshot/native write for this exact
+    /// identity. Zero denotes a worker-only completed snapshot.
+    pub(crate) snapshot_after: std::sync::atomic::AtomicU64,
     /// Only an independently committed host texture has no placed-resource
     /// activation/aliasing dependency on the normal graphics queue.
     pub(crate) ahead_committed: bool,
@@ -2032,7 +2035,10 @@ pub(crate) fn publication_copy(this: This, serial: u64, worker: bool) -> Option<
         return None;
     }
     let made = resource(this).host.made.lock().unwrap_or_else(|e| e.into_inner());
-    made.as_ref().is_some_and(|(current, _)| std::sync::Arc::ptr_eq(current, &copy)).then_some(copy)
+    (made.as_ref().is_some_and(|(current, _)| std::sync::Arc::ptr_eq(current, &copy))
+        && crate::texture::ahead::publication_matches(
+            copy.ahead.load(std::sync::atomic::Ordering::Acquire), copy.serial, serial, worker,
+        )).then_some(copy)
 }
 
 #[cfg(windows)]
@@ -2856,6 +2862,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             recovery_after: std::sync::atomic::AtomicU64::new(0),
+            snapshot_after: std::sync::atomic::AtomicU64::new(0),
             ahead_committed: false,
             pooled,
             aliasing_done: std::sync::atomic::AtomicBool::new(false),
@@ -2887,6 +2894,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             recovery_after: std::sync::atomic::AtomicU64::new(0),
+            snapshot_after: std::sync::atomic::AtomicU64::new(0),
             ahead_committed: false,
             pooled: false,
             aliasing_done: std::sync::atomic::AtomicBool::new(false),

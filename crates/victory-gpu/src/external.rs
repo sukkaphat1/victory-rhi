@@ -21,7 +21,7 @@ use crate::object::This;
 pub(crate) fn host_texture(list: &HostList, resource: This, state: u32) -> Option<(ID3D12Resource, u32)> {
     let copy = crate::resource::host_copy(resource)?;
     let texture = copy.texture.clone();
-    if crate::resource::ahead_publication_deferred(resource)
+    if crate::texture::ahead::publication_deferred(&copy)
         && !crate::texture::upload(list, resource, &texture)
     {
         return None;
@@ -47,8 +47,13 @@ pub(crate) fn prepare_input(list: &HostList, resource: This) -> Option<()> {
 
 /// The library wrote `resource` on the host: its contents are there, not in
 /// title memory.
-pub(crate) fn output_written(list: &HostList, resource: This) {
-    if let Some(copy) = crate::resource::host_copy(resource) {
+pub(crate) fn output_written(list: &HostList, resource: This, native: &ID3D12Resource) {
+    use windows::core::Interface;
+    // An external recorder must not attribute a write to a newly allocated
+    // replacement at the same guest address.
+    if let Some(copy) = crate::resource::existing_copy(resource)
+        && copy.texture.as_raw() == native.as_raw()
+    {
         if crate::resource::texture_subresources(resource) == Some(1) {
             crate::texture::full_host_write(list, resource, &copy);
         } else {

@@ -2760,6 +2760,9 @@ struct Deferred {
     /// Native serials written by this recording. Exact boxes and subresources
     /// let a later upload preserve those writes while refreshing the rest.
     texture_written: std::collections::HashMap<u64, TextureWrites>,
+    /// Native writes invalidate a strict title snapshot after the list's
+    /// prelude, even if subsequent title-memory steps clear texture_written.
+    snapshot_writes: std::collections::HashMap<u64, Arc<crate::resource::HostTexture>>,
     /// Cancels host-write publication recorded before a later title-memory
     /// write in this list.
     texture_write_epoch: Arc<AtomicU64>,
@@ -6759,15 +6762,17 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        let mut snapshots = crate::texture::SnapshotPlan::default();
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
-            let uploads = list.prelude_uploads(&mut batch);
+            let uploads = list.prelude_uploads(&mut batch, &mut snapshots);
             if let Some(prelude) = list.prelude(&uploads, &mut aliasing_planned) {
                 lists.push(Some(prelude));
             }
             lists.push(Some(list.list.cast().unwrap_or_else(|e| fail(format_args!("host main list interface unavailable ({e})")))));
+            list.finish_snapshot_writes(&mut snapshots);
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -8666,6 +8671,23 @@ impl HostList {
         self.deferred().note_texture_written(serial, write);
     }
 
+    pub(crate) fn note_snapshot_write(&self, copy: &Arc<crate::resource::HostTexture>) {
+        if crate::texture::ahead::snapshot_owned(copy.ahead.load(Ordering::Acquire)) {
+            self.deferred().snapshot_writes.insert(copy.serial, copy.clone());
+        }
+    }
+
+    fn finish_snapshot_writes(&self, snapshots: &mut crate::texture::SnapshotPlan) {
+        let writes: Vec<_> = self.deferred().snapshot_writes.values().cloned().collect();
+        for copy in writes {
+            snapshots.written(copy.serial);
+            self.defer_after_submit(move |submission| {
+                crate::texture::commit_snapshot(&copy, submission, None);
+                crate::texture::ahead::native_write_submitted(&copy, submission);
+            });
+        }
+    }
+
     pub(crate) fn note_texture_written_generation(&self, serial: u64, write: TextureWrite) -> TextureWriteEpoch {
         self.deferred().note_texture_written_generation(serial, write)
     }
@@ -8775,7 +8797,7 @@ impl HostList {
     /// host copy. Their staging buffers are refreshed first (those the
     /// submission's steps left pending). Ported from
     /// Belobug/VIctory-Belobug-AMD 5d6bd84.
-    fn prelude_uploads(&self, batch: &mut Batch) -> Vec<(crate::texture::PreludeUpload, bool)> {
+    fn prelude_uploads(&self, batch: &mut Batch, snapshots: &mut crate::texture::SnapshotPlan) -> Vec<(crate::texture::PreludeUpload, bool)> {
         let waiting = self.deferred().prelude_uploads.clone();
         if waiting.is_empty() {
             return Vec::new();
@@ -8783,7 +8805,7 @@ impl HostList {
         after_texture_refresh(
             || batch.refresh_textures(),
             || waiting.into_iter()
-                .filter_map(|mut upload| upload.finish_refresh(self).map(|first| (upload, first)))
+                .filter_map(|mut upload| upload.finish_refresh(self, snapshots).map(|first| (upload, first)))
                 .collect(),
         )
     }
