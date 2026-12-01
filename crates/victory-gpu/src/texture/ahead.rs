@@ -89,6 +89,9 @@ struct InitialFlight {
     copy: HostTexture,
     staging: Arc<Staging>,
     digest: super::Digest,
+    raw_digest: Option<super::Digest>,
+    origin: Option<ReplacementOrigin>,
+    resource: usize,
     _charge: InitialCharge,
     _source: ID3D12Resource,
     _command: ClosedTransferList,
@@ -96,6 +99,28 @@ struct InitialFlight {
     fence: ID3D12Fence,
     signalled: bool,
     began: std::time::Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReplacementOrigin {
+    serial: u64,
+    native: usize,
+    digest: super::Digest,
+}
+
+impl ReplacementOrigin {
+    fn from_old(old: &HostTexture) -> Option<Self> {
+        if old.serial == 0 || old.host_written.load(Acquire) { return None; }
+        Some(Self { serial: old.serial, native: old.texture.as_raw() as usize,
+            digest: old.tiled.as_ref()?.replacement_source_digest()? })
+    }
+}
+
+fn replacement_shape(old: &D3D12_RESOURCE_DESC, new: &D3D12_RESOURCE_DESC) -> bool {
+    old.Dimension == new.Dimension && old.Width == new.Width && old.Height == new.Height
+        && old.DepthOrArraySize == new.DepthOrArraySize && old.MipLevels == new.MipLevels
+        && old.Format == new.Format && old.SampleDesc.Count == new.SampleDesc.Count
+        && old.SampleDesc.Quality == new.SampleDesc.Quality && old.Flags == new.Flags
 }
 
 // SAFETY: these are independent free-threaded D3D objects and immutable
@@ -126,24 +151,57 @@ fn initial_source_eligible(expected: super::Digest, actual: Option<super::Digest
     same_backing && !alias && actual == Some(expected)
 }
 
+fn replacement_publication_eligible(expected: Option<ReplacementOrigin>,
+    current: Option<ReplacementOrigin>, expected_resource: usize, resource: usize,
+    expected_source: (super::Digest, Option<super::Digest>),
+    actual_source: Option<(super::Digest, Option<super::Digest>)>, same_backing: bool) -> bool {
+    expected == current && expected_resource == resource && same_backing
+        && expected.is_none_or(|origin| origin.digest == expected_source.0)
+        && actual_source == Some(expected_source)
+}
+
 impl InitialSparse {
     /// Prepare and submit a PRIVATE full-chain candidate. All CPU-side
     /// allocation and command recording happens before any GPU mutation.
     /// The prefetch caller never waits for its fence.
     pub(crate) fn start(resource: This, copy: HostTexture) -> Option<Self> {
+        Self::start_inner(resource, copy, None)
+    }
+
+    /// Only for a privately allocated replacement, under the caller's
+    /// resource identity lock. No existing native allocation is mutated.
+    pub(crate) fn start_replacement(resource: This, old: &Arc<HostTexture>, copy: HostTexture) -> Option<Self> {
+        let origin = ReplacementOrigin::from_old(old)?;
+        if copy.serial == origin.serial || copy.texture.as_raw() as usize == origin.native
+            || !replacement_shape(&unsafe { old.texture.GetDesc() }, &unsafe { copy.texture.GetDesc() })
+        { return None; }
+        Self::start_inner(resource, copy, Some(origin))
+    }
+
+    fn start_inner(resource: This, copy: HostTexture, origin: Option<ReplacementOrigin>) -> Option<Self> {
         if INITIAL_DISABLED.load(Acquire) || !crate::tiles::wanted()
             || !crate::residency::allow_staging_growth(false) { return None; }
         let host = crate::host::host_made()?;
-        let tiled = copy.tiled.as_ref()?;
-        let all = tiled.every_level();
+        let tiled = copy.tiled.as_ref();
+        let ordinary = tiled.is_none();
+        // The ordinary strict ownership path supports single-slice
+        // independently committed textures only. Never expose pooled
+        // placed memory through this private queue.
+        if ordinary && (origin.is_none() || !copy.ahead_committed || copy.pooled) { return None; }
         let staging = super::make_staging_bounded(resource, &copy, 0, true, INITIAL_LIMIT)?;
+        let all = super::mip_mask(staging.mips as usize)?;
         if copy.state.load(Relaxed) != 0 || copy.base != 0 || copy.flags() & 0x7 != 0
-            || !super::reserved_transfer_shape(staging.layout.slices, tiled.layers(),
+            || copy.ahead.load(Acquire) != NONE || !staging.initial_source_current(resource)
+            || ordinary && staging.layout.slices != 1
+            || tiled.is_some_and(|tiled| tiled.every_level() != all)
+            || !super::reserved_transfer_shape(staging.layout.slices, tiled.map_or(1, |t| t.layers()),
                 staging.mips, staging.footprints.len()) { return None; }
-        let bytes = tiled.full.checked_add(staging.bytes)?;
+        let bytes = tiled.map_or_else(|| copy.ahead_bytes(), |t| t.full).checked_add(staging.bytes)?;
+        if staging.read as u64 > INITIAL_LIMIT { return None; }
         if !charge_bytes(&INITIAL_BYTES, bytes, INITIAL_LIMIT) { return None; }
         let charge = InitialCharge(bytes);
-        let (source, digest) = staging.capture_initial(all, |read, digest| {
+        let (source, digest, raw_digest) = staging.capture_replacement(all, ordinary, |read, digest, raw_digest| {
+            if origin.is_some_and(|old| old.digest != digest) { return None; }
             let (buffer, data) = host.upload_buffer(staging.bytes)?;
             if data.is_null() { return None; }
             // SAFETY: the dedicated upload allocation covers the whole
@@ -151,7 +209,7 @@ impl InitialSparse {
             let dest = unsafe { std::slice::from_raw_parts_mut(data, usize::try_from(staging.bytes).ok()?) };
             let initialized = super::detile_reserved(&staging.layout, read, all,
                 &staging.footprints, &staging.rows, dest)?;
-            (initialized == all).then_some((buffer, digest))
+            (initialized == all).then_some((buffer, digest, raw_digest))
         })?;
         struct Queue(Mutex<ID3D12CommandQueue>);
         // SAFETY: the queue is free-threaded; lock serializes entire
@@ -169,7 +227,7 @@ impl InitialSparse {
             // SAFETY: the unpublished destination starts in COMMON,
             // and the map on this queue precedes this alias barrier.
             unsafe {
-                list.ResourceBarrier(&[crate::host::aliasing_barrier(&copy)]);
+                if !ordinary { list.ResourceBarrier(&[crate::host::aliasing_barrier(&copy)]); }
                 list.ResourceBarrier(&[crate::host::transition(&copy.texture,
                     D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
@@ -179,7 +237,7 @@ impl InitialSparse {
         }).ok()?;
         let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()? };
         use crate::tiles::RequiredMapping;
-        match tiled.map_required_checked_on(&queue, &host.device, &copy.texture, all, 0,
+        if let Some(tiled) = tiled { match tiled.map_required_checked_on(&queue, &host.device, &copy.texture, all, 0,
             crate::resource::room(host.video_memory())) {
             RequiredMapping::Ready { mapped, .. } if mapped == all => {}
             RequiredMapping::Refused => return None,
@@ -189,10 +247,10 @@ impl InitialSparse {
                 INITIAL_DISABLED.store(true, Release);
                 return None;
             }
-        }
+        }}
         // All owners exist before execution; retain them even if Signal
         // fails, because ExecuteCommandLists does not return a result.
-        let mut flight = InitialFlight { copy, staging, digest, _charge: charge,
+        let mut flight = InitialFlight { copy, staging, digest, raw_digest, origin, resource: resource as usize, _charge: charge,
             _source: source, _command: command, _queue: queue.clone(), fence,
             signalled: false, began: std::time::Instant::now() };
         unsafe {
@@ -213,19 +271,49 @@ impl InitialSparse {
         self.flight.as_ref().is_none_or(|flight| flight.began.elapsed().as_secs() >= 2)
     }
 
+    /// Wait only for this candidate's private fence, never for unrelated
+    /// ordinary submissions. A timeout leaves the candidate private.
+    pub(crate) fn wait_required(&self, limit: std::time::Duration) -> InitialStatus {
+        let began = std::time::Instant::now();
+        loop {
+            let status = self.status();
+            if status != InitialStatus::Pending || began.elapsed() >= limit { return status; }
+            std::thread::sleep(std::time::Duration::from_millis(1).min(limit.saturating_sub(began.elapsed())));
+        }
+    }
+
     /// A real consumer never waits on speculative work. Only a completed
     /// exact source, still belonging to this resource, can be published.
-    pub(crate) fn finish(mut self, resource: This) -> Option<HostTexture> {
+    pub(crate) fn finish(self, resource: This) -> Option<HostTexture> {
+        self.finish_inner(resource, None)
+    }
+
+    /// Caller still owns the made lock and must exclude new writers of
+    /// the old identity through the actual replacement publication.
+    pub(crate) fn finish_replacement(self, resource: This, old: &Arc<HostTexture>) -> Option<HostTexture> {
+        self.finish_inner(resource, Some(ReplacementOrigin::from_old(old)?))
+    }
+
+    fn finish_inner(mut self, resource: This, origin: Option<ReplacementOrigin>) -> Option<HostTexture> {
         if self.status() != InitialStatus::Complete { return None; }
         let flight = self.flight.take()?;
-        let tiled = flight.copy.tiled.as_ref()?;
-        let all = tiled.every_level();
-        let same = crate::resource::texture_memory(resource)
-            .is_some_and(|(memory, _)| memory == flight.staging.memory);
-        let actual = flight.staging.capture_initial(all, |_, digest| Some(digest));
-        if !initial_source_eligible(flight.digest, actual, same, crate::resource::has_alias_target(resource))
-            || !tiled.accept_initial_snapshot(all, flight.digest, &flight.fence, 1) {
+        if flight.origin != origin || flight.resource != resource as usize { return None; }
+        let all = super::mip_mask(flight.staging.mips as usize)?;
+        let ordinary = flight.copy.tiled.is_none();
+        let same = flight.staging.initial_source_current(resource);
+        let actual = flight.staging.capture_replacement(all, ordinary, |_, digest, raw| Some((digest, raw)));
+        if !replacement_publication_eligible(flight.origin, origin, flight.resource, resource as usize,
+            (flight.digest, flight.raw_digest), actual, same) {
             return None;
+        }
+        if let Some(tiled) = &flight.copy.tiled {
+            if !tiled.accept_initial_snapshot(all, flight.digest, &flight.fence, 1) { return None; }
+        } else {
+            // Strict ordinary preparation can reuse this worker-only
+            // completed proof without using a fictitious ordinary fence
+            // or sharing the private staging allocation.
+            *flight.copy.holds.lock().unwrap_or_else(|e| e.into_inner()) = Some((0, flight.raw_digest?));
+            flight.copy.ahead.store(DONE, Release);
         }
         flight.copy.aliasing_done.store(true, Release);
         COMPLETED_UPLOAD_BYTES.fetch_add(flight.staging.bytes, Relaxed);
@@ -269,6 +357,47 @@ fn cpu_sparse_initial_publication_requires_completed_exact_current_source() {
     assert!(!initial_source_eligible(a, None, true, false));
     assert!(!initial_source_eligible(a, Some(a), false, false));
     assert!(!initial_source_eligible(a, Some(a), true, true));
+}
+
+#[test]
+fn cpu_b74_restore21_publication_checks_exact_origin_and_both_source_digests() {
+    let a = super::digest(b"authored canonical source");
+    let b = super::digest(b"authored raw source");
+    let c = super::digest(b"changed source");
+    let old = ReplacementOrigin { serial: 11, native: 19, digest: a };
+    let expected = (a, Some(b));
+    let qualifies = |current, resource, actual, same| replacement_publication_eligible(
+        Some(old), current, 7, resource, expected, actual, same);
+    assert!(qualifies(Some(old), 7, Some(expected), true));
+    assert!(!qualifies(None, 7, Some(expected), true));
+    assert!(!qualifies(Some(ReplacementOrigin { serial: 12, ..old }), 7, Some(expected), true));
+    assert!(!qualifies(Some(ReplacementOrigin { native: 20, ..old }), 7, Some(expected), true));
+    assert!(!qualifies(Some(ReplacementOrigin { digest: c, ..old }), 7, Some(expected), true));
+    assert!(!qualifies(Some(old), 8, Some(expected), true));
+    assert!(!qualifies(Some(old), 7, None, true));
+    assert!(!qualifies(Some(old), 7, Some((c, Some(b))), true));
+    assert!(!qualifies(Some(old), 7, Some((a, Some(c))), true));
+    assert!(!qualifies(Some(old), 7, Some((a, None)), true));
+    assert!(!qualifies(Some(old), 7, Some(expected), false));
+    assert!(replacement_publication_eligible(Some(old), Some(old), 7, 7,
+        (a, None), Some((a, None)), true));
+    assert_eq!(initial_status(true, 0, true), InitialStatus::Failed);
+    assert_eq!(initial_status(false, 1, false), InitialStatus::Failed);
+    assert_eq!(initial_status(true, u64::MAX, false), InitialStatus::Failed);
+}
+
+#[test]
+fn cpu_b74_restore21_native_geometry_preserves_all_subresources() {
+    let old = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 512, Height: 256, DepthOrArraySize: 2, MipLevels: 8,
+        Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default() };
+    assert!(replacement_shape(&old, &D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, ..old }));
+    assert!(!replacement_shape(&old, &D3D12_RESOURCE_DESC { MipLevels: 7, ..old }));
+    assert!(!replacement_shape(&old, &D3D12_RESOURCE_DESC { DepthOrArraySize: 1, ..old }));
+    assert!(!replacement_shape(&old, &D3D12_RESOURCE_DESC { Width: 256, ..old }));
+    assert!(!replacement_shape(&old, &D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..old }));
 }
 
 /// All three lists are prepared before this occurrence is removed from its

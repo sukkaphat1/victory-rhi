@@ -1110,6 +1110,7 @@ impl Drop for RefreshPermit {
 #[derive(Clone, Copy)]
 struct ResidentSnapshot {
     held: u32,
+    source_held: u32,
     mapped: u32,
     digest: crate::texture::Digest,
     after: u64,
@@ -1138,6 +1139,14 @@ impl ResidentSnapshot {
         let held = self.held & !mask;
         (held != 0).then_some(Self { held, mapped: self.mapped & !mask,
             reusable: false, ..self })
+    }
+
+    fn replacement_digest(self, mapped: u32, initialized: u32, finished: u64,
+        all: u32) -> Option<crate::texture::Digest> {
+        (all != 0 && self.source_held == all && self.held != 0
+            && self.held == mapped && self.mapped == mapped
+            && initialized & mapped == mapped && mapping_landed(finished, self.after))
+            .then_some(self.digest)
     }
 }
 
@@ -1918,7 +1927,7 @@ impl Tiled {
         given.upload_fence = Some(fence.clone());
         given.initial_after = Some(after);
         given.initialized.note(all, after);
-        given.snapshot = Some(ResidentSnapshot { held, mapped: all, digest, after, reusable: true });
+        given.snapshot = Some(ResidentSnapshot { held, source_held: held, mapped: all, digest, after, reusable: true });
         self.held.store(held, Ordering::Relaxed);
         self.update_required_shown(held, all);
         true
@@ -1953,7 +1962,7 @@ impl Tiled {
         let changed = given.initialized.note(mask, after);
         let current = self.every_level() & !self.without_locked(&given, self.every_level());
         given.snapshot = (!given.gpu_written && held != 0 && held & !mask == 0
-            && mask == current).then_some(ResidentSnapshot { held, mapped: mask, digest, after, reusable: true });
+            && mask == current).then_some(ResidentSnapshot { held, source_held: held, mapped: mask, digest, after, reusable: true });
         // A newly read source level may already have initialized zero
         // storage in a packed group. Its new coverage still requires a
         // completion-qualified descriptor remake.
@@ -1970,6 +1979,25 @@ impl Tiled {
         let finished = unsafe { fence.GetCompletedValue() };
         let mapped = self.every_level() & !self.without_locked(&given, self.every_level());
         proof.reusable(held, mapped, digest, given.initialized.completed(finished), finished, given.gpu_written)
+    }
+
+    /// The retained digest names the original *full* source even after
+    /// selected groups were retired. It is not an upload-reuse proof.
+    /// Replacement must independently capture that same full source.
+    pub(crate) fn replacement_source_digest(&self) -> Option<crate::texture::Digest> {
+        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        if given.failed || given.gpu_written || given.refreshing != 0
+            || given.reservation.active.is_some()
+            || !self.native_attached.load(Ordering::Acquire)
+            || self.held.load(Ordering::Relaxed) != self.every_level()
+            || self.card.load(Ordering::Relaxed) != 0
+            || self.claimed.load(Ordering::Relaxed) != 0
+        { return None; }
+        let (Some(proof), Some(fence)) = (given.snapshot, &given.upload_fence) else { return None; };
+        let finished = unsafe { fence.GetCompletedValue() };
+        let mapped = self.every_level() & !self.without_locked(&given, self.every_level());
+        let initialized = given.initialized.completed(finished);
+        proof.replacement_digest(mapped, initialized, finished, self.every_level())
     }
 
     /// Conservatively disable reuse for this entire native identity as
@@ -3408,7 +3436,7 @@ void look() {
     #[test]
     fn cpu_b73_active21_eviction_retains_survivor_proof_and_forces_new_upload() {
         let digest = crate::texture::digest(b"authored full source");
-        let proof = ResidentSnapshot { held: 0b111, mapped: 0b111, digest, after: 9, reusable: true };
+        let proof = ResidentSnapshot { held: 0b111, source_held: 0b111, mapped: 0b111, digest, after: 9, reusable: true };
         let mut initialized = MipInitialization::default();
         assert!(initialized.note(0b111, 9));
         assert_eq!(proof.sampleable(0b111, initialized.completed(8), 8, false), 0);
@@ -3429,6 +3457,23 @@ void look() {
         assert_eq!(restored.sampleable(0b111, initialized.completed(11), 11, false), 0b111);
         assert!(restored.reusable(0b111, 0b111, digest, initialized.completed(11), 11, false));
         assert!(proof.retire(0b111).is_none());
+    }
+
+    #[test]
+    fn cpu_b74_restore21_partial_retirement_preserves_full_source_lineage_not_reuse() {
+        let digest = crate::texture::digest(b"authored original whole source");
+        let full = ResidentSnapshot { held: 0b1111, source_held: 0b1111,
+            mapped: 0b1111, digest, after: 9, reusable: true };
+        assert_eq!(full.replacement_digest(0b1111, 0b1111, 9, 0b1111), Some(digest));
+        let reduced = full.retire(0b0011).unwrap();
+        assert_eq!(reduced.replacement_digest(0b1100, 0b1100, 9, 0b1111), Some(digest));
+        assert!(!reduced.reusable(0b1100, 0b1100, digest, 0b1100, 9, false));
+        assert_eq!(reduced.replacement_digest(0b1100, 0b1000, 9, 0b1111), None);
+        assert_eq!(reduced.replacement_digest(0b1111, 0b1100, 9, 0b1111), None);
+        assert_eq!(reduced.replacement_digest(0b1100, 0b1100, 8, 0b1111), None);
+        assert_eq!(reduced.replacement_digest(0b1100, 0b1100, u64::MAX, 0b1111), None);
+        let partial = ResidentSnapshot { source_held: 0b1100, ..reduced };
+        assert_eq!(partial.replacement_digest(0b1100, 0b1100, 9, 0b1111), None);
     }
 
     #[test]
@@ -3787,7 +3832,7 @@ void look() {
     fn virtual_tile_snapshot_reuse_requires_same_content_and_completed_residency() {
         let hash = crate::texture::digest(b"authored texture bytes");
         let changed = crate::texture::digest(b"different authored bytes");
-        let proof = ResidentSnapshot { held: 0b110, mapped: 0b111, digest: hash, after: 5, reusable: true };
+        let proof = ResidentSnapshot { held: 0b110, source_held: 0b110, mapped: 0b111, digest: hash, after: 5, reusable: true };
         assert!(proof.reusable(0b110, 0b111, hash, 0b111, 5, false));
         assert!(!proof.reusable(0b110, 0b111, changed, 0b111, 5, false));
         assert!(!proof.reusable(0b100, 0b111, hash, 0b111, 5, false));

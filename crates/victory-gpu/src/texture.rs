@@ -2153,6 +2153,41 @@ impl Staging {
             accept(read, digest(read))
         })
     }
+
+    /// A committed replacement uses the ordinary strict snapshot's raw
+    /// digest as well as the sparse canonical digest. Both must be made
+    /// from the *same* full read, not two independent reads of guest data.
+    /// Use a fallible bounded raw scratch and canonicalize the exact bytes
+    /// with the same packed/slice source eligibility as sparse uploads.
+    fn capture_replacement<R>(&self, all: u32, ordinary: bool,
+        accept: impl FnOnce(&[u8], Digest, Option<Digest>) -> Option<R>) -> Option<R> {
+        if !ordinary {
+            return self.capture_initial(all, |read, hash| accept(read, hash, None));
+        }
+        let mut raw = Vec::new();
+        let raw = reserve_read(&mut raw, self.read)?;
+        with_reserved_read(self.read, |canonical| {
+            let held = {
+                let _mapped = crate::watch::title_memory_reading();
+                if !committed(self.memory, self.read)
+                    || !crate::host::read_into(self.memory, raw) { return None; }
+                reserved_source_levels(&self.layout, self.judgement(), canonical, |offset, piece| {
+                    let end = offset.checked_add(piece.len())?;
+                    piece.copy_from_slice(raw.get(offset..end)?);
+                    Some(true)
+                })?
+            };
+            if held != all || all == 0 { return None; }
+            accept(canonical, digest(canonical), Some(digest(raw)))
+        })
+    }
+
+    fn initial_source_current(&self, resource: This) -> bool {
+        let Some((memory, desc)) = crate::resource::texture_memory(resource) else { return false; };
+        memory == self.memory && crate::resource::texture_layout(&desc)
+            .is_some_and(|layout| layout.planes.len() == 1 && layout.planes[0].layout == self.layout)
+            && !crate::resource::has_alias_target(resource)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
