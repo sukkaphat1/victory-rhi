@@ -325,12 +325,16 @@ struct BakeSync {
 impl BakeSync {
     fn queue(&mut self, list: &HostList, index: u32, handle: u64, key: u64, view: &View) {
         let resolved = crate::descriptor::host::placed_texture(view);
-        let first = crate::descriptor::host::view_first_mip(resolved.as_ref().unwrap_or(view));
+        let first = if crate::tiles::requested() { 0 } else {
+            crate::descriptor::host::view_first_mip(resolved.as_ref().unwrap_or(view))
+        };
         let serial = match resolved.as_ref().unwrap_or(view) {
             View::Shader(resource, _) => {
                 let resource = *resource as This;
                 crate::resource::made_copy(resource).and_then(|copy| {
-                    let prepared = list.texture_prepared(copy.serial, first);
+                    let prepared = list.texture_prepared(copy.serial, first)
+                        || (crate::tiles::requested() && (list.has_whole_texture_write(copy.serial)
+                            || crate::texture::host_wrote_exact(resource as usize, &copy)));
                     let serial = copy.serial;
                     self.keep.push(copy);
                     prepared.then_some(serial)
@@ -5020,12 +5024,27 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return true;
         };
+        let record = crate::descriptor::record_at(handle);
         if let Some(view) = host.mirror(index, handle, true) {
             if crate::descriptor::host::reserved_view_refused(&view) {
                 return false;
             }
-            let descriptor_serial = crate::descriptor::host::descriptor_serial(&view);
-            readable(list, u.kind, &view);
+            let pin = host.static_texture_pin(index, handle, &view);
+            // Strict or full-copy fallback inputs are routed through
+            // private tables. If classification changed meanwhile, refuse
+            // the shared slot rather than drawing with a neutral descriptor.
+            if crate::descriptor::host::requires_texture_snapshot(&view) {
+                return false;
+            }
+            let descriptor_serial = pin.as_ref().map(|pin| pin.serial());
+            if !read_bound_view(list, Some(u.kind), &view, pin, descriptor_serial) {
+                return false;
+            }
+            if crate::descriptor::host::required_texture_view(&view)
+                && crate::descriptor::record_at(handle) != record
+            {
+                return false;
+            }
             if crate::descriptor::host::reserved_view_refused(&view) {
                 return false;
             }
@@ -5077,13 +5096,18 @@ impl State {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
                             .is_some_and(|host| group.needs_snapshot(heap, host.count(), table)
+                                || group.entries.iter().any(|u| {
+                                    table.checked_add(u64::from(u.table_offset_dwords) * 4)
+                                        .and_then(crate::descriptor::view)
+                                        .is_some_and(|view| crate::descriptor::host::requires_texture_snapshot(&view))
+                                })
                                 || group.indexed.iter().any(|index| {
                                     let constant = self.user_value(compute, index.constant_slot,
                                         RootType::Constants, index.constant_dword);
                                     let k = index.byte_offset.wrapping_add(constant << index.shift) / 32;
                                     table.checked_add(u64::from(k) * 32)
                                         .and_then(crate::descriptor::view)
-                                        .is_some_and(|view| crate::descriptor::host::strict_ahead_view(&view)
+                                        .is_some_and(|view| crate::descriptor::host::requires_texture_snapshot(&view)
                                             || crate::descriptor::host::reserved_view_refused(&view))
                                 }))
                     }),
@@ -5172,29 +5196,32 @@ impl State {
                             _ => false,
                         }
                 }));
-            let (key, mut strict, mut reserved_refused) = {
+            let (key, mut strict, mut reserved_refused, records, current_serials) = {
                 let mut h = RecordHash::default();
                 let mut strict = false;
                 let mut reserved_refused = false;
+                let mut records = Vec::with_capacity(n as usize);
+                let mut current_serials = Vec::with_capacity(n as usize);
                 for k in 0..n {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
-                    h.add(native_views.as_ref().map_or_else(
+                    let words = native_views.as_ref().map_or_else(
                         || unsafe { (at as *const [u32; 3]).read_unaligned() },
-                        |views| views[k as usize].0));
-                    if let Some(views) = &native_views {
-                        if let Some((view, _)) = &views[k as usize].1 {
-                            strict |= crate::descriptor::host::strict_ahead_view(view);
-                            reserved_refused |= crate::descriptor::host::reserved_view_refused(view);
-                        }
+                        |views| views[k as usize].0);
+                    h.add(words);
+                    records.push(words);
+                    let view = if let Some(views) = &native_views {
+                        views[k as usize].1.as_ref().map(|(view, _)| view.clone())
                     } else {
-                        if let Some(view) = crate::descriptor::view(at) {
-                            strict |= crate::descriptor::host::strict_ahead_view(&view);
-                            reserved_refused |= crate::descriptor::host::reserved_view_refused(&view);
-                        }
+                        crate::descriptor::view_record(words)
+                    };
+                    if let Some(view) = &view {
+                        strict |= crate::descriptor::host::requires_texture_snapshot(view);
+                        reserved_refused |= crate::descriptor::host::reserved_view_refused(view);
                     }
+                    current_serials.push(view.as_ref().and_then(crate::descriptor::host::descriptor_serial));
                 }
-                ((table, n, h.0), strict, reserved_refused)
+                ((table, n, h.0), strict, reserved_refused, records, current_serials)
             };
             if reserved_refused {
                 self.fresh_tables.remove(&key);
@@ -5208,13 +5235,25 @@ impl State {
             if strict {
                 self.fresh_tables.remove(&key);
             }
+            // Record hashes are an index, not an identity proof. A host
+            // copy may also change while the guest record stays identical.
+            if self.fresh_tables.get(&key).is_some_and(|known| {
+                !table_identity_matches(&known.records, &known.serials, &records, &current_serials)
+                    || current_serials.iter().enumerate().any(|(k, serial)| {
+                        serial.is_some() && !crate::descriptor::view_record(records[k])
+                            .and_then(|view| host.texture_pin(known.first + k as u32, &view))
+                            .is_some_and(|pin| Some(pin.serial()) == *serial)
+                    })
+            }) {
+                self.fresh_tables.remove(&key);
+            }
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             if !native_snapshot && let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
-                let once = ready_once() && selected.is_empty() && !group.has_uav;
+                let once = ready_once() && selected.is_empty() && !group.has_uav && !crate::tiles::requested();
                 if once
                     && known.epoch == list.epoch()
                     && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
@@ -5228,13 +5267,17 @@ impl State {
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
-                    let handle = table + u64::from(u.table_offset_dwords) * 4;
-                    if let Some(view) = crate::descriptor::view(handle) {
+                    let k = u.table_offset_dwords / 8;
+                    if let Some(view) = records.get(k as usize).and_then(|&words| crate::descriptor::view_record(words)) {
                         if crate::descriptor::host::reserved_view_refused(&view) {
                             made.push((slot, u32::MAX));
                             return made;
                         }
-                        readable(list, u.kind, &view);
+                        let pin = host.texture_pin(first + k, &view);
+                        if !read_bound_view(list, Some(u.kind), &view, pin, current_serials[k as usize]) {
+                            made.push((slot, u32::MAX));
+                            return made;
+                        }
                         if crate::descriptor::host::reserved_view_refused(&view) {
                             made.push((slot, u32::MAX));
                             return made;
@@ -5245,15 +5288,18 @@ impl State {
                     if group.entry(k).is_some() {
                         continue;
                     }
-                    let handle = table + u64::from(k) * 32;
-                    if let Some(view) = crate::descriptor::view(handle)
+                    if let Some(view) = crate::descriptor::view_record(records[k as usize])
                         && let Some(kind) = view_kind(&view)
                     {
                         if crate::descriptor::host::reserved_view_refused(&view) {
                             made.push((slot, u32::MAX));
                             return made;
                         }
-                        readable(list, kind, &view);
+                        let pin = host.texture_pin(first + k, &view);
+                        if !read_bound_view(list, Some(kind), &view, pin, current_serials[k as usize]) {
+                            made.push((slot, u32::MAX));
+                            return made;
+                        }
                         if crate::descriptor::host::reserved_view_refused(&view) {
                             made.push((slot, u32::MAX));
                             return made;
@@ -5289,8 +5335,6 @@ impl State {
             };
             if native_snapshot {
                 self.native_table_snapshots = true;
-            } else if !strict {
-                self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
             }
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
@@ -5314,12 +5358,14 @@ impl State {
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             let mut complete = true;
+            let mut made_serials = vec![None; n as usize];
             for k in 0..n {
                 let index = first + k;
+                let words = records[k as usize];
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views && native_views.is_none()
-                    && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
+                    && crate::descriptor::view_record(words).is_some()
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
                     let view = crate::descriptor::host::listed_view(recording, words);
@@ -5331,27 +5377,39 @@ impl State {
                     let requires_preparation = view.as_ref().is_some_and(crate::descriptor::host::strict_ahead_view);
                     let recovering = view.as_ref().is_some_and(crate::descriptor::host::deferred_ahead_view);
                     strict |= requires_preparation;
+                    made_serials[k as usize] = listed.serial;
                     let mut kind = group
                         .entry(k)
                         .map(|u| u.kind)
                         .or_else(|| selected.binary_search(&k).ok().and(listed.kind))
-                        .or_else(|| requires_preparation.then_some(ResourceType::Srv));
+                        .or_else(|| view.as_ref().is_some_and(crate::descriptor::host::requires_texture_snapshot).then_some(ResourceType::Srv));
                     let was = (listed.ready, listed.tabled);
                     if let Some(kind) = kind {
                         let tested = TESTED_DEPTH.get();
-                        if !requires_preparation && kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
+                        if !requires_preparation && !crate::tiles::requested() && kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
                         } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
                             let _ = crate::residency::take_staging_deferred();
                             TESTED_DEPTH.set((tested.0, false));
-                            readable(list, kind, &view);
+                            let pin = host.texture_pin(index, &view);
+                            if !read_bound_view(list, Some(kind), &view, pin, listed.serial) {
+                                complete = false;
+                                break;
+                            }
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
                             if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
                                 listed.ready = (list.epoch(), tested.0, depth);
                             }
+                        }
+                    }
+                    if let Some(view) = &view {
+                        let pin = host.texture_pin(index, view);
+                        if !read_bound_view(list, None, view, pin, listed.serial) {
+                            complete = false;
+                            break;
                         }
                     }
                     if view.as_ref().is_some_and(crate::descriptor::host::reserved_view_refused) {
@@ -5360,6 +5418,10 @@ impl State {
                         break;
                     }
                     if !view.as_ref().is_some_and(|v| recovery_ready(list, v, listed.serial)) {
+                        if requires_preparation {
+                            complete = false;
+                            break;
+                        }
                         if let Some(view) = &view {
                             host.make_null_like(index, view);
                         }
@@ -5395,7 +5457,7 @@ impl State {
                 let view = if let Some(views) = &native_views {
                     views[k as usize].1.as_ref().map(|(view, _)| view.clone())
                 } else {
-                    crate::descriptor::view(table + u64::from(k) * 32)
+                    crate::descriptor::view_record(records[k as usize])
                 };
                 match view {
                     Some(View::Constant(address, size)) => {
@@ -5447,14 +5509,17 @@ impl State {
                             break;
                         }
                         let descriptor_serial = host.make_at(index, &view);
+                        made_serials[k as usize] = descriptor_serial;
                         let requires_preparation = crate::descriptor::host::strict_ahead_view(&view);
                         let recovering = crate::descriptor::host::deferred_ahead_view(&view);
                         strict |= requires_preparation;
                         let mut kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
-                        }).or_else(|| requires_preparation.then_some(ResourceType::Srv));
-                        if let Some(kind) = kind {
-                            readable(list, kind, &view);
+                        }).or_else(|| crate::descriptor::host::requires_texture_snapshot(&view).then_some(ResourceType::Srv));
+                        let pin = host.texture_pin(index, &view);
+                        if !read_bound_view(list, kind, &view, pin, descriptor_serial) {
+                            complete = false;
+                            break;
                         }
                         if crate::descriptor::host::reserved_view_refused(&view) {
                             complete = false;
@@ -5462,6 +5527,10 @@ impl State {
                             break;
                         }
                         if !recovery_ready(list, &view, descriptor_serial) {
+                            if requires_preparation {
+                                complete = false;
+                                break;
+                            }
                             host.make_null_like(index, &view);
                             kind = None;
                         }
@@ -5491,8 +5560,12 @@ impl State {
                     }
                 }
             }
-            if strict || reserved_refused {
+            if strict || reserved_refused || !complete {
                 self.fresh_tables.remove(&key);
+            } else if !native_snapshot {
+                self.fresh_tables.insert(key, FreshTable {
+                    first, epoch: 0, ready: Vec::new(), records, serials: made_serials,
+                });
             }
             made.push((slot, if complete { first * 32 } else { u32::MAX }));
         }
@@ -6381,12 +6454,34 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
+    records: Vec<[u32; 3]>,
+    serials: Vec<Option<u64>>,
     /// The list's epoch ([`HostList::epoch`]) at which all its entries that
     /// these readers (a stage's list of what it reads, whether it stores, the
     /// tested depth target) read were brought up to date, and whether that read the
     /// tested depth target.
     epoch: u64,
     ready: Vec<((usize, usize, bool, usize), bool)>,
+}
+
+fn table_identity_matches(
+    made_records: &[[u32; 3]], made_serials: &[Option<u64>],
+    current_records: &[[u32; 3]], current_serials: &[Option<u64>],
+) -> bool {
+    made_records == current_records && made_serials == current_serials
+}
+
+#[test]
+fn cpu_descriptor_pin20_table_identity_rejects_rewritten_generation() {
+    let original = [[1, 17, 4], [1, 19, 2], [0, 0, 0]];
+    let old = [Some(31), Some(42), None];
+    assert!(table_identity_matches(&original, &old, &original, &old));
+    let rewritten = [[1, 17, 5], original[1], original[2]];
+    assert!(!table_identity_matches(&original, &old, &rewritten, &old));
+    assert!(!table_identity_matches(&original, &old, &original, &[Some(32), Some(42), None]));
+    assert!(!table_identity_matches(&original, &old, &original, &[None, Some(42), None]));
+    assert!(!table_identity_matches(&original, &old, &original[..2], &old[..2]));
+    assert!(!table_identity_matches(&original, &old, &original, &[Some(31), Some(42), Some(43)]));
 }
 
 /// Whether a table a list reads again, with nothing changed in the list
@@ -6428,7 +6523,79 @@ fn recovery_ready(list: &HostList, view: &View, descriptor_serial: Option<u64>) 
     )
 }
 
+/// Consume a descriptor's actual native owner. A new host copy at the
+/// same guest address must never supply the upload/transition for an old
+/// descriptor. Required fallback and ahead inputs refuse missing proof.
+fn read_bound_view(
+    list: &HostList, kind: Option<ResourceType>, view: &View,
+    pin: Option<std::sync::Arc<crate::descriptor::host::TextureDescriptorPin>>,
+    serial: Option<u64>,
+) -> bool {
+    use crate::descriptor::host as views;
+    let Some(pin) = pin else {
+        if serial.is_some() || views::requires_texture_snapshot(view)
+            || (kind.is_some() && views::descriptor_serial(view).is_some())
+        {
+            return false;
+        }
+        if let Some(kind) = kind { readable(list, kind, view); }
+        // Creation during readable() must not turn a null/old descriptor
+        // into evidence that the actual newly made texture was bound.
+        return kind.is_none() || views::descriptor_serial(view).is_none();
+    };
+    if Some(pin.serial()) != serial || !pin.current(view) {
+        return false;
+    }
+    let copy = pin.copy();
+    if let Some(kind) = kind {
+        readable_with_copy(list, kind, view, Some(copy.clone()));
+    }
+    if !pin.current(view) || !recovery_ready(list, view, serial) {
+        return false;
+    }
+    if crate::tiles::requested() && kind == Some(ResourceType::Srv) && copy.flags() & 0x7 == 0 {
+        // The ordinary fallback has the original whole mip chain. Its
+        // exact serial must have been prepared or written on the ordered
+        // queue, including an explicit full native write.
+        let resource = match view {
+            View::Shader(resource, _) => Some(*resource),
+            _ => crate::descriptor::host::placed_texture(view).and_then(|view| match view {
+                View::Shader(resource, _) => Some(resource),
+                _ => None,
+            }),
+        };
+        if !full_fallback_prepared(copy.base, copy.tiled.is_some(),
+            list.texture_prepared(copy.serial, 0), list.has_whole_texture_write(copy.serial),
+            resource.is_some_and(|at| crate::texture::host_wrote_exact(at, &copy))) {
+            return false;
+        }
+    }
+    list.keep_descriptor_pin(pin);
+    true
+}
+
+fn full_fallback_prepared(base: u32, tiled: bool, uploaded: bool, recorded_write: bool, submitted_write: bool) -> bool {
+    base == 0 && !tiled && (uploaded || recorded_write || submitted_write)
+}
+
+#[test]
+fn cpu_descriptor_pin20_full_fallback_requires_full_exact_copy() {
+    assert!(full_fallback_prepared(0, false, true, false, false));
+    assert!(full_fallback_prepared(0, false, false, true, false));
+    assert!(full_fallback_prepared(0, false, false, false, true));
+    assert!(!full_fallback_prepared(0, false, false, false, false));
+    assert!(!full_fallback_prepared(1, false, true, true, true));
+    assert!(!full_fallback_prepared(0, true, true, true, true));
+}
+
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
+    readable_with_copy(list, kind, view, None);
+}
+
+fn readable_with_copy(
+    list: &HostList, kind: ResourceType, view: &View,
+    bound: Option<std::sync::Arc<crate::resource::HostTexture>>,
+) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
@@ -6459,7 +6626,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // the host (title memory does not have them).
             let aliased = crate::resource::alias_of(*resource as This)
                 .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
-            let copy = crate::resource::host_copy(*resource as This);
+            let copy = bound.or_else(|| crate::resource::host_copy(*resource as This));
             if !aliased
                 && let Some(t) = copy.as_ref()
                 && t.flags() & 0x7 == 0
