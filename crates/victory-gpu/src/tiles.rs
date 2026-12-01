@@ -353,6 +353,18 @@ enum MappingResult {
     Uncertain,
 }
 
+/// Result of reserving every requested mip group before touching the queue.
+/// Ready describes ordered mapping ownership, never completed initialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequiredMapping {
+    Ready { mapped: u32, changed: bool },
+    /// No mapping command was issued and the previous owner is unchanged.
+    Refused,
+    /// A mapping may have been issued without a usable fence. Never retry
+    /// or substitute a resource that already names these uncertain tiles.
+    Uncertain,
+}
+
 fn mapping_landed(seen: u64, wanted: u64) -> bool {
     seen != u64::MAX && wanted != 0 && wanted != u64::MAX && seen >= wanted
 }
@@ -671,6 +683,93 @@ fn reserve_slices<T>(
         }
     }
     Some(groups)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RequiredGroup {
+    mip: u32,
+    mask: u32,
+    tiles: u32,
+    required: bool,
+}
+
+/// Existing groups are never reserved again, and a packed tail is one
+/// indivisible group even when only one of its mips was requested.
+fn required_groups(standard: &[u32], packed: u32, levels: u32, mapped: u32,
+    requested: u32, required: u32, room: bool) -> Option<Vec<RequiredGroup>>
+{
+    if levels == 0 || levels > 16 || standard.len() > levels as usize {
+        return None;
+    }
+    let all = (1u32 << levels) - 1;
+    if requested == 0 || requested & !all != 0 || required & !requested != 0 || mapped & !all != 0 {
+        return None;
+    }
+    let mut groups = Vec::new();
+    let mut add = |mip, mask, tiles| {
+        // Reject malformed partial packed coverage even when it was not requested.
+        if mapped & mask != 0 && mapped & mask != mask { return None; }
+        if requested & mask == 0 || mapped & mask == mask { return Some(()); }
+        let required = required & mask != 0;
+        if tiles == 0 || (!room && !required) { return None; }
+        groups.push(RequiredGroup { mip, mask, tiles, required });
+        Some(())
+    };
+    for (mip, &tiles) in standard.iter().enumerate() {
+        add(mip as u32, 1 << mip, tiles)?;
+    }
+    if standard.len() < levels as usize {
+        add(standard.len() as u32, all & !((1u32 << standard.len()) - 1), packed)?;
+    }
+    // Preserve required-first / coarse-first allocation policy.
+    groups.sort_by_key(|g| (!g.required, std::cmp::Reverse(g.mip)));
+    Some(groups)
+}
+
+/// A single transaction may cover many mip groups and array slices. A
+/// group allocator owns its own rollback on failure; this outer layer
+/// returns *all* successfully reserved earlier groups as well.
+fn reserve_required_groups<T>(
+    wanted: &[RequiredGroup],
+    mut allocate: impl FnMut(RequiredGroup) -> Option<Vec<Vec<T>>>,
+    mut rollback: impl FnMut(T),
+) -> Option<Vec<(RequiredGroup, Vec<Vec<T>>)>> {
+    let mut reserved = Vec::with_capacity(wanted.len());
+    for &group in wanted {
+        match allocate(group) {
+            Some(parts) => reserved.push((group, parts)),
+            None => {
+                for (_, slices) in reserved {
+                    for part in slices.into_iter().flatten() { rollback(part); }
+                }
+                return None;
+            }
+        }
+    }
+    Some(reserved)
+}
+
+type RequiredReservations<T> = Vec<(RequiredGroup, Vec<Vec<T>>)>;
+
+/// Allocation failure and queue preflight refusal both return every new
+/// lease before returning None. Once any queue operation is issued the
+/// returned ownership is mandatory, even if its signal fails.
+fn required_transaction<T>(
+    wanted: &[RequiredGroup],
+    allocate: impl FnMut(RequiredGroup) -> Option<Vec<Vec<T>>>,
+    mut rollback: impl FnMut(T),
+    submit: impl FnOnce(&RequiredReservations<T>) -> MappingResult,
+) -> Option<(MappingResult, RequiredReservations<T>)> {
+    let reserved = reserve_required_groups(wanted, allocate, &mut rollback)?;
+    let result = submit(&reserved);
+    if result == MappingResult::NotSubmitted {
+        for (_, slices) in reserved {
+            for part in slices.into_iter().flatten() { rollback(part); }
+        }
+        None
+    } else {
+        Some((result, reserved))
+    }
 }
 
 // D3D12's linear regions traverse X then Y for a standard 2D mip.
@@ -1130,6 +1229,167 @@ impl Tiled {
         let changed = self.give_locked(&mut given, queue, device, texture, named, if room { named } else { card }, card);
         let missing = self.without_locked(&given, named) != 0;
         (changed, missing)
+    }
+
+    /// Transactional counterpart of uploaded(). On refusal, neither the
+    /// previous held mask nor the previously mapped groups are changed.
+    pub(crate) fn uploaded_checked(&self, texture: &ID3D12Resource, held: u32, room: bool) -> RequiredMapping {
+        let Some(host) = host() else { return self.unavailable_mapping(); };
+        self.uploaded_checked_on(host.queue(), &host.device, texture, held, room)
+    }
+
+    pub(crate) fn uploaded_checked_on(&self, queue: &ID3D12CommandQueue, device: &ID3D12Device,
+        texture: &ID3D12Resource, held: u32, room: bool) -> RequiredMapping {
+        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let card = self.card.load(Ordering::Relaxed);
+        let named = held | card;
+        match self.map_required_locked(&mut given, queue, device, texture, named, card, room) {
+            RequiredMapping::Ready { mapped, changed } => {
+                self.held.store(held, Ordering::Relaxed);
+                let shown = self.update_required_shown(named, mapped);
+                RequiredMapping::Ready { mapped, changed: changed || shown }
+            }
+            other => other,
+        }
+    }
+
+    /// Mapping only: the caller must initialize and retain the exact
+    /// native destination, and must not infer completion from Ready.
+    /// required is the subset entitled to the existing write reserve.
+    pub(crate) fn map_required_checked(&self, texture: &ID3D12Resource,
+        requested: u32, required: u32, room: bool) -> RequiredMapping {
+        let Some(host) = host() else { return self.unavailable_mapping(); };
+        self.map_required_checked_on(host.queue(), &host.device, texture, requested, required, room)
+    }
+
+    pub(crate) fn map_required_checked_on(&self, queue: &ID3D12CommandQueue, device: &ID3D12Device,
+        texture: &ID3D12Resource, requested: u32, required: u32, room: bool) -> RequiredMapping {
+        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        self.map_required_locked(&mut given, queue, device, texture, requested, required, room)
+    }
+
+    fn unavailable_mapping(&self) -> RequiredMapping {
+        if self.given.lock().unwrap_or_else(|e| e.into_inner()).failed {
+            RequiredMapping::Uncertain
+        } else {
+            RequiredMapping::Refused
+        }
+    }
+
+    /// Ordered GPU-write preparation. No card-written or shown bits are
+    /// committed on allocation refusal; initialized content is still the
+    /// caller's separate responsibility.
+    pub(crate) fn card_wrote_checked(&self, texture: &ID3D12Resource, levels: u32) -> RequiredMapping {
+        let Some(host) = host() else { return self.unavailable_mapping(); };
+        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        match self.map_required_locked(&mut given, host.queue(), &host.device, texture, levels, levels, true) {
+            RequiredMapping::Ready { mapped, changed } => {
+                let card = self.card.fetch_or(levels, Ordering::Relaxed) | levels;
+                let shown = self.update_required_shown(card | self.held.load(Ordering::Relaxed), mapped);
+                RequiredMapping::Ready { mapped, changed: changed || shown }
+            }
+            other => other,
+        }
+    }
+
+    fn update_required_shown(&self, named: u32, mapped: u32) -> bool {
+        let visible = named & mapped;
+        let shown = visible.trailing_zeros();
+        let shown = if visible == 0 { u32::MAX } else { shown };
+        self.shown.swap(shown, Ordering::Relaxed) != shown
+    }
+
+    fn map_required_locked(&self, given: &mut Given, queue: &ID3D12CommandQueue,
+        device: &ID3D12Device, texture: &ID3D12Resource,
+        requested: u32, required: u32, room: bool) -> RequiredMapping {
+        if given.failed { return RequiredMapping::Uncertain; }
+        let before = self.every_level() & !self.without_locked(given, self.every_level());
+        let Some(wanted) = required_groups(&self.standard, self.packed, self.levels,
+            before, requested, required, room) else { return RequiredMapping::Refused; };
+        if wanted.is_empty() {
+            return RequiredMapping::Ready { mapped: before, changed: false };
+        }
+        // Reserve every group and every slice first. The same pool and
+        // required/optional budget decisions as give_locked are used.
+        let Some((result, reserved)) = required_transaction(&wanted, |group| {
+            reserve_slices(self.layers, |_| {
+                group_parts(group.tiles, virtual_streaming(), |left, partial| {
+                    let part = take(device, left, group.required, partial)?;
+                    let n = part.1.runs.iter().map(|run| run.1).sum();
+                    Some((part, n))
+                }, return_part)
+            }, return_part)
+        }, return_part, |reserved| {
+            // A single mapping flight covers the entire batch. The queue's
+            // preflight (fence creation, available value) precedes every call.
+            queue_mapping(device, queue, texture, &mut Vec::new(), || {
+                for (group, slices) in reserved {
+                    self.record_required_group(queue, texture, *group, slices);
+                }
+            })
+        }) else {
+            GROUP_REFUSED.fetch_add(1, Ordering::Relaxed);
+            return RequiredMapping::Refused;
+        };
+        // After any queue mutation the leases must stay with this exact
+        // native owner, even on failed Signal. Do not publish mapped bits
+        // for an uncertain flight and do not return possibly mapped tiles.
+        let mut mapped = before;
+        for (group, slices) in reserved {
+            let multi_heap = slices.iter().any(|parts| parts.len() > 1);
+            given.leases.extend(slices.into_iter().flatten().map(|(_, lease)| (group.mip, lease)));
+            STATS[2].fetch_add(u64::from(group.tiles) * u64::from(self.layers) * TILE, Ordering::Relaxed);
+            if result == MappingResult::Queued {
+                if let Some(level) = given.levels.get_mut(group.mip as usize) {
+                    *level = true;
+                } else {
+                    given.packed = true;
+                }
+                mapped |= group.mask;
+                STATS[5].fetch_add(1, Ordering::Relaxed);
+                if multi_heap { MULTI_HEAP_GROUPS.fetch_add(1, Ordering::Relaxed); }
+            }
+        }
+        given.snapshot = None;
+        if result == MappingResult::Uncertain {
+            given.failed = true;
+            RequiredMapping::Uncertain
+        } else {
+            debug_assert_eq!(mapped & requested, requested);
+            RequiredMapping::Ready { mapped, changed: mapped != before }
+        }
+    }
+
+    fn record_required_group(&self, queue: &ID3D12CommandQueue, texture: &ID3D12Resource,
+        group: RequiredGroup, slices: &[Vec<(ID3D12Heap, TileLease)>]) {
+        let width = self.standard_widths.get(group.mip as usize).copied();
+        for (slice, parts) in slices.iter().enumerate() {
+            let subresource = group.mip + slice as u32 * self.levels;
+            let mut linear = 0;
+            for (heap, lease) in parts {
+                let runs = &lease.runs;
+                let at = group_coordinate(subresource, linear, width);
+                let n = runs.iter().map(|run| run.1).sum::<u32>();
+                let size = D3D12_TILE_REGION_SIZE { NumTiles: n, ..Default::default() };
+                let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; runs.len()];
+                let starts: Vec<u32> = runs.iter().map(|run| run.0).collect();
+                let counts: Vec<u32> = runs.iter().map(|run| run.1).collect();
+                let began = std::time::Instant::now();
+                // SAFETY: every exact physical lease is reserved before
+                // the transaction's first queue operation. The mapping
+                // flight owns the resource until its exact fence lands.
+                unsafe {
+                    queue.UpdateTileMappings(texture, 1, Some(&raw const at), Some(&raw const size),
+                        heap, runs.len() as u32, Some(flags.as_ptr()), Some(starts.as_ptr()),
+                        Some(counts.as_ptr()), D3D12_TILE_MAPPING_FLAG_NONE);
+                }
+                STATS[6].fetch_add(1, Ordering::Relaxed);
+                STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+                crate::host::tiles_mapped_on(queue);
+                linear += n;
+            }
+            debug_assert_eq!(linear, group.tiles);
+        }
     }
 
     /// At the submission of a list in which the card itself writes the
@@ -2626,6 +2886,94 @@ void look() {
         }
         assert_eq!(tiled.mapped_mask_checked(), None);
         assert_eq!(tiled.mapped_mask(), 0);
+    }
+
+    #[test]
+    fn cpu_required_transaction21_groups_keep_existing_and_expand_packed() {
+        let standard = [4, 3, 2];
+        // Request one packed mip and two standard mips, one already mapped.
+        let groups = required_groups(&standard, 1, 6, 0b000010, 0b010111,
+            0b010000, true).unwrap();
+        assert_eq!(groups, [
+            RequiredGroup { mip: 3, mask: 0b111000, tiles: 1, required: true },
+            RequiredGroup { mip: 2, mask: 0b000100, tiles: 2, required: false },
+            RequiredGroup { mip: 0, mask: 0b000001, tiles: 4, required: false },
+        ]);
+        assert!(required_groups(&standard, 1, 6, 0b000010, 0b010111, 0b010000, false).is_none());
+        assert_eq!(required_groups(&standard, 1, 6, 0b000010, 0b000010, 0, false), Some(vec![]));
+        assert!(required_groups(&standard, 1, 6, 0b010000, 1, 1, true).is_none());
+        assert!(required_groups(&standard, 1, 6, 0, 1, 2, true).is_none());
+    }
+
+    #[test]
+    fn cpu_required_transaction21_exhaustion_restores_pool_and_never_sends() {
+        use std::cell::{Cell, RefCell};
+        let pool = RefCell::new(TilePool::new());
+        pool.borrow_mut().heaps.push(Some(Heap { heap: 1u8, free: vec![(0, 12)] }));
+        let existing = pool.borrow_mut().take_runs(0, 2).unwrap();
+        let pending = pool.borrow_mut().take_runs(0, 1).unwrap();
+        assert_eq!(pool.borrow_mut().return_lease(pending, 9, 8), (0, 0));
+        let free_before = pool.borrow().heaps[0].as_ref().unwrap().free.clone();
+        let charged_before = pool.borrow().reserved_bytes();
+        let groups = required_groups(&[3, 2, 1], 1, 5, 0b00100, 0b10011, 0b10011, true).unwrap();
+        let sent = Cell::new(false);
+        let allocated = required_transaction(&groups, |group| {
+            reserve_slices(2, |_| group_parts(group.tiles, true, |left, partial| {
+                let mut p = pool.borrow_mut();
+                let (index, count) = p.space(left, partial)?;
+                Some((p.take_runs(index, count)?, count))
+            }, |lease| { pool.borrow_mut().return_lease(lease, 0, 0); }),
+            |lease| { pool.borrow_mut().return_lease(lease, 0, 0); })
+        }, |lease| { pool.borrow_mut().return_lease(lease, 0, 0); }, |_| {
+            sent.set(true);
+            MappingResult::Queued
+        });
+        assert!(allocated.is_none());
+        assert!(!sent.get());
+        let p = pool.borrow();
+        assert_eq!(p.heaps[0].as_ref().unwrap().free, free_before);
+        assert_eq!(p.reserved_bytes(), charged_before);
+        assert_eq!(p.live.len(), 1);
+        assert_eq!(p.live.get(&existing.id), Some(&existing));
+        assert_eq!(p.pending.len(), 1);
+        assert_eq!(p.pending[0].after, 9);
+    }
+
+    #[test]
+    fn cpu_required_transaction21_preflight_rollback_and_uncertain_keep_every_slice() {
+        use std::cell::RefCell;
+        let groups = required_groups(&[2, 1], 1, 4, 0, 0b1011, 0b1011, true).unwrap();
+        for outcome in [MappingResult::NotSubmitted, MappingResult::Queued, MappingResult::Uncertain] {
+            let pool = RefCell::new(TilePool::new());
+            pool.borrow_mut().heaps.push(Some(Heap { heap: 1u8, free: vec![(0, 12)] }));
+            let prior = pool.borrow_mut().take_runs(0, 1).unwrap();
+            let result = required_transaction(&groups, |group| {
+                reserve_slices(2, |_| group_parts(group.tiles, true, |left, partial| {
+                    let mut p = pool.borrow_mut();
+                    let (index, count) = p.space(left, partial)?;
+                    Some((p.take_runs(index, count)?, count))
+                }, |lease| { pool.borrow_mut().return_lease(lease, 0, 0); }),
+                |lease| { pool.borrow_mut().return_lease(lease, 0, 0); })
+            }, |lease| { pool.borrow_mut().return_lease(lease, 0, 0); }, |reserved| {
+                assert_eq!(reserved.len(), 3);
+                assert!(reserved.iter().all(|(_, slices)| slices.len() == 2));
+                assert_eq!(pool.borrow().reserved_bytes(), 9 * TILE);
+                outcome
+            });
+            let p = pool.borrow();
+            assert_eq!(p.live.get(&prior.id), Some(&prior));
+            if outcome == MappingResult::NotSubmitted {
+                assert!(result.is_none());
+                assert_eq!(p.reserved_bytes(), TILE);
+                assert_eq!(p.heaps[0].as_ref().unwrap().free, [(1, 11)]);
+            } else {
+                let (status, leases) = result.unwrap();
+                assert_eq!(status, outcome);
+                assert_eq!(p.reserved_bytes(), 9 * TILE);
+                assert_eq!(leases.iter().flat_map(|(_, slices)| slices).flatten().count(), 6);
+                assert_eq!(p.live.len(), 7);
+            }
+        }
     }
 
     #[test]
