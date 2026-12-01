@@ -282,6 +282,23 @@ missing device or handles. Notification remains after either path. The original 
 still applies. The diagnostic summary counts successful bypasses separately as `raw_copy_replaced`; the site
 still counts as a wrapped site because it can fall back.
 
+With `VICTORY_LAYER_DESCRIPTORS=1` and `VICTORY_LAYER_INLINE_COPY=1`
+(default off), the same four table/null copy writers can also bypass their
+documented flag-clear branch (batch2 and rhi-map §12.1). They copy exactly
+32 bytes from the original source record to the original destination;
+the null-texture branch still performs its type-zero flush before the
+wrapper's notification. This is independent of the three out-of-line
+copy switches. It never changes the device flag (the layer's normal
+device keeps that flag nonzero). The raw-copy path is restricted to two
+whole, suitably aligned records in the same currently registered placed
+view heap, within its notification prefix and committed read-write
+memory. Heap, remapping and notification-handoff guards must be acquired
+without waiting; missing, ambiguous, ring, cross-heap and contended cases
+keep the original. The original caller's descriptor-access contract
+still applies. `inline_copy_replaced` counts these bypasses separately.
+Scratch first-use initialization and its raw copy, and the ring-table
+fill writers, retain their existing paths.
+
 The SRV and UAV table-copy writers can independently opt into the same bounded out-of-line replacement with
 `VICTORY_LAYER_DESCRIPTORS=1` and `VICTORY_LAYER_VIEW_COPY=1` (default off). They use the context table at
 `+0x10`, the packed index and view handle at `+0x18` or the respective null table indexed by the existing

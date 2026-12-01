@@ -38,6 +38,8 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static CHECKING: AtomicBool = AtomicBool::new(false);
 static REPLACE_RAW_COPY: AtomicBool = AtomicBool::new(false);
+static REPLACE_INLINE_COPY: AtomicBool = AtomicBool::new(false);
+static INLINE_COPY_REPLACED: AtomicU64 = AtomicU64::new(0);
 static RAW_COPY_REPLACED: AtomicU64 = AtomicU64::new(0);
 static REPLACE_VIEW_COPY: AtomicBool = AtomicBool::new(false);
 static REPLACE_NULL_COPY: AtomicBool = AtomicBool::new(false);
@@ -95,12 +97,13 @@ pub(super) fn summary() -> Option<String> {
             format!("{}:{}", w.site.site.name, counts[w.slot])
         }).collect::<Vec<_>>().join(",");
         format!(
-            "layer 1 descriptors coverage (cumulative): mode={} replacement_sites={} wrapped_sites={}; main_pop={} rtv_pop={} dsv_pop={} empty_pop={} main_push={} rtv_push={} dsv_push={} flush_including_internal={} srv={} placed_srv={} uav={} sampler={}; wrapped_original_calls={} wrapped_used=[{}]; raw_copy_replacement_enabled={} raw_copy_replaced={}; view_copy_replacement_enabled={} srv_copy_replaced={} uav_copy_replaced={}; null_copy_replacement_enabled={} null_copy_replaced={}; cbv_record_replacement_enabled={} cbv_g_replaced={} cbv_c_replaced={}; placed_buf_replacement_enabled={} placed_g_replaced={} placed_c_replaced={}; target_view_replacement_enabled={} rtv_replaced={} dsv_replaced={}; scratch_copy_replacement_enabled={} scratch_copy_replaced={} scratch_copy_fallback={}; write_watch_check={}",
+            "layer 1 descriptors coverage (cumulative): mode={} replacement_sites={} wrapped_sites={}; main_pop={} rtv_pop={} dsv_pop={} empty_pop={} main_push={} rtv_push={} dsv_push={} flush_including_internal={} srv={} placed_srv={} uav={} sampler={}; wrapped_original_calls={} wrapped_used=[{}]; inline_copy_replacement_enabled={} inline_copy_replaced={}; raw_copy_replacement_enabled={} raw_copy_replaced={}; view_copy_replacement_enabled={} srv_copy_replaced={} uav_copy_replaced={}; null_copy_replacement_enabled={} null_copy_replaced={}; cbv_record_replacement_enabled={} cbv_g_replaced={} cbv_c_replaced={}; placed_buf_replacement_enabled={} placed_g_replaced={} placed_c_replaced={}; target_view_replacement_enabled={} rtv_replaced={} dsv_replaced={}; scratch_copy_replacement_enabled={} scratch_copy_replaced={} scratch_copy_fallback={}; write_watch_check={}",
             if CHECKING.load(Relaxed) { "check" } else { "1" },
             replaces().len(), wraps.len(),
             get(MAIN_POP), get(RTV_POP), get(DSV_POP), get(EMPTY_POP),
             get(MAIN_PUSH), get(RTV_PUSH), get(DSV_PUSH), get(FLUSH),
             get(SRV), get(PLACED_SRV), get(UAV), get(SAMPLER), wrapped, used,
+            REPLACE_INLINE_COPY.load(Relaxed), INLINE_COPY_REPLACED.load(Relaxed),
             REPLACE_RAW_COPY.load(Relaxed), RAW_COPY_REPLACED.load(Relaxed),
             REPLACE_VIEW_COPY.load(Relaxed), SRV_COPY_REPLACED.load(Relaxed), UAV_COPY_REPLACED.load(Relaxed),
             REPLACE_NULL_COPY.load(Relaxed), NULL_COPY_REPLACED.load(Relaxed),
@@ -336,6 +339,9 @@ extern "win64" fn w_table_srv(ctx: usize, packed_ptr: usize, view: usize) {
     let packed = r32(packed_ptr);
     let heap = r64(ctx + 0x10);
     let dest = table_dest(packed, heap);
+    if try_inline_table(heap, packed, || view_source(packed, view, batch2::NULL_SRV_TABLE)) {
+        return;
+    }
     if try_view_copy(heap, packed, view, batch2::NULL_SRV_TABLE) {
         SRV_COPY_REPLACED.fetch_add(1, Relaxed);
     } else {
@@ -347,6 +353,9 @@ extern "win64" fn w_table_uav(ctx: usize, packed_ptr: usize, view: usize) {
     let packed = r32(packed_ptr);
     let heap = r64(ctx + 0x10);
     let dest = table_dest(packed, heap);
+    if try_inline_table(heap, packed, || view_source(packed, view, batch2::NULL_UAV_TABLE)) {
+        return;
+    }
     if try_view_copy(heap, packed, view, batch2::NULL_UAV_TABLE) {
         UAV_COPY_REPLACED.fetch_add(1, Relaxed);
     } else {
@@ -356,6 +365,9 @@ extern "win64" fn w_table_uav(ctx: usize, packed_ptr: usize, view: usize) {
 }
 extern "win64" fn w_table_raw(heap: usize, packed: u32, view: usize) {
     let dest = table_dest(packed, heap);
+    if try_inline_table(heap, packed, || raw_source(view)) {
+        return;
+    }
     if REPLACE_RAW_COPY.load(Relaxed) && !CHECKING.load(Relaxed) && try_raw_copy(heap, packed, view) {
         RAW_COPY_REPLACED.fetch_add(1, Relaxed);
     } else {
@@ -370,24 +382,53 @@ fn try_view_copy(heap: usize, packed: u32, view: usize, null_table: usize) -> bo
     if !REPLACE_VIEW_COPY.load(Relaxed) || CHECKING.load(Relaxed) {
         return false;
     }
-    try_table_copy(heap, packed, || {
-        if view != 0 {
-            r64(view + 0x18)
-        } else {
-            let (_, dim) = batch2::table_slot(packed);
-            r64(gp(null_table) + dim * 8)
-        }
-    })
+    try_table_copy(heap, packed, || view_source(packed, view, null_table))
+}
+
+fn view_source(packed: u32, view: usize, null_table: usize) -> usize {
+    if view != 0 {
+        r64(view + 0x18)
+    } else {
+        let (_, dim) = batch2::table_slot(packed);
+        r64(gp(null_table) + dim * 8)
+    }
+}
+
+fn raw_source(view: usize) -> usize {
+    if view != 0 { r64(view + 0x38) } else { r64(gp(batch2::NULL_RAW)) }
 }
 
 fn try_raw_copy(heap: usize, packed: u32, view: usize) -> bool {
-    try_table_copy(heap, packed, || {
-        if view != 0 {
-            r64(view + 0x38)
-        } else {
-            r64(gp(batch2::NULL_RAW))
-        }
-    })
+    try_table_copy(heap, packed, || raw_source(view))
+}
+
+/// The original's device-flag-clear branch, checked before resolving a
+/// source handle. Normal device mode is deliberately unchanged.
+fn try_inline_copy(dest: usize, source: impl FnOnce() -> usize, site: usize, after: impl FnOnce()) -> bool {
+    if !REPLACE_INLINE_COPY.load(Relaxed) || CHECKING.load(Relaxed) || r32(gp(INCREMENT)) != 32 {
+        return false;
+    }
+    let device = r64(gp(DEVICE));
+    if device == 0 || r8(device + 0x18) != 0 {
+        return false;
+    }
+    // SAFETY: these are the original writer's descriptor handles, and the
+    // only supplied after-action is the type-zero layer flush or nothing.
+    if unsafe { victory_gpu::descriptor::copy_inline_record(dest, source(), site, after) } {
+        INLINE_COPY_REPLACED.fetch_add(1, Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+fn try_inline_table(heap: usize, packed: u32, source: impl FnOnce() -> usize) -> bool {
+    let (index, _) = batch2::table_slot(packed);
+    if heap == 0 {
+        return false;
+    }
+    let Some(dest) = heap.checked_add(index as usize * 32) else { return false };
+    try_inline_copy(dest, source, 4, || {})
 }
 
 /// The shared out-of-line branch of batch2's shadow-checked table copies:
@@ -438,6 +479,14 @@ fn try_device_copy(dest: usize, source: impl FnOnce() -> usize) -> bool {
 extern "win64" fn w_null_desc(obj: usize, edx: u32, r8d: u32) {
     // With `[obj + 8]` zero it copies a null descriptor to the view's handle; otherwise it is the texture chooser.
     let dest = (r32(obj + 8) == 0).then(|| r64(r64(obj + 0x28) + 0x18));
+    if let Some(dest) = dest
+        && REPLACE_INLINE_COPY.load(Relaxed)
+    {
+        let dim = usize::from(r8(obj + 0x3E));
+        if dim < 5 && try_inline_copy(dest, || r64(gp(batch2::NULL_SRV_TABLE) + dim * 8), 5, || flush(dest, 0)) {
+            return;
+        }
+    }
     if let Some(dest) = dest
         && REPLACE_NULL_COPY.load(Relaxed)
         && !CHECKING.load(Relaxed)
@@ -1181,6 +1230,10 @@ pub(super) fn install(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
     }
     notify::enable(mode == Mode::Check);
     CHECKING.store(mode == Mode::Check, Relaxed);
+    REPLACE_INLINE_COPY.store(
+        mode == Mode::On && std::env::var_os("VICTORY_LAYER_INLINE_COPY").is_some_and(|v| v == "1"),
+        Relaxed,
+    );
     REPLACE_RAW_COPY.store(
         mode == Mode::On && std::env::var_os("VICTORY_LAYER_RAW_COPY").is_some_and(|v| v == "1"),
         Relaxed,
@@ -2328,6 +2381,135 @@ mod tests {
             assert_eq!(STATS[FLUSH].load(Relaxed), before);
             assert_eq!(*dest, [0x77;128]);
         });
+    }
+
+    #[test]
+    fn inline_writer20_live_heap_family_and_fallbacks() {
+        // Heap registration and descriptor mode are process-global.
+        const CHILD: &str = "VICTORY_TEST_INLINE_WRITER20_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "layer_descriptors::tests::inline_writer20_live_heap_family_and_fallbacks", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        use victory_gpu::object::{Object, guid};
+        type This = *const Object;
+        #[repr(C, align(32))]
+        struct Records([[u8; 32]; 32]);
+        #[repr(C)]
+        struct HeapDesc {
+            words: [u32; 4],
+            address: u64,
+            size: u64,
+        }
+        let mut records = Records([[0x77; 32]; 32]);
+        for (i, record) in records.0[..12].iter_mut().enumerate() {
+            for (j, byte) in record.iter_mut().enumerate() {
+                *byte = (i * 17 + j) as u8;
+            }
+        }
+        let start = records.0.as_mut_ptr() as usize;
+        notify::enable(false);
+        let mut device = std::ptr::null();
+        // CPU-only HLE object creation: no host device or host heap is made.
+        assert_eq!(victory_gpu::device::create(std::ptr::null(), &victory_gpu::device::CHECKED_VERSION,
+            &victory_gpu::device::IID, &mut device), 0);
+        let method = |obj: This, index: usize| unsafe { (*obj.cast::<*const usize>()).add(index).read() };
+        let create: extern "system" fn(This, *const HeapDesc, *const [u8; 16], *mut This) -> i32 =
+            unsafe { std::mem::transmute(method(device, 14)) };
+        let mut heap = std::ptr::null();
+        let desc = HeapDesc { words: [0, 32, 1, 1], address: start as u64, size: 1024 };
+        let iid = guid(0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+        assert_eq!(create(device, &desc, &iid, &mut heap), 0);
+        view_copy_fixture(|globals, fake_device, _| {
+            fake_device[3] = 0;
+            REPLACE_INLINE_COPY.store(true, Relaxed);
+            let orig = ORIG[W_NULL_DESC].swap(original_null as *const () as usize, Relaxed);
+            REPLACE_NULL_COPY.store(false, Relaxed);
+            for i in 0..5 {
+                for (off, slot) in [(0x540 + i * 8, i), (0x570 + i * 8, i + 5)] {
+                    globals[off..off+8].copy_from_slice(&(start + slot * 32).to_le_bytes());
+                }
+            }
+            globals[0x598..0x5A0].copy_from_slice(&(start + 10 * 32).to_le_bytes());
+            let ctx = [0usize, 0, start];
+            let mut view = [0usize; 8];
+            view[3] = start + 11 * 32;
+            view[7] = start + 11 * 32;
+            let ctx = ctx.as_ptr() as usize;
+            let view_ptr = view.as_ptr() as usize;
+            let before = INLINE_COPY_REPLACED.load(Relaxed);
+            for (i, bits) in [0u32, 0x1000, 0x2000, 0x3000, 0x8000].into_iter().enumerate() {
+                let packed = (16u32 << 16) | bits;
+                w_table_srv(ctx, &packed as *const u32 as usize, 0);
+                assert_eq!(records.0[16], records.0[i]);
+                w_table_uav(ctx, &packed as *const u32 as usize, 0);
+                assert_eq!(records.0[16], records.0[i + 5]);
+            }
+            let packed = 17u32 << 16 | 0xFFFF;
+            for entry in [w_table_srv as extern "win64" fn(usize, usize, usize), w_table_uav] {
+                entry(ctx, &packed as *const u32 as usize, view_ptr);
+                assert_eq!(records.0[17], records.0[11]);
+            }
+            w_table_raw(start, 18 << 16, view_ptr);
+            assert_eq!(records.0[18], records.0[11]);
+            w_table_raw(start, 19 << 16, 0);
+            assert_eq!(records.0[19], records.0[10]);
+            let null_view = [0usize, 0, 0, start + 20 * 32];
+            let mut obj = [0u8; 64];
+            obj[0x28..0x30].copy_from_slice(&(null_view.as_ptr() as usize).to_le_bytes());
+            obj[0x3E] = 4;
+            let flushes = STATS[FLUSH].load(Relaxed);
+            w_null_desc(obj.as_ptr() as usize, 0x1234, 0x5678);
+            assert_eq!(records.0[20], records.0[4]);
+            assert_eq!(STATS[FLUSH].load(Relaxed) - flushes, 1);
+            assert_eq!(INLINE_COPY_REPLACED.load(Relaxed) - before, 15);
+            assert_eq!(RAW_ORIGINAL.load(Relaxed), 0);
+            assert_eq!(RAW_DEVICE.load(Relaxed), 0);
+            // No writes outside the destination records.
+            assert!(records.0[12..16].iter().all(|r| *r == [0x77; 32]));
+            assert!(records.0[21..].iter().all(|r| *r == [0x77; 32]));
+            let rejected = |heap, packed, view| w_table_raw(heap, packed, view);
+            REPLACE_INLINE_COPY.store(false, Relaxed);
+            rejected(start, 21 << 16, view_ptr);
+            REPLACE_INLINE_COPY.store(true, Relaxed);
+            CHECKING.store(true, Relaxed);
+            rejected(start, 21 << 16, view_ptr);
+            CHECKING.store(false, Relaxed);
+            rejected(start, 32 << 16, view_ptr); // beyond heap
+            rejected(start + 1, 21 << 16, view_ptr); // partial record
+            view[7] = start + 1;
+            rejected(start, 21 << 16, view.as_ptr() as usize);
+            view[7] = 0;
+            rejected(start, 21 << 16, view.as_ptr() as usize);
+            globals[..4].copy_from_slice(&16u32.to_le_bytes());
+            rejected(start, 21 << 16, view_ptr);
+            globals[..4].copy_from_slice(&32u32.to_le_bytes());
+            assert_eq!(RAW_ORIGINAL.load(Relaxed), 7);
+            assert_eq!(records.0[21], [0x77; 32]);
+            assert_eq!(INLINE_COPY_REPLACED.load(Relaxed) - before, 15);
+            obj[8] = 1; // chooser
+            w_null_desc(obj.as_ptr() as usize, 0x1234, 0x5678);
+            obj[8] = 0;
+            obj[0x3E] = 5; // outside documented null dimensions
+            w_null_desc(obj.as_ptr() as usize, 0x1234, 0x5678);
+            assert_eq!(RAW_ORIGINAL.load(Relaxed), 9);
+            assert_eq!(STATS[FLUSH].load(Relaxed) - flushes, 1);
+            // The default device flag remains nonzero, and the existing
+            // separately enabled out-of-line replacement still runs.
+            view[7] = start + 11 * 32;
+            fake_device[3] = 1;
+            w_table_raw(start, 21 << 16, view.as_ptr() as usize);
+            assert_eq!(RAW_DEVICE.load(Relaxed), 1);
+            assert_eq!(records.0[21], records.0[11]);
+            assert_eq!(INLINE_COPY_REPLACED.load(Relaxed) - before, 15);
+            REPLACE_INLINE_COPY.store(false, Relaxed);
+            ORIG[W_NULL_DESC].store(orig, Relaxed);
+        });
+        let release: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(method(heap, 2)) };
+        assert_eq!(release(heap), 0);
     }
 
     #[test]

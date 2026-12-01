@@ -203,6 +203,74 @@ const SHADER_VISIBLE: u32 = 1;
 /// descriptors, and by [`sync_heaps`]), alone only where heaps come and go.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
+/// Copy the title's documented raw descriptor branch, not the device-copy
+/// path: the existing heap sync consumes the same writer notification.
+/// Only whole records in a live, notification-covered placed view heap
+/// are eligible. The original caller still owns the record contents.
+///
+/// # Safety
+/// The caller must own the original writer's live-pointer and concurrent
+/// descriptor-access contract. `after` may only perform the original
+/// type-zero flush (or nothing), never acquire the heap/mapping locks.
+#[cfg(windows)]
+pub unsafe fn copy_inline_record(dst: usize, src: usize, site: usize, after: impl FnOnce()) -> bool {
+    // Do not wait behind a mapping change or take the heap lock in the
+    // opposite order from a remapper. Unsupported/contended paths fall back.
+    let Some(_mapping) = crate::watch::title_memory_reading_now() else { return false };
+    let Ok(heaps) = SHADER_HEAPS.try_read() else { return false };
+    if !notify::on() || dst == 0 || src == 0 {
+        return false;
+    }
+    let record = |at: usize| {
+        let end = at.checked_add(32)? as u64;
+        let at = at as u64;
+        let mut candidates = heaps.iter().filter(|&&(start, stop, _)| start < end && at < stop);
+        let &(start, stop, ptr) = candidates.next()?;
+        if candidates.next().is_some() || at < start || end > stop || at % 16 != 0 || (at - start) % 32 != 0 {
+            return None;
+        }
+        // SAFETY: the registry's read guard keeps the heap alive.
+        let heap = unsafe { &*(ptr as *const Heap) };
+        if heap.desc.kind != VIEWS_KIND || heap.memory.is_some() {
+            return None;
+        }
+        let notes = heap.notes?;
+        let index = ((at - start) / 32) as usize;
+        (index < notes.hook.limit()).then_some((ptr, notes, index))
+    };
+    let Some((dst_heap, notes, dst_index)) = record(dst) else { return false };
+    let Some((src_heap, _, src_index)) = record(src) else { return false };
+    // One heap's handoff lock pins its notification prefix. Cross-heap
+    // and ring copies stay with the original rather than guessing lock
+    // order or a second heap's lifetime/notification contract.
+    if src_heap != dst_heap {
+        return false;
+    }
+    let Ok(_handoff) = notes.handoff.try_lock() else { return false };
+    if dst_index >= notes.hook.limit() || src_index >= notes.hook.limit() {
+        return false;
+    }
+    let writable = |at: usize| {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery};
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
+            && (info.BaseAddress as usize).checked_add(info.RegionSize).is_some_and(|end| at + 32 <= end)
+    };
+    if !writable(src) || !writable(dst) {
+        return false;
+    }
+    // SAFETY: live whole records, the caller's original ownership contract,
+    // and the remapping/heap guards above. Snapshot all bytes before storing.
+    unsafe {
+        let bytes = (src as *const [u8; 32]).read_unaligned();
+        (dst as *mut [u8; 32]).write_unaligned(bytes);
+    }
+    after();
+    notify::written_at(site, dst, 32);
+    true
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.
@@ -2061,6 +2129,74 @@ mod tests {
     fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
         let extended = Extended(desc, placement);
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn inline_writer20_live_bounds_and_notifications() {
+        const CHILD: &str = "VICTORY_TEST_INLINE_BOUNDS20_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "descriptor::tests::inline_writer20_live_bounds_and_notifications", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        #[repr(align(32))]
+        struct Records([[u8; 32]; 8]);
+        let mut records = Records([[0x77; 32]; 8]);
+        records.0[0] = std::array::from_fn(|i| i as u8);
+        records.0[1] = [0xB7; 32];
+        let start = records.0.as_mut_ptr() as usize;
+        notify::enable(false);
+        let mk = |at: usize, count| {
+            let mut h = std::ptr::null();
+            assert_eq!(create(HeapDesc { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 1 },
+                Placement { address: at as u64, size: u64::from(count) * 32 }, &mut h), S_OK);
+            h
+        };
+        let a = mk(start, 4);
+        let b = mk(start + 128, 4);
+        let notes = heap(a).notes.unwrap();
+        let other = heap(b).notes.unwrap();
+        let copy = |dst, src| unsafe { copy_inline_record(dst, src, 4, || {}) };
+        assert!(copy(start + 64, start));
+        assert_eq!(records.0[2], records.0[0]);
+        assert_eq!(notes.hook.take(), vec![2]);
+        assert!(other.hook.take().is_empty());
+        let mut flushed = false;
+        assert!(unsafe { copy_inline_record(start + 96, start + 32, 5, || {
+            assert!(notes.hook.take().is_empty(), "notification must follow the flush");
+            flushed = true;
+        }) });
+        assert!(flushed);
+        assert_eq!(notes.hook.take(), vec![3]);
+        assert_eq!(records.0[3], records.0[1]);
+        assert!(copy(start + 96, start + 96)); // exact self-copy
+        assert_eq!(notes.hook.take(), vec![3]);
+        let saved = records.0;
+        for (dst, src) in [
+            (start + 1, start), (start + 64, start + 1),
+            (start + 128, start), (start, start + 128),
+            (start + 127, start), (start + 256, start),
+            (usize::MAX - 15, start), (start, 0),
+        ] {
+            assert!(!copy(dst, src));
+        }
+        {
+            let _handoff = notes.handoff.lock().unwrap();
+            assert!(!copy(start + 64, start));
+            notes.split(2);
+        }
+        assert!(!copy(start + 64, start), "ring destination stays original");
+        assert!(!copy(start, start + 64), "ring source stays original");
+        assert!(notes.hook.take().is_empty());
+        assert!(other.hook.take().is_empty());
+        assert_eq!(records.0, saved);
+        release(a);
+        assert!(!copy(start + 32, start), "heap no longer registered");
+        release(b);
+        assert_eq!(records.0, saved);
     }
 
     #[cfg(windows)]
