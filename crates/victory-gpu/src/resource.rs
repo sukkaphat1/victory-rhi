@@ -2066,7 +2066,7 @@ struct Hosted {
     made: std::sync::Mutex<Option<Made>>,
     /// Speculative first residency is private until its exact fence and
     /// current full source qualify. Access under the made lock.
-    pending_sparse: std::sync::Mutex<Option<Box<crate::texture::ahead::InitialSparse>>>,
+    pending_sparse: std::sync::Mutex<Option<PendingResidency>>,
     /// The state and clear value the title created the texture with.
     state: u32,
     clear: Option<[u32; 5]>,
@@ -2090,6 +2090,50 @@ struct Hosted {
     /// The next identity replaces one whose worker completion was
     /// unproved; static publication requires an ordinary completion.
     ahead_recover: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(windows)]
+struct PendingResidency {
+    /// None is a private first-residency flight. A replacement must
+    /// compare this exact old native serial before changing the owner.
+    replaces: Option<u64>,
+    sparse: bool,
+    flight: Box<crate::texture::ahead::InitialSparse>,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextureAccess {
+    Ordinary,
+    Speculative,
+    /// Only a caller with an independently established finite,
+    /// immutable SRV contract may ask for this access.
+    SparseRead,
+}
+
+#[cfg(windows)]
+impl TextureAccess {
+    fn may_publish_sparse(self) -> bool { self == Self::SparseRead }
+    fn speculative(self) -> bool { self == Self::Speculative }
+}
+
+#[cfg(windows)]
+fn candidate_matches_access(replaces: Option<u64>, current: Option<u64>,
+    sparse: bool, access: TextureAccess) -> bool {
+    replaces == current && (!sparse || access.may_publish_sparse())
+}
+
+#[cfg(windows)]
+#[test]
+fn cpu_residency74_candidate_cannot_replace_another_generation_or_escape_to_generic_consumers() {
+    use TextureAccess::*;
+    assert!(candidate_matches_access(Some(11), Some(11), true, SparseRead));
+    assert!(candidate_matches_access(Some(11), Some(11), false, Ordinary));
+    assert!(!candidate_matches_access(Some(11), Some(12), true, SparseRead));
+    assert!(!candidate_matches_access(None, Some(11), false, Ordinary));
+    assert!(!candidate_matches_access(Some(11), Some(11), true, Ordinary));
+    assert!(!candidate_matches_access(None, None, true, Speculative));
+    assert!(!candidate_matches_access(Some(11), None, false, SparseRead));
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -2595,17 +2639,20 @@ fn cpu_review55_replacement_pressure_is_not_permanent_refusal() {
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
 fn hosted_candidate(this: This, make: bool) -> Option<Made> {
-    hosted_candidate_mode(this, make, false)
+    hosted_candidate_mode(this, make, TextureAccess::Ordinary)
 }
 
 #[cfg(windows)]
-fn hosted_candidate_mode(this: This, make: bool, speculative: bool) -> Option<Made> {
+fn hosted_candidate_mode(this: This, make: bool, access: TextureAccess) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
     if r.desc.dimension == BUFFER {
         return None;
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    if make && made.as_ref().is_some_and(|(copy, _)| copy.tiled.is_some()) {
+        return sparse_demand_locked(this, r, &mut made, access);
+    }
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
             return None;
@@ -2645,10 +2692,11 @@ fn hosted_candidate_mode(this: This, make: bool, speculative: bool) -> Option<Ma
             let mut pending = r.host.pending_sparse.lock().unwrap_or_else(|e| e.into_inner());
             let had_pending = pending.is_some();
             if let Some(candidate) = pending.as_ref() {
-                match candidate.status() {
-                    InitialStatus::Pending if speculative => return None,
-                    InitialStatus::Complete if !recovering => {
-                        initial = pending.take().and_then(|candidate| candidate.finish(this));
+                match candidate.flight.status() {
+                    InitialStatus::Pending | InitialStatus::Complete if access.speculative() => return None,
+                    InitialStatus::Complete if !recovering
+                        && candidate_matches_access(candidate.replaces, None, candidate.sparse, access) => {
+                        initial = pending.take().and_then(|candidate| candidate.flight.finish(this));
                     }
                     _ => { drop(pending.take()); }
                 }
@@ -2656,7 +2704,7 @@ fn hosted_candidate_mode(this: This, make: bool, speculative: bool) -> Option<Ma
             // Only a speculative request can begin a private candidate.
             // Demand always receives the existing ordinary allocation
             // path if the candidate was refused, stale or not complete.
-            if initial.is_none() && !had_pending && speculative && !recovering
+            if initial.is_none() && !had_pending && access.speculative() && !recovering
                 && fills(&r.desc) && r.desc.dimension == TEXTURE_2D
                 && r.desc.depth_or_array_size != 0 && r.desc.mip_levels > 1
                 && r.desc.sample_count <= 1 && clear.is_null()
@@ -2679,7 +2727,9 @@ fn hosted_candidate_mode(this: This, make: bool, speculative: bool) -> Option<Ma
                             crate::texture::ahead::InitialSparse::start(this, HostTexture::new_tiled(texture, 0, tiled))
                         });
                     if candidate.is_some() {
-                        *pending = candidate.map(Box::new);
+                        *pending = candidate.map(|flight| PendingResidency {
+                            replaces: None, sparse: true, flight: Box::new(flight),
+                        });
                         r.host.used.store(crate::host::moment(), Relaxed);
                         return None;
                     }
@@ -2769,13 +2819,145 @@ fn hosted_candidate_mode(this: This, make: bool, speculative: bool) -> Option<Ma
     made.clone()
 }
 
+/// Restore a sparse resource by preparing another independent native
+/// identity, not by changing storage underneath existing descriptors.
+/// The old generation remains the current owner until the replacement
+/// is both initialized and revalidated. This function holds made, but
+/// the private queue never waits for an ordinary submission or calls
+/// back into that lock.
+#[cfg(windows)]
+fn sparse_demand_locked(this: This, r: &Resource, made: &mut Option<Made>,
+    access: TextureAccess) -> Option<Made> {
+    use crate::texture::ahead::{InitialSparse, InitialStatus};
+    use std::sync::{Arc, atomic::Ordering::{Acquire, Relaxed}};
+    let (old, twin) = made.as_ref()?;
+    let tiled = old.tiled.as_ref()?;
+    // GPU-owned output, twin and alias transitions need a separate
+    // native-copy contract. Never reconstruct their contents from RAM.
+    if twin.is_some() || old.host_written.load(Acquire) || has_alias_target(this)
+        || tiled.replacement_source_digest().is_none() {
+        return None;
+    }
+    let serial = old.serial;
+    let mut pending = r.host.pending_sparse.lock().unwrap_or_else(|e| e.into_inner());
+    if access != TextureAccess::Ordinary
+        && crate::texture::recoverable_sparse_mask(this, old) == tiled.every_level() {
+        // A full current source and exact completed coverage, not just
+        // a mapping count. The descriptor constructor must pin the
+        // requested range before exposing it to any command.
+        drop(pending.take());
+        r.host.used.store(crate::host::moment(), Relaxed);
+        return if access.may_publish_sparse() { made.clone() } else { None };
+    }
+    // A published owner may have recorded but not yet submitted GPU
+    // writers. Their existence is not disproved by a completed upload
+    // fence. Until every consumer has an explicit read/write lease,
+    // exclude all external owners before a generation transition.
+    let quiescent = |copy: &Arc<HostTexture>| {
+        Arc::strong_count(copy) == 1 && crate::host::references(&copy.texture) == 1
+            && !copy.host_written.load(Acquire)
+    };
+    if !quiescent(old) {
+        return None;
+    }
+    // Speculation may start another sparse candidate; generic demand
+    // must always use independently initialized ordinary storage.
+    let may_sparse = access.speculative() || access.may_publish_sparse();
+    let mut replacement = None;
+    if let Some(candidate) = pending.as_ref() {
+        if candidate.replaces == Some(serial) && (!candidate.sparse || may_sparse) {
+            let status = candidate.flight.status();
+            if access.speculative() && matches!(status, InitialStatus::Pending | InitialStatus::Complete) {
+                return None;
+            }
+            if candidate_matches_access(candidate.replaces, Some(serial), candidate.sparse, access) {
+                // Required demand may wait only for the private
+                // occurrence. Never drain the main graphics queue.
+                let status = if status == InitialStatus::Pending {
+                    candidate.flight.wait_required(std::time::Duration::from_millis(100))
+                } else { status };
+                // Keep the same immutable occurrence for a later
+                // demand. A slow private fence is not an allocation
+                // failure and must not cause repeated uploads.
+                if status == InitialStatus::Pending {
+                    return None;
+                }
+                if status == InitialStatus::Complete {
+                    replacement = pending.take().and_then(|candidate| candidate.flight.finish_replacement(this, old));
+                }
+            }
+        }
+        drop(pending.take());
+    }
+    // A first attempt on renewed demand is ordinary if speculation
+    // wasn't ready. Keep a failed allocation's old generation intact;
+    // no raw pointer to an uninitialized resource is returned.
+    if replacement.is_none() {
+        let sparse = access.speculative();
+        if sparse && !crate::resource::room(crate::host::host_made().and_then(|h| h.video_memory())) {
+            return None;
+        }
+        let (texture, committed, pooled) = host_texture_as(&r.desc, 0, std::ptr::null(), sparse, true).ok()?;
+        let copy = if sparse {
+            let host = crate::host::host_made()?;
+            let tiled = crate::tiles::Tiled::make(&host.device, &texture, u32::from(r.desc.mip_levels))?;
+            HostTexture::new_tiled(texture, 0, tiled)
+        } else {
+            if !committed || pooled { return None; }
+            let mut copy = HostTexture::new(texture, 0, false);
+            copy.ahead_committed = true;
+            copy
+        };
+        let candidate = InitialSparse::start_replacement(this, old, copy)?;
+        if access.speculative() {
+            *pending = Some(PendingResidency { replaces: Some(serial), sparse, flight: Box::new(candidate) });
+            return None;
+        }
+        match candidate.wait_required(std::time::Duration::from_millis(100)) {
+            InitialStatus::Complete => replacement = candidate.finish_replacement(this, old),
+            InitialStatus::Pending => {
+                *pending = Some(PendingResidency { replaces: Some(serial), sparse, flight: Box::new(candidate) });
+                return None;
+            }
+            InitialStatus::Failed => {}
+        }
+    }
+    let mut new = replacement?;
+    if !quiescent(old) || !candidate_matches_access(Some(serial), Some(old.serial), new.tiled.is_some(), access)
+        || new.serial == serial || new.base != 0 {
+        return None;
+    }
+    new.filled = fills(&r.desc);
+    if new.filled {
+        KINDS[0].fetch_add(1, Relaxed);
+        KINDS[1].fetch_add(new.bytes, Relaxed);
+    }
+    KINDS[6].fetch_add(1, Relaxed);
+    // This cache is serial-specific. Recorded uploads and descriptor
+    // owners retain their original objects; no in-place mutation here.
+    crate::texture::unstage(this);
+    let retired = made.replace((Arc::new(new), None))?;
+    REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), retired));
+    r.host.used.store(crate::host::moment(), Relaxed);
+    crate::descriptor::texture_made(this as usize);
+    made.clone()
+}
+
 /// Every ordinary consumer reserves access before receiving a native
 /// identity. Pending work is waited for without holding the resource lock.
 /// An unproved worker submission can never be used by another queue.
 #[cfg(windows)]
 fn hosted(this: This, make: bool) -> Option<Made> {
+    hosted_mode(this, make, TextureAccess::Ordinary)
+}
+
+#[cfg(windows)]
+fn hosted_mode(this: This, make: bool, access: TextureAccess) -> Option<Made> {
     loop {
-        let candidate = hosted_candidate(this, make)?;
+        let candidate = hosted_candidate_mode(this, make, access)?;
+        // The non-creating query is not an admission path for a sparse
+        // native identity, and generic consumers must never acquire one.
+        if candidate.0.tiled.is_some() && !access.may_publish_sparse() { return None; }
         let admitted = crate::texture::ahead::listed(&candidate.0);
         let r = resource(this);
         let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
@@ -2806,7 +2988,16 @@ pub(crate) fn ahead_candidate(this: This) -> Option<std::sync::Arc<HostTexture>>
     if this.is_null() || !at_title_address(this) {
         return None;
     }
-    hosted_candidate_mode(this, true, true).map(|made| made.0)
+    hosted_candidate_mode(this, true, TextureAccess::Speculative).map(|made| made.0)
+}
+
+/// Only an explicitly qualified private SRV constructor may call this.
+/// Ordinary fallback remains possible; the caller must still acquire
+/// exact range pins and validate the native identity before recording.
+#[cfg(windows)]
+pub(crate) fn sparse_read_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() { return None; }
+    hosted_mode(this, true, TextureAccess::SparseRead).map(|made| made.0)
 }
 
 /// The descriptor sweep may defer its own speculative work, unlike a
@@ -2815,11 +3006,11 @@ pub(crate) fn ahead_candidate(this: This) -> Option<std::sync::Arc<HostTexture>>
 #[cfg(windows)]
 pub(crate) fn sparse_prefetch_pending(this: This) -> bool {
     if !crate::tiles::wanted() || this.is_null() || !at_title_address(this) { return false; }
-    if hosted_candidate_mode(this, true, true).is_some() { return false; }
+    if hosted_candidate_mode(this, true, TextureAccess::Speculative).is_some() { return false; }
     let r = resource(this);
     let pending = r.host.pending_sparse.lock().unwrap_or_else(|e| e.into_inner());
     pending.as_ref().is_some_and(|candidate|
-        candidate.status() == crate::texture::ahead::InitialStatus::Pending)
+        candidate.flight.status() == crate::texture::ahead::InitialStatus::Pending)
 }
 
 /// Pins the guest Resource while an ahead job owns a staging snapshot. The
@@ -3551,7 +3742,7 @@ pub(crate) fn let_go_idle() {
             // ever returns. Its exact pending fence retains all owners.
             let expired = {
                 r.host.pending_sparse.try_lock().ok().and_then(|mut pending| {
-                    if pending.as_ref().is_some_and(|candidate| candidate.expired() || most != u64::MAX) {
+                    if pending.as_ref().is_some_and(|candidate| candidate.flight.expired() || most != u64::MAX) {
                         pending.take()
                     } else { None }
                 })
@@ -3660,7 +3851,10 @@ pub(crate) fn evict_active_sparse() {
         if !crate::host::long_ago(r.host.used.load(Relaxed), 1000, 4)
             || std::sync::Arc::strong_count(copy) != 1
             || crate::host::references(&copy.texture) != 1
-            || has_alias_target(this) || crate::texture::host_wrote(pin.0) {
+            // Already under made: host_wrote() would reacquire this
+            // same non-reentrant lock through existing_copy(). Refuse
+            // conservatively from the exact native owner's write flag.
+            || has_alias_target(this) || copy.host_written.load(std::sync::atomic::Ordering::Acquire) {
             continue;
         }
         let recoverable = crate::texture::recoverable_sparse_mask(this, copy);

@@ -156,7 +156,6 @@ fn replacement_publication_eligible(expected: Option<ReplacementOrigin>,
     expected_source: (super::Digest, Option<super::Digest>),
     actual_source: Option<(super::Digest, Option<super::Digest>)>, same_backing: bool) -> bool {
     expected == current && expected_resource == resource && same_backing
-        && expected.is_none_or(|origin| origin.digest == expected_source.0)
         && actual_source == Some(expected_source)
 }
 
@@ -171,6 +170,9 @@ impl InitialSparse {
     /// Only for a privately allocated replacement, under the caller's
     /// resource identity lock. No existing native allocation is mutated.
     pub(crate) fn start_replacement(resource: This, old: &Arc<HostTexture>, copy: HostTexture) -> Option<Self> {
+        // A changed full source can replace only an excluded native
+        // generation. Never overwrite storage of existing consumers.
+        if Arc::strong_count(old) != 1 || crate::host::references(&old.texture) != 1 { return None; }
         let origin = ReplacementOrigin::from_old(old)?;
         if copy.serial == origin.serial || copy.texture.as_raw() as usize == origin.native
             || !replacement_shape(&unsafe { old.texture.GetDesc() }, &unsafe { copy.texture.GetDesc() })
@@ -201,7 +203,6 @@ impl InitialSparse {
         if !charge_bytes(&INITIAL_BYTES, bytes, INITIAL_LIMIT) { return None; }
         let charge = InitialCharge(bytes);
         let (source, digest, raw_digest) = staging.capture_replacement(all, ordinary, |read, digest, raw_digest| {
-            if origin.is_some_and(|old| old.digest != digest) { return None; }
             let (buffer, data) = host.upload_buffer(staging.bytes)?;
             if data.is_null() { return None; }
             // SAFETY: the dedicated upload allocation covers the whole
@@ -291,6 +292,7 @@ impl InitialSparse {
     /// Caller still owns the made lock and must exclude new writers of
     /// the old identity through the actual replacement publication.
     pub(crate) fn finish_replacement(self, resource: This, old: &Arc<HostTexture>) -> Option<HostTexture> {
+        if Arc::strong_count(old) != 1 || crate::host::references(&old.texture) != 1 { return None; }
         self.finish_inner(resource, Some(ReplacementOrigin::from_old(old)?))
     }
 
@@ -381,6 +383,12 @@ fn cpu_b74_restore21_publication_checks_exact_origin_and_both_source_digests() {
     assert!(!qualifies(Some(old), 7, Some(expected), false));
     assert!(replacement_publication_eligible(Some(old), Some(old), 7, 7,
         (a, None), Some((a, None)), true));
+    // New complete bytes are allowed only with the exact old lineage
+    // and a fresh match against the replacement's captured source.
+    assert!(replacement_publication_eligible(Some(old), Some(old), 7, 7,
+        (c, Some(b)), Some((c, Some(b))), true));
+    assert!(!replacement_publication_eligible(Some(old), Some(old), 7, 7,
+        (c, Some(b)), Some((a, Some(b))), true));
     assert_eq!(initial_status(true, 0, true), InitialStatus::Failed);
     assert_eq!(initial_status(false, 1, false), InitialStatus::Failed);
     assert_eq!(initial_status(true, u64::MAX, false), InitialStatus::Failed);
