@@ -1608,6 +1608,14 @@ impl SnapshotPlan {
     pub(crate) fn written(&mut self, serial: u64) {
         self.planned.insert(serial, None);
     }
+
+    fn reserved_may_reuse(&self, serial: u64) -> bool {
+        !self.planned.contains_key(&serial)
+    }
+
+    fn reserved_copied(&mut self, serial: u64) {
+        self.written(serial);
+    }
 }
 
 pub(crate) fn commit_snapshot(copy: &crate::resource::HostTexture, submission: u64, held: SnapshotProof) {
@@ -1655,6 +1663,12 @@ struct ReservedCoverage {
     serial: u64,
     initialized: u32,
     held: u32,
+    digest: Digest,
+}
+
+enum ReservedFreeze {
+    Reuse,
+    Copy(ReservedCoverage),
 }
 
 static RESERVED_SUBMITTED_UPLOAD_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1743,7 +1757,9 @@ impl PreludeUpload {
             self.staging.full_upload_traffic().publish(&RESERVED_LOGICAL_UPLOAD);
             if let (Some(recording), Some(mapped)) = (&self.reserved, &self.reserved_mapped)
                 && let Some(tiled) = recording.on_demand.tiled()
-                && tiled.note_initialized(mapped.load(std::sync::atomic::Ordering::Acquire), fence, after)
+                && let Some(coverage) = self.reserved_coverage
+                && tiled.note_initialized(mapped.load(std::sync::atomic::Ordering::Acquire),
+                    coverage.held, coverage.digest, fence, after)
             {
                 // Remake views only after the upload's real submission has
                 // completed. Its exact native fence is checked again there.
@@ -1767,6 +1783,7 @@ impl PreludeUpload {
         let (Some(recording), Some(coverage), Some(_)) =
             (&self.reserved, self.reserved_coverage, &self.strict_source) else { return };
         let Some(tiled) = recording.on_demand.tiled() else { return };
+        tiled.invalidate_snapshot();
         let Some(held) = coverage.mapping(self.copy.serial, tiled.every_level()) else { return };
         if !self.reserved_current(recording) {
             return;
@@ -1787,23 +1804,27 @@ impl PreludeUpload {
             && self.staging.reserved_shape(&self.copy, &recording.on_demand)
     }
 
-    fn freeze_reserved(&mut self, list: &HostList) -> bool {
-        let Some(recording) = self.reserved.as_ref() else { return false };
+    fn freeze_reserved(&mut self, list: &HostList, may_reuse: bool) -> Option<ReservedFreeze> {
+        let recording = self.reserved.as_ref()?;
         if !self.reserved_current(recording)
             || !crate::residency::allow_staging_growth(recording.bake)
         {
-            return false;
+            return None;
         }
-        let Some(host) = host() else { return false };
-        let Some((buffer, base, data)) = list.copy_upload(host, self.staging.bytes) else { return false };
-        let Some(coverage) = self.staging.freeze_reserved(data) else { return false };
+        let host = host()?;
+        let (buffer, base, data) = list.copy_upload(host, self.staging.bytes)?;
+        let decision = self.staging.freeze_reserved(data, recording.on_demand.tiled()?, may_reuse)?;
         if !self.reserved_current(recording) {
-            return false;
+            return None;
         }
-        self.strict_source = Some((buffer, base));
-        self.reserved_coverage = Some(coverage);
-        self.reserved_mapped = Some(Arc::new(std::sync::atomic::AtomicU32::new(0)));
-        true
+        if let ReservedFreeze::Copy(coverage) = decision {
+            self.strict_source = Some((buffer, base));
+            self.reserved_coverage = Some(coverage);
+            self.reserved_mapped = Some(Arc::new(std::sync::atomic::AtomicU32::new(0)));
+            Some(ReservedFreeze::Copy(coverage))
+        } else {
+            Some(ReservedFreeze::Reuse)
+        }
     }
 
     /// On the submitting thread, once the check that refreshes the staging
@@ -1814,13 +1835,24 @@ impl PreludeUpload {
     pub(crate) fn finish_refresh(&mut self, list: &HostList, snapshots: &mut SnapshotPlan) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
         if self.is_reserved() {
-            // Never reuse a committed B56 snapshot hash for sparse mappings:
-            // identical title bytes do not prove that the physical tiles
-            // (or the packed group) are still resident and initialized.
-            if !self.freeze_reserved(list) {
-                crate::residency::note_staging_deferred();
-                crate::descriptor::host::levels_waiting(self.staging.memory as u64);
-                return None;
+            // A sparse snapshot has its own mapping and exact native
+            // completion proof. Never reuse a committed B56 digest alone.
+            match self.freeze_reserved(list, snapshots.reserved_may_reuse(self.copy.serial)) {
+                Some(ReservedFreeze::Copy(_)) => {
+                    // A prior completed digest cannot justify skipping a
+                    // later upload after a changed copy in this batch.
+                    snapshots.reserved_copied(self.copy.serial);
+                }
+                Some(ReservedFreeze::Reuse) => {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::TexSkipped, 1);
+                    return None;
+                }
+                None => {
+                    crate::residency::note_staging_deferred();
+                    crate::descriptor::host::levels_waiting(self.staging.memory as u64);
+                    return None;
+                }
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexUploads, 1);
@@ -2287,6 +2319,7 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
     let Some(tiled) = on_demand.tiled() else {
         return;
     };
+    tiled.note_gpu_written();
     let levels = match level {
         Some(level) => tiled.with_level(level),
         None => tiled.every_level(),
@@ -2391,7 +2424,7 @@ impl Staging {
 
     /// Called by the submitting thread only, into that occurrence's
     /// independently retained upload range, not the shared staging cache.
-    fn freeze_reserved(&self, data: *mut u8) -> Option<ReservedCoverage> {
+    fn freeze_reserved(&self, data: *mut u8, tiled: &crate::tiles::Tiled, may_reuse: bool) -> Option<ReservedFreeze> {
         let bytes = usize::try_from(self.bytes).ok()?;
         if data.is_null() || bytes == 0 || bytes > isize::MAX as usize {
             return None;
@@ -2411,8 +2444,12 @@ impl Staging {
                 // the entire candidate, not just its claimed mip mask.
                 crate::host::read_into(address, slice).then_some(true)
             })?;
+            let hash = digest(read);
+            if may_reuse && tiled.unchanged(held, hash) {
+                return Some(ReservedFreeze::Reuse);
+            }
             let initialized = detile_reserved(&self.layout, read, held, &self.footprints, &self.rows, dest)?;
-            Some(ReservedCoverage { serial: self.serial, initialized, held })
+            Some(ReservedFreeze::Copy(ReservedCoverage { serial: self.serial, initialized, held, digest: hash }))
         })
     }
 
@@ -4039,7 +4076,7 @@ mod ahead_staging_reuse_tests {
                 assert!(frozen[at..at + row].iter().all(|&b| b == expected), "mip {i} row {y}");
             }
         }
-        let proof = ReservedCoverage { serial: 19, initialized, held };
+        let proof = ReservedCoverage { serial: 19, initialized, held, digest: super::digest(&scratch) };
         assert_eq!(proof.mapping(19, all), Some(held));
         assert_eq!(proof.mapping(20, all), None);
         assert_eq!(ReservedCoverage { initialized: held, ..proof }.mapping(19, all), None);
@@ -4091,6 +4128,20 @@ mod ahead_staging_reuse_tests {
         assert_eq!(b[0], 0x42);
         assert_eq!(a[0], 1);
         assert_eq!(equal[0], 1);
+    }
+
+    #[test]
+    fn cpu_reserved_batch_reuse_refuses_earlier_changed_copy() {
+        let mut plan = super::SnapshotPlan::default();
+        assert!(plan.reserved_may_reuse(7));
+        // A completed A snapshot followed by B then A in one batch must
+        // record both changes; A cannot reuse the earlier completed A.
+        plan.reserved_copied(7);
+        assert!(!plan.reserved_may_reuse(7));
+        assert!(plan.reserved_may_reuse(8));
+        plan.written(8);
+        assert!(!plan.reserved_may_reuse(8));
+        assert!(super::SnapshotPlan::default().reserved_may_reuse(7));
     }
 
     #[test]

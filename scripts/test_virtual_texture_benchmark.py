@@ -12,7 +12,7 @@ def window(end, policy="false", total=0):
         f"{TARGET}: presentation window present_end={end} presents=100 elapsed_ns=1000000000 "
         f"cpu_prepare_us=300000 cpu_texture_prepare_us=100000 texture_prepared_bytes=1048576 "
         f"dxgi_valid=true local_budget=12884901888 local_used=8589934592 "
-        f"nonlocal_budget=4294967296 nonlocal_used=1048576 virtual_policy={policy} "
+        f"nonlocal_budget=4294967296 nonlocal_used=1048576 virtual_policy={policy} sparse_requested=false sparse_admission_ready=false "
         f"reserved_submitted_bytes_total={total} ahead_completed_bytes_total={total}"
     )
 

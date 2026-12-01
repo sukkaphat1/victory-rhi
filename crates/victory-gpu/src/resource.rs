@@ -3448,6 +3448,7 @@ pub(crate) fn let_go_idle() {
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
+        let mut trimmed = 0;
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
@@ -3456,6 +3457,19 @@ pub(crate) fn let_go_idle() {
                     && crate::host::references(&host.texture) == 1
             });
             if idle {
+                if most != u64::MAX && crate::tiles::virtual_streaming()
+                    && let Some((copy, _)) = made.as_ref()
+                    && let Some(tiled) = &copy.tiled
+                {
+                    trimmed = tiled.evict_unused(&copy.texture);
+                    if trimmed != 0 {
+                        // Its old staging state must not make a remapped
+                        // mip look already uploaded on the next use.
+                        crate::texture::unstage(at as This);
+                    }
+                }
+            }
+            if idle && trimmed == 0 {
                 // Under the lock: the next use must not find the staging
                 // state of the texture let go (it says "uploaded").
                 if made.as_ref().is_some_and(|(copy, _)| crate::texture::ahead::publication_deferred(copy)) {
@@ -3468,6 +3482,7 @@ pub(crate) fn let_go_idle() {
                 None
             }
         };
+        bytes = bytes.saturating_add(trimmed);
         if let Some((host, _)) = gone {
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);

@@ -13,44 +13,16 @@
 //! that needed a new host copy waited for room (the main character's face
 //! among them, runs 188 and 189).
 //!
-//! Here such a texture is a reserved one (`CreateReservedResource`): it has
-//! every level, so level numbers and sizes are what they were, but no
-//! memory. The rules:
-//! - A level is given tiles of a heap of ours (`UpdateTileMappings`, on the
-//!   queue) only in a submission-time step of a list that also writes all
-//!   of that level: the upload of the texture (`texture.rs` `upload`, which
-//!   copies every level from the staging buffer every time), or, before
-//!   the card itself writes the texture (a copy, a resolve), an upload of
-//!   every level with every level given (`texture.rs` `make_whole`). The
-//!   step runs when the list is submitted, before the list is executed, so
-//!   the mapping is ahead of the copy on the queue. Tiles hold what their
-//!   last owner left; no level is shown before it is written whole.
-//! - Which levels are held is said by one function, at the moment the
-//!   staging buffer is filled (`Staging::held_levels`): the levels whose
-//!   title memory is mapped and lies before the start of the next texture
-//!   placed in this one's span. The staging buffer holds zeros for the
-//!   others, and the step gives tiles by that same answer.
-//! - The small levels the card packs into shared tiles are given together
-//!   when any of them is held; the upload writes all of them (zeros for
-//!   the ones not held).
-//! - A shader must not reach a level without memory (it reads zeros: a
-//!   black texture). The host view of a slot is made from the first level
-//!   that is held and has tiles ([`show_from`], `descriptor/host.rs`
-//!   `make`), and the slots of a texture are made again when that level
-//!   changes (`HostHeap::texture_views_remade`).
-//! - shortcut: tiles are not taken back while the host copy lives. A level
-//!   the title lets go of, or that turns out to be the next texture's,
-//!   keeps its tiles; it is hidden by the views and written with zeros at
-//!   the next upload. Its tiles go back only when both the host wrapper
-//!   and the native resource's lifetime notice are gone. With
-//!   VICTORY_POOL_FENCED_RECLAIM=1, they also await the existing pool's
-//!   conservative completed-submission boundary.
-//!
-//! Only for a texture the title places in memory and fills, two-dimensional,
-//! one layer, more than one level, of [`floor`] bytes or more, whose memory
-//! is not all its own when the host copy is made (`resource.rs` `hosted`);
-//! every other texture is made as before. Off unless
-//! `VICTORY_LEVELS_ON_DEMAND=1`.
+//! The experimental reserved-resource path preserves native mip numbering.
+//! Mapping reserves complete tile groups (including packed tails) before
+//! publication. An immutable upload and its actual completion fence prove
+//! initialized coverage; mapping alone does not prove initialized data.
+//! Idle, exclusively owned textures may retire unused complete mip groups;
+//! their leases remain charged until the exact unmap fence completes.
+//! The ordinary committed path remains the fallback. Reserved admission is
+//! blocked until all descriptor consumers, partial writes and fallback
+//! contracts are validated. Array geometry is supported by the allocator,
+//! but array texture admission and upload coverage are not yet supported.
 
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
@@ -94,7 +66,8 @@ fn sparse_capable(requested: bool, policy: bool, safe_views: bool, tier: Option<
 pub(crate) fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        if !requested() || !virtual_streaming() || !crate::descriptor::host::RESERVED_VIEW_ADMISSION {
+        if !requested() || !virtual_streaming() || !crate::descriptor::host::RESERVED_VIEW_ADMISSION
+            || crate::host::two_queues::on() {
             return false;
         }
         let Some(host) = host() else {
@@ -335,6 +308,8 @@ static MULTI_HEAP_GROUPS: AtomicU64 = AtomicU64::new(0);
 static MAPPING_ISSUED: AtomicU64 = AtomicU64::new(0);
 static MAPPING_LANDED: AtomicU64 = AtomicU64::new(0);
 static MAPPING_UNCERTAIN: AtomicU64 = AtomicU64::new(0);
+static MIP_RETIRE_ISSUED_BYTES: AtomicU64 = AtomicU64::new(0);
+static MIP_RECLAIMED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 // UpdateTileMappings is a queue operation, not a recorded command list.
 // Its resource must remain alive even when a recording is abandoned before
@@ -342,7 +317,10 @@ static MAPPING_UNCERTAIN: AtomicU64 = AtomicU64::new(0);
 // actual queue which received the mapping, independently of list watermarks.
 struct MappingFlight {
     after: u64,
-    texture: ID3D12Resource,
+    _texture: ID3D12Resource,
+    // Unmapped leases remain charged until this exact queue fence lands.
+    // The mip group tag is retained so a pre-submit refusal can restore it.
+    retired: Vec<(u32, TileLease)>,
 }
 
 struct MappingQueue {
@@ -374,6 +352,7 @@ fn queue_mapping(
     device: &ID3D12Device,
     queue: &ID3D12CommandQueue,
     texture: &ID3D12Resource,
+    retired: &mut Vec<(u32, TileLease)>,
     record: impl FnOnce(),
 ) -> MappingResult {
     let mut queues = MAPPING_QUEUES.lock().unwrap_or_else(|e| e.into_inner());
@@ -396,7 +375,7 @@ fn queue_mapping(
     // sending mappings. Even an uncertain signal retains that owner.
     let after = owner.next;
     owner.next += 1;
-    owner.flights.push(MappingFlight { after, texture: texture.clone() });
+    owner.flights.push(MappingFlight { after, _texture: texture.clone(), retired: std::mem::take(retired) });
     MAPPING_ISSUED.fetch_add(1, Ordering::Relaxed);
     MAPPING_PENDING.store(true, Ordering::Release);
     record();
@@ -424,7 +403,7 @@ fn collect_mapping_flights() {
         let mut at = 0;
         while at < owner.flights.len() {
             if mapping_landed(seen, owner.flights[at].after) {
-                landed.push(owner.flights.swap_remove(at).texture);
+                landed.push(owner.flights.swap_remove(at));
             } else {
                 at += 1;
             }
@@ -433,9 +412,20 @@ fn collect_mapping_flights() {
     MAPPING_PENDING.store(queues.iter().any(|owner| !owner.flights.is_empty()), Ordering::Release);
     drop(queues);
     MAPPING_LANDED.fetch_add(landed.len() as u64, Ordering::Relaxed);
-    // The native lifetime notice may return tiles: never drop it under
-    // MAPPING_QUEUES or while the tile pool is locked.
-    drop(landed);
+    for mut flight in landed {
+        if !flight.retired.is_empty() {
+            let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, lease) in flight.retired.drain(..) {
+                // An unmap at rest and its exact same-queue fence prove
+                // that this physical range has no remaining users.
+                let returned = pool.return_lease(lease, 0, 0);
+                MIP_RECLAIMED_BYTES.fetch_add(returned.0, Ordering::Relaxed);
+                account_return(returned);
+            }
+        }
+        // The native lifetime notice may itself return other tiles.
+        drop(flight);
+    }
 }
 
 // The new policy is opt-in and requires fenced reclamation. The existing
@@ -681,6 +671,20 @@ fn group_coordinate(subresource: u32, linear: u32, width: Option<u32>) -> D3D12_
     D3D12_TILED_RESOURCE_COORDINATE { X: x, Y: y, Z: 0, Subresource: subresource }
 }
 
+fn idle_unused_groups(levels: u32, standard: u32, mapped: u32, needed: u32) -> Vec<(u32, u32)> {
+    if levels == 0 || levels > 16 || standard > levels { return Vec::new(); }
+    let mut groups = Vec::new();
+    for mip in 0..standard {
+        let mask = 1 << mip;
+        if mapped & mask == mask && needed & mask == 0 { groups.push((mip, mask)); }
+    }
+    if standard < levels {
+        let mask = ((1u32 << levels) - 1) & !((1u32 << standard) - 1);
+        if mapped & mask == mask && needed & mask == 0 { groups.push((standard, mask)); }
+    }
+    groups
+}
+
 /// What is given so far to one texture.
 struct Given {
     /// Per level with tiles of its own: whether it has them.
@@ -688,7 +692,7 @@ struct Given {
     /// Whether the small levels the card packs together have theirs.
     packed: bool,
     /// Exact leases held by the resource until its final native reference.
-    leases: Vec<TileLease>,
+    leases: Vec<(u32, TileLease)>,
     /// A mapping may have been sent without a usable signal. Keep every
     /// issued lease; do not map over this uncertain resource again.
     failed: bool,
@@ -696,6 +700,33 @@ struct Given {
     // initialized coverage. Mapping fences alone cannot do so.
     initialized: MipInitialization,
     upload_fence: Option<ID3D12Fence>,
+    snapshot: Option<ResidentSnapshot>,
+    gpu_written: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ResidentSnapshot {
+    held: u32,
+    mapped: u32,
+    digest: crate::texture::Digest,
+    after: u64,
+}
+
+impl ResidentSnapshot {
+    fn reusable(self, held: u32, mapped: u32, digest: crate::texture::Digest, initialized: u32, finished: u64, gpu_written: bool) -> bool {
+        !gpu_written && held != 0 && held & !mapped == 0
+            && self.held == held && self.mapped == mapped && self.digest == digest
+            && initialized & mapped == mapped && mapping_landed(finished, self.after)
+    }
+
+    fn sampleable(self, mapped: u32, initialized: u32, finished: u64, gpu_written: bool) -> u32 {
+        if gpu_written || self.mapped != mapped || !mapping_landed(finished, self.after) {
+            return 0;
+        }
+        // A packed sibling may have been deliberately zero-filled. That
+        // makes its storage initialized, but is not source-content proof.
+        self.held & mapped & initialized
+    }
 }
 
 #[derive(Default)]
@@ -721,6 +752,12 @@ impl MipInitialization {
         self.first_after.iter().enumerate().fold(0, |mask, (level, &after)| {
             if mapping_landed(finished, after) { mask | (1 << level) } else { mask }
         })
+    }
+
+    fn clear(&mut self, mask: u32) {
+        for (level, first) in self.first_after.iter_mut().enumerate() {
+            if mask & (1 << level) != 0 { *first = 0; }
+        }
     }
 }
 
@@ -757,7 +794,7 @@ pub(crate) struct Tiled {
 impl Given {
     #[cfg(test)]
     fn physical_runs(&self) -> Vec<(usize, u32, u32)> {
-        self.leases.iter().flat_map(|lease| lease.runs.iter().map(|&(start, count)| (lease.index, start, count))).collect()
+        self.leases.iter().flat_map(|(_, lease)| lease.runs.iter().map(|&(start, count)| (lease.index, start, count))).collect()
     }
 }
 
@@ -929,6 +966,8 @@ impl Tiled {
                 failed: false,
                 initialized: MipInitialization::default(),
                 upload_fence: None,
+                snapshot: None,
+                gpu_written: false,
             }),
             standard,
             standard_widths,
@@ -1110,7 +1149,7 @@ impl Tiled {
     /// Called after the same ordinary queue has received the full copy
     /// and signalled this fence value. Other queue values cannot establish
     /// coverage, even if their numeric value happens to be higher.
-    pub(crate) fn note_initialized(&self, mask: u32, fence: &ID3D12Fence, after: u64) -> bool {
+    pub(crate) fn note_initialized(&self, mask: u32, held: u32, digest: crate::texture::Digest, fence: &ID3D12Fence, after: u64) -> bool {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         if given.failed || mask == 0 || mask & !self.every_level() != 0
             || self.without_locked(&given, mask) != 0 || after == 0 || after == u64::MAX
@@ -1122,19 +1161,120 @@ impl Tiled {
         } else {
             given.upload_fence = Some(fence.clone());
         }
-        given.initialized.note(mask, after)
+        let changed = given.initialized.note(mask, after);
+        let current = self.every_level() & !self.without_locked(&given, self.every_level());
+        given.snapshot = (!given.gpu_written && held != 0 && held & !mask == 0
+            && mask == current).then_some(ResidentSnapshot { held, mapped: mask, digest, after });
+        changed
+    }
+
+    /// A digest alone is not residency evidence. Check exact native
+    /// ownership, all currently mapped mips, and the actual upload fence.
+    pub(crate) fn unchanged(&self, held: u32, digest: crate::texture::Digest) -> bool {
+        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        if given.failed || given.gpu_written { return false; }
+        let (Some(proof), Some(fence)) = (given.snapshot, &given.upload_fence) else { return false; };
+        // SAFETY: this native owner retains the exact ordinary fence.
+        let finished = unsafe { fence.GetCompletedValue() };
+        let mapped = self.every_level() & !self.without_locked(&given, self.every_level());
+        proof.reusable(held, mapped, digest, given.initialized.completed(finished), finished, given.gpu_written)
+    }
+
+    /// Conservatively disable reuse for this entire native identity as
+    /// soon as any GPU write is recorded, even if that list is abandoned.
+    pub(crate) fn note_gpu_written(&self) {
+        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        given.gpu_written = true;
+        given.snapshot = None;
+    }
+
+    /// A closed copy is about to be sent. Even if its mapping or signal
+    /// fails, the old content digest is no longer safe to reuse.
+    pub(crate) fn invalidate_snapshot(&self) {
+        self.given.lock().unwrap_or_else(|e| e.into_inner()).snapshot = None;
     }
 
     /// Completed, physically initialized mip coverage, not a statement
     /// that a later source change is already uploaded. No unmapping of a
     /// live resource may be added without invalidating this evidence.
-    pub(crate) fn completed_initialized_mask(&self) -> u32 {
+    pub(crate) fn completed_sampleable_mask(&self) -> u32 {
         let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         if given.failed { return 0; }
-        let Some(fence) = &given.upload_fence else { return 0; };
+        let (Some(proof), Some(fence)) = (given.snapshot, &given.upload_fence) else { return 0; };
         // SAFETY: the fence is retained by this native texture owner.
         let finished = unsafe { fence.GetCompletedValue() };
-        given.initialized.completed(finished) & !self.without_locked(&given, self.every_level())
+        let mapped = self.every_level() & !self.without_locked(&given, self.every_level());
+        proof.sampleable(mapped, given.initialized.completed(finished), finished, given.gpu_written)
+    }
+
+    /// At the renderer's existing idle sweep boundary only. The caller
+    /// holds the resource's identity lock, and has verified that no
+    /// recording, descriptor or other native reference holds this copy.
+    /// No new queue drain is introduced. Reclaim no held or GPU-written
+    /// mip, and never split the packed group.
+    pub(crate) fn evict_unused(&self, texture: &ID3D12Resource) -> u64 {
+        if !virtual_streaming() { return 0; }
+        let Some(host) = host() else { return 0; };
+        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        if given.failed { return 0; }
+        let needed = self.held.load(Ordering::Relaxed) | self.card.load(Ordering::Relaxed)
+            | self.claimed.load(Ordering::Relaxed);
+        let mapped = self.every_level() & !self.without_locked(&given, self.every_level());
+        let groups = idle_unused_groups(self.levels, self.standard.len() as u32, mapped, needed);
+        if groups.is_empty() { return 0; }
+        let (mut retired, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut given.leases).into_iter()
+            .partition(|(mip, _)| groups.iter().any(|(group, _)| group == mip));
+        given.leases = kept;
+        let group_tiles = |mip| self.standard.get(mip as usize).copied().unwrap_or(self.packed);
+        let expected = groups.iter().map(|&(mip, _)| u64::from(group_tiles(mip)) * u64::from(self.layers)).sum::<u64>();
+        let actual = retired.iter().flat_map(|(_, lease)| &lease.runs)
+            .map(|&(_, n)| u64::from(n)).sum::<u64>();
+        if expected == 0 || expected != actual || groups.iter().any(|&(mip, _)| {
+            retired.iter().filter(|(group, _)| *group == mip)
+                .flat_map(|(_, lease)| &lease.runs).map(|&(_, n)| u64::from(n)).sum::<u64>()
+                != u64::from(group_tiles(mip)) * u64::from(self.layers)
+        }) {
+            given.leases.append(&mut retired);
+            return 0;
+        }
+        let queue = host.queue();
+        let result = queue_mapping(&host.device, queue, texture, &mut retired, || {
+            for &(mip, _) in &groups {
+                let count = group_tiles(mip);
+                for slice in 0..self.layers {
+                    let at = group_coordinate(mip + slice * self.levels, 0,
+                        self.standard_widths.get(mip as usize).copied());
+                    let size = D3D12_TILE_REGION_SIZE { NumTiles: count, ..Default::default() };
+                    let flag = D3D12_TILE_RANGE_FLAG_NULL;
+                    // SAFETY: full mip group, no users of the native
+                    // resource; the queue's fence retains its old leases.
+                    unsafe {
+                        queue.UpdateTileMappings(texture, 1, Some(&raw const at), Some(&raw const size),
+                            None::<&ID3D12Heap>, 1, Some(&raw const flag), None, Some(&raw const count),
+                            D3D12_TILE_MAPPING_FLAG_NONE);
+                    }
+                    STATS[6].fetch_add(1, Ordering::Relaxed);
+                    crate::host::tiles_mapped_on(queue);
+                }
+            }
+        });
+        if result == MappingResult::NotSubmitted {
+            given.leases.append(&mut retired);
+            return 0;
+        }
+        for (mip, mask) in groups {
+            if let Some(level) = given.levels.get_mut(mip as usize) { *level = false; }
+            else { given.packed = false; }
+            given.initialized.clear(mask);
+        }
+        given.snapshot = None;
+        if result == MappingResult::Uncertain {
+            given.failed = true;
+            return 0;
+        }
+        let bytes = actual * TILE;
+        MIP_RETIRE_ISSUED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        bytes
     }
 
     /// Gives tiles to the levels of `texture` that both `named` and `may`
@@ -1242,7 +1382,7 @@ impl Tiled {
                 }
             };
             let result = if virtual_streaming() {
-                queue_mapping(device, queue, texture, record)
+                queue_mapping(device, queue, texture, &mut Vec::new(), record)
             } else {
                 record();
                 MappingResult::Queued
@@ -1252,7 +1392,8 @@ impl Tiled {
                 GROUP_REFUSED.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            given.leases.extend(groups.into_iter().flatten().map(|(_, lease)| lease));
+            given.leases.extend(groups.into_iter().flatten().map(|(_, lease)| (subresource, lease)));
+            given.snapshot = None;
             STATS[2].fetch_add(u64::from(tiles) * u64::from(self.layers) * TILE, Ordering::Relaxed);
             if result == MappingResult::Uncertain {
                 given.failed = true;
@@ -1311,7 +1452,7 @@ impl Tiled {
     /// The bytes of the tiles it has now.
     pub(crate) fn given_bytes(&self) -> u64 {
         let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        given.leases.iter().flat_map(|lease| &lease.runs).map(|run| u64::from(run.1) * TILE).sum()
+        given.leases.iter().flat_map(|(_, lease)| &lease.runs).map(|run| u64::from(run.1) * TILE).sum()
     }
 }
 
@@ -1325,7 +1466,7 @@ impl Drop for Tiled {
             let after = crate::pool::return_after();
             let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
             let finished = crate::host::submissions().1;
-            for lease in given.leases.drain(..) {
+            for (_, lease) in given.leases.drain(..) {
                 account_return(pool.return_lease(lease, after, finished));
             }
         }
@@ -1452,6 +1593,8 @@ pub(crate) fn status() {
             mapping_landed_total = landed,
             mapping_pending = issued.saturating_sub(landed),
             mapping_uncertain_total = MAPPING_UNCERTAIN.load(Ordering::Relaxed),
+            mip_retire_issued_bytes_total = MIP_RETIRE_ISSUED_BYTES.load(Ordering::Relaxed),
+            mip_reclaimed_bytes_total = MIP_RECLAIMED_BYTES.load(Ordering::Relaxed),
             "virtual texture pool"
         );
     }
@@ -2298,7 +2441,7 @@ void look() {
         Tiled {
             standard: vec![1], standard_widths: vec![1], packed: 0, levels: 1, layers: 1, full: TILE,
             given: Mutex::new(Given { levels: vec![false], packed: false, leases: Vec::new(), failed: false,
-                initialized: MipInitialization::default(), upload_fence: None }),
+                initialized: MipInitialization::default(), upload_fence: None, snapshot: None, gpu_written: false }),
             shown: AtomicU32::new(u32::MAX), held: AtomicU32::new(0),
             card: AtomicU32::new(0), claimed: AtomicU32::new(0),
         }
@@ -2391,6 +2534,40 @@ void look() {
         assert!(!proof.note(0b1100, 15));
         assert_eq!(proof.completed(u64::MAX), 0);
         assert_eq!(proof.completed(100), 0b1110);
+        proof.clear(0b0100);
+        assert_eq!(proof.completed(100), 0b1010);
+        assert!(proof.note(0b0100, 101));
+        assert_eq!(proof.completed(100), 0b1010);
+        assert_eq!(proof.completed(101), 0b1110);
+    }
+
+    #[test]
+    fn virtual_tile_idle_eviction_preserves_needed_and_packed_siblings() {
+        assert_eq!(idle_unused_groups(5, 2, 0b11111, 0b01010), vec![(0, 1)]);
+        assert_eq!(idle_unused_groups(5, 2, 0b11111, 0b00010), vec![(0, 1), (2, 0b11100)]);
+        assert_eq!(idle_unused_groups(5, 2, 0b01111, 0b00011), vec![]);
+        assert_eq!(idle_unused_groups(3, 3, 0b111, 0b101), vec![(1, 2)]);
+        assert!(idle_unused_groups(5, 2, 0b11111, 0b11111).is_empty());
+    }
+
+    #[test]
+    fn virtual_tile_snapshot_reuse_requires_same_content_and_completed_residency() {
+        let hash = crate::texture::digest(b"authored texture bytes");
+        let changed = crate::texture::digest(b"different authored bytes");
+        let proof = ResidentSnapshot { held: 0b110, mapped: 0b111, digest: hash, after: 5 };
+        assert!(proof.reusable(0b110, 0b111, hash, 0b111, 5, false));
+        assert!(!proof.reusable(0b110, 0b111, changed, 0b111, 5, false));
+        assert!(!proof.reusable(0b100, 0b111, hash, 0b111, 5, false));
+        assert!(!proof.reusable(0b110, 0b110, hash, 0b111, 5, false));
+        assert!(!proof.reusable(0b110, 0b111, hash, 0b110, 5, false));
+        assert!(!proof.reusable(0b110, 0b111, hash, 0b111, 4, false));
+        assert!(!proof.reusable(0b110, 0b111, hash, 0b111, u64::MAX, false));
+        assert!(!proof.reusable(0b110, 0b111, hash, 0b111, 5, true));
+        assert_eq!(proof.sampleable(0b111, 0b111, 5, false), 0b110);
+        assert_eq!(proof.sampleable(0b111, 0b111, 4, false), 0);
+        assert_eq!(proof.sampleable(0b111, 0b111, u64::MAX, false), 0);
+        assert_eq!(proof.sampleable(0b110, 0b111, 5, false), 0);
+        assert_eq!(proof.sampleable(0b111, 0b111, 5, true), 0);
     }
 
     #[test]
@@ -2736,6 +2913,8 @@ void look() {
                 failed: false,
                 initialized: MipInitialization::default(),
                 upload_fence: None,
+                snapshot: None,
+                gpu_written: false,
             }),
             shown: AtomicU32::new(u32::MAX),
             held: AtomicU32::new(0),

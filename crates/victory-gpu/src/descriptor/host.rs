@@ -3582,7 +3582,7 @@ impl HostHeap {
             // Record the key in the same queue transaction as its write.
             // A draw observing an existing entry must not relabel it.
             let prediction = if lately && !seen && key != 0
-                && crate::asked_for!("VICTORY_VIRTUAL_TEXTURE_STREAMING")
+                && crate::tiles::virtual_streaming()
             {
                 predicted_write_key(stamp, now, key, seen)
             } else { 0 };
@@ -5717,7 +5717,7 @@ fn make_twinned_record(
                     // Keep admission closed until all descriptor pins,
                     // fallback and card-written paths are also proven.
                     if !RESERVED_VIEW_ADMISSION || !sparse_srv_initialized(copy.serial, requested,
-                        Some((copy.serial, tiled.completed_initialized_mask()))) {
+                        Some((copy.serial, tiled.completed_sampleable_mask()))) {
                         once!("reserved SRV has no completed initialized range proof");
                         return None;
                     }

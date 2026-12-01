@@ -3379,7 +3379,7 @@ impl State {
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
         // Reorder existing due work only. Required bake inputs and pressure
         // reclamation keep their original order and admission/budget rules.
-        let prioritize = crate::asked_for!("VICTORY_VIRTUAL_TEXTURE_STREAMING")
+        let prioritize = crate::tiles::virtual_streaming()
             && !required && !baking && sync.is_none() && room;
         // (And what the queue knew of each, `known`: see `Tells`.)
         let (mut due, mut known, census) =

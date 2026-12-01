@@ -90,6 +90,12 @@ def summarize(text, bounds):
     })
     if any(w["virtual_policy"] != result["virtual_policy"] for w in rows):
         raise ValueError("virtual policy changed during selected windows")
+    for flag in ("sparse_requested", "sparse_admission_ready"):
+        if any(flag not in w for w in rows):
+            raise ValueError("missing admission state: " + flag)
+        result[flag] = rows[0][flag]
+        if any(w[flag] != result[flag] for w in rows):
+            raise ValueError("admission state changed: " + flag)
     valid = [w for w in rows if w.get("dxgi_valid")]
     if valid:
         result["dxgi_samples"] = len(valid)
@@ -148,6 +154,8 @@ def main():
     enabled = summarize(read_log(args.enabled), args.enabled_range)
     if disabled.get("virtual_policy") is not False or enabled.get("virtual_policy") is not True:
         raise ValueError("selected windows must prove disabled and enabled policies")
+    if any(run[flag] for run in (disabled, enabled) for flag in ("sparse_requested", "sparse_admission_ready")):
+        raise ValueError("this comparison is policy-only; sparse admission must be disabled")
     print(json.dumps({
         "disabled": disabled, "enabled": enabled,
         "comparison": {

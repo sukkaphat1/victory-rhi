@@ -8947,6 +8947,9 @@ impl HostList {
     }
 
     pub(crate) fn note_snapshot_write(&self, copy: &Arc<crate::resource::HostTexture>) {
+        if let Some(tiled) = &copy.tiled {
+            tiled.note_gpu_written();
+        }
         if crate::texture::ahead::snapshot_owned(copy.ahead.load(Ordering::Acquire)) {
             self.deferred().snapshot_writes.insert(copy.serial, copy.clone());
         }
@@ -10765,6 +10768,9 @@ impl Meter {
         if let Some((_, count)) = self.benchmark {
             let memory = host().and_then(|h| h.video_memory());
             let [local_budget, local_used, nonlocal_budget, nonlocal_used] = memory.unwrap_or_default();
+            let [ordinary_submitted_payload_total, ordinary_unknown] = crate::texture::ordinary_submitted_upload_payload();
+            let [reserved_submitted_payload_total, reserved_unknown] = crate::texture::reserved_submitted_upload_payload();
+            let [ahead_completed_payload_total, ahead_unknown] = crate::texture::ahead::completed_upload_payload();
             tracing::info!(
                 target: "victory_gpu::virtual_texture_benchmark",
                 present_end = count.saturating_sub(1),
@@ -10775,6 +10781,10 @@ impl Meter {
                 texture_prepared_bytes = (texture_mb * frames * 1e6).round() as u64,
                 reserved_submitted_bytes_total = crate::texture::reserved_submitted_upload_bytes(),
                 ahead_completed_bytes_total = crate::texture::ahead::completed_upload_bytes(),
+                ordinary_submitted_payload_total,
+                reserved_submitted_payload_total,
+                ahead_completed_payload_total,
+                unmeasured_copy_boxes_total = ordinary_unknown.saturating_add(reserved_unknown).saturating_add(ahead_unknown),
                 virtual_policy = crate::tiles::virtual_streaming(),
                 sparse_requested = crate::tiles::requested(),
                 sparse_admission_ready = crate::descriptor::host::RESERVED_VIEW_ADMISSION,
