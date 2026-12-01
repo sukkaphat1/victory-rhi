@@ -386,6 +386,11 @@ pub unsafe fn scratch_placed_copy(
 /// so `Heap::drop` cannot free the heap concurrently.
 #[cfg(windows)]
 fn mirror(handle: u64) {
+    mirror_written(handle, None);
+}
+
+#[cfg(windows)]
+fn mirror_written(handle: u64, snapshot: Option<[u32; 3]>) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let Some(&(_, _, at)) = heaps
         .iter()
@@ -408,7 +413,11 @@ fn mirror(handle: u64) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                host.mirror(index, handle, false);
+                if let Some(words) = snapshot {
+                    host.mirror_snapshot(index, handle, words);
+                } else {
+                    host.mirror(index, handle, false);
+                }
             }
         }
     }
@@ -2142,7 +2151,8 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         return;
     };
     let len = u64::from(count) * step;
-    if dst != 0 && src != 0 {
+    if copy_extent(dst, count, step as u32).is_some()
+        && copy_extent(src, count, step as u32).is_some() && len != 0 {
         // SAFETY: both ranges are descriptor slots the title owns.
         #[cfg(windows)]
         unsafe {
@@ -2155,9 +2165,48 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         };
         #[cfg(windows)]
         for i in 0..u64::from(count) {
-            mirror(dst + i * step);
+            let at = dst + i * step;
+            if matches!(kind, VIEWS_KIND | SAMPLERS) {
+                // SAFETY: a whole destination descriptor. Mirror this
+                // copy's record only if it remains the live record.
+                let words = unsafe { (at as *const [u32; 3]).read_unaligned() };
+                mirror_written(at, Some(words));
+            } else {
+                mirror(at);
+            }
         }
     }
+}
+
+/// Checked descriptor-range extent. Invalid ranges must not partially
+/// rewrite a destination before an overflow or null handle is noticed.
+fn copy_extent(start: u64, count: u32, step: u32) -> Option<std::ops::Range<u64>> {
+    let bytes = u64::from(count).checked_mul(u64::from(step))?;
+    let end = start.checked_add(bytes)?;
+    if bytes > isize::MAX as u64 || end > usize::MAX as u64 || (start == 0 && bytes != 0) {
+        return None;
+    }
+    Some(start..end)
+}
+
+fn copy_ranges_overlap(src: &[(u64, u32)], dst: &[(u64, u32)], step: u32) -> Option<bool> {
+    let mut source: Vec<_> = src.iter().map(|&(start, n)| copy_extent(start, n, step)).collect::<Option<_>>()?;
+    let mut target: Vec<_> = dst.iter().map(|&(start, n)| copy_extent(start, n, step)).collect::<Option<_>>()?;
+    let total = |ranges: &[(u64, u32)]| ranges.iter().try_fold(0u64, |n, &(_, count)| n.checked_add(u64::from(count)));
+    if total(src)? != total(dst)? {
+        return None;
+    }
+    source.retain(|r| !r.is_empty());
+    target.retain(|r| !r.is_empty());
+    source.sort_unstable_by_key(|r| r.start);
+    target.sort_unstable_by_key(|r| r.start);
+    let (mut i, mut j) = (0, 0);
+    while let (Some(a), Some(b)) = (source.get(i), target.get(j)) {
+        if a.end <= b.start { i += 1; }
+        else if b.end <= a.start { j += 1; }
+        else { return Some(true); }
+    }
+    Some(false)
 }
 
 /// Device method: ranges of descriptors (start and count each) gathered
@@ -2195,7 +2244,59 @@ pub(crate) extern "system" fn copy(
         return;
     }
     let src = ranges(src_ranges, src_starts, src_sizes);
-    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
+    let dst = ranges(dst_ranges, dst_starts, dst_sizes);
+    let Some(overlap) = copy_ranges_overlap(&src, &dst, step) else { return };
+    // A segmented copy must consume the original source records, even if
+    // an earlier destination aliases a later source. Snapshot all source
+    // bytes before touching any destination in that case. Copy the record
+    // verbatim: re-encoding a View could bind a new allocation generation.
+    if overlap {
+        let total = src.iter().try_fold(0usize, |n, &(_, count)| {
+            n.checked_add((count as usize).checked_mul(step as usize)?)
+        });
+        let Some(total) = total.filter(|&n| n <= isize::MAX as usize) else { return };
+        let mut snapshot = Vec::<u8>::new();
+        if snapshot.try_reserve_exact(total).is_err() { return; }
+        for &(from, count) in &src {
+            let bytes = count as usize * step as usize;
+            if bytes == 0 { continue; }
+            // SAFETY: the device caller owns the validated source range.
+            snapshot.extend_from_slice(unsafe { std::slice::from_raw_parts(from as *const u8, bytes) });
+        }
+        let mut offset = 0usize;
+        for &(to, count) in &dst {
+            let bytes = count as usize * step as usize;
+            if bytes == 0 { continue; }
+            // SAFETY: the caller owns the validated destination range;
+            // the snapshot is complete and independent of its memory.
+            #[cfg(windows)]
+            unsafe { crate::titlewrite::put(to as *mut u8, snapshot.as_ptr().add(offset), bytes) };
+            #[cfg(not(windows))]
+            unsafe { std::ptr::copy_nonoverlapping(snapshot.as_ptr().add(offset), to as *mut u8, bytes) };
+            offset += bytes;
+        }
+        #[cfg(windows)]
+        {
+            let mut offset = 0usize;
+            for (to, count) in dst {
+                for i in 0..u64::from(count) {
+                    let at = to + i * u64::from(step);
+                    if matches!(kind, VIEWS_KIND | SAMPLERS) {
+                        let words = std::array::from_fn(|j| {
+                            let start = offset + j * 4;
+                            u32::from_le_bytes(snapshot[start..start + 4].try_into().unwrap())
+                        });
+                        mirror_written(at, Some(words));
+                    } else {
+                        mirror(at);
+                    }
+                    offset += step as usize;
+                }
+            }
+        }
+        return;
+    }
+    let mut dst = dst.into_iter();
     let (mut to, mut room) = dst.next().unwrap_or((0, 0));
     for (mut from, mut left) in src {
         while left > 0 {
@@ -3074,6 +3175,62 @@ mod tests {
         assert_eq!(view(s3), view(s1));
         assert_eq!(view(at(0) + 8), None);
         heap[0] = 0;
+    }
+
+    #[test]
+    fn cpu_copy73_overlapping_scatter_preserves_original_records_and_tails() {
+        let null = std::ptr::null();
+        let mut slots = [[0u32; 8]; 3];
+        let base = slots.as_mut_ptr() as u64;
+        let at = |i: u64| base + i * 32;
+        for i in 0..3 {
+            create_cbv(null, &[0x1000 + i * 0x100, 1, 256, 0], at(u64::from(i)));
+            slots[i as usize][3..].fill(100 + i);
+        }
+        let original = slots;
+        let src = [at(0), at(1)];
+        let dst = [at(1), at(2)];
+        copy(null, 2, dst.as_ptr(), std::ptr::null(), 2, src.as_ptr(), std::ptr::null(), VIEWS_KIND);
+        assert_eq!(slots[0], original[0]);
+        assert_eq!(slots[1], original[0]);
+        assert_eq!(slots[2], original[1]);
+        assert_eq!(view(at(2)), Some(View::Constant(0x1_0000_1100, 256)));
+    }
+
+    #[test]
+    fn cpu_copy73_malformed_ranges_refuse_before_any_write() {
+        let null = std::ptr::null();
+        let mut slots = [[0u32; 8]; 2];
+        let base = slots.as_mut_ptr() as u64;
+        create_cbv(null, &[0x1000, 1, 256, 0], base);
+        let original = slots;
+        let src = [base, u64::MAX - 15];
+        let dst = [base + 32, base];
+        copy(null, 2, dst.as_ptr(), std::ptr::null(), 2, src.as_ptr(), std::ptr::null(), VIEWS_KIND);
+        assert_eq!(slots, original);
+        assert_eq!(copy_ranges_overlap(&[(base, 1)], &[(base + 32, 2)], 32), None);
+        assert_eq!(copy_extent(0, 1, 32), None);
+        assert_eq!(copy_ranges_overlap(&[(base, 1)], &[(base + 32, 1)], 32), Some(false));
+        assert_eq!(copy_ranges_overlap(&[(base, 2)], &[(base + 32, 2)], 32), Some(true));
+    }
+
+    #[test]
+    fn cpu_copy73_stale_generation_is_not_reencoded_by_copy() {
+        // Use registry entries directly: synthetic object identities need
+        // not be dereferenced and no native host/device is created.
+        let resource = 0x73_0010usize;
+        let words = views_write().entry(View::Shader(resource, None));
+        let mut slots = [[0u32; 8]; 2];
+        slots[0][..3].copy_from_slice(&[VIEW_TAG, words[0], words[1]]);
+        let base = slots.as_mut_ptr() as u64;
+        forget(resource);
+        let newer = views_write().entry(View::Shader(resource, None));
+        assert_ne!(words, newer);
+        assert!(view_record([VIEW_TAG, words[0], words[1]]).is_none());
+        copy_simple(std::ptr::null(), 1, base + 32, base, VIEWS_KIND);
+        assert_eq!(slots[0], slots[1]);
+        assert!(view(base + 32).is_none());
+        forget(resource);
     }
 
     /// Constant buffer views are named whole in their records: any address

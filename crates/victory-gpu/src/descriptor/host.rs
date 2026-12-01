@@ -4100,8 +4100,12 @@ impl HostHeap {
                 views.made.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
+            // The cached record is a copy, not a lease on the guest
+            // resource registry. A freed object can recycle its entry
+            // and address while this thread's CPU descriptor still exists.
+            let current = super::view_record(words)?;
             if !views.made.contains_key(&words) {
-                let view = super::view_at(words[1], words[2])?;
+                let view = current.clone();
                 let at = 2 * views.made.len() as u32;
                 // (A constant buffer's bytes are copied for each draw.)
                 if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
@@ -4123,8 +4127,9 @@ impl HostHeap {
                 views.made.insert(words, ListView { view, at, twin, stride_word, kept, pin, listed });
             }
             let made = &views.made[&words];
-            if !list_local_descriptor_matches(made.listed.serial, descriptor_serial(&made.view))
-                || made.pin.as_ref().is_some_and(|pin| !pin.current(&made.view))
+            if made.view != current
+                || !list_local_descriptor_matches(made.listed.serial, descriptor_serial(&current))
+                || !cached_view_owner_matches(&current, made.kept.as_ref(), made.pin.as_deref())
             {
                 // The native resource was replaced after this list-local
                 // descriptor was cached. Let the caller make a fresh
@@ -4285,6 +4290,28 @@ impl HostHeap {
     pub(crate) fn texture_pin(&self, index: u32, view: &View) -> Option<std::sync::Arc<TextureDescriptorPin>> {
         let pin = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).texture.clone()?;
         pin.current(view).then_some(pin)
+    }
+
+    /// Reuse only when the copied descriptor still names the current
+    /// native owner, including ordinary buffers whose address record can
+    /// remain unchanged across replacement of the shadow allocation.
+    pub(crate) fn cached_slot_current(&self, index: u32, words: [u32; 3]) -> bool {
+        let Some(view) = super::view_record(words) else {
+            // Non-record slots are deliberately null; expired records
+            // must not reuse a previously valid descriptor.
+            return words[0] != VIEW_TAG;
+        };
+        if matches!(view, View::Constant(..)) {
+            // A list's own constant scratch reservation is independent
+            // of the title address and refreshed at submission.
+            return true;
+        }
+        let Some(slot) = self.kept.get(index as usize) else { return false };
+        let (resource, pin) = {
+            let slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            (slot.resource.clone(), slot.texture.clone())
+        };
+        cached_view_owner_matches(&view, resource.as_ref(), pin.as_deref())
     }
 
     /// A shared table slot must still describe the same guest record.
@@ -4644,6 +4671,12 @@ impl HostHeap {
         }
         // SAFETY: the handle is a descriptor slot in title memory.
         let [tag, i, generation] = snapshot.unwrap_or_else(|| unsafe { (handle as *const [u32; 3]).read_unaligned() });
+        // A copied record may have been superseded while the writer
+        // waited for the slot. Never use an old transaction to overwrite
+        // a newer static descriptor. The new write's mirror/sweep owns it.
+        if snapshot.is_some_and(|words| unsafe { (handle as *const [u32; 3]).read_unaligned() } != words) {
+            return None;
+        }
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         // A quick hit must not bypass the pending/recovery gate merely
@@ -4670,6 +4703,9 @@ impl HostHeap {
             return Some(view);
         }
         let held = self.made.lock(index);
+        if snapshot.is_some_and(|words| unsafe { (handle as *const [u32; 3]).read_unaligned() } != words) {
+            return None;
+        }
         let shown = self.made.get(index).unwrap_or(0);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let Some(view) = view else {
@@ -5990,6 +6026,52 @@ pub(crate) fn view_first_mip(view: &View) -> u32 {
 
 fn list_local_descriptor_matches(cached: Option<u64>, current: Option<u64>) -> bool {
     cached == current
+}
+
+/// A CPU descriptor copy must not substitute a new native owner merely
+/// because its guest record or GPU address is unchanged. Unknown owners
+/// (including depth-twin UAVs and acceleration structures) take the
+/// ordinary fresh-construction path instead of a cache hit.
+fn cached_view_owner_matches(view: &View, kept: Option<&ID3D12Resource>, pin: Option<&TextureDescriptorPin>) -> bool {
+    use windows::core::Interface;
+    if let Some(pin) = pin {
+        return pin.current(view)
+            && kept.is_some_and(|r| r.as_raw() == pin.copy.texture.as_raw());
+    }
+    if explicit_null_view(view) {
+        return kept.is_none();
+    }
+    if let Some((shadow, _, _)) = buffer_copy(view) {
+        return kept.is_some_and(|r| r.as_raw() == shadow.buffer.as_raw());
+    }
+    if let View::Unordered(resource, ..) = view {
+        if let Some(copy) = crate::resource::existing_copy(*resource as crate::object::This) {
+            return copy.tiled.is_none() && kept.is_some_and(|r| r.as_raw() == copy.texture.as_raw());
+        }
+    }
+    false
+}
+
+fn explicit_null_view(view: &View) -> bool {
+    const AS: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    match view {
+        View::Shader(0, desc) => desc.as_ref().is_none_or(|d| d[1] != AS),
+        View::Unordered(0, 0, _) => true,
+        View::Placed(_, _, desc) => desc[10] == 0 && desc[11] == 0,
+        _ => false,
+    }
+}
+
+#[test]
+fn cpu_copy73_null_record_is_not_acceleration_structure_proof() {
+    assert!(explicit_null_view(&View::Shader(0, None)));
+    assert!(cached_view_owner_matches(&View::Shader(0, None), None, None));
+    assert!(explicit_null_view(&View::Unordered(0, 0, None)));
+    let mut desc = [0u32; 10];
+    desc[1] = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    desc[4] = 0x1000;
+    assert!(!explicit_null_view(&View::Shader(0, Some(desc))));
+    assert!(!explicit_null_view(&View::Shader(0x1000, None)));
 }
 
 pub(crate) fn dynamic_descriptor_ready(expected: Option<u64>, current: Option<u64>, prepared: bool) -> bool {
@@ -8282,7 +8364,9 @@ pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
         let views = views.as_ref().filter(|v| v.recording == recording)?;
-        views.made.get(&words).map(|m| m.view.clone())
+        let made = views.made.get(&words)?;
+        let current = super::view_record(words)?;
+        (made.view == current).then_some(current)
     })
 }
 

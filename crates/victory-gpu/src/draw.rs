@@ -611,9 +611,9 @@ pub(crate) struct State {
     /// address; 0 for none, optional allocation identity) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
-    root_srv_slots: std::collections::HashMap<(usize, u64, Option<crate::shadow::BufferKey>), RootSlot>,
+    root_srv_slots: std::collections::HashMap<(usize, u64, u64, Option<crate::shadow::BufferKey>), RootSlot>,
     /// Root UAVs bound as one-view tables in this list, likewise.
-    root_uav_slots: std::collections::HashMap<(usize, u64, Option<crate::shadow::BufferKey>), RootSlot>,
+    root_uav_slots: std::collections::HashMap<(usize, u64, u64, Option<crate::shadow::BufferKey>), RootSlot>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
@@ -633,7 +633,9 @@ impl Drop for State {
 
 impl State {
     pub(crate) fn retains_native_tables(&self) -> bool {
-        self.native_table_snapshots
+        // Synchronous lists remain executable until reset. The caller
+        // only releases detached, no-longer-executable recordings early.
+        self.native_table_snapshots || !self.dynamic.is_empty()
     }
     #[cfg(test)]
     pub(crate) fn test_hold_table(&mut self, heap: usize, id: u64, first: u32) {
@@ -644,13 +646,9 @@ impl State {
         !self.dynamic.is_empty()
     }
 
-    /// The list's submission has run (submissions are waited for): the
-    /// dynamic slots its tables were made in are given back, not kept
-    /// until the title resets the list. A frame of the opening cutscene
-    /// asks for 12,500 tables; held until the resets they ran the 131,072
-    /// slots out, and up to 4,900 draws a frame went without their tables.
-    /// shortcut: a list the title runs a second time without a reset then
-    /// reads slots others may have taken (logged once).
+    /// A detached recording is no longer executable after its submission.
+    /// Return its table slots. Reusable synchronous recordings retain them
+    /// until reset; releasing them at their first fence is not safe.
     pub(crate) fn tables_done(&mut self) {
         if self.tables_gone && self.dynamic.is_empty() {
             return;
@@ -669,6 +667,17 @@ impl State {
         self.root_uav_slots.clear();
         self.tables_gone = true;
     }
+}
+
+#[test]
+fn cpu_copy73_synchronous_dynamic_tables_survive_first_submission() {
+    let mut state = State::default();
+    assert!(!state.retains_native_tables());
+    // Synthetic slot identity only; release it without entering a heap.
+    state.dynamic.push((0, 71, 10, 2));
+    assert!(state.retains_native_tables());
+    state.dynamic.clear();
+    assert!(!state.retains_native_tables());
 }
 
 #[cfg(test)]
@@ -2458,7 +2467,7 @@ impl State {
             once!("a root UAV without a bound view heap: the draw is dropped");
             return false;
         };
-        let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0), owner);
+        let key = (std::ptr::from_ref(heap) as usize, host.id(), address.unwrap_or(0), owner);
         let (index, shadow) = match self.root_uav_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
@@ -2532,6 +2541,7 @@ impl State {
         // (title addresses stay below bit 63).
         let key = (
             std::ptr::from_ref(heap) as usize,
+            host.id(),
             address.unwrap_or(0) | u64::from(biased) << 63,
             owner,
         );
@@ -5257,10 +5267,8 @@ impl State {
             if self.fresh_tables.get(&key).is_some_and(|known| {
                 known.heap != host.id()
                     || !table_identity_matches(&known.records, &known.serials, &records, &current_serials)
-                    || current_serials.iter().enumerate().any(|(k, serial)| {
-                        serial.is_some() && !crate::descriptor::view_record(records[k])
-                            .and_then(|view| host.texture_pin(known.first + k as u32, &view))
-                            .is_some_and(|pin| Some(pin.serial()) == *serial)
+                    || records.iter().enumerate().any(|(k, &words)| {
+                        !host.cached_slot_current(known.first + k as u32, words)
                     })
             }) {
                 self.fresh_tables.remove(&key);
@@ -5387,6 +5395,12 @@ impl State {
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
                     let view = crate::descriptor::host::listed_view(recording, words);
+                    if view.is_none() {
+                        // The exact record expired between copying and
+                        // consuming the descriptor. Do not bind it.
+                        complete = false;
+                        break;
+                    }
                     if view.as_ref().is_some_and(crate::descriptor::host::reserved_view_refused) {
                         complete = false;
                         reserved_refused = true;
