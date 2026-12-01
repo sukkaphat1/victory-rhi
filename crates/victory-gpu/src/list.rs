@@ -277,26 +277,154 @@ fn host_list_held<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// commands name, kept until it has run.
 #[cfg(windows)]
 pub(crate) struct Detached {
-    host: crate::host::HostList,
-    _uploads: Vec<Upload>,
-    _state: crate::draw::State,
+    body: DetachedBody,
     thin_resources: Option<thin::SubmissionResources>,
 }
 
 #[cfg(windows)]
+enum DetachedBody {
+    Single {
+        host: crate::host::HostList,
+        uploads: Vec<Upload>,
+        state: crate::draw::State,
+    },
+    Cut {
+        group: std::sync::Arc<HostCut>,
+        piece: usize,
+    },
+}
+
+/// Every cut piece owns the entire recording. Neither a completed
+/// head nor an abandoned tail can recycle another piece's scratch,
+/// title uploads, or shared descriptor state while a consumer exists.
+#[cfg(windows)]
+struct CutRecording<H, U, S> {
+    hosts: Vec<H>,
+    uploads: U,
+    state: S,
+    ran: Vec<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(windows)]
+type HostCut = CutRecording<crate::host::HostList, Vec<Upload>, crate::draw::State>;
+
+#[cfg(windows)]
+impl<H, U, S> CutRecording<H, U, S> {
+    fn new(hosts: Vec<H>, uploads: U, state: S) -> std::sync::Arc<Self> {
+        assert!(hosts.len() > 1);
+        let ran = (0..hosts.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+        std::sync::Arc::new(Self { hosts, uploads, state, ran })
+    }
+
+    /// Called only by the existing completed-flight recycling path.
+    /// A last reference with any unrun piece is discarded, not pooled.
+    fn finish(group: std::sync::Arc<Self>, piece: usize, ran: bool) -> Option<Self> {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        if ran {
+            group.ran[piece].store(true, Release);
+        }
+        let group = std::sync::Arc::try_unwrap(group).ok()?;
+        group.ran.iter().all(|p| p.load(Acquire)).then_some(group)
+    }
+}
+
+#[cfg(windows)]
+fn cut_recording_owners() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CUT_RECORDING_OWNERS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(all(test, windows))]
+mod cut_owner42_tests {
+    use super::CutRecording;
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    struct Held(Arc<AtomicUsize>, usize);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.fetch_or(self.1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn cut_owner42_recycle_waits_for_every_piece() {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let group = CutRecording::new(
+            vec![Held(dropped.clone(), 1), Held(dropped.clone(), 2)],
+            Held(dropped.clone(), 4), Held(dropped.clone(), 8));
+        let head = group.clone();
+        let tail = group;
+        assert!(CutRecording::finish(head, 0, true).is_none());
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        // The tail owns the exact earlier host and descriptor state.
+        assert_eq!(tail.hosts[0].1, 1);
+        assert_eq!(tail.hosts[1].1, 2);
+        let finished = CutRecording::finish(tail, 1, true).unwrap();
+        assert_eq!(finished.hosts.len(), 2);
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        drop(finished);
+        assert_eq!(dropped.load(Ordering::Relaxed), 15);
+    }
+
+    #[test]
+    fn cut_owner42_abandoned_tail_does_not_free_head_or_allow_pooling() {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let group = CutRecording::new(
+            vec![Held(dropped.clone(), 1), Held(dropped.clone(), 2)],
+            Held(dropped.clone(), 4), Held(dropped.clone(), 8));
+        let head = group.clone();
+        // A held tail is removed without executing.
+        drop(group);
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        assert!(CutRecording::finish(head, 0, true).is_none());
+        assert_eq!(dropped.load(Ordering::Relaxed), 15);
+    }
+
+    #[test]
+    fn cut_owner42_late_recycle_and_unrun_piece_do_not_credit_each_other() {
+        let group = CutRecording::new(vec![10, 20, 30], (), ());
+        let first = group.clone();
+        let second = group.clone();
+        // A later flight may be reaped first. Keep the exact indices.
+        assert!(CutRecording::finish(second, 1, true).is_none());
+        assert!(CutRecording::finish(group, 2, false).is_none());
+        assert!(CutRecording::finish(first, 0, true).is_none());
+        let group = CutRecording::new(vec![10, 20, 30], (), ());
+        let first = group.clone();
+        let second = group.clone();
+        assert!(CutRecording::finish(second, 1, true).is_none());
+        assert!(CutRecording::finish(group, 2, true).is_none());
+        let done = CutRecording::finish(first, 0, true).unwrap();
+        assert_eq!(done.hosts, [10, 20, 30]);
+    }
+}
+
+#[cfg(windows)]
 impl Detached {
+    fn single(host: crate::host::HostList, uploads: Vec<Upload>, state: crate::draw::State) -> Self {
+        Self { body: DetachedBody::Single { host, uploads, state }, thin_resources: None }
+    }
+
+    fn cut(group: std::sync::Arc<HostCut>, piece: usize) -> Self {
+        Self { body: DetachedBody::Cut { group, piece }, thin_resources: None }
+    }
     pub(crate) fn keep_thin_resources(&mut self, resources: thin::SubmissionResources) {
         self.thin_resources = Some(resources);
     }
 
     pub(crate) fn host(&self) -> &crate::host::HostList {
-        &self.host
+        match &self.body {
+            DetachedBody::Single { host, .. } => host,
+            DetachedBody::Cut { group, piece } => &group.hosts[*piece],
+        }
     }
 
     /// Releases this list's dynamic descriptor slots once its GPU submission
     /// has completed, without waiting for the full `bury_lag` allocator delay.
     pub(crate) fn release_tables(&mut self) {
-        self._state.tables_done();
+        if let DetachedBody::Single { state, .. } = &mut self.body {
+            state.tables_done();
+        }
     }
 }
 
@@ -364,23 +492,46 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
-    for (i, Detached { host, _uploads, _state, thin_resources }) in lists.into_iter().enumerate() {
-        // The descriptor slots and the upload memory its commands named.
-        drop(_state);
-        drop(_uploads);
-        drop(thin_resources);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
-            continue;
+    for (i, Detached { body, thin_resources }) in lists.into_iter().enumerate() {
+        match body {
+            DetachedBody::Single { host, uploads, state } => {
+                drop(state);
+                drop(uploads);
+                drop(thin_resources);
+                if ran.contains(&i) {
+                    recycle_host(host);
+                }
+            }
+            DetachedBody::Cut { group, piece } => {
+                // Earlier pieces may already have landed, but none is
+                // reset until the complete recording has no other owner.
+                if let Some(CutRecording { hosts, uploads, state, .. }) =
+                    CutRecording::finish(group, piece, ran.contains(&i))
+                {
+                    drop(state);
+                    drop(uploads);
+                    drop(thin_resources);
+                    for host in hosts {
+                        recycle_host(host);
+                    }
+                }
+            }
         }
-        // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay.
-        host.reset();
-        let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
-            idle.1 += bytes;
-        }
+    }
+}
+
+#[cfg(windows)]
+fn recycle_host(host: crate::host::HostList) {
+    if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        return;
+    }
+    // Only after actual completion, with no other recording owner.
+    host.reset();
+    let bytes = host.scratch_kept();
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        idle.0.push(Idle(host, bytes));
+        idle.1 += bytes;
     }
 }
 
@@ -512,29 +663,23 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
         let single = earlier.is_empty() && gate.is_empty();
-        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
-            .into_iter()
-            .map(|part| {
-                (
-                    part.waits,
-                    Detached {
-                        host: part.host,
-                        _uploads: Vec::new(),
-                        _state: Default::default(),
-                        thin_resources: None,
-                    },
-                )
-            })
-            .collect();
-        pieces.push((
-            gate,
-            Detached {
-                host,
-                _uploads: uploads,
-                _state: state,
-                thin_resources: None,
-            },
-        ));
+        let pieces: Vec<(Vec<ValueWait>, Detached)> =
+            if cut_recording_owners() && !earlier.is_empty() {
+                let (mut waits, mut hosts): (Vec<_>, Vec<_>) =
+                    earlier.into_iter().map(|p| (p.waits, p.host)).unzip();
+                waits.push(gate);
+                hosts.push(host);
+                let group = CutRecording::new(hosts, uploads, state);
+                waits.into_iter().enumerate().map(|(i, waits)| {
+                    (waits, Detached::cut(group.clone(), i))
+                }).collect()
+            } else {
+                let mut pieces: Vec<_> = earlier.into_iter().map(|part| {
+                    (part.waits, Detached::single(part.host, Vec::new(), Default::default()))
+                }).collect();
+                pieces.push((gate, Detached::single(host, uploads, state)));
+                pieces
+            };
         let mut last = None;
         for (waits, detached) in pieces {
             if !waits.is_empty() {
@@ -593,12 +738,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         order.push(taken.len());
         taken.push((
             this,
-            Detached {
-                host,
-                _uploads: uploads,
-                _state: state,
-                thin_resources: None,
-            },
+            Detached::single(host, uploads, state),
         ));
     }
     (taken.into_iter().map(|(_, d)| d).collect(), order)

@@ -678,3 +678,18 @@ the packet, traverses its final-state chain, manages record allocation and
 retirement, and owns shared default-context ordering. No new lock or GPU
 completion is inferred. CPU tests are not title equivalence or a white-flash
 fix; the resolver and complete tracker milestone remain unfinished.
+
+### Wait-cut recording ownership
+
+`VICTORY_CUT_RECORDING_OWNERS=1` retains the complete set of host lists
+and their title uploads and dynamic descriptor state across wait-cut
+queue entries. Earlier completed pieces cannot recycle host scratch
+or release the shared table ownership while a later piece is held.
+If a piece is dropped unrun, its siblings still retain the group.
+The existing completed-flight recycler pools the group only after
+its last reference is released and every indexed piece is confirmed
+run. It does not submit work, wait on a queue, or invent completion.
+The uncut path and switch-off path preserve their original ownership
+and recycling policy. This is a host correctness dependency, not an
+additional original renderer entrypoint replacement or a native ring
+relocation. Keep the switch off pending runtime verification.
