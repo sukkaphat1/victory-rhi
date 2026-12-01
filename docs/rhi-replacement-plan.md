@@ -104,7 +104,10 @@ opt-in replacement mode: `VICTORY_HOOK_ROOT_TABLE_A=1`,
 trampoline. The two root-table setters preserve the four documented slots,
 the title's heap delta and all unrelated dirty bits. The two address setters
 preserve the exact context address, size, invalidation and dirty fields,
-using the current published remap interval. The inverse conversions
+using the current published remap interval. The DA40 setter only bypasses
+the original when its pending ring node at `ctx + 0x47A00` is null;
+a non-null node must take the original reference-drop/retirement path
+through `0x4DA9F50`, before any replacement writes. The inverse conversions
 preserve the original half-open interval and the double conversion for null
 objects. Unknown slots, virtual-object calls, overflowing or invalid remap
 intervals and ranges crossing the remap boundary use the original before

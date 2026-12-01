@@ -165,6 +165,13 @@ fn set_address(
     let clear = if da40 {
         let clear = ctx.checked_add(0x47A00)?;
         clear.checked_add(8)?;
+        // The original drops a pending ring-node reference through
+        // 0x4DA9F50 before proceeding (batch2::ADDR_SET_DA40).
+        // Its retirement contract is not modeled here. Preserve the
+        // entire original operation whenever a node is present.
+        if r64(clear) != 0 {
+            return None;
+        }
         Some(clear)
     } else {
         None
@@ -363,6 +370,61 @@ mod tests {
     }
 
     #[test]
+    fn state_address23_da40_pending_reference_uses_original() {
+        const CHILD: &str = "VICTORY_TEST_DA40_REFERENCE23_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "batch2::state_address::tests::state_address23_da40_pending_reference_uses_original"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{}\n{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+            return;
+        }
+        static CALLS: super::super::AtomicU64 = super::super::AtomicU64::new(0);
+        static UNTOUCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        const NODE: usize = 0x12345678;
+        extern "win64" fn original(ctx: usize, ptr: usize, size: u32) {
+            CALLS.fetch_add(1, Relaxed);
+            // Observe the state at trampoline entry, without panicking
+            // across the ABI. The fixture stands in for the original;
+            // it does not model the unknown node retirement implementation.
+            let mem = unsafe { std::slice::from_raw_parts(ctx as *const u8, 0x48000) };
+            UNTOUCHED.store(ptr == 0x10010 && size == 12
+                && mem.iter().enumerate().all(|(i, &b)| {
+                    if (0x47a00..0x47a08).contains(&i) {
+                        b == NODE.to_le_bytes()[i - 0x47a00]
+                    } else {
+                        b == 0x49
+                    }
+                }), Relaxed);
+        }
+        let globals = [0x10000usize, 0x1000, 0x20000];
+        super::super::shadow::BASE.store(globals.as_ptr() as usize - super::super::REMAP_CPU, Relaxed);
+        super::super::ADDR_SET_DA40.tramp.store(original as *const () as usize, Relaxed);
+        let mut mem = vec![0x49; 0x48000];
+        put(&mut mem, 0x47a00, NODE);
+        let before = mem.clone();
+        addr_da40(mem.as_mut_ptr() as usize, 0x10010, 12);
+        assert_eq!(CALLS.load(Relaxed), 1, "live node must use the original reference-drop path");
+        assert!(UNTOUCHED.load(Relaxed));
+        assert_eq!(mem, before);
+        assert_eq!(STATS[3].handled.load(Relaxed), 0);
+        assert_eq!(STATS[3].fallback.load(Relaxed), 1);
+        // The same installed entrypoint still handles a null node.
+        put(&mut mem, 0x47a00, 0);
+        let mut expected = mem.clone();
+        put(&mut expected, 0xda40, 0x20010);
+        put(&mut expected, 0xda60, 12);
+        expected[0x24] |= 0x10;
+        addr_da40(mem.as_mut_ptr() as usize, 0x10010, 12);
+        assert_eq!(mem, expected);
+        assert_eq!(CALLS.load(Relaxed), 1);
+        assert_eq!(STATS[3].handled.load(Relaxed), 1);
+        assert_eq!(STATS[3].fallback.load(Relaxed), 1);
+    }
+
+    #[test]
     fn state_address18_root_tables_preserve_exact_context_and_dirty_bits() {
         let stats = RingReplacement::new();
         let mut view = [0u8; 0x18];
@@ -409,15 +471,15 @@ mod tests {
                 (0x10ff0, 16, 0x20ff0),
             ] {
                 let mut mem = vec![0x49; 0x48000];
+                if da40 {
+                    put(&mut mem, 0x47a00, 0);
+                }
                 let mut expected = mem.clone();
                 let (a, n, f) = if da40 {
                     (0xda40, 0xda60, 0x24)
                 } else {
                     (0xdac0, 0xdae0, 0x1252c)
                 };
-                if da40 {
-                    put(&mut expected, 0x47a00, 0);
-                }
                 put(&mut expected, a, expected_address);
                 put(&mut expected, n, size as usize);
                 expected[f] |= 0x10;
