@@ -10578,6 +10578,8 @@ struct Meter {
     since: std::time::Instant,
     frames: u32,
     #[cfg(feature = "diagnostics")]
+    benchmark: Option<(std::time::Instant, u64)>,
+    #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
@@ -10591,6 +10593,9 @@ impl Meter {
         Meter {
             since: now,
             frames: 0,
+            #[cfg(feature = "diagnostics")]
+            benchmark: crate::asked_for!("VICTORY_VIRTUAL_TEXTURE_BENCHMARK")
+                .then_some((now, 0)),
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
@@ -10607,6 +10612,23 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        // One raw presentation interval per observed frame; calculate
+        // percentiles over a matched scene offline, not by averaging
+        // per-second percentiles. The first frame has no preceding present.
+        #[cfg(feature = "diagnostics")]
+        if let Some((last, count)) = self.benchmark.as_mut() {
+            let now = std::time::Instant::now();
+            if *count != 0 {
+                tracing::info!(
+                    target: "victory_gpu::virtual_texture_benchmark",
+                    present_sample = *count,
+                    interval_ns = now.duration_since(*last).as_nanos() as u64,
+                    "presentation interval"
+                );
+            }
+            *last = now;
+            *count = count.saturating_add(1);
+        }
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -10634,6 +10656,22 @@ impl Meter {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
             PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
         });
+        #[cfg(feature = "diagnostics")]
+        if self.benchmark.is_some() {
+            let memory = host().and_then(|h| h.video_memory());
+            let [local_budget, local_used, nonlocal_budget, nonlocal_used] = memory.unwrap_or_default();
+            tracing::info!(
+                target: "victory_gpu::virtual_texture_benchmark",
+                presents = frames as u64,
+                elapsed_ns = elapsed.as_nanos() as u64,
+                cpu_prepare_us = (cpu * frames * 1e3).round() as u64,
+                cpu_texture_prepare_us = (texture_ms * frames * 1e3).round() as u64,
+                texture_prepared_bytes = (texture_mb * frames * 1e6).round() as u64,
+                dxgi_valid = memory.is_some(),
+                local_budget, local_used, nonlocal_budget, nonlocal_used,
+                "presentation window"
+            );
+        }
         let [back_ms, back_mb] = [0, 1].map(|i| {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
