@@ -166,7 +166,7 @@ fn read_bytes(at: usize, len: usize) -> Option<Vec<u8>> {
         && got == len)
         .then_some(bytes)
 }
-fn writable(at: usize, len: usize) -> bool {
+pub(super) fn writable(at: usize, len: usize) -> bool {
     let Some(end) = at.checked_add(len) else {
         return false;
     };

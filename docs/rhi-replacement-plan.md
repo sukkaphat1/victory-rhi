@@ -632,20 +632,40 @@ entry has an independent, default-off `VICTORY_HOOK_GRAPHICS_*` switch:
 | 0x248D500 | INDEXED_INDIRECT_RING | indexed draw from one ring argument |
 | 0x555E800 | MESH_INDIRECT_RING | standard mesh (kind 10) from one ring argument |
 
-The original code remains for lazy lists, active callback paths, foreign/older
-or census-instrumented list tables, inline packet room, and unsupported
-indirect records. Indirect preflight checks live resource/signature objects,
+The original code remains for foreign/older or census-instrumented list
+tables, inline packet room, and unsupported indirect records. Lazy lists
+and callbacks remain original unless the separate continuation switch below
+is enabled. Indirect preflight checks live resource/signature objects,
 one exact argument and stride, aligned bounds and the original ring base
 identity. No GPU bytes are read to make the admission decision. A successful
 call consumes the graphics (first) lane, retains the second lane and the
 original re-dirty mask, calls the original root/graphics and barrier helpers
 in order, then reads final arguments at the original draw position. Typed
 list methods still own command recording and resource retention. There is no
-fallback after committing context state. The callback and packet fast paths,
-original state-flush bodies, lazy initialization and native ring relocation
-are not replaced by these hooks. CPU fixtures establish supported control
+fallback after committing dirty context state. The packet fast paths,
+original state-flush bodies, lazy initialization body and native ring
+relocation are not replaced by these hooks. CPU fixtures establish supported control
 flow and admission; actual title execution and physical GPU validation are
 still required. This does not close the recording milestone.
+
+`VICTORY_GRAPHICS_CONTINUATION=1` additionally enables the checked
+original lazy initializer call before dirty-lane sampling, and the
+six wrappers' callback continuation. The original lazy body must match
+its fingerprint. The initializer is invoked once; later admission
+failure delegates only with its list already published, never repeating
+initialization. A missing list after the helper is terminal, not a
+fake successful draw. For a callback, the initial first lane and
+shared word address are captured, the original wrapping 0x4000000
+credit is added, the original callback receives its context, mask and
+argument, and the same shared word is debited afterwards. The flush
+selection uses the reloaded first lane and newly published pending
+bits; re-dirty uses the initial first lane, and the final call uses
+the captured list with arguments read after the helpers. If the
+callback clears the lane, pending bits are left untouched. This
+preserves the original recording-thread lifetime and synchronization
+contract; it does not replace the lazy allocator or callback bodies.
+The separate switch and all six wrapper switches remain disabled by
+default until runtime comparison.
 
 ### Guarded close-thread tracker operations
 

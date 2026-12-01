@@ -1,12 +1,16 @@
 //! The retail graphics draw entrypoints, keeping the title's state
 //! flush, barrier and argument ownership protocols in charge. No packet
-//! room is enabled; unknown/lazy lists and callbacks stay original.
+//! room is enabled. Unknown list layouts stay original; separately
+//! gated continuation preserves lazy creation and callback ordering.
 use super::{
     Mode, Site,
     shadow::{self, Shadow},
     tramp::{Jump, ShadowSite},
 };
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
+    Ordering::{Relaxed, SeqCst},
+};
 
 const MASKS: usize = 0x615C3A0;
 const FLUSH_GRAPHICS: usize = 0x32520;
@@ -24,6 +28,12 @@ const INDEXED_SIGNATURE: usize = 0x75E75E0;
 const MESH_SIGNATURE: usize = 0x75E75F8;
 const LIST_AT: usize = 0x127C8;
 const LIST_CONTEXT: usize = 0x12780;
+const LAZY_LIST: usize = 0x188430;
+const SHARED_WORD: usize = 0x12198;
+const CALLBACK_AT: usize = 0x122C0;
+const CALLBACK_ARG: usize = 0x122C8;
+const CALLBACK_CREDIT: u32 = 0x4000000;
+static CONTINUATION: AtomicBool = AtomicBool::new(false);
 
 const DIRECT_ENTRY: &[u8] = &[
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38,
@@ -274,16 +284,39 @@ struct Plan {
     first: u64,
     second: u64,
     tail: Tail,
+    callback: Option<Callback>,
+}
+
+#[derive(Clone, Copy)]
+struct Callback {
+    function: usize,
+    shared: usize,
 }
 
 /// Safety: all original context fields must be live and exclusively
 /// owned by the calling recording thread. Preflight may only read.
+#[cfg(test)]
 unsafe fn prepare(
     ctx: usize,
     tail: Tail,
     masks: [u64; 2],
     list_ok: impl FnOnce(usize) -> bool,
     args_ok: impl FnOnce(Tail) -> bool,
+) -> Option<Plan> {
+    unsafe { prepare_continuation(ctx, tail, masks, false, list_ok, args_ok, |_| false) }
+}
+
+/// Read-only admission. The original context's recording thread owns
+/// the callback and shared-word pointer throughout this call; the
+/// writable probe is not a substitute for that lifetime contract.
+unsafe fn prepare_continuation(
+    ctx: usize,
+    tail: Tail,
+    masks: [u64; 2],
+    callbacks: bool,
+    list_ok: impl FnOnce(usize) -> bool,
+    args_ok: impl FnOnce(Tail) -> bool,
+    shared_ok: impl FnOnce(usize) -> bool,
 ) -> Option<Plan> {
     if ctx == 0 || ctx.checked_add(0x32150).is_none() {
         return None;
@@ -299,11 +332,22 @@ unsafe fn prepare(
         let pending = q(ctx + 0x20) as u64;
         let first = q(ctx + 0x12520) as u64 | (pending & masks[0]);
         let second = q(ctx + 0x12528) as u64 | (pending & masks[1]);
-        // The callback can change the active arguments and dirty state.
-        // Until its ownership contract is replaced, delegate before writes.
-        if first & CALLBACK_BITS != 0 && q(ctx + 0x122C0) != 0 {
-            return None;
-        }
+        let callback = if first & CALLBACK_BITS != 0 && q(ctx + CALLBACK_AT) != 0 {
+            let shared = q(ctx + SHARED_WORD);
+            if !callbacks
+                || shared == 0
+                || shared % std::mem::align_of::<AtomicU32>() != 0
+                || !shared_ok(shared)
+            {
+                return None;
+            }
+            Some(Callback {
+                function: q(ctx + CALLBACK_AT),
+                shared,
+            })
+        } else {
+            None
+        };
         if !args_ok(tail) {
             return None;
         }
@@ -313,6 +357,7 @@ unsafe fn prepare(
             first,
             second,
             tail,
+            callback,
         })
     }
 }
@@ -321,8 +366,27 @@ unsafe fn prepare(
 /// table allocation, tracker transitions and barrier emission.
 /// The shared wrapper preparation, dirty-lane consumption and draw
 /// gate are implemented here, once for all six entrypoints.
+#[cfg(test)]
 unsafe fn execute(
     plan: Plan,
+    flush: impl FnMut(bool, usize, u64),
+    barrier: impl FnOnce(usize),
+    finish: impl FnOnce(usize, Tail),
+) {
+    unsafe {
+        execute_continuation(
+            plan,
+            |_, _, _, _| unreachable!("callback disabled"),
+            flush,
+            barrier,
+            finish,
+        )
+    }
+}
+
+unsafe fn execute_continuation(
+    plan: Plan,
+    invoke: impl FnOnce(usize, usize, u64, usize),
     mut flush: impl FnMut(bool, usize, u64),
     barrier: impl FnOnce(usize),
     finish: impl FnOnce(usize, Tail),
@@ -333,17 +397,30 @@ unsafe fn execute(
         first,
         second,
         tail,
+        callback,
     } = plan;
     unsafe {
         w(ctx + 0x12520, first as usize);
         w(ctx + 0x12528, second as usize);
         w(ctx + 0x20, 0);
-        if first != 0 {
+        let current = if let Some(cb) = callback {
+            // The original captures the shared pointer before the call
+            // and uses that exact word on return, even if the callback
+            // changes the context's pointer. No mutex is held here.
+            let shared = &*(cb.shared as *const AtomicU32);
+            shared.fetch_add(CALLBACK_CREDIT, SeqCst);
+            invoke(cb.function, ctx, first, q(ctx + CALLBACK_ARG));
+            shared.fetch_sub(CALLBACK_CREDIT, SeqCst);
+            q(ctx + 0x12520) as u64
+        } else {
+            first
+        };
+        if current != 0 {
             let pending = q(ctx + 0x20) as u64;
             w(ctx + 0x20, 0);
             w(ctx + 0x12528, q(ctx + 0x12528) | (pending as usize));
             w(ctx + 0x12520, 0);
-            flush(first & GRAPHICS_BITS != 0, ctx, first | pending);
+            flush(current & GRAPHICS_BITS != 0, ctx, current | pending);
         }
         if first & ROOT_REDIRTY != 0 {
             w(ctx + 0x12528, q(ctx + 0x12528) | ROOT_REDIRTY as usize);
@@ -356,17 +433,51 @@ unsafe fn execute(
     }
 }
 
+/// The original initializes a missing list before reading its dirty
+/// lanes. Never repeat that action through a fallback. When the
+/// initializer has published a list, a later original fallback sees
+/// that list and continues at exactly the original post-init branch.
+unsafe fn initialize_if_missing(ctx: usize, initialize: impl FnOnce(usize)) -> bool {
+    if ctx == 0 || ctx.checked_add(0x32150).is_none() {
+        return false;
+    }
+    unsafe {
+        if q(ctx + LIST_AT) == 0 {
+            initialize(ctx + LIST_CONTEXT);
+            if q(ctx + LIST_AT) == 0 {
+                // The original caller has no recoverable null-list path.
+                // Do not run its initializer a second time or fake a draw.
+                return false;
+            }
+        }
+    }
+    true
+}
+
 unsafe fn run(entry: &Entry, ctx: usize, tail: Tail) -> bool {
     let image = BASE.load(Relaxed);
     if image == 0 {
         return false;
     }
     unsafe {
+        let continuation = CONTINUATION.load(Relaxed);
+        if continuation && ctx != 0 && ctx.checked_add(0x32150).is_some() && q(ctx + LIST_AT) == 0 {
+            if !initialize_if_missing(ctx, |l| {
+                let lazy: extern "win64" fn(usize) = std::mem::transmute(image + LAZY_LIST);
+                lazy(l);
+            }) {
+                // The original lazy path already ran; a second call can
+                // duplicate allocator/ring ownership. Fail terminally.
+                eprintln!("VIctory: graphics lazy initializer returned without a list");
+                std::process::abort();
+            }
+        }
         let masks = [q(image + MASKS) as u64, q(image + MASKS + 8) as u64];
-        let Some(plan) = prepare(
+        let Some(plan) = prepare_continuation(
             ctx,
             tail,
             masks,
+            continuation,
             |list| victory_gpu::list::graphics_wrapper_list(list),
             |tail| match tail {
                 Tail::Indexed { .. } => true,
@@ -380,12 +491,17 @@ unsafe fn run(entry: &Entry, ctx: usize, tail: Tail) -> bool {
                         )
                     }),
             },
+            |shared| super::tracker_close::writable(shared, 4),
         ) else {
             entry.fallback.fetch_add(1, Relaxed);
             return false;
         };
-        execute(
+        execute_continuation(
             plan,
+            |function, ctx, mask, arg| {
+                let cb: extern "win64" fn(usize, u64, usize) = std::mem::transmute(function);
+                cb(ctx, mask, arg);
+            },
             |graphics, ctx, mask| {
                 let call: extern "win64" fn(usize, u64) =
                     std::mem::transmute(image + if graphics { FLUSH_GRAPHICS } else { FLUSH_ROOT });
@@ -523,6 +639,13 @@ pub(super) fn install(base: usize, size: usize) {
         return;
     }
     BASE.store(base, Relaxed);
+    let continuation = std::env::var_os("VICTORY_GRAPHICS_CONTINUATION").is_some_and(|v| v == "1");
+    // This installer runs before any future provenance hook on the
+    // lazy entry. The original body is checked, not a guessed helper.
+    CONTINUATION.store(
+        continuation && check((LAZY_LIST, 0x14d, 0x81d513ea11d61330)),
+        Relaxed,
+    );
     for (entry, wrapper) in entries() {
         if Mode::of(entry.site.name) != Mode::On {
             continue;
@@ -693,6 +816,186 @@ mod tests {
             }
             .is_none()
         );
+    }
+
+    #[test]
+    fn graphics44_callback_reloads_lane_and_preserves_original_list_and_credit() {
+        let (_memory, ctx) = fixture();
+        let credit = AtomicU32::new(u32::MAX - 3);
+        let other = AtomicU32::new(7);
+        let shared = &credit as *const _ as usize;
+        let initial = CALLBACK_BITS | ROOT_REDIRTY;
+        let log = RefCell::new(Vec::new());
+        unsafe {
+            w(ctx + SHARED_WORD, shared);
+            w(ctx + CALLBACK_AT, 0x123456);
+            w(ctx + CALLBACK_ARG, 0x987);
+            w(ctx + 0x20, initial as usize);
+            w(ctx + 0x12528, 0x80);
+            let plan = prepare_continuation(
+                ctx,
+                DIRECT_TAIL,
+                [u64::MAX, 0],
+                true,
+                |l| l == 0x1234,
+                |_| true,
+                |p| p == shared,
+            )
+            .unwrap();
+            execute_continuation(
+                plan,
+                |function, c, mask, arg| {
+                    assert_eq!((function, c, mask, arg), (0x123456, ctx, initial, 0x987));
+                    assert_eq!(q(ctx + 0x12520), initial as usize);
+                    assert_eq!(q(ctx + 0x20), 0);
+                    assert_eq!(
+                        credit.load(SeqCst),
+                        (u32::MAX - 3).wrapping_add(CALLBACK_CREDIT)
+                    );
+                    // Original callback may replace both dirty lanes,
+                    // publish pending bits, and update the context pointers.
+                    credit.fetch_add(9, SeqCst);
+                    w(ctx + SHARED_WORD, &other as *const _ as usize);
+                    w(ctx + LIST_AT, 0x4321);
+                    w(ctx + 0x12520, 0x1000);
+                    w(ctx + 0x12528, 0x20);
+                    w(ctx + 0x20, 0x400);
+                    log.borrow_mut().push("callback");
+                },
+                |graphics, c, mask| {
+                    assert_eq!((graphics, c, mask), (false, ctx, 0x1400));
+                    assert_eq!(q(ctx + 0x20), 0);
+                    assert_eq!(q(ctx + 0x12520), 0);
+                    assert_eq!(q(ctx + 0x12528), 0x420);
+                    assert_eq!(credit.load(SeqCst), (u32::MAX - 3).wrapping_add(9));
+                    assert_eq!(other.load(SeqCst), 7);
+                    log.borrow_mut().push("flush");
+                },
+                |l| {
+                    assert_eq!(l, ctx + LIST_CONTEXT);
+                    assert_eq!(q(ctx + 0x12528), 0x420 | ROOT_REDIRTY as usize);
+                    log.borrow_mut().push("barrier");
+                },
+                |l, t| {
+                    assert_eq!((l, t), (0x1234, DIRECT_TAIL));
+                    log.borrow_mut().push("draw");
+                },
+            );
+        }
+        assert_eq!(*log.borrow(), ["callback", "flush", "barrier", "draw"]);
+    }
+
+    #[test]
+    fn graphics44_callback_can_clear_lane_without_consuming_new_pending_word() {
+        let (_memory, ctx) = fixture();
+        let credit = AtomicU32::new(0x10);
+        let log = RefCell::new(Vec::new());
+        unsafe {
+            w(ctx + SHARED_WORD, &credit as *const _ as usize);
+            w(ctx + CALLBACK_AT, 1);
+            w(ctx + 0x20, CALLBACK_BITS as usize);
+            let p = prepare_continuation(
+                ctx,
+                DIRECT_TAIL,
+                [u64::MAX, 0],
+                true,
+                |_| true,
+                |_| true,
+                |_| true,
+            )
+            .unwrap();
+            execute_continuation(
+                p,
+                |_, _, _, _| {
+                    w(ctx + 0x12520, 0);
+                    w(ctx + 0x20, 0x200);
+                    w(ctx + 0x32148, 0);
+                    log.borrow_mut().push("callback");
+                },
+                |_, _, _| panic!("cleared lane does not flush"),
+                |_| {
+                    assert_eq!(q(ctx + 0x20), 0x200);
+                    assert_eq!(credit.load(SeqCst), 0x10);
+                    log.borrow_mut().push("barrier");
+                },
+                |_, _| panic!("callback suppressed draw"),
+            );
+        }
+        assert_eq!(*log.borrow(), ["callback", "barrier"]);
+    }
+
+    #[test]
+    fn graphics44_invalid_callback_word_refuses_before_context_writes() {
+        let (memory, ctx) = fixture();
+        for shared in [0, 1, 0x1000] {
+            unsafe {
+                w(ctx + SHARED_WORD, shared);
+                w(ctx + CALLBACK_AT, 1);
+                w(ctx + 0x20, CALLBACK_BITS as usize);
+            }
+            let before = memory.clone();
+            assert!(
+                unsafe {
+                    prepare_continuation(
+                        ctx,
+                        DIRECT_TAIL,
+                        [u64::MAX, 0],
+                        true,
+                        |_| true,
+                        |_| panic!("invalid callback cannot check arguments"),
+                        |_| false,
+                    )
+                }
+                .is_none()
+            );
+            assert_eq!(memory, before);
+        }
+    }
+
+    #[test]
+    fn graphics44_lazy_runs_once_before_dirty_lane_sampling() {
+        let (_memory, ctx) = fixture();
+        let calls = std::cell::Cell::new(0);
+        unsafe {
+            w(ctx + LIST_AT, 0);
+            assert!(initialize_if_missing(ctx, |l| {
+                assert_eq!(l, ctx + LIST_CONTEXT);
+                calls.set(calls.get() + 1);
+                w(ctx + LIST_AT, 0x1234);
+                w(ctx + 0x20, 0x200);
+            }));
+            assert!(initialize_if_missing(ctx, |_| panic!(
+                "must not initialize existing list"
+            )));
+            // A fallback after lazy success also sees the published list.
+            assert!(
+                prepare_continuation(
+                    ctx,
+                    DIRECT_TAIL,
+                    [u64::MAX, 0],
+                    true,
+                    |_| false,
+                    |_| panic!("foreign list"),
+                    |_| false
+                )
+                .is_none()
+            );
+            let p = prepare_continuation(
+                ctx,
+                DIRECT_TAIL,
+                [u64::MAX, 0],
+                true,
+                |l| l == 0x1234,
+                |_| true,
+                |_| false,
+            )
+            .unwrap();
+            assert_eq!(p.first, 0x200);
+            assert_eq!(calls.get(), 1);
+            w(ctx + LIST_AT, 0);
+            assert!(!initialize_if_missing(ctx, |_| calls.set(calls.get() + 1)));
+            assert_eq!(calls.get(), 2);
+        }
     }
     #[test]
     fn graphics37_exact_indirect_offsets_and_record_bounds() {
