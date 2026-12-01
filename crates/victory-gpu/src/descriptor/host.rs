@@ -5709,14 +5709,15 @@ fn make_twinned_record(
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
-                if copy.tiled.is_some() {
+                if let Some(tiled) = &copy.tiled {
                     // SAFETY: the copy owns this exact native resource.
                     let own = unsafe { texture.GetDesc() };
                     let requested = sparse_srv_range(&own, desc.as_ref());
-                    // There is no completed, pinned range proof here yet.
-                    // Never adjust MostDetailedMip or publish mapped but
-                    // uninitialized texels, including through static slots.
-                    if !sparse_srv_initialized(copy.serial, requested, None) {
+                    // The exact native fence provides initialized coverage.
+                    // Keep admission closed until all descriptor pins,
+                    // fallback and card-written paths are also proven.
+                    if !RESERVED_VIEW_ADMISSION || !sparse_srv_initialized(copy.serial, requested,
+                        Some((copy.serial, tiled.completed_initialized_mask()))) {
                         once!("reserved SRV has no completed initialized range proof");
                         return None;
                     }

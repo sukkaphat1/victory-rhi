@@ -692,6 +692,36 @@ struct Given {
     /// A mapping may have been sent without a usable signal. Keep every
     /// issued lease; do not map over this uncertain resource again.
     failed: bool,
+    // Only the ordinary queue's successful upload signal can establish
+    // initialized coverage. Mapping fences alone cannot do so.
+    initialized: MipInitialization,
+    upload_fence: Option<ID3D12Fence>,
+}
+
+#[derive(Default)]
+struct MipInitialization {
+    first_after: [u64; 16],
+}
+
+impl MipInitialization {
+    fn note(&mut self, mask: u32, after: u64) -> bool {
+        if after == 0 || after == u64::MAX { return false; }
+        let mut changed = false;
+        for (level, first) in self.first_after.iter_mut().enumerate() {
+            if mask & (1 << level) != 0 && (*first == 0 || after < *first) {
+                *first = after;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn completed(&self, finished: u64) -> u32 {
+        if finished == u64::MAX { return 0; }
+        self.first_after.iter().enumerate().fold(0, |mask, (level, &after)| {
+            if mapping_landed(finished, after) { mask | (1 << level) } else { mask }
+        })
+    }
 }
 
 /// A host texture made without memory, and the tiles its levels have been
@@ -897,6 +927,8 @@ impl Tiled {
                 packed: false,
                 leases: Vec::new(),
                 failed: false,
+                initialized: MipInitialization::default(),
+                upload_fence: None,
             }),
             standard,
             standard_widths,
@@ -1066,6 +1098,43 @@ impl Tiled {
             }
         }
         levels & without
+    }
+
+    /// Mapping ownership is not initialization. Used only to capture the
+    /// exact coverage of the full immutable copy at its queue boundary.
+    pub(crate) fn mapped_mask(&self) -> u32 {
+        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        if given.failed { 0 } else { self.every_level() & !self.without_locked(&given, self.every_level()) }
+    }
+
+    /// Called after the same ordinary queue has received the full copy
+    /// and signalled this fence value. Other queue values cannot establish
+    /// coverage, even if their numeric value happens to be higher.
+    pub(crate) fn note_initialized(&self, mask: u32, fence: &ID3D12Fence, after: u64) -> bool {
+        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        if given.failed || mask == 0 || mask & !self.every_level() != 0
+            || self.without_locked(&given, mask) != 0 || after == 0 || after == u64::MAX
+        {
+            return false;
+        }
+        if let Some(prior) = &given.upload_fence {
+            if prior.as_raw() != fence.as_raw() { return false; }
+        } else {
+            given.upload_fence = Some(fence.clone());
+        }
+        given.initialized.note(mask, after)
+    }
+
+    /// Completed, physically initialized mip coverage, not a statement
+    /// that a later source change is already uploaded. No unmapping of a
+    /// live resource may be added without invalidating this evidence.
+    pub(crate) fn completed_initialized_mask(&self) -> u32 {
+        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        if given.failed { return 0; }
+        let Some(fence) = &given.upload_fence else { return 0; };
+        // SAFETY: the fence is retained by this native texture owner.
+        let finished = unsafe { fence.GetCompletedValue() };
+        given.initialized.completed(finished) & !self.without_locked(&given, self.every_level())
     }
 
     /// Gives tiles to the levels of `texture` that both `named` and `may`
@@ -2228,7 +2297,8 @@ void look() {
         STATS[1].fetch_add(TILE, Ordering::Relaxed);
         Tiled {
             standard: vec![1], standard_widths: vec![1], packed: 0, levels: 1, layers: 1, full: TILE,
-            given: Mutex::new(Given { levels: vec![false], packed: false, leases: Vec::new(), failed: false }),
+            given: Mutex::new(Given { levels: vec![false], packed: false, leases: Vec::new(), failed: false,
+                initialized: MipInitialization::default(), upload_fence: None }),
             shown: AtomicU32::new(u32::MAX), held: AtomicU32::new(0),
             card: AtomicU32::new(0), claimed: AtomicU32::new(0),
         }
@@ -2304,6 +2374,23 @@ void look() {
         assert!(!mapping_landed(u64::MAX, 7));
         assert!(!mapping_landed(8, 0));
         assert!(!mapping_landed(u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn virtual_tile_initialization_requires_actual_upload_fence() {
+        let mut proof = MipInitialization::default();
+        assert_eq!(proof.completed(99), 0);
+        assert!(!proof.note(0b100, 0));
+        assert!(!proof.note(0b100, u64::MAX));
+        assert!(proof.note(0b1100, 9));
+        assert_eq!(proof.completed(8), 0);
+        assert_eq!(proof.completed(9), 0b1100);
+        assert!(proof.note(0b0010, 12));
+        assert_eq!(proof.completed(11), 0b1100);
+        assert_eq!(proof.completed(12), 0b1110);
+        assert!(!proof.note(0b1100, 15));
+        assert_eq!(proof.completed(u64::MAX), 0);
+        assert_eq!(proof.completed(100), 0b1110);
     }
 
     #[test]
@@ -2647,6 +2734,8 @@ void look() {
                 packed: false,
                 leases: Vec::new(),
                 failed: false,
+                initialized: MipInitialization::default(),
+                upload_fence: None,
             }),
             shown: AtomicU32::new(u32::MAX),
             held: AtomicU32::new(0),

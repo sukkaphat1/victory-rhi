@@ -3997,7 +3997,11 @@ impl OnDemand {
         };
         let (changed, waiting) = tiled.uploaded(&self.0.texture, held, room(crate::host::host().and_then(|h| h.video_memory())));
         if changed {
-            crate::descriptor::host::levels_changed(memory);
+            if crate::tiles::virtual_streaming() {
+                crate::descriptor::host::levels_changed_after(memory);
+            } else {
+                crate::descriptor::host::levels_changed(memory);
+            }
         }
         if waiting {
             crate::tiles::STATS[9].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

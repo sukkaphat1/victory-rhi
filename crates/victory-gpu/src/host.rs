@@ -7073,7 +7073,7 @@ impl Host {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
             for (_, maps) in &reserved_maps {
-                maps.iter().for_each(crate::texture::PreludeUpload::note_reserved_submitted);
+                maps.iter().for_each(|upload| upload.note_reserved_submitted(&self.fence, *submitted));
             }
             for traffic in ordinary_uploads {
                 crate::texture::note_ordinary_submitted(traffic);
@@ -7135,7 +7135,7 @@ impl Host {
                 }
                 for (run, maps) in &reserved_maps {
                     if group.contains(&firsts[*run]) {
-                        maps.iter().for_each(crate::texture::PreludeUpload::note_reserved_submitted);
+                        maps.iter().for_each(|upload| upload.note_reserved_submitted(&self.fence, *submitted));
                     }
                 }
                 for (run, traffic) in ordinary_uploads.iter().enumerate() {

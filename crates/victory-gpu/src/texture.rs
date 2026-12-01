@@ -1396,7 +1396,7 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
         // Refresh at submission, after all preceding title-memory writes.
         // The prelude records this upload before the list executes and notes
         // exactly the bytes it copied, even when wide texture refresh is on.
-        list.defer_prelude_upload(PreludeUpload { staging: staging.clone(), copy: copy.clone(), reserved: None, reserved_coverage: None, strict: true, strict_source: None });
+        list.defer_prelude_upload(PreludeUpload { staging: staging.clone(), copy: copy.clone(), reserved: None, reserved_coverage: None, reserved_mapped: None, strict: true, strict_source: None });
         list.note_texture_prepared(copy.serial, 0);
         list.first_use(resource as usize);
         UPLOAD_STAGED.set(true);
@@ -1426,7 +1426,7 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
             reserved: Some(Arc::new(ReservedRecording {
                 resource: resource as usize, _pin: pin, on_demand, bake: BAKING.get(),
             })),
-            reserved_coverage: None, strict: false, strict_source: None,
+            reserved_coverage: None, reserved_mapped: None, strict: false, strict_source: None,
         });
         list.note_texture_prepared(copy.serial, 0);
         list.first_use(resource as usize);
@@ -1482,7 +1482,7 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
             };
             staging.expected.store(there, Relaxed);
         }
-        list.defer_prelude_upload(PreludeUpload { staging, copy, reserved: None, reserved_coverage: None, strict: false, strict_source: None });
+        list.defer_prelude_upload(PreludeUpload { staging, copy, reserved: None, reserved_coverage: None, reserved_mapped: None, strict: false, strict_source: None });
         return;
     }
     // The host texture has the staging buffer's contents: only the check
@@ -1629,6 +1629,9 @@ pub(crate) struct PreludeUpload {
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     reserved: Option<Arc<ReservedRecording>>,
     reserved_coverage: Option<ReservedCoverage>,
+    // Fresh per frozen submission occurrence, not shared by the original
+    // recording and every execution of that recording.
+    reserved_mapped: Option<Arc<std::sync::atomic::AtomicU32>>,
     /// A worker/recovery handoff is re-read at submission, and any changed
     /// upload has its own fence-retained immutable source.
     strict: bool,
@@ -1734,10 +1737,18 @@ impl PreludeUpload {
 
     /// Called once for each successfully signalled submission occurrence,
     /// while its exact private upload is still retained by the flight.
-    pub(crate) fn note_reserved_submitted(&self) {
+    pub(crate) fn note_reserved_submitted(&self, fence: &ID3D12Fence, after: u64) {
         if self.reserved.is_some() && self.reserved_coverage.is_some() && self.strict_source.is_some() {
             RESERVED_SUBMITTED_UPLOAD_BYTES.fetch_add(self.staging.bytes, std::sync::atomic::Ordering::Relaxed);
             self.staging.full_upload_traffic().publish(&RESERVED_LOGICAL_UPLOAD);
+            if let (Some(recording), Some(mapped)) = (&self.reserved, &self.reserved_mapped)
+                && let Some(tiled) = recording.on_demand.tiled()
+                && tiled.note_initialized(mapped.load(std::sync::atomic::Ordering::Acquire), fence, after)
+            {
+                // Remake views only after the upload's real submission has
+                // completed. Its exact native fence is checked again there.
+                crate::descriptor::host::levels_changed_after(self.staging.memory as u64);
+            }
         }
     }
 
@@ -1761,6 +1772,9 @@ impl PreludeUpload {
             return;
         }
         let waiting = recording.on_demand.uploaded(held, self.staging.memory as u64);
+        if let Some(mapped) = &self.reserved_mapped {
+            mapped.store(tiled.mapped_mask(), std::sync::atomic::Ordering::Release);
+        }
         if waiting {
             crate::descriptor::host::levels_waiting(self.staging.memory as u64);
         }
@@ -1788,6 +1802,7 @@ impl PreludeUpload {
         }
         self.strict_source = Some((buffer, base));
         self.reserved_coverage = Some(coverage);
+        self.reserved_mapped = Some(Arc::new(std::sync::atomic::AtomicU32::new(0)));
         true
     }
 
