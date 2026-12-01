@@ -22,6 +22,7 @@ mod ring_outer;
 mod ring_handout;
 mod ring_block;
 mod graphics_wrappers;
+mod tracker_close;
 pub mod shadow;
 pub mod snap;
 pub mod tracker_model;
@@ -198,6 +199,7 @@ pub fn install_hooks(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
     ring_block::install(base, size);
     ring_handout::install(base, size);
     graphics_wrappers::install(base, size);
+    tracker_close::install(base, size);
     batch2::install(base, size);
     batch3::install(base, size, tls);
 }
@@ -254,6 +256,9 @@ fn log_summary() {
     }
     if let Some(line) = graphics_wrappers::summary() {
         tracing::info!("title graphics wrappers, since the start: {line}");
+    }
+    if let Some(line) = tracker_close::summary() {
+        tracing::info!("title tracker close, since the start: {line}");
     }
     if let Some(line) = batch2::address_summary() {
         tracing::info!("title context address and allocator query replacements, since the start: {line}");

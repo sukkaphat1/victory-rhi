@@ -646,3 +646,35 @@ original state-flush bodies, lazy initialization and native ring relocation
 are not replaced by these hooks. CPU fixtures establish supported control
 flow and admission; actual title execution and physical GPU validation are
 still required. This does not close the recording milestone.
+
+### Guarded close-thread tracker operations
+
+Four independent default-off switches add the original packet and chain
+epoch invalidation paths and the final-state node and range publication
+paths:
+
+| RVA | Switch suffix | Supported operation |
+|---|---|---|
+| 0x1533190 | TRACK_CLOSE_PACKETS | walk close packets in order |
+| 0x15331D0 | TRACK_CLOSE_CHAINS | invalidate the context epoch in A then B |
+| 0x4DA9960 | TRACK_CLOSE_PUBLISH_NODE | decode packed 9-bit final usages |
+| 0x4DA9C70 | TRACK_CLOSE_PUBLISH_RANGE | write state and epoch to a column |
+
+`VICTORY_HOOK_<suffix>=1` executes the supported replacement; `check`
+executes the original and compares the selected cells (publication compares
+the entire selected column, including untouched cells). Full-span and
+dependent helper fingerprints are required. A bounded preflight refuses
+unknown records, malformed chains, unsupported ranges and invalid memory
+before any mutation. Node publication admits only exactly represented
+single-subresource or ordinary mip/slice columns; unsupported inverse
+range layouts retain the original. The state word uses the existing tracker
+model and live usage table. Invalidation preserves duplicate visits and
+the original packet/chain order.
+
+These leaves keep the existing close-thread caller's ownership and
+serialization contract; memory probes do not establish record lifetime.
+The original resolver still creates and queues the fix-up list, publishes
+the packet, traverses its final-state chain, manages record allocation and
+retirement, and owns shared default-context ordering. No new lock or GPU
+completion is inferred. CPU tests are not title equivalence or a white-flash
+fix; the resolver and complete tracker milestone remain unfinished.
