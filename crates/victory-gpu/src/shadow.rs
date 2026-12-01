@@ -3140,6 +3140,27 @@ impl Shadow {
         self.place.is_some()
     }
 
+    /// Only the established section-owned placements have a native
+    /// resource whose retained COM owner also retains the mapped pages.
+    pub(crate) fn section_backed(&self) -> bool {
+        self.place.as_ref().is_some_and(|p| p.2)
+    }
+
+    /// A direct CBV may name the same section only for a complete,
+    /// 256-byte-aligned view within the logical and physical bounds.
+    /// Do not round into neighbouring guest bytes or create a new alias.
+    pub(crate) fn section_constant_address(&self, address: u64, len: u64) -> Option<u64> {
+        if !self.section_backed() || len == 0 || len > 65536 || !len.is_multiple_of(256) {
+            return None;
+        }
+        let at = self.offset_in(address)?;
+        if at.checked_add(len)? > self.len { return None; }
+        let physical = at.checked_add(self.place.as_ref()?.1)?;
+        if physical.checked_add(len)? > self.width() { return None; }
+        let gpu = self.gpu.checked_add(at)?;
+        (gpu != 0 && gpu.is_multiple_of(256) && gpu.checked_add(len).is_some()).then_some(gpu)
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
@@ -6131,6 +6152,31 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod remap_tests {
     use super::*;
+
+    #[test]
+    fn section_constant31_exact_section_identity_and_bounds() {
+        // Metadata fixture only: never call or release these dummy interfaces.
+        let make = |owned, bias, gpu, width| {
+            let buffer = unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+            let heap = unsafe { std::mem::transmute::<usize, windows::Win32::Graphics::Direct3D12::ID3D12Heap>(8) };
+            let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, 0x10000, 1024);
+            shadow.place = Some((heap, bias, owned));
+            shadow.width.set(width).unwrap();
+            std::mem::ManuallyDrop::new(shadow)
+        };
+        let native = make(true, 256, 0x20100, 1280);
+        assert_eq!(native.section_constant_address(0x10000, 256), Some(0x20100));
+        assert_eq!(native.section_constant_address(0x10300, 256), Some(0x20400));
+        for (at, len) in [(0x10000, 0), (0x10000, 64), (0x10010, 256),
+            (0x0ff00, 256), (0x10300, 512), (0x10400, 256), (0x10000, 65537)] {
+            assert_eq!(native.section_constant_address(at, len), None);
+        }
+        assert_eq!(make(false, 256, 0x20100, 1280).section_constant_address(0x10000, 256), None);
+        assert_eq!(make(true, 256, 0x20100, 1024).section_constant_address(0x10300, 256), None);
+        assert_eq!(make(true, 256, 0x20110, 1280).section_constant_address(0x10000, 256), None);
+        assert_eq!(make(true, 256, u64::MAX - 255, 1280).section_constant_address(0x10000, 256), None);
+        assert_eq!(make(true, 256, 0, 1280).section_constant_address(0x10000, 256), None);
+    }
 
     #[test]
     fn native_source25_selects_exact_section_and_bounds() {

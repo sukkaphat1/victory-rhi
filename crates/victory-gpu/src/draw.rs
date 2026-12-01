@@ -5010,6 +5010,20 @@ impl State {
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        // An owned section already contains the GPU's bytes.
+                        // Only exact aligned views use it; every other case
+                        // retains the existing scratch path.
+                        static SECTION_CBV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                        if *SECTION_CBV.get_or_init(|| std::env::var_os("VICTORY_NATIVE_SECTION_CBV").is_some_and(|v| v == "1"))
+                            && (1..=65536).contains(&size)
+                            && size.is_multiple_of(256)
+                            && let Some(shadow) = crate::shadow::find(address, u64::from(size))
+                            && let Some(gpu) = shadow.section_constant_address(address, u64::from(size))
+                        {
+                            shadow.refresh(list, address, u64::from(size));
+                            host.section_constant_at(index, &shadow.buffer, gpu, size);
+                            continue;
+                        }
                         let Some((buffer, gpu, to, upload)) = list.scratch_held(u64::from(size)) else {
                             host.make_null(index);
                             continue;

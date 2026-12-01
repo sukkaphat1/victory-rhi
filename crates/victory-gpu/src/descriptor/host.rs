@@ -3795,6 +3795,17 @@ impl HostHeap {
     pub(crate) fn constant_at_with_upload(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32, upload: Option<std::sync::Arc<crate::host::UploadReservation>>) {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
+        self.constant_at_owned(index, buffer, gpu, size, upload, holds);
+    }
+
+    /// Section-backed/dedicated copies are never allowed to outlive their
+    /// slot's retained native resource. The legacy scratch opt-out is not
+    /// permission to drop these owners.
+    pub(crate) fn section_constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
+        self.constant_at_owned(index, buffer, gpu, size, None, true);
+    }
+
+    fn constant_at_owned(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32, upload: Option<std::sync::Arc<crate::host::UploadReservation>>, holds: bool) {
         let Some(host) = host() else { return };
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
