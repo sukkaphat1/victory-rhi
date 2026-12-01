@@ -754,18 +754,160 @@ pub(crate) struct PlacedFootprint {
     row_pitch: u32,
 }
 
+/// Byte ranges changed by a texture-to-buffer copy. Both layouts use the
+/// destination footprint's dimensions; the scratch pitch is host aligned.
+/// Only copied blocks (not row/slice padding or untouched texels) land.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NativeReadbackRows {
+    pub(crate) span: u64,
+    pub(crate) size: u64,
+    pub(crate) row: u64,
+    pub(crate) pitch: u64,
+    pub(crate) host_pitch: u64,
+    column: u64,
+    first: u64,
+    rows: u64,
+    slice_rows: u64,
+    slices: u64,
+}
+
+#[cfg(windows)]
+impl NativeReadbackRows {
+    pub(crate) fn ranges(self) -> impl Iterator<Item = (u64, u64, u64)> {
+        (0..self.slices).flat_map(move |z| (0..self.rows).map(move |y| {
+            let line = self.first + z * self.slice_rows + y;
+            (line * self.pitch + self.column, line * self.host_pitch + self.column, self.row)
+        }))
+    }
+}
+
 impl PlacedFootprint {
     /// The texel extent of this placed source/destination footprint.
     pub(crate) fn dimensions(&self) -> (u32, u32, u32) {
         (self.width, self.height, self.depth)
     }
 
+    /// Buffer-to-texture is the reverse of native readback: only the source
+    /// rows actually sampled by the box need to be staged. The driver
+    /// describes the destination plane, including its actual format.
+    #[cfg(windows)]
+    pub(crate) fn native_upload_rows(
+        &self,
+        destination: &windows::Win32::Graphics::Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT,
+        dest_rows: u32, dest_row: u64,
+        origin: [u32; 3], source_box: Option<[u32; 6]>,
+        whole_only: bool,
+    ) -> Option<(Self, NativeReadbackRows)> {
+        if self.format != destination.Format.0 as u32 { return None; }
+        let (element, block) = element(self.format)?;
+        let block = u32::try_from(block).ok()?;
+        let [sw, sh, sd] = [self.width, self.height, self.depth];
+        let [dw, dh, dd] = [destination.Width, destination.Height, destination.Depth];
+        if [sw, sh, sd, dw, dh, dd].contains(&0)
+            || u64::from(dw.div_ceil(block)).checked_mul(element)? != dest_row
+            || dh.div_ceil(block) != dest_rows
+        { return None; }
+        if whole_only && (source_box.is_some() || origin != [0;3] || [sw,sh,sd] != [dw,dh,dd]) {
+            return None;
+        }
+        let [l,t,f,r,b,k] = source_box.unwrap_or([0,0,0,sw,sh,sd]);
+        let [x,y,z] = origin;
+        if l >= r || t >= b || f >= k || r > sw || b > sh || k > sd { return None; }
+        let [w,h,d] = [r-l,b-t,k-f];
+        let [end_x,end_y,end_z] = [x.checked_add(w)?,y.checked_add(h)?,z.checked_add(d)?];
+        if end_x > dw || end_y > dh || end_z > dd { return None; }
+        if ![l,t,x,y].iter().all(|n| n.is_multiple_of(block))
+            || (!w.is_multiple_of(block) && (r != sw || end_x != dw))
+            || (!h.is_multiple_of(block) && (b != sh || end_y != dh))
+        { return None; }
+        let (footprint,[size,full_row,full_rows,pitch]) = self.host_rows()?;
+        if pitch < full_row || full_rows == 0 { return None; }
+        let host_pitch = u64::from(footprint.row_pitch);
+        let span = pitch.checked_mul(full_rows-1)?.checked_add(full_row)?;
+        let slice_rows = u64::from(sh.div_ceil(block));
+        let first = u64::from(f).checked_mul(slice_rows)?.checked_add(u64::from(t/block))?;
+        let rows = u64::from(h.div_ceil(block));
+        let slices = u64::from(d);
+        let column = u64::from(l/block).checked_mul(element)?;
+        let row = u64::from(w.div_ceil(block)).checked_mul(element)?;
+        if column.checked_add(row)? > full_row { return None; }
+        let last = first.checked_add((slices-1).checked_mul(slice_rows)?)?.checked_add(rows-1)?;
+        if last >= full_rows
+            || last.checked_mul(pitch)?.checked_add(column)?.checked_add(row)? > span
+            || last.checked_mul(host_pitch)?.checked_add(column)?.checked_add(row)? > size
+        { return None; }
+        Some((footprint,NativeReadbackRows { span,size,row,pitch,host_pitch,column,first,rows,slice_rows,slices }))
+    }
+
+    /// A native readback plan uses the driver's source-plane footprint, not
+    /// the original texture's packed format or inferred mip dimensions.
+    #[cfg(windows)]
+    pub(crate) fn native_readback_rows(
+        &self,
+        source: &windows::Win32::Graphics::Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT,
+        source_rows: u32, source_row: u64,
+        origin: [u32; 3], source_box: Option<[u32; 6]>,
+        whole_only: bool,
+    ) -> Option<(Self, NativeReadbackRows)> {
+        if self.format != source.Format.0 as u32 { return None; }
+        let (element, block) = element(self.format)?;
+        let block = u32::try_from(block).ok()?;
+        let [sw, sh, sd] = [source.Width, source.Height, source.Depth];
+        let [dw, dh, dd] = [self.width, self.height, self.depth];
+        if [sw, sh, sd, dw, dh, dd].contains(&0)
+            || u64::from(sw.div_ceil(block)).checked_mul(element)? != source_row
+            || sh.div_ceil(block) != source_rows
+        { return None; }
+        if whole_only && (source_box.is_some() || origin != [0; 3] || [sw, sh, sd] != [dw, dh, dd]) {
+            return None;
+        }
+        let [l, t, f, r, b, k] = source_box.unwrap_or([0, 0, 0, sw, sh, sd]);
+        let [x, y, z] = origin;
+        if l >= r || t >= b || f >= k || r > sw || b > sh || k > sd { return None; }
+        let [w, h, d] = [r-l, b-t, k-f];
+        let [end_x, end_y, end_z] = [x.checked_add(w)?, y.checked_add(h)?, z.checked_add(d)?];
+        if end_x > dw || end_y > dh || end_z > dd { return None; }
+        // BC copies start on blocks; non-aligned ends are legal only at
+        // both matching resource edges. Other cases remain unsupported.
+        if ![l, t, x, y].iter().all(|n| n.is_multiple_of(block))
+            || (!w.is_multiple_of(block) && (r != sw || end_x != dw))
+            || (!h.is_multiple_of(block) && (b != sh || end_y != dh))
+        { return None; }
+        let (footprint, [size, full_row, full_rows, pitch]) = self.host_rows()?;
+        if pitch < full_row || full_rows == 0 { return None; }
+        let host_pitch = u64::from(footprint.row_pitch);
+        let span = pitch.checked_mul(full_rows - 1)?.checked_add(full_row)?;
+        let slice_rows = u64::from(dh.div_ceil(block));
+        let first = u64::from(z).checked_mul(slice_rows)?.checked_add(u64::from(y / block))?;
+        let rows = u64::from(h.div_ceil(block));
+        let slices = u64::from(d);
+        let column = u64::from(x / block).checked_mul(element)?;
+        let row = u64::from(w.div_ceil(block)).checked_mul(element)?;
+        if column.checked_add(row)? > full_row { return None; }
+        let last = first.checked_add((slices-1).checked_mul(slice_rows)?)?.checked_add(rows-1)?;
+        if last >= full_rows
+            || last.checked_mul(pitch)?.checked_add(column)?.checked_add(row)? > span
+            || last.checked_mul(host_pitch)?.checked_add(column)?.checked_add(row)? > size
+        { return None; }
+        Some((footprint, NativeReadbackRows { span, size, row, pitch, host_pitch, column, first, rows, slice_rows, slices }))
+    }
+
+    /// Exact full-subresource shape, excluding the title's row pitch.
+    #[cfg(windows)]
+    pub(crate) fn matches_host_shape(&self, host: &windows::Win32::Graphics::Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT) -> bool {
+        self.format == host.Format.0 as u32
+            && self.width == host.Width && self.height == host.Height
+            && self.depth == 1 && host.Depth == 1
+            && self.width != 0 && self.height != 0
+    }
+
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;
-        let lines = u64::from(self.height).div_ceil(block) * u64::from(self.depth);
-        let last = u64::from(self.width).div_ceil(block) * element;
-        Some(u64::from(self.row_pitch) * lines.saturating_sub(1) + last)
+        let lines = u64::from(self.height).div_ceil(block).checked_mul(u64::from(self.depth))?;
+        let last = u64::from(self.width).div_ceil(block).checked_mul(element)?;
+        u64::from(self.row_pitch).checked_mul(lines.saturating_sub(1))?.checked_add(last)
     }
 
     /// For a read back through a host buffer: this footprint at offset 0
@@ -774,15 +916,15 @@ impl PlacedFootprint {
     /// rows, and the title's own pitch.
     pub(crate) fn host_rows(&self) -> Option<(PlacedFootprint, [u64; 4])> {
         let (element, block) = element(self.format)?;
-        let lines = (u64::from(self.height).div_ceil(block) * u64::from(self.depth)).max(1);
-        let row = u64::from(self.width).div_ceil(block) * element;
-        let pitch = row.max(1).next_multiple_of(256);
+        let lines = u64::from(self.height).div_ceil(block).checked_mul(u64::from(self.depth))?.max(1);
+        let row = u64::from(self.width).div_ceil(block).checked_mul(element)?;
+        let pitch = row.max(1).checked_next_multiple_of(256)?;
         let host = PlacedFootprint {
             offset: 0,
             row_pitch: u32::try_from(pitch).ok()?,
             ..*self
         };
-        Some((host, [pitch * lines, row, lines, u64::from(self.row_pitch)]))
+        Some((host, [pitch.checked_mul(lines)?, row, lines, u64::from(self.row_pitch)]))
     }
 }
 const _: () = assert!(size_of::<PlacedFootprint>() == 32);
@@ -1214,6 +1356,609 @@ enum Backing {
     },
     /// Memory the title mapped itself, at this address.
     Address(*mut u8),
+    /// A native mapped host buffer returned by the title-buffer allocator
+    /// replacement. Its CPU mapping is the title's address; its GPU address
+    /// and D3D12 resource are the same allocation.
+    #[cfg(windows)]
+    Native {
+        owner: std::sync::Arc<NativeTitleBuffer>,
+        offset: usize,
+    },
+}
+
+/// One allocation made by the original title-buffer interface, backed by a
+/// native host buffer. The mapped pointer is returned to the title and the
+/// same resource is used by Shadow and every GPU consumer.
+#[cfg(windows)]
+pub(crate) struct NativeTitleBuffer {
+    backing: NativeHostBacking,
+    pub(crate) data: *mut u8,
+    pub(crate) gpu: u64,
+    pub(crate) size: u64,
+    // Actual mapped resource width, including private alignment padding.
+    physical: u64,
+    pub(crate) cpu: usize,
+    pub(crate) mapped: usize,
+    /// Unique publication identity, never reused with the CPU address.
+    pub(crate) generation: u64,
+    constructor_thread: std::thread::ThreadId,
+    constructed: std::sync::atomic::AtomicBool,
+    destroying: std::sync::atomic::AtomicBool,
+    memory_class: u32,
+    primary_out: usize,
+    primary_width: u64,
+    // The actual device 0x428 output for the initializing object. This is
+    // not inferred from a later address-only lookup.
+    primary_resource: std::sync::atomic::AtomicUsize,
+    // Kept by the underlying heap notice until actual mapping unmap, even
+    // if a descriptor holds only a COM resource and no NativeTitleBuffer.
+    mapping_lifetime: std::sync::Weak<()>,
+}
+
+#[cfg(windows)]
+enum NativeHostBacking {
+    D3D12(windows::Win32::Graphics::Direct3D12::ID3D12Resource),
+    // CPU fixture uses the same real section notice without forging a
+    // D3D12 interface or initializing a device.
+    #[cfg(test)]
+    CpuNotice { _notice: windows::core::IUnknown },
+}
+
+#[cfg(windows)]
+unsafe impl Send for NativeTitleBuffer {}
+#[cfg(windows)]
+unsafe impl Sync for NativeTitleBuffer {}
+
+// A pooled buffer is persistently mapped until its final COM Release,
+// not just until the last Resource/Shadow wrapper goes away. Descriptor
+// slots can hold the native COM resource without holding this Rust Arc.
+// A section-backed buffer instead retains its heap's mapping notice.
+// Neither kind may unmap on destruction of this wrapper.
+
+#[cfg(windows)]
+type NativeTitleBufferMap = std::sync::Mutex<NativeTitleRegistry>;
+
+#[cfg(windows)]
+type NativeTitleRegistry = NativeRegistry<NativeTitleBuffer>;
+
+struct NativeRegistry<T> {
+    live: std::collections::HashMap<usize, std::sync::Arc<T>>,
+    retired: Vec<RetiredNativeRange>,
+}
+
+impl<T> Default for NativeRegistry<T> {
+    fn default() -> Self {
+        Self { live: Default::default(), retired: Vec::new() }
+    }
+}
+
+#[cfg(windows)]
+impl NativeTitleBuffer {
+    pub(crate) fn buffer(&self) -> &windows::Win32::Graphics::Direct3D12::ID3D12Resource {
+        match &self.backing {
+            NativeHostBacking::D3D12(buffer) => buffer,
+            #[cfg(test)]
+            NativeHostBacking::CpuNotice { .. } => panic!("CPU fixture cannot call D3D12"),
+        }
+    }
+
+    pub(crate) fn accessible(&self) -> bool {
+        !self.destroying.load(std::sync::atomic::Ordering::Acquire)
+            && (self.constructed.load(std::sync::atomic::Ordering::Acquire)
+                || self.constructor_thread == std::thread::current().id())
+    }
+}
+
+/// A logical free is not the physical unmap. Until the heap's mapping
+/// notice releases and the unmap succeeds, this range is not an original
+/// allocator pointer and cannot be admitted as a new address Resource.
+struct RetiredNativeRange {
+    cpu: usize,
+    physical: u64,
+    lifetime: std::sync::Weak<()>,
+}
+
+fn retired_native_overlap(retired: &mut Vec<RetiredNativeRange>, address: usize, len: u64) -> bool {
+    retired.retain(|r| r.lifetime.strong_count() != 0);
+    let Some(end) = usize::try_from(len).ok().and_then(|n| address.checked_add(n)) else {
+        return true;
+    };
+    len != 0 && retired.iter().any(|r| {
+        r.cpu < end && usize::try_from(r.physical).ok()
+            .and_then(|n| r.cpu.checked_add(n)).is_none_or(|limit| address < limit)
+    })
+}
+
+#[cfg(windows)]
+fn native_title_buffers() -> &'static NativeTitleBufferMap {
+    static BUFFERS: std::sync::OnceLock<NativeTitleBufferMap> = std::sync::OnceLock::new();
+    BUFFERS.get_or_init(Default::default)
+}
+
+#[cfg(windows)]
+static NATIVE_TITLE_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+pub(crate) fn native_title_used() -> bool {
+    NATIVE_TITLE_USED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Both allocation and hook installation use the same admission gate.
+/// A pointer may escape only once all raw CPU/GPU consumers are proved.
+#[cfg(windows)]
+pub const fn native_title_admission_ready() -> bool {
+    const COMMAND_POSITION_CPU_CONTRACT_COMPLETE: bool = false;
+    COMMAND_POSITION_CPU_CONTRACT_COMPLETE
+}
+
+/// A constructor owns this exact generation until its original result is
+/// known. Dropping an uncommitted ticket rolls back only its own allocation;
+/// the original failure branch may already have released it.
+#[cfg(windows)]
+pub struct NativeTitleConstruction(Option<std::sync::Arc<NativeTitleBuffer>>);
+
+#[cfg(windows)]
+impl NativeTitleConstruction {
+    pub fn pointer(&self) -> usize {
+        self.0.as_ref().map_or(0, |owner| owner.cpu)
+    }
+
+    /// Constructor failure has its own checked callsite, and may free only
+    /// the allocation from this constructor's ticket.
+    pub fn failure_lease(&self) -> Option<NativeTitleDestruction> {
+        self.0.as_ref().map(|owner| NativeTitleDestruction(owner.clone()))
+    }
+
+    /// Publish only the resource actually returned by the checked original
+    /// constructor. The same allocation must still own the registry entry
+    /// and the original constructor's CPU pointer, not a later alias.
+    pub fn commit(mut self, cpu: usize, resource: usize, width: u64) -> bool {
+        let Some(owner) = self.0.as_ref() else { return false; };
+        let registry = native_title_buffers().lock().unwrap_or_else(|e| e.into_inner());
+        if cpu != owner.cpu || resource == 0 || width != owner.primary_width || !owner.accessible()
+            || owner.primary_resource.load(std::sync::atomic::Ordering::Acquire) != resource
+            || !registry.live.get(&cpu).is_some_and(|live| std::sync::Arc::ptr_eq(live, owner))
+            || !crate::shadow::native_resource_owner(resource, cpu as u64, Some(width))
+                .is_some_and(|registered| std::sync::Arc::ptr_eq(&registered, owner))
+        {
+            return false;
+        }
+        owner.constructed.store(true, std::sync::atomic::Ordering::Release);
+        drop(registry);
+        self.0.take();
+        true
+    }
+}
+
+#[cfg(windows)]
+impl Drop for NativeTitleConstruction {
+    fn drop(&mut self) {
+        let Some(owner) = self.0.take() else { return; };
+        let mut registry = native_title_buffers().lock().unwrap_or_else(|e| e.into_inner());
+        if retire_exact_native(&mut registry, &owner) {
+            drop(registry);
+            finish_native_free(owner);
+        }
+    }
+}
+
+/// Replaces the original default-memory allocation for supported title
+/// buffers. The RHI hook has already filtered to memory classes 2/3 and
+/// applied the original size/alignment rounding. The title's CPU pointer and
+/// remapped address are both registered before its resource constructor.
+#[cfg(windows)]
+pub fn allocate_native_title_buffer(
+    size: u64,
+    alignment: u64,
+    remap_cpu: u64,
+    remap_size: u64,
+    remap_gpu: u64,
+    memory_class: u32,
+    primary_out: usize,
+    primary_width: u64,
+) -> Option<NativeTitleConstruction> {
+    // The RHI hook has already filtered the exact buffer callsite, selected
+    // memory class 2/3, and applied the allocator's size/alignment rounding.
+    // Keep the experiment opt-in; otherwise the original XMem path runs.
+    // Raw CPU transforms (rectangle expansion, movie planes and texture
+    // staging) can follow GPU writes inside a single original recording.
+    // Their command-position implementation and original caller coverage
+    // are required before a native pointer can escape to the title. The
+    // original allocator remains in charge even with the pool flag set.
+    if !matches!(memory_class, 2 | 3) || primary_out == 0 || primary_width == 0 || primary_width > size
+        || !native_title_request_ok(size, alignment,
+        native_title_admission_ready() && crate::pool::native_title_on()) {
+        return None;
+    }
+    let host = crate::host::host()?;
+    // D3D12 CBVs round up to 256 bytes. Keep the guest's logical extent
+    // separately and reserve the padded physical bytes before publication.
+    let width = size.checked_next_multiple_of(256)?;
+    let physical_width = width.checked_next_multiple_of(65536)?;
+    let admit = |cpu: u64| native_title_guest_range(
+        cpu, physical_width, alignment, remap_cpu, remap_size, remap_gpu
+    ).is_some();
+    // Only publish backing with an explicit mapping lifetime and a bounded
+    // section budget. Driver Map pointers cannot prove when their address
+    // stops naming this allocation (and may exceed the title's 40-bit VA).
+    // A refused section placement leaves the original allocator in charge.
+    let (buffer, data, mapping_lifetime) =
+        crate::port::allocate_owned_title_buffer(&host.device, width, admit)?;
+    // SAFETY: a live buffer placed over the owned section.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let physical = unsafe { buffer.GetDesc() }.Width;
+    if physical < width || gpu == 0 || gpu.checked_add(physical).is_none() {
+        return None;
+    }
+    let cpu = data as usize;
+    let mapped = native_title_guest_range(cpu as u64, physical, alignment, remap_cpu, remap_size, remap_gpu)? as usize;
+    publish_native_title_buffer(NativeHostBacking::D3D12(buffer), cpu, mapped, gpu, size, physical,
+        mapping_lifetime, memory_class, primary_out, primary_width)
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn publish_native_title_buffer(
+    backing: NativeHostBacking, cpu: usize, mapped: usize, gpu: u64, size: u64, physical: u64,
+    mapping_lifetime: std::sync::Weak<()>, memory_class: u32, primary_out: usize, primary_width: u64,
+) -> Option<NativeTitleConstruction> {
+    static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let generation = NEXT_GENERATION.fetch_update(
+        std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed,
+        |n| n.checked_add(1),
+    ).ok()?;
+    let owner = std::sync::Arc::new(NativeTitleBuffer {
+        backing,
+        data: cpu as *mut u8,
+        gpu,
+        size,
+        physical,
+        cpu,
+        mapped,
+        generation,
+        constructor_thread: std::thread::current().id(),
+        constructed: std::sync::atomic::AtomicBool::new(false),
+        destroying: std::sync::atomic::AtomicBool::new(false),
+        memory_class,
+        primary_out,
+        primary_width,
+        primary_resource: std::sync::atomic::AtomicUsize::new(0),
+        mapping_lifetime,
+    });
+    let mut buffers = native_title_buffers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    buffers.live
+        .try_reserve(if mapped == cpu { 1 } else { 2 })
+        .ok()?;
+    // Reserve retirement capacity before any title pointer escapes. The
+    // original free is infallible; it must never need to allocate a ticket.
+    let live_count = buffers.live.len();
+    buffers.retired.try_reserve(live_count.checked_add(1)?).ok()?;
+    // The admitted remap is identity. Reject any intersection, not merely
+    // equal base keys: a mapping must have one canonical native owner.
+    if retired_native_overlap(&mut buffers.retired, cpu, physical)
+        || !matches!(native_title_range(&buffers.live, cpu, physical, |o| (o.cpu, o.size, o.physical)), NativeRange::Unknown)
+        || (mapped != cpu && buffers.live.contains_key(&mapped)) {
+        return None;
+    }
+    buffers.live.insert(cpu, owner.clone());
+    if mapped != cpu {
+        buffers.live.insert(mapped, owner.clone());
+    }
+    NATIVE_TITLE_USED.store(true, std::sync::atomic::Ordering::Release);
+    Some(NativeTitleConstruction(Some(owner)))
+}
+
+#[cfg(windows)]
+fn native_title_buffer_at(buffers: &mut NativeTitleRegistry, address: usize, len: u64) -> NativeRange<NativeTitleBuffer> {
+    native_registry_lease(buffers, address, len,
+        |owner| (owner.cpu, owner.size, owner.physical), NativeTitleBuffer::accessible)
+}
+
+/// Native allocations have one canonical CPU range. An address inside it
+/// can be an original Resource alias, not a new owner. Reject a request
+/// crossing an allocation boundary; never publish a borrowed pointer for
+/// a partially owned native allocation.
+pub(crate) enum NativeRange<T> {
+    Unknown,
+    Owned(std::sync::Arc<T>, usize),
+    Conflict,
+}
+
+fn native_registry_lease<T>(
+    registry: &mut NativeRegistry<T>, address: usize, len: u64,
+    extent: impl Fn(&T) -> (usize, u64, u64),
+    accessible: impl Fn(&T) -> bool,
+) -> NativeRange<T> {
+    if retired_native_overlap(&mut registry.retired, address, len) {
+        return NativeRange::Conflict;
+    }
+    match native_title_range(&registry.live, address, len, extent) {
+        NativeRange::Owned(owner, _) if !accessible(&owner) => NativeRange::Conflict,
+        other => other,
+    }
+}
+
+/// Acquire the exact live allocation under the allocator lock. Free either
+/// precedes this operation (Conflict) or follows the strong owner lease.
+/// The lease, not a second address lookup, must select a Resource/Shadow.
+/// In particular an allocation's numeric address cannot serve as identity.
+#[cfg(windows)]
+pub(crate) fn native_title_lease(address: u64, len: u64) -> NativeRange<NativeTitleBuffer> {
+    if !native_title_used() { return NativeRange::Unknown; }
+    let Ok(at) = usize::try_from(address) else { return NativeRange::Conflict; };
+    let mut registry = native_title_buffers().lock().unwrap_or_else(|e| e.into_inner());
+    native_title_buffer_at(&mut registry, at, len.max(1))
+}
+
+fn native_title_range<T>(
+    buffers: &std::collections::HashMap<usize, std::sync::Arc<T>>,
+    address: usize,
+    len: u64,
+    extent: impl Fn(&T) -> (usize, u64, u64),
+) -> NativeRange<T> {
+    let Some(end) = usize::try_from(len).ok().and_then(|n| address.checked_add(n)) else {
+        return NativeRange::Conflict;
+    };
+    if len == 0 { return NativeRange::Conflict; }
+    let mut found = NativeRange::Unknown;
+    for (&key, owner) in buffers {
+        let (base, size, physical) = extent(owner);
+        if key != base || size == 0 { continue; }
+        let Some(limit) = usize::try_from(physical).ok().and_then(|n| base.checked_add(n)) else {
+            return NativeRange::Conflict;
+        };
+        if base < end && address < limit {
+            let Some(logical_end) = usize::try_from(size).ok().and_then(|n| base.checked_add(n)) else {
+                return NativeRange::Conflict;
+            };
+            if !matches!(found, NativeRange::Unknown) || address < base || end > logical_end || logical_end > limit {
+                return NativeRange::Conflict;
+            }
+            found = NativeRange::Owned(owner.clone(), address - base);
+        }
+    }
+    found
+}
+
+/// Raw deferred CPU operations have no Resource pointer. Pin every live
+/// native allocation intersecting their range before the title can free it.
+/// A copy can cross allocation boundaries or start outside native memory.
+#[cfg(windows)]
+pub(crate) fn native_title_range_owners(address: usize, len: usize) -> Option<Vec<std::sync::Arc<NativeTitleBuffer>>> {
+    if !NATIVE_TITLE_USED.load(std::sync::atomic::Ordering::Acquire) || len == 0 {
+        return Some(Vec::new());
+    }
+    let mut buffers = native_title_buffers().lock().unwrap_or_else(|e| e.into_inner());
+    // Reject a new raw deferred read/write after logical free rather than
+    // treating a retired mapping as ordinary CPU memory. Capture all live
+    // owners in the same critical section as the retirement check.
+    address.checked_add(len)?;
+    if retired_native_overlap(&mut buffers.retired, address, len as u64) { return None; }
+    let owners = native_title_intersecting_owners(&buffers.live, address, len, |owner| (owner.cpu, owner.physical));
+    owners.iter().all(|owner| owner.accessible()).then_some(owners)
+}
+
+fn native_title_intersecting_owners<T>(
+    buffers: &std::collections::HashMap<usize, std::sync::Arc<T>>,
+    address: usize,
+    len: usize,
+    extent: impl Fn(&T) -> (usize, u64),
+) -> Vec<std::sync::Arc<T>> {
+    let Some(end) = address.checked_add(len) else { return Vec::new(); };
+    if len == 0 { return Vec::new(); }
+    buffers.iter().filter_map(|(&key, owner)| {
+        let (base, size) = extent(owner);
+        // Registry aliases must not acquire duplicate references. Native
+        // allocation admission currently requires CPU and mapped identity.
+        if key != base || size == 0 { return None; }
+        let limit = base.checked_add(usize::try_from(size).ok()?)?;
+        (base < end && address < limit).then(|| owner.clone())
+    }).collect()
+}
+
+/// The title's address arithmetic is preserved. A different CPU/GPU
+/// alias would require proof that raw CPU consumers can dereference both
+/// aliases; do not manufacture such an alias in the native allocation.
+fn native_title_guest_range(
+    cpu: u64, size: u64, alignment: u64,
+    remap_cpu: u64, remap_size: u64, remap_gpu: u64,
+) -> Option<u64> {
+    if cpu == 0 || size == 0 || alignment == 0 || !cpu.is_multiple_of(alignment) { return None; }
+    let end = cpu.checked_add(size)?;
+    if end > 1u64 << 40 { return None; }
+    let remap_end = remap_cpu.checked_add(remap_size)?;
+    if remap_size != 0 && cpu < remap_end && remap_cpu < end {
+        if cpu < remap_cpu || end > remap_end || remap_gpu != remap_cpu { return None; }
+    }
+    let mapped = native_title_alias(cpu, remap_cpu, remap_size, remap_gpu);
+    (mapped == cpu).then_some(mapped)
+}
+
+/// The address passed to the title's resource constructor: the CPU pointer,
+/// translated only when it lies inside the title's current remap window.
+fn native_title_alias(cpu: u64, remap_cpu: u64, remap_size: u64, remap_gpu: u64) -> u64 {
+    // Match 0x6DC20 exactly: `remap_cpu > cpu` or wrapped
+    // `remap_cpu + remap_size <= cpu` leaves the pointer alone; otherwise
+    // the GPU base is added to the CPU-relative offset (both additions wrap).
+    let end = remap_cpu.wrapping_add(remap_size);
+    if remap_cpu > cpu || end <= cpu {
+        cpu
+    } else {
+        remap_gpu.wrapping_add(cpu.wrapping_sub(remap_cpu))
+    }
+}
+
+fn native_title_request_ok(size: u64, alignment: u64, enabled: bool) -> bool {
+    enabled
+        && size != 0
+        && size <= crate::pool::native_title_max_width()
+        && alignment >= 16
+        && alignment.is_power_of_two()
+        && alignment <= 128
+}
+
+/// The original GPU allocator's matching free. Only allocations made by our
+/// wrapper are removed; every other pointer remains on the original path.
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+pub enum NativeTitleFree {
+    Original,
+    Released,
+    InvalidNative,
+}
+
+#[cfg(windows)]
+fn native_free_route<T>(
+    live: &std::collections::HashMap<usize, std::sync::Arc<T>>,
+    retired: &mut Vec<RetiredNativeRange>,
+    memory_class: u32,
+    cpu: usize,
+    extent: impl Fn(&T) -> (usize, u64, u64),
+) -> NativeTitleFree {
+    if cpu == 0 || cpu == usize::MAX { return NativeTitleFree::Original; }
+    if live.contains_key(&cpu) {
+        // Both admitted classes go to the same original heap. Do not
+        // consume a live owner through the low-class original free.
+        return if native_free_class(memory_class) { NativeTitleFree::Released }
+            else { NativeTitleFree::InvalidNative };
+    }
+    if retired_native_overlap(retired, cpu, 1)
+        || !matches!(native_title_range(live, cpu, 1, extent), NativeRange::Unknown)
+    { NativeTitleFree::InvalidNative } else { NativeTitleFree::Original }
+}
+
+/// Original 0x1086B0 compares BL, not EBX. The destructor sets only CL,
+/// and its low byte can carry the original owned-memory flag as well.
+/// Preserve the original high-heap branch while requiring our admitted
+/// low-two-bit memory class.
+fn native_free_class(memory_class: u32) -> bool {
+    matches!(memory_class & 3, 2 | 3)
+}
+
+/// Captures the exact allocation before the original destructor releases
+/// its Resource. The subsequent raw pointer free must name this generation.
+#[cfg(windows)]
+#[derive(Clone)]
+pub struct NativeTitleDestruction(std::sync::Arc<NativeTitleBuffer>);
+
+#[cfg(windows)]
+pub fn native_title_destruction(resource: usize, cpu: usize, memory_class: u32) -> Option<NativeTitleDestruction> {
+    if !native_title_used() || resource == 0 || cpu == 0 { return None; }
+    let mut registry = native_title_buffers().lock().unwrap_or_else(|e| e.into_inner());
+    let NativeRange::Owned(owner, 0) = native_title_buffer_at(&mut registry, cpu, 1) else { return None; };
+    if !owner.constructed.load(std::sync::atomic::Ordering::Acquire)
+        || memory_class & 3 != owner.memory_class
+        || owner.primary_resource.load(std::sync::atomic::Ordering::Acquire) != resource
+        || !crate::shadow::native_resource_owner(resource, cpu as u64, Some(owner.primary_width))
+            .is_some_and(|registered| std::sync::Arc::ptr_eq(&registered, &owner))
+    {
+        return None;
+    }
+    // Prevent new address-only bindings as soon as destruction begins,
+    // not just when the original function reaches its later raw free.
+    owner.destroying.store(true, std::sync::atomic::Ordering::Release);
+    Some(NativeTitleDestruction(owner))
+}
+
+/// The checked destructor has no exact primary Resource lease. An ordinary
+/// pointer still belongs to the original free path, but an address match
+/// alone cannot authorize retirement of a native allocation.
+#[cfg(windows)]
+pub fn native_title_unowned_destruction(memory_class: u32, cpu: usize) -> NativeTitleFree {
+    if !native_title_used() { return NativeTitleFree::Original; }
+    let mut registry = native_title_buffers().lock().unwrap_or_else(|e| e.into_inner());
+    let NativeRegistry { live, retired } = &mut *registry;
+    unowned_destructor_route(native_free_route(live, retired, memory_class, cpu, |o| (o.cpu, o.size, o.physical)))
+}
+
+fn unowned_destructor_route(route: NativeTitleFree) -> NativeTitleFree {
+    match route {
+        NativeTitleFree::Original => NativeTitleFree::Original,
+        _ => NativeTitleFree::InvalidNative,
+    }
+}
+
+#[cfg(windows)]
+impl NativeTitleDestruction {
+    pub fn release(&self, memory_class: u32, cpu: usize) -> NativeTitleFree {
+        if cpu != self.0.cpu || memory_class & 3 != self.0.memory_class {
+            return NativeTitleFree::InvalidNative;
+        }
+        let mut buffers = native_title_buffers().lock().unwrap_or_else(|e| e.into_inner());
+        if !retire_exact_native(&mut buffers, &self.0) {
+            return NativeTitleFree::InvalidNative;
+        }
+        drop(buffers);
+        finish_native_free(self.0.clone());
+        NativeTitleFree::Released
+    }
+}
+
+#[cfg(windows)]
+fn retire_exact_native(buffers: &mut NativeTitleRegistry, owner: &std::sync::Arc<NativeTitleBuffer>) -> bool {
+    let retired = retire_registry_owner(buffers, owner, |o| (o.cpu, o.mapped, o.physical, o.mapping_lifetime.clone()));
+    if retired {
+        owner.destroying.store(true, std::sync::atomic::Ordering::Release);
+    }
+    retired
+}
+
+fn retire_registry_owner<T>(
+    buffers: &mut NativeRegistry<T>, owner: &std::sync::Arc<T>,
+    extent: impl FnOnce(&T) -> (usize, usize, u64, std::sync::Weak<()>),
+) -> bool {
+    let (cpu, mapped, physical, lifetime) = extent(owner);
+    if !remove_exact_native_aliases(&mut buffers.live, cpu, owner, |_| (cpu, mapped)) {
+        return false;
+    }
+    buffers.retired.push(RetiredNativeRange {
+        cpu, physical, lifetime,
+    });
+    true
+}
+
+#[cfg(windows)]
+fn finish_native_free(owner: std::sync::Arc<NativeTitleBuffer>) {
+    // Logical free invalidates CPU-address caches and readback tickets
+    // before the native memory can be reused. The mapping remains held
+    // by recorded commands and native resources through completion.
+    crate::descriptor::forget_native_records(owner.generation);
+    crate::watch::title_memory_freed(owner.cpu, owner.physical as usize);
+    crate::host::retire(owner);
+}
+
+fn remove_exact_native_aliases<T>(
+    buffers: &mut std::collections::HashMap<usize, std::sync::Arc<T>>,
+    address: usize,
+    expected: &std::sync::Arc<T>,
+    aliases: impl FnOnce(&T) -> (usize, usize),
+) -> bool {
+    if !buffers.get(&address).is_some_and(|owner| std::sync::Arc::ptr_eq(owner, expected)) {
+        return false;
+    }
+    remove_native_title_aliases(buffers, address, aliases)
+}
+
+fn remove_native_title_aliases<T>(
+    buffers: &mut std::collections::HashMap<usize, std::sync::Arc<T>>,
+    address: usize,
+    aliases: impl FnOnce(&T) -> (usize, usize),
+) -> bool {
+    let Some(owner) = buffers.get(&address) else {
+        return false;
+    };
+    let (cpu, mapped) = aliases(owner);
+    if address != cpu && address != mapped
+        || !buffers.get(&cpu).is_some_and(|o| std::sync::Arc::ptr_eq(owner, o))
+        || !buffers.get(&mapped).is_some_and(|o| std::sync::Arc::ptr_eq(owner, o))
+    {
+        return false;
+    }
+    buffers.remove(&cpu);
+    buffers.remove(&mapped);
+    true
 }
 
 impl Drop for Backing {
@@ -3259,6 +4004,14 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     (r.desc.dimension == BUFFER).then(|| (r.data(), r.desc.width))
 }
 
+#[cfg(windows)]
+pub(crate) fn native_title_resource(this: This) -> bool {
+    // The ordinary fallback must not probe extra resource pointers while
+    // native allocation is disabled. Publication sets this bit before a
+    // native resource can escape.
+    native_title_used() && !this.is_null() && matches!(resource(this).backing, Backing::Native { .. })
+}
+
 impl Resource {
     fn data(&self) -> *mut u8 {
         match self.backing {
@@ -3272,6 +4025,8 @@ impl Resource {
                     .add(offset as usize)
             },
             Backing::Address(at) => at,
+            #[cfg(windows)]
+            Backing::Native { ref owner, offset } => unsafe { owner.data.add(offset) },
         }
     }
 }
@@ -3342,7 +4097,11 @@ fn hand_out_resource(
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register_resource(
             at, resource.data() as u64, desc.width,
-            matches!(resource.backing, Backing::Committed(_)),
+            matches!(resource.backing, Backing::Committed(_) | Backing::Native { .. }),
+            match &resource.backing {
+                Backing::Native { owner, .. } => Some(owner.clone()),
+                _ => None,
+            },
         );
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
@@ -3351,6 +4110,17 @@ fn hand_out_resource(
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
+        if let Backing::Native { owner, .. } = &self.backing {
+            // The primary pointer is only an identity while this exact
+            // Resource lives. A later alias might reuse its Box address.
+            // A destructor that already acquired a strong lease is not
+            // affected by this removal.
+            let address = std::ptr::from_ref::<Resource>(self) as usize;
+            let _ = owner.primary_resource.compare_exchange(
+                address, 0, std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            );
+        }
         // Out of the table of textures first: the sweep looks at the ones
         // in it, under its lock.
         if self.desc.dimension != BUFFER {
@@ -3550,6 +4320,56 @@ pub(crate) extern "system" fn create_at_address(
         creation_nodes: 1,
         visible_nodes: 1,
     };
+    // A buffer allocated by the original title allocator may already be a
+    // native host resource. Return the same resource through the ordinary
+    // Resource object so descriptors, recording and lifetime code keep the
+    // exact allocation identity. Unknown addresses keep the original path.
+    if native_title_used() {
+        // The original allocation's free cannot retire it between alias
+        // classification and registration of this Resource. No other path
+        // holds the shadow registry while acquiring this allocator lock.
+        let mut buffers = native_title_buffers().lock().unwrap_or_else(|e| e.into_inner());
+        let len = if desc.dimension == BUFFER { desc.width }
+            else { footprint(&desc).map_or(1, |f| f.size.max(1)) };
+        match native_title_buffer_at(&mut buffers, address as usize, len) {
+            NativeRange::Owned(owner, offset) => {
+                // This allocation interface has no texture-layout contract.
+                // Never let a texture alias become an unowned CPU fallback.
+                if desc.dimension != BUFFER { return E_INVALIDARG; }
+                let pending_primary = !owner.constructed.load(std::sync::atomic::Ordering::Acquire);
+                if pending_primary && (offset != 0 || len != owner.primary_width || layout != u32::MAX || out as usize != owner.primary_out
+                    || owner.primary_resource.load(std::sync::atomic::Ordering::Acquire) != 0)
+                {
+                    return E_INVALIDARG;
+                }
+                let result = hand_out_resource(
+                    desc,
+                    // Keep the guest-visible heap properties identical to the
+                    // original default-memory XMem allocation. CUSTOM/WRITE_BACK
+                    // is only the private host backing used by D3D12.
+                    DEFAULT,
+                    0,
+                    Backing::Native { owner: owner.clone(), offset },
+                    COMMON,
+                    clear,
+                    iid,
+                    out,
+                );
+                if pending_primary && result == S_OK && !out.is_null() {
+                    // SAFETY: successful hand_out_resource wrote one Resource
+                    // to the caller's output. No reference is transferred here.
+                    let primary = unsafe { out.read() } as usize;
+                    let _ = owner.primary_resource.compare_exchange(
+                        0, primary, std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    );
+                }
+                return result;
+            }
+            NativeRange::Conflict => return E_INVALIDARG,
+            NativeRange::Unknown => {}
+        }
+    }
     hand_out_resource(
         desc,
         DEFAULT,
@@ -3674,6 +4494,15 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    // This is a texture-layout cache, not a native buffer lease. The
+    // constructor rejects buffer-backed texture aliases, so its cache-hit
+    // path must obey the same contract before returning an old Resource.
+    if native_title_used() {
+        let size = placed_bytes(desc).unwrap_or(1);
+        if !matches!(native_title_lease(address, size), NativeRange::Unknown) {
+            return None;
+        }
+    }
     // Words 1 and 13 of the description are the filler of its layout
     // (after the dimension, and at the end): the title leaves there what
     // its stack held, and two views of one texture that differed only in
@@ -3854,7 +4683,13 @@ pub(crate) extern "system" fn custom_heap_properties(
 
 extern "system" fn gpu_address(this: This) -> u64 {
     let r = resource(this);
-    let at = r.data() as u64;
+    let at = match &r.backing {
+        #[cfg(windows)]
+        // The title sees its original console GPU address (the remapped
+        // alias), not the host D3D12 GPU VA used by Shadow's native views.
+        Backing::Native { owner, offset } => (owner.mapped + offset) as u64,
+        _ => r.data() as u64,
+    };
     // The console's GPU addresses fit in 40 bits; its ray-tracing builder
     // refuses others (diagnostics: which memory breaks that).
     #[cfg(feature = "diagnostics")]
@@ -3864,6 +4699,8 @@ extern "system" fn gpu_address(this: This) -> u64 {
             Backing::Committed(ref m) => format!("committed, attributes {:?}", m.attributes),
             Backing::Placed { offset, .. } => format!("placed in a heap at {offset:#x}"),
             Backing::Address(_) => "at a title address".into(),
+            #[cfg(windows)]
+            Backing::Native { .. } => "native mapped title buffer".into(),
         };
         ONCE[usize::from(r.desc.dimension == BUFFER)].call_once(|| {
             tracing::warn!(address = format_args!("{at:#x}"), backing, desc = ?r.desc, "a GPU address above 40 bits")
@@ -3951,10 +4788,409 @@ pub(crate) fn test_buffer(width: u64) -> This {
     out
 }
 
+#[cfg(all(test, windows))]
+pub(crate) fn test_native_recording_buffer() -> (usize, This, std::sync::Weak<()>) {
+    let (cpu, notice, lifetime) = crate::port::native_title_cpu_fixture();
+    let mut primary: This = std::ptr::null();
+    let desc = ResourceDesc {
+        dimension: BUFFER, alignment: 0, width: 256, height: 1,
+        depth_or_array_size: 1, mip_levels: 1, format: 0,
+        sample_count: 1, sample_quality: 0, layout: 1, flags: 0,
+    };
+    let ticket = publish_native_title_buffer(
+        NativeHostBacking::CpuNotice { _notice: notice }, cpu, cpu, 0x100000,
+        512, 65536, lifetime.clone(), 2, (&raw mut primary) as usize, 256,
+    ).unwrap();
+    assert_eq!(create_at_address(std::ptr::null(), cpu as u64, &desc, u32::MAX,
+        std::ptr::null(), &RESOURCE_IIDS[0], &raw mut primary), S_OK);
+    assert!(ticket.commit(cpu, primary as usize, 256));
+    (cpu, primary, lifetime)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn native_upload_rows36_exact_source_box_volume_and_padding() {
+        use windows::Win32::Graphics::{Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT, Dxgi::Common::DXGI_FORMAT};
+        let title = PlacedFootprint { offset: 13, format: 28, width: 8, height: 5, depth: 3, row_pitch: 40 };
+        let dest = D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(28), Width: 10, Height: 10, Depth: 4, RowPitch: 256 };
+        let region = Some([2,1,1,5,3,3]);
+        let (packed,plan) = title.native_upload_rows(&dest,10,40,[1,2,0],region,false).unwrap();
+        assert_eq!((packed.offset,packed.row_pitch,plan.span,plan.size),(0,256,592,3840));
+        let ranges=plan.ranges().collect::<Vec<_>>();
+        assert_eq!(ranges,[(248,1544,12),(288,1800,12),(448,2824,12),(488,3080,12)]);
+        let mut src=vec![0x11;plan.span as usize];
+        let mut scratch=vec![0x55;plan.size as usize];
+        for &(at,to,len) in &ranges {
+            src[at as usize..(at+len) as usize].fill(0x22);
+            scratch[to as usize..(to+len) as usize].copy_from_slice(&src[at as usize..(at+len) as usize]);
+        }
+        for (i,v) in scratch.into_iter().enumerate() {
+            let copied=ranges.iter().any(|&(_,to,len)|(to..to+len).contains(&(i as u64)));
+            assert_eq!(v,if copied{0x22}else{0x55});
+        }
+        assert!(title.native_upload_rows(&dest,10,40,[8,2,0],region,false).is_none());
+        assert!(title.native_upload_rows(&dest,10,40,[1,2,3],region,false).is_none());
+        assert!(title.native_upload_rows(&dest,10,39,[1,2,0],region,false).is_none());
+        assert!(title.native_upload_rows(&dest,10,40,[1,2,0],region,true).is_none());
+        assert!(PlacedFootprint { row_pitch: 31, ..title }.native_upload_rows(&dest,10,40,[0;3],None,false).is_none());
+        assert!(PlacedFootprint { height:u32::MAX,depth:u32::MAX,row_pitch:u32::MAX,..title }.bytes().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_upload_rows36_block_edges_and_whole_plane() {
+        use windows::Win32::Graphics::{Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT, Dxgi::Common::DXGI_FORMAT};
+        let title=PlacedFootprint { offset: 512,format:71,width:7,height:7,depth:1,row_pitch:256 };
+        let dest=D3D12_SUBRESOURCE_FOOTPRINT {Format:DXGI_FORMAT(71),Width:7,Height:7,Depth:1,RowPitch:256};
+        let (_,p)=title.native_upload_rows(&dest,2,16,[4,4,0],Some([4,4,0,7,7,1]),false).unwrap();
+        assert_eq!(p.ranges().collect::<Vec<_>>(),[(264,264,8)]);
+        assert!(title.native_upload_rows(&dest,2,16,[0;3],Some([4,4,0,7,7,1]),false).is_none());
+        assert!(title.native_upload_rows(&dest,2,16,[4,4,0],Some([1,1,0,5,5,1]),false).is_none());
+        let (_,p)=title.native_upload_rows(&dest,2,16,[0;3],None,true).unwrap();
+        assert_eq!(p.ranges().collect::<Vec<_>>(),[(0,0,16),(256,256,16)]);
+        assert!(title.native_upload_rows(&dest,2,16,[0;3],Some([0,0,0,7,7,1]),true).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_readback_full_shape_and_checked_host_extent() {
+        use windows::Win32::Graphics::{Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT, Dxgi::Common::DXGI_FORMAT};
+        let title = PlacedFootprint { offset: 512, format: 28, width: 20, height: 3, depth: 1, row_pitch: 96 };
+        let host = D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(28), Width: 20, Height: 3, Depth: 1, RowPitch: 256 };
+        assert!(title.matches_host_shape(&host));
+        assert_eq!(title.host_rows().unwrap().1, [768, 80, 3, 96]);
+        assert!(!title.matches_host_shape(&D3D12_SUBRESOURCE_FOOTPRINT { Width: 19, ..host }));
+        assert!(!title.matches_host_shape(&D3D12_SUBRESOURCE_FOOTPRINT { Height: 2, ..host }));
+        assert!(!title.matches_host_shape(&D3D12_SUBRESOURCE_FOOTPRINT { Depth: 2, ..host }));
+        assert!(!title.matches_host_shape(&D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(29), ..host }));
+        let oversized = PlacedFootprint { height: u32::MAX, depth: u32::MAX, ..title };
+        assert!(oversized.host_rows().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_readback_partial_volume_rows_match_written_bytes_only() {
+        use windows::Win32::Graphics::{Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT, Dxgi::Common::DXGI_FORMAT};
+        let title = PlacedFootprint { offset: 512, format: 28, width: 8, height: 5, depth: 3, row_pitch: 40 };
+        let source = D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(28), Width: 10, Height: 10, Depth: 4, RowPitch: 256 };
+        let region = Some([2, 4, 0, 5, 6, 2]);
+        let (_, plan) = title.native_readback_rows(&source, 10, 40, [1, 2, 1], region, false).unwrap();
+        assert_eq!(plan.span, 592);
+        assert_eq!(plan.size, 3840);
+        let ranges = plan.ranges().collect::<Vec<_>>();
+        assert_eq!(ranges, [(284, 1796, 12), (324, 2052, 12), (484, 3076, 12), (524, 3332, 12)]);
+        // Model the actual row loop. No untouched texels or row/slice padding land.
+        let mut dst = vec![0x55; plan.span as usize];
+        let mut scratch = vec![0xee; plan.size as usize];
+        for &(at, from, len) in &ranges {
+            scratch[from as usize..(from+len) as usize].fill(0x33);
+            dst[at as usize..(at+len) as usize].copy_from_slice(&scratch[from as usize..(from+len) as usize]);
+        }
+        for (i, value) in dst.into_iter().enumerate() {
+            let written = ranges.iter().any(|&(at, _, len)| (at..at+len).contains(&(i as u64)));
+            assert_eq!(value, if written { 0x33 } else { 0x55 });
+        }
+        assert!(title.native_readback_rows(&source, 10, 40, [6, 2, 1], region, false).is_none());
+        assert!(title.native_readback_rows(&source, 10, 40, [1, 2, 2], region, false).is_none());
+        assert!(title.native_readback_rows(&source, 10, 39, [1, 2, 1], region, false).is_none());
+        assert!(title.native_readback_rows(&source, 10, 40, [1, 2, 1], region, true).is_none());
+        assert!(title.native_readback_rows(&source, 10, 40, [0; 3], Some([0, 0, 0, 11, 1, 1]), false).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_readback_block_edges_and_full_plane_admission() {
+        use windows::Win32::Graphics::{Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT, Dxgi::Common::DXGI_FORMAT};
+        let title = PlacedFootprint { offset: 0, format: 71, width: 7, height: 7, depth: 1, row_pitch: 24 };
+        let source = D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(71), Width: 7, Height: 7, Depth: 1, RowPitch: 256 };
+        let (_, plan) = title.native_readback_rows(&source, 2, 16, [4, 4, 0], Some([4, 4, 0, 7, 7, 1]), false).unwrap();
+        assert_eq!(plan.ranges().collect::<Vec<_>>(), [(32, 264, 8)]);
+        assert!(title.native_readback_rows(&source, 2, 16, [0, 0, 0], Some([4, 4, 0, 7, 7, 1]), false).is_none());
+        assert!(title.native_readback_rows(&source, 2, 16, [1, 0, 0], Some([0, 0, 0, 4, 4, 1]), false).is_none());
+        let (_, full) = title.native_readback_rows(&source, 2, 16, [0; 3], None, true).unwrap();
+        assert_eq!(full.ranges().collect::<Vec<_>>(), [(0, 0, 16), (24, 256, 16)]);
+        assert!(title.native_readback_rows(&source, 2, 16, [0; 3], Some([0, 0, 0, 7, 7, 1]), true).is_none());
+        assert!(PlacedFootprint { row_pitch: 15, ..title }.native_readback_rows(&source, 2, 16, [0; 3], None, false).is_none());
+    }
+
+    #[test]
+    fn native_title_guest_bounds_and_range_admission() {
+        let base = 1u64 << 32;
+        let end = 1u64 << 40;
+        assert_eq!(native_title_guest_range(base, 256, 128, 0, 0, 0), Some(base));
+        assert_eq!(native_title_guest_range(end - 256, 256, 128, 0, 0, 0), Some(end - 256));
+        assert_eq!(native_title_guest_range(base, 256, 128, base, 256, base), Some(base));
+        for (cpu, size, align, remap, extent, gpu) in [
+            (0, 256, 128, 0, 0, 0),
+            (base, 0, 128, 0, 0, 0),
+            (base + 1, 256, 128, 0, 0, 0),
+            (end - 128, 256, 128, 0, 0, 0),
+            (u64::MAX - 127, 256, 128, 0, 0, 0),
+            (base, 256, 128, base + 128, 256, base + 128),
+            (base, 256, 128, base, 256, base + 256),
+            (base, 256, 128, u64::MAX - 10, 20, 0),
+        ] {
+            assert_eq!(native_title_guest_range(cpu, size, align, remap, extent, gpu), None);
+        }
+    }
+
+    #[test]
+    fn native_title_view33_exact_interior_and_padding_ownership() {
+        use std::sync::Arc;
+        // logical size differs from the actual mapped resource width.
+        let a = Arc::new((0x1000usize, 0x180u64, 0x200u64));
+        let b = Arc::new((0x1200usize, 0x100u64, 0x100u64));
+        let mut buffers = std::collections::HashMap::from([
+            (a.0, a.clone()), (b.0, b.clone()), (0x8000, a.clone()),
+        ]);
+        let select = |address, len| native_title_range(&buffers, address, len, |o| *o);
+        let NativeRange::Owned(view, bias) = select(0x1080, 0x100) else { panic!("interior view lost"); };
+        assert!(Arc::ptr_eq(&view, &a));
+        assert_eq!(bias, 0x80);
+        assert!(matches!(select(0x1000, 0x180), NativeRange::Owned(_, 0)));
+        assert!(matches!(select(0x1180, 1), NativeRange::Conflict)); // padding
+        assert!(matches!(select(0x117f, 2), NativeRange::Conflict));
+        assert!(matches!(select(0x0fff, 2), NativeRange::Conflict));
+        assert!(matches!(select(0x11ff, 2), NativeRange::Conflict));
+        assert!(matches!(select(0x1200, 0x100), NativeRange::Owned(_, 0)));
+        assert!(matches!(select(0x1300, 1), NativeRange::Unknown));
+        assert!(matches!(select(0x1000, 0), NativeRange::Conflict));
+        assert!(matches!(select(usize::MAX, 2), NativeRange::Conflict));
+        let weak = Arc::downgrade(&a);
+        buffers.clear();
+        drop(a);
+        assert!(weak.upgrade().is_some()); // resource alias survives logical free
+        drop(view);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn native_title_deferred_ranges_hold_all_intersecting_owners() {
+        use std::sync::Arc;
+        let mut buffers = std::collections::HashMap::new();
+        let a = Arc::new((100usize, 64u64));
+        let b = Arc::new((164usize, 64u64));
+        let c = Arc::new((228usize, 64u64));
+        for owner in [&a, &b, &c] {
+            buffers.insert(owner.0, owner.clone());
+        }
+        buffers.insert(1000, a.clone()); // registry alias, not another owner
+        let select = |address, len| {
+            native_title_intersecting_owners(&buffers, address, len, |owner| *owner)
+        };
+        let held = select(99, 129);
+        assert_eq!(held.len(), 2);
+        assert!(held.iter().any(|o| Arc::ptr_eq(o, &a)));
+        assert!(held.iter().any(|o| Arc::ptr_eq(o, &b)));
+        assert!(!held.iter().any(|o| Arc::ptr_eq(o, &c)));
+        assert_eq!(select(164, 64).len(), 1);
+        assert_eq!(select(163, 2).len(), 2);
+        assert!(select(292, 1).is_empty());
+        assert!(select(100, 0).is_empty());
+        assert!(select(usize::MAX, 2).is_empty());
+        let weak_a = Arc::downgrade(&a);
+        let weak_b = Arc::downgrade(&b);
+        buffers.clear();
+        drop(a);
+        drop(b);
+        assert!(weak_a.upgrade().is_some() && weak_b.upgrade().is_some());
+        drop(held);
+        assert!(weak_a.upgrade().is_none() && weak_b.upgrade().is_none());
+    }
+
+    #[test]
+    fn native_title_allocation_is_opt_in_and_bounded() {
+        assert!(!native_title_admission_ready());
+        assert!(native_title_request_ok(4096, 16, true));
+        assert!(native_title_request_ok(4097, 128, true));
+        assert!(native_title_request_ok(32 << 20, 128, true));
+        assert!(!native_title_request_ok(4096, 16, false));
+        assert!(!native_title_request_ok(0, 16, true));
+        assert!(!native_title_request_ok((32 << 20) + 1, 16, true));
+        assert!(!native_title_request_ok(4096, 0, true));
+        assert!(!native_title_request_ok(4096, 1, true));
+        assert!(!native_title_request_ok(4096, 24, true));
+        assert!(!native_title_request_ok(4096, 256, true));
+    }
+
+    #[test]
+    fn native_title_alias_matches_the_title_remap_window() {
+        let (cpu, size, gpu) = (0x1000u64, 0x2000u64, 0x8000u64);
+        assert_eq!(native_title_alias(cpu, cpu, size, gpu), gpu);
+        assert_eq!(
+            native_title_alias(cpu + size - 1, cpu, size, gpu),
+            gpu + size - 1
+        );
+        assert_eq!(native_title_alias(cpu + size, cpu, size, gpu), cpu + size);
+        assert_eq!(native_title_alias(cpu - 1, cpu, size, gpu), cpu - 1);
+        assert_eq!(native_title_alias(cpu + 32, 0, size, gpu), gpu + cpu + 32);
+        assert_eq!(native_title_alias(cpu + 32, cpu, size, 0), 32);
+        assert_eq!(
+            native_title_alias(u64::MAX - 7, u64::MAX - 15, 0x40, gpu),
+            u64::MAX - 7,
+            "wrapped remap end is compared as in the title"
+        );
+        assert_eq!(native_title_alias(cpu + 32, cpu, size, u64::MAX - 8), 23);
+    }
+
+    #[test]
+    fn native_title_release_removes_both_addresses_but_keeps_live_owners() {
+        struct AliasOwner {
+            cpu: usize,
+            mapped: usize,
+        }
+
+        for release_address in [0x1000usize, 0x8000usize] {
+            let mut buffers = std::collections::HashMap::new();
+            let owner = std::sync::Arc::new(AliasOwner {
+                cpu: 0x1000,
+                mapped: 0x8000,
+            });
+            let resource_or_list_owner = owner.clone();
+            buffers.insert(owner.cpu, owner.clone());
+            buffers.insert(owner.mapped, owner.clone());
+            drop(owner);
+
+            assert!(remove_native_title_aliases(&mut buffers, release_address, |owner| {
+                (owner.cpu, owner.mapped)
+            }));
+            assert!(buffers.is_empty());
+            // Removing the allocator registry must not unmap a resource that
+            // a Resource, Shadow or recorded list still owns.
+            assert_eq!(std::sync::Arc::strong_count(&resource_or_list_owner), 1);
+        }
+    }
+
+    #[test]
+    fn native_title_release_does_not_claim_an_unknown_pointer() {
+        struct AliasOwner {
+            cpu: usize,
+            mapped: usize,
+        }
+        let owner = std::sync::Arc::new(AliasOwner {
+            cpu: 0x1000,
+            mapped: 0x8000,
+        });
+        let mut buffers = std::collections::HashMap::new();
+        buffers.insert(owner.cpu, owner.clone());
+        buffers.insert(owner.mapped, owner);
+        assert!(!remove_native_title_aliases(&mut buffers, 0x9000, |owner| {
+            (owner.cpu, owner.mapped)
+        }));
+        assert_eq!(buffers.len(), 2);
+    }
+
+    #[test]
+    fn native_title_free_route_rejects_interior_padding_wrong_class_and_retired() {
+        use NativeTitleFree::*;
+        let mut live = std::collections::HashMap::new();
+        let allocation = std::sync::Arc::new((0x1000usize, 0x80u64, 0x100u64));
+        let mapping = std::sync::Arc::new(());
+        let mut retired = Vec::new();
+        live.insert(0x1000, allocation.clone());
+        let route = |live: &_, retired: &mut _, class, at| native_free_route(live, retired, class, at, |o| *o);
+        assert_eq!(route(&live, &mut retired, 2, 0x1000), Released);
+        assert_eq!(route(&live, &mut retired, 3, 0x1000), Released);
+        assert_eq!(route(&live, &mut retired, 0x1234_0006, 0x1000), Released);
+        assert_eq!(route(&live, &mut retired, 0xabcd_00ff, 0x1000), Released);
+        assert_eq!(route(&live, &mut retired, 0x1234_0005, 0x1000), InvalidNative);
+        assert_eq!(unowned_destructor_route(route(&live, &mut retired, 6, 0x1000)), InvalidNative);
+        assert_eq!(unowned_destructor_route(route(&live, &mut retired, 6, 0x2000)), Original);
+        assert_eq!(route(&live, &mut retired, 1, 0x1000), InvalidNative);
+        assert_eq!(route(&live, &mut retired, 2, 0x1010), InvalidNative);
+        assert_eq!(route(&live, &mut retired, 2, 0x1080), InvalidNative);
+        assert_eq!(route(&live, &mut retired, 2, 0x1100), Original);
+        assert_eq!(route(&live, &mut retired, 2, 0), Original);
+        assert_eq!(route(&live, &mut retired, 2, usize::MAX), Original);
+        assert!(remove_native_title_aliases(&mut live, 0x1000, |o| (o.0, o.0)));
+        retired.push(RetiredNativeRange { cpu: 0x1000, physical: 0x100, lifetime: std::sync::Arc::downgrade(&mapping) });
+        // A descriptor retains the mapping even after the Rust owner drops.
+        drop(allocation);
+        assert_eq!(route(&live, &mut retired, 3, 0x1000), InvalidNative);
+        assert_eq!(route(&live, &mut retired, 3, 0x10ff), InvalidNative);
+        assert!(retired_native_overlap(&mut retired, 0x0ff0, 32));
+        assert!(!retired_native_overlap(&mut retired, 0x1100, 16));
+        drop(mapping);
+        assert_eq!(route(&live, &mut retired, 2, 0x1000), Original);
+        assert!(retired.is_empty());
+    }
+
+    #[test]
+    fn native_title_alias_free_is_transactional_on_conflicting_identity() {
+        let mut live = std::collections::HashMap::new();
+        let first = std::sync::Arc::new((0x1000, 0x2000));
+        let other = std::sync::Arc::new((0x2000, 0x2000));
+        live.insert(0x1000, first.clone());
+        live.insert(0x2000, other.clone());
+        assert!(!remove_native_title_aliases(&mut live, 0x1000, |o| *o));
+        assert!(std::sync::Arc::ptr_eq(&live[&0x1000], &first));
+        assert!(std::sync::Arc::ptr_eq(&live[&0x2000], &other));
+    }
+
+    #[test]
+    fn native_title_lease_linearizes_with_free_and_constructor_rollback() {
+        use std::sync::{Arc, Barrier, Mutex};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Allocation {
+            generation: u64,
+            mapping: Arc<()>,
+            ready: AtomicBool,
+        }
+        fn lease(registry: &mut NativeRegistry<Allocation>) -> NativeRange<Allocation> {
+            native_registry_lease(registry, 0x1010, 16, |_| (0x1000, 128, 256),
+                |o| o.ready.load(Ordering::Acquire))
+        }
+        fn retire(registry: &mut NativeRegistry<Allocation>, owner: &Arc<Allocation>) -> bool {
+            retire_registry_owner(registry, owner, |o| (0x1000, 0x1000, 256, Arc::downgrade(&o.mapping)))
+        }
+        let original = Arc::new(Allocation { generation: 1, mapping: Arc::new(()), ready: AtomicBool::new(false) });
+        let descriptor = original.mapping.clone();
+        let mut registry = NativeRegistry::default();
+        registry.live.insert(0x1000, original.clone());
+        assert!(matches!(lease(&mut registry), NativeRange::Conflict), "unpublished constructor");
+        original.ready.store(true, Ordering::Release);
+        let registry = Mutex::new(registry);
+        let acquired = Barrier::new(2);
+        let freed = Barrier::new(2);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let NativeRange::Owned(owner, offset) = lease(&mut registry.lock().unwrap()) else {
+                    panic!("expected live lease");
+                };
+                assert_eq!(offset, 16);
+                acquired.wait();
+                freed.wait();
+                assert_eq!(owner.generation, 1);
+                assert!(Arc::ptr_eq(&owner, &original));
+                assert!(matches!(lease(&mut registry.lock().unwrap()), NativeRange::Conflict));
+            });
+            acquired.wait();
+            assert!(retire(&mut registry.lock().unwrap(), &original));
+            assert!(!retire(&mut registry.lock().unwrap(), &original), "original free followed by constructor rollback");
+            freed.wait();
+        });
+        // A descriptor-only mapping reference keeps the retired address
+        // unavailable even after the allocation wrapper drops.
+        let old = Arc::downgrade(&original);
+        drop(original);
+        assert!(old.upgrade().is_none());
+        assert!(matches!(lease(&mut registry.lock().unwrap()), NativeRange::Conflict));
+        drop(descriptor);
+        assert!(matches!(lease(&mut registry.lock().unwrap()), NativeRange::Unknown));
+        // Reuse is allowed only after physical retirement. An old ticket
+        // with another identity cannot remove the newer allocation.
+        let newer = Arc::new(Allocation { generation: 2, mapping: Arc::new(()), ready: AtomicBool::new(true) });
+        let stale = Arc::new(Allocation { generation: 1, mapping: Arc::new(()), ready: AtomicBool::new(true) });
+        let mut registry = registry.lock().unwrap();
+        registry.live.insert(0x1000, newer.clone());
+        assert!(!retire(&mut registry, &stale));
+        assert!(matches!(lease(&mut registry), NativeRange::Owned(o, 16) if Arc::ptr_eq(&o, &newer)));
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {
@@ -3997,6 +5233,256 @@ mod tests {
             sample_quality: 0,
             layout: 1,
             flags: 0,
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_title_descriptor_records_retain_source_generation_through_copy() {
+        use crate::descriptor::{self, View};
+        use NativeTitleFree::*;
+        let (cpu, notice, lifetime) = crate::port::native_title_cpu_fixture();
+        let mut primary: This = std::ptr::null();
+        let mut ordinary = [0u32; 8];
+        let cbv = [cpu as u32, (cpu as u64 >> 32) as u32, 256, 0];
+        descriptor::create_cbv(std::ptr::null(), &cbv, ordinary.as_mut_ptr() as u64);
+        let ordinary_words = [ordinary[0], ordinary[1], ordinary[2]];
+        assert!(!descriptor::native_record_words(ordinary_words));
+        assert_eq!(descriptor::view_record(ordinary_words), Some(View::Constant(cpu as u64, 256)));
+
+        let ticket = publish_native_title_buffer(
+            NativeHostBacking::CpuNotice { _notice: notice }, cpu, cpu, 0x100000,
+            512, 65536, lifetime.clone(), 2, (&raw mut primary) as usize, 256,
+        ).unwrap();
+        let owner = ticket.0.as_ref().unwrap().clone();
+        assert_eq!(create_at_address(std::ptr::null(), cpu as u64, &buffer(256),
+            u32::MAX, std::ptr::null(), &RESOURCE_IIDS[0], &raw mut primary), S_OK);
+        assert!(ticket.commit(cpu, primary as usize, 256));
+        assert!(descriptor::view_record_pinned(ordinary_words).is_none(),
+            "a preexisting inline descriptor cannot name a new native generation");
+
+        let mut source = [0u32; 8];
+        let mut copied = [0u32; 8];
+        descriptor::create_cbv(std::ptr::null(), &cbv, source.as_mut_ptr() as u64);
+        descriptor::copy_simple(std::ptr::null(), 1, copied.as_mut_ptr() as u64,
+            source.as_ptr() as u64, 0);
+        assert_eq!(source, copied);
+        let words = [copied[0], copied[1], copied[2]];
+        assert!(descriptor::native_record_words(words));
+        let (view, pin) = descriptor::view_record_pinned(words).unwrap();
+        assert_eq!(view, View::Constant(cpu as u64, 256));
+        let pin = pin.unwrap();
+        assert!(std::sync::Arc::ptr_eq(&pin, &owner));
+        assert!(descriptor::view_record(words).is_none(), "naked decoder must refuse native identity");
+        descriptor::create_cbv(std::ptr::null(), &cbv, source.as_mut_ptr() as u64);
+        assert_eq!([source[0], source[1], source[2]], words);
+
+        let oversized = [cbv[0], cbv[1], 513, 0];
+        descriptor::create_cbv(std::ptr::null(), &oversized, source.as_mut_ptr() as u64);
+        let invalid = [source[0], source[1], source[2]];
+        assert!(descriptor::native_record_words(invalid));
+        assert!(descriptor::view_record_pinned(invalid).is_none());
+
+        let mut placed_resource = [0u32; 14];
+        placed_resource[0] = BUFFER;
+        placed_resource[4] = 256;
+        let mut placed_desc = [0u32; 16];
+        placed_desc[10] = cbv[0];
+        placed_desc[11] = cbv[1];
+        descriptor::create_placed_srv(std::ptr::null(), &placed_resource, &placed_desc,
+            source.as_mut_ptr() as u64);
+        let placed_words = [source[0], source[1], source[2]];
+        let (placed, placed_pin) = descriptor::view_record_pinned(placed_words).unwrap();
+        assert_eq!(placed, View::Placed(false, placed_resource, placed_desc));
+        assert!(std::sync::Arc::ptr_eq(&placed_pin.unwrap(), &owner));
+
+        let destruction = native_title_destruction(primary as usize, cpu, 2).unwrap();
+        assert!(descriptor::view_record_pinned(words).is_none(), "destruction closes new record binds");
+        assert_eq!(resource_release(primary), 0);
+        assert_eq!(destruction.release(2, cpu), Released);
+        assert!(descriptor::view_record_pinned(words).is_none());
+        assert!(descriptor::view_record_pinned(placed_words).is_none());
+        drop(destruction);
+        drop(owner);
+        assert_ne!(lifetime.strong_count(), 0, "captured recording still owns the mapping");
+        drop(pin);
+        crate::port::native_title_cpu_collect();
+        if std::env::var("VICTORY_BURY_LAG").as_deref() == Ok("0") {
+            assert_eq!(lifetime.strong_count(), 0);
+            assert!(matches!(native_title_lease(cpu as u64, 1), NativeRange::Unknown));
+            let (notice, next_lifetime) = crate::port::native_title_cpu_fixture_at(cpu);
+            primary = std::ptr::null();
+            let next = publish_native_title_buffer(
+                NativeHostBacking::CpuNotice { _notice: notice }, cpu, cpu, 0x200000,
+                512, 65536, next_lifetime.clone(), 2, (&raw mut primary) as usize, 256,
+            ).unwrap();
+            assert_eq!(create_at_address(std::ptr::null(), cpu as u64, &buffer(256),
+                u32::MAX, std::ptr::null(), &RESOURCE_IIDS[0], &raw mut primary), S_OK);
+            assert!(next.commit(cpu, primary as usize, 256));
+            assert!(descriptor::view_record_pinned(words).is_none());
+            assert!(descriptor::view_record_pinned(placed_words).is_none());
+            assert!(descriptor::view_record_pinned(ordinary_words).is_none());
+            descriptor::create_cbv(std::ptr::null(), &cbv, source.as_mut_ptr() as u64);
+            let fresh_words = [source[0], source[1], source[2]];
+            assert_ne!(words, fresh_words);
+            assert!(descriptor::view_record_pinned(fresh_words).is_some());
+            let next_destruction = native_title_destruction(primary as usize, cpu, 2).unwrap();
+            assert_eq!(resource_release(primary), 0);
+            assert_eq!(next_destruction.release(2, cpu), Released);
+            drop(next_destruction);
+            crate::port::native_title_cpu_collect();
+            assert_eq!(next_lifetime.strong_count(), 0);
+        }
+        assert!(descriptor::view_record_pinned(words).is_none(),
+            "a copied token must remain stale even when the address is no longer registered");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_title_primary_resource_constructor_destructor_lifecycle() {
+        use NativeTitleFree::*;
+        use std::sync::atomic::Ordering;
+        assert!(!native_title_admission_ready());
+        // Real CPU section and COM mapping notice; no D3D12 device or fake
+        // ID3D12Resource. The title-side Resource is the production object,
+        // created by the actual slot 0x428 method and released by its ABI.
+        let (cpu, notice, lifetime) = crate::port::native_title_cpu_fixture();
+        let descriptor = notice.clone();
+        let mut primary: This = std::ptr::null();
+        let ticket = publish_native_title_buffer(
+            NativeHostBacking::CpuNotice { _notice: notice }, cpu, cpu, 0x100000,
+            512, 65536, lifetime.clone(), 2, (&raw mut primary) as usize, 256,
+        ).unwrap();
+        let owner = ticket.0.as_ref().unwrap().clone();
+        let make = |address: usize, width: u64, out: *mut This| create_at_address(
+            std::ptr::null(), address as u64, &buffer(width), u32::MAX,
+            std::ptr::null(), &RESOURCE_IIDS[0], out,
+        );
+        let mut unrelated = std::ptr::null();
+        assert_eq!(make(cpu, 256, &raw mut unrelated), E_INVALIDARG);
+        assert!(unrelated.is_null());
+        assert_eq!(make(cpu, 128, &raw mut primary), E_INVALIDARG);
+        assert_eq!(make(cpu + 16, 256, &raw mut primary), E_INVALIDARG);
+        assert_eq!(create_at_address(std::ptr::null(), cpu as u64, &buffer(256), 0,
+            std::ptr::null(), &RESOURCE_IIDS[0], &raw mut primary), E_INVALIDARG);
+        assert!(primary.is_null());
+        assert_eq!(owner.primary_resource.load(Ordering::Acquire), 0);
+        assert_eq!(make(cpu, 256, &raw mut primary), S_OK);
+        assert_eq!(owner.primary_resource.load(Ordering::Acquire), primary as usize);
+        assert_eq!(make(cpu, 256, &raw mut unrelated), E_INVALIDARG);
+        assert!(native_title_destruction(primary as usize, cpu, 2).is_none());
+        assert!(ticket.commit(cpu, primary as usize, 256));
+        assert!(owner.constructed.load(Ordering::Acquire));
+        assert_eq!(gpu_address(primary), cpu as u64);
+        let mut data = std::ptr::null_mut();
+        assert_eq!(map(primary, 0, std::ptr::null(), &raw mut data), S_OK);
+        assert_eq!(data as usize, cpu);
+        // Original init writes are visible through the exact resource.
+        unsafe { data.add(15).write(0x5a); }
+
+        // A separately created interior alias must not own allocation free.
+        assert_eq!(make(cpu + 256, 128, &raw mut unrelated), S_OK);
+        assert!(native_title_destruction(unrelated as usize, cpu, 2).is_none());
+        assert_eq!(resource_release(unrelated), 0);
+        assert!(native_title_destruction(primary as usize, cpu, 3).is_none());
+        let pin = crate::shadow::pin_buffer(cpu as u64 + 16, Some(16)).unwrap();
+        assert_eq!(pin.resource, primary as usize);
+        let lease = native_title_destruction(primary as usize, cpu, 0xdead_0006).unwrap();
+        assert!(owner.destroying.load(Ordering::Acquire));
+        assert!(crate::shadow::pin_buffer(cpu as u64 + 16, Some(16)).is_none());
+        assert!(native_title_destruction(primary as usize, cpu, 2).is_none());
+        assert_eq!(native_title_unowned_destruction(2, cpu), InvalidNative);
+        assert_eq!(make(cpu, 256, &raw mut unrelated), E_INVALIDARG);
+        // The verified original destructor performs Release first, then
+        // free. A previously pinned recording can still use the old object.
+        assert_eq!(resource_release(primary), 1);
+        assert_eq!(lease.release(3, cpu), InvalidNative);
+        assert_eq!(lease.release(2, cpu + 16), InvalidNative);
+        assert_eq!(lease.release(0xdead_0006, cpu), Released);
+        assert_eq!(lease.release(2, cpu), InvalidNative);
+        assert!(matches!(native_title_lease(cpu as u64, 1), NativeRange::Conflict));
+        assert_eq!(map(pin.resource as This, 0, std::ptr::null(), &raw mut data), S_OK);
+        assert_eq!(unsafe { data.add(15).read() }, 0x5a);
+        assert_eq!(resource_release(pin.resource as This), 0);
+        assert_eq!(owner.primary_resource.load(Ordering::Acquire), 0);
+        assert!(crate::shadow::native_resource_owner(primary as usize, cpu as u64, None).is_none());
+        drop(lease);
+        drop(owner);
+        crate::port::native_title_cpu_collect();
+        assert_ne!(lifetime.strong_count(), 0, "descriptor notice still holds mapping");
+        assert_eq!(unsafe { data.add(15).read() }, 0x5a);
+        drop(descriptor);
+        crate::port::native_title_cpu_collect();
+        // Run this fixture in isolation with VICTORY_BURY_LAG=0 to prove
+        // actual final unmap; normal suites may retain a fence-lag owner.
+        if std::env::var("VICTORY_BURY_LAG").as_deref() == Ok("0") {
+            assert_eq!(lifetime.strong_count(), 0);
+            assert!(matches!(native_title_lease(cpu as u64, 1), NativeRange::Unknown));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_title_primary_constructor_failure_free_is_exact_and_idempotent() {
+        use NativeTitleFree::*;
+        let (cpu, notice, lifetime) = crate::port::native_title_cpu_fixture();
+        let mut primary: This = std::ptr::null();
+        let ticket = publish_native_title_buffer(
+            NativeHostBacking::CpuNotice { _notice: notice }, cpu, cpu, 0x200000,
+            256, 65536, lifetime.clone(), 3, (&raw mut primary) as usize, 256,
+        ).unwrap();
+        // An interface failure leaves no primary Resource, exactly as the
+        // original negative HRESULT branch expects.
+        let bad_iid = [0u8; 16];
+        assert_eq!(create_at_address(std::ptr::null(), cpu as u64, &buffer(256), u32::MAX,
+            std::ptr::null(), (&bad_iid as *const [u8; 16]).cast(), &raw mut primary),
+            crate::object::E_NOINTERFACE);
+        assert!(primary.is_null());
+        let lease = ticket.failure_lease().unwrap();
+        assert_eq!(native_title_unowned_destruction(3, cpu), InvalidNative);
+        assert_eq!(lease.release(2, cpu), InvalidNative);
+        assert_eq!(lease.release(3, cpu), Released);
+        drop(ticket); // original free already retired exact owner
+        assert_eq!(lease.release(3, cpu), InvalidNative);
+        assert!(matches!(native_title_lease(cpu as u64, 1), NativeRange::Conflict));
+        drop(lease);
+        crate::port::native_title_cpu_collect();
+        if std::env::var("VICTORY_BURY_LAG").as_deref() == Ok("0") {
+            assert_eq!(lifetime.strong_count(), 0);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_title_primary_last_resource_release_precedes_original_free() {
+        use NativeTitleFree::*;
+        use std::sync::atomic::Ordering;
+        let (cpu, notice, lifetime) = crate::port::native_title_cpu_fixture();
+        let mut primary: This = std::ptr::null();
+        let ticket = publish_native_title_buffer(
+            NativeHostBacking::CpuNotice { _notice: notice }, cpu, cpu, 0x300000,
+            128, 65536, lifetime.clone(), 3, (&raw mut primary) as usize, 128,
+        ).unwrap();
+        assert_eq!(create_at_address(std::ptr::null(), cpu as u64, &buffer(128),
+            u32::MAX, std::ptr::null(), &RESOURCE_IIDS[0], &raw mut primary), S_OK);
+        assert!(ticket.commit(cpu, primary as usize, 128));
+        let lease = native_title_destruction(primary as usize, cpu, 3).unwrap();
+        let weak_owner = std::sync::Arc::downgrade(&lease.0);
+        // No recorded reference in this case. The actual production
+        // Release destroys the box before the original raw free call.
+        assert_eq!(resource_release(primary), 0);
+        assert_eq!(lease.0.primary_resource.load(Ordering::Acquire), 0);
+        assert!(crate::shadow::native_resource_owner(primary as usize, cpu as u64, None).is_none());
+        assert!(crate::shadow::pin_buffer(cpu as u64, Some(1)).is_none());
+        assert_eq!(native_title_unowned_destruction(3, cpu), InvalidNative);
+        assert_eq!(lease.release(3, cpu), Released);
+        assert_eq!(lease.release(3, cpu), InvalidNative);
+        assert_ne!(lifetime.strong_count(), 0);
+        drop(lease);
+        crate::port::native_title_cpu_collect();
+        if std::env::var("VICTORY_BURY_LAG").as_deref() == Ok("0") {
+            assert!(weak_owner.upgrade().is_none());
+            assert_eq!(lifetime.strong_count(), 0);
         }
     }
 
