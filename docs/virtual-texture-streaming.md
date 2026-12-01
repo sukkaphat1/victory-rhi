@@ -1,6 +1,8 @@
 # Experimental texture streaming
 
-The renderer has an independent Direct3D 12 tile allocator, immutable staging, exact native-generation and fence ownership, budget accounting, predictive texture scheduling, and idle mip retirement. Descriptor range pins retain the exact texture and mip ownership through the recording lifetime. Array and block-compressed immutable staging covers every slice; GPU copy and resolve initialization is ordered at actual queue submission. A separately gated COPY-queue transfer prepares private command lists and orders its mapping, aliasing, copy, and consuming direct queue through fences. The ordinary texture path remains the fallback. Reserved texture admission and its COPY-queue path are deliberately blocked (`RESERVED_VIEW_ADMISSION = false`, `RESERVED_COPY_QUEUE = false`); a request is not evidence that sparse resources are active. Native title-buffer admission is also unchanged and blocked.
+The renderer has an independent Direct3D 12 tile allocator, immutable staging, exact native-generation and fence ownership, budget accounting, predictive texture scheduling, and pressure-driven mip retirement. Descriptor range pins retain the exact texture and mip ownership through the recording lifetime. Array and block-compressed immutable staging covers every slice; GPU copy and resolve initialization is ordered at actual queue submission. A separately gated COPY-queue transfer prepares private command lists and orders its mapping, aliasing, copy, and consuming direct queue through fences. The ordinary texture path remains the fallback. Reserved texture admission and its COPY-queue path are deliberately blocked (`RESERVED_VIEW_ADMISSION = false`, `RESERVED_COPY_QUEUE = false`); a request is not evidence that sparse resources are active. Native title-buffer admission is also unchanged and blocked.
+
+The first-residency candidate path now prepares a complete immutable source and reserves the entire native mip/array chain on a private DIRECT queue. It publishes only after exact private fence completion, a final COMMON transition, and a fresh matching source capture. A speculative slot can wait for a later pass; a real demand cancels pending speculative work and uses ordinary allocation without waiting for that candidate. A refused or stale candidate never replaces a published ordinary copy. Abandoned uploads retain every source and destination owner until their own fence lands. The initial full-chain restriction is deliberate: partial-source textures remain ordinary, and first admission is not yet an optimization that saves physical tiles by itself.
 
 ## Current benchmark: policy only
 
@@ -31,6 +33,9 @@ cargo test --offline --locked -p victory-gpu --lib --features diagnostics virtua
 cargo test --offline --locked -p victory-gpu --lib --features diagnostics cpu_reserved -- --test-threads=1
 cargo test --offline --locked -p victory-gpu --lib --features diagnostics cpu_sparse_descriptor20_ -- --test-threads=1
 cargo test --offline --locked -p victory-gpu --lib --features diagnostics cpu_descriptor_pin20_ -- --test-threads=1
+cargo test --offline --locked -p victory-gpu --lib --features diagnostics cpu_copy73_ -- --test-threads=1
+cargo test --offline --locked -p victory-gpu --lib --features diagnostics cpu_b73_active21 -- --test-threads=1
+cargo test --offline --locked -p victory-gpu --lib --features diagnostics cpu_sparse_initial_publication -- --test-threads=1
 python -m unittest discover -s scripts -p test_virtual_texture_benchmark.py -v
 cargo check --offline --locked -p victory --features diagnostics
 cargo check --offline --locked -p victory
@@ -42,12 +47,19 @@ Do not run arbitrary GPU-backed tests as CPU-only tests. Physical Direct3D valid
 
 - Known graphics and compute tables retain exact native identity and initialized mip-range pins; arbitrary bindless/static consumers still need immutable lifetime and content coverage. A LOD clamp cannot prove explicit loads safe.
 - Shared heap recording epochs now retain displaced native resource, texture and upload-range owners through recorded, submitted and repeated list lifetimes. This does not make mutable shader-visible slots immutable. Globally unavailable sparse mode preserves baseline ordinary layout and descriptor policy.
+- Copied descriptor records validate extents and generations, overlapping scatter copies capture original bytes, list-local cache hits revalidate native owners, and reusable synchronous recordings hold dynamic tables until reset. Arbitrary static heap mutation, unknown RT consumers and raw descriptor-address lifetime remain outside the proven contract.
 - GPU copy and resolve writes have submission-ordered group initialization, but allocation refusal and unavailable source data still need recovery before an incompatible native identity reaches a recorded consumer. A terminal refusal is not a production fallback.
 - Required multi-mip mapping reserves every missing group and array slice before any mapping command; refusal rolls back every new lease and does not change the prior native mapping. Ordinary texture creation distinguishes exact memory exhaustion (retryable in the experimental policy or recovery), unsupported creation, and device loss. Sparse source capture can refuse memory growth without disturbing live data.
 - Frozen reserved uploads reserve their physical groups before the prelude is closed; an abandoned reservation returns only unissued leases. Same-native, same-held-range follow-up uploads in a serialized batch reuse the ordered mapping predecessor, and identical captured bytes avoid another upload. A changed held range in that batch is conservatively deferred. This still does not establish pre-recording replacement/fallback for arbitrary required consumers.
-- Array source uploads, compressed block footprints and array/cube view range proofs have CPU fixtures. Actual reserved array admission remains closed; the new COPY path only accepts a full single-layer, single-plane immutable source with an exact refresh permit.
-- Idle unmapping is conservative; active referenced textures cannot be unmapped. Reserved COPY execution and its ordinary direct fallback are prepared but not physically validated. Speculative copy-worker jobs use existing committed resources only.
+- Array source uploads, compressed block footprints and array/cube view range proofs have CPU fixtures. The gated first-initialization and COPY path now accept matching complete array/mip footprints on a single plane. Actual reserved array admission remains closed.
+- Pressure retirement is issued at the serialized ordinary submission boundary, not an unlocked sweep. It verifies an unchanged recoverable full source, excludes external native/recording references and raw-borrow age, retains the coarsest group, and returns physical leases only after the exact unmap fence. The current hook is restricted to quiescent live resources, not actively referenced textures. Restoring arbitrary consumer coverage before recording and safe fallback for already-published sparse identities remain unresolved.
 - Physical GPU validation and matched visual/performance measurements remain necessary.
+
+## Runtime validation procedure (not authorized yet)
+
+After separate authorization, run on a supported physical adapter with the debug layer and the same locked build. First run the existing independent physical fixtures individually, with `--exact --ignored --nocapture --test-threads=1`: `tiles::tests::native_clone_keeps_mapped_tiles_until_final_release`, `tiles::tests::levels_on_demand_on_the_card`. A skipped adapter/debug-layer check is not a passing hardware validation. Do not alter the production admission constants merely to execute these tests.
+
+Before admitting sparse production mode, add and run an authored fixture for private initial publication and failure, array/BC sampling (explicit and filtered mip selection, wrap/clamp, cube edges), pressure retirement and restoration, static descriptor copies across overlapping recordings, and DIRECT/COPY handoff. Compare readback against the ordinary texture path for every mip and slice. Require clean debug validation and exact fence evidence; device removal, missing coverage, or a skipped test fails the corresponding validation requirement. Use the benchmark settings above for matched scene measurements only after all supported consumers qualify. Record actual DXGI budgets, driver/adapter, resolution, settings, executable identity and fixed scene route; capture aligned frames and inspect image differences, not only timing. Repeat warm and cold runs. Budget caps can test policy response but cannot substitute for physical tests on different VRAM capacities.
 
 ## References and licensing
 
@@ -59,6 +71,8 @@ Sampler feedback requires explicit shader feedback writes and appropriate feedba
 - https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12commandqueue-updatetilemappings
 - https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-getresourcetiling
 - https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_packed_mip_info
+- https://learn.microsoft.com/en-us/windows/win32/direct3d12/user-mode-heap-synchronization
+- https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-resource-barriers-to-synchronize-resource-states-in-direct3d-12
 - https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_sampler_feedback_tier
 - https://learn.microsoft.com/en-us/windows/win32/dstorage/dstorage/ne-dstorage-dstorage_compression_format
 - https://github.com/NVIDIA-RTX/RTXTS
