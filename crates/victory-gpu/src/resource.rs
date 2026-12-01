@@ -2600,7 +2600,7 @@ fn hosted_candidate(this: This, make: bool) -> Option<Made> {
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
         let mut base = 0;
-        if !recovering && shape_fits && r.host.placed.load(Relaxed) && held_only() && !has_alias_target(this) {
+        if !recovering && tiled.is_none() && shape_fits && r.host.placed.load(Relaxed) && held_only() && !has_alias_target(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -3461,9 +3461,19 @@ pub(crate) fn let_go_idle() {
         if let Some((host, _)) = gone {
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
-            KINDS[3].fetch_add(host.bytes, Relaxed);
+            // Reserved textures report zero committed resource bytes. Count
+            // their actually mapped tiles toward this sweep's retirement
+            // target, rather than evicting every idle reserved texture.
+            // This is retired texture payload, not an assertion that the
+            // native heap has already been released or its fence completed.
+            let retired_bytes = if crate::tiles::virtual_streaming() {
+                host.tiled.as_ref().map_or(host.bytes, |tiled| tiled.given_bytes())
+            } else {
+                host.bytes
+            };
+            KINDS[3].fetch_add(retired_bytes, Relaxed);
             went += 1;
-            bytes += host.bytes;
+            bytes = bytes.saturating_add(retired_bytes);
             if first.is_none() {
                 first = Some(at);
             }
@@ -3933,24 +3943,6 @@ fn host_texture_as(
     texture.map(|texture| (texture, !reserved, false))
 }
 
-/// The host copy of title texture `this` if it is made and was made
-/// without memory of its own (`crate::tiles`); it is not made here.
-#[cfg(windows)]
-pub(crate) fn host_tiled(this: This) -> Option<OnDemand> {
-    if this.is_null() || !crate::tiles::wanted() {
-        return None;
-    }
-    hosted(this, false).map(|(host, _)| host).filter(|host| host.tiled.is_some()).map(OnDemand)
-}
-
-/// The first level a view of title texture `this` may show, if its host
-/// copy is made level by level and some level is held and has memory
-/// (`crate::tiles::Tiled::first_shown`).
-#[cfg(windows)]
-pub(crate) fn first_shown(this: This) -> Option<u32> {
-    host_tiled(this)?.tiled()?.first_shown()
-}
-
 /// A host copy made without memory of its own (`crate::tiles`), as a
 /// submission-time step of a list holds it.
 #[cfg(windows)]
@@ -3967,6 +3959,18 @@ unsafe impl Sync for OnDemand {}
 
 #[cfg(windows)]
 impl OnDemand {
+    /// Bind mapping operations to the same native generation as the copy
+    /// command. Never resolve another copy from the resource's address.
+    pub(crate) fn from_copy(copy: &std::sync::Arc<HostTexture>) -> Option<Self> {
+        copy.tiled.as_ref()?;
+        Some(Self(copy.clone()))
+    }
+
+    pub(crate) fn matches_resource(&self, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+        use windows::core::Interface;
+        self.0.texture.as_raw() == texture.as_raw()
+    }
+
     pub(crate) fn tiled(&self) -> Option<&crate::tiles::Tiled> {
         self.0.tiled.as_deref()
     }

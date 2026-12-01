@@ -54,7 +54,7 @@
 
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
@@ -153,6 +153,16 @@ impl<B> Heap<B> {
 struct TilePool<B> {
     heaps: Vec<Option<Heap<B>>>,
     pending: Vec<PendingRuns>,
+    // Never reuse allocation identities, including across heap slot reuse.
+    next_lease: u64,
+    live: std::collections::BTreeMap<u64, TileLease>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TileLease {
+    id: u64,
+    index: usize,
+    runs: Vec<(u32, u32)>,
 }
 
 struct PendingRuns {
@@ -163,11 +173,75 @@ struct PendingRuns {
 
 impl<B> TilePool<B> {
     const fn new() -> Self {
-        Self { heaps: Vec::new(), pending: Vec::new() }
+        Self { heaps: Vec::new(), pending: Vec::new(), next_lease: 1, live: std::collections::BTreeMap::new() }
+    }
+
+    fn take_runs(&mut self, index: usize, count: u32) -> Option<TileLease> {
+        let h = self.heaps.get_mut(index)?.as_mut()?;
+        if count == 0 || h.free_tiles() < count { return None; }
+        let id = self.next_lease;
+        self.next_lease = id.checked_add(1)?;
+        let mut runs = Vec::new();
+        let mut left = count;
+        while left > 0 {
+            let (start, tiles) = h.free[0];
+            let part = tiles.min(left);
+            runs.push((start, part));
+            if part == tiles { h.free.remove(0); }
+            else { h.free[0] = (start + part, tiles - part); }
+            left -= part;
+        }
+        let lease = TileLease { id, index, runs };
+        self.live.insert(id, lease.clone());
+        Some(lease)
+    }
+
+    fn return_lease(&mut self, lease: TileLease, after: u64, finished: u64) -> (u64, u64) {
+        if self.live.get(&lease.id) != Some(&lease) || !self.valid_return(lease.index, &lease.runs) {
+            tracing::warn!(id = lease.id, "refusing stale or mismatched texture tile lease");
+            return (0, 0);
+        }
+        self.live.remove(&lease.id);
+        self.return_runs(lease.index, lease.runs, after, finished)
+    }
+
+    // Reject malformed, duplicate, and already pending returns before changing
+    // accounting or making physical memory available to another texture.
+    fn valid_return(&self, index: usize, runs: &[(u32, u32)]) -> bool {
+        let Some(Some(heap)) = self.heaps.get(index) else { return false; };
+        if runs.is_empty() { return false; }
+        let overlaps = |a: (u32, u32), b: (u32, u32)| {
+            a.0 < b.0.saturating_add(b.1) && b.0 < a.0.saturating_add(a.1)
+        };
+        runs.iter().enumerate().all(|(i, &run)| {
+            run.1 != 0 && run.0.checked_add(run.1).is_some_and(|end| end <= HEAP_TILES)
+                && !runs[..i].iter().any(|&other| overlaps(run, other))
+                && !heap.free.iter().any(|&other| overlaps(run, other))
+                && !self.pending.iter().filter(|pending| pending.index == index)
+                    .flat_map(|pending| &pending.runs).any(|&other| overlaps(run, other))
+        })
+    }
+
+    // Release only wholly free heaps, never heaps with outstanding returns.
+    // Return the native owners so their destruction can run outside POOL.
+    fn trim_idle(&mut self) -> Vec<B> {
+        let mut released = Vec::new();
+        for (index, slot) in self.heaps.iter_mut().enumerate() {
+            if slot.as_ref().is_some_and(|h| h.free.as_slice() == [(0, HEAP_TILES)])
+                && !self.pending.iter().any(|p| p.index == index) && !self.live.values().any(|lease| lease.index == index)
+            {
+                released.push(slot.take().unwrap().heap);
+            }
+        }
+        released
     }
 
     // Return (bytes reclaimed, empty heaps released).
     fn return_runs(&mut self, index: usize, runs: Vec<(u32, u32)>, after: u64, finished: u64) -> (u64, u64) {
+        if !self.valid_return(index, &runs) {
+            tracing::warn!(index, "refusing invalid texture tile return");
+            return (0, 0);
+        }
         if after > finished {
             self.pending.push(PendingRuns { index, runs, after });
             return (0, 0);
@@ -218,6 +292,42 @@ impl<B> TilePool<B> {
 }
 
 static POOL: Mutex<TilePool<ID3D12Heap>> = Mutex::new(TilePool::new());
+static TRIM_IDLE: AtomicBool = AtomicBool::new(false);
+// Cumulative successful heap creations, never reduced by heap destruction.
+// This is separate from the current live heap count used for diagnostics.
+static HEAP_GROWTH: AtomicU64 = AtomicU64::new(0);
+
+// The new policy is opt-in and requires fenced reclamation. The existing
+// sparse texture capability switch remains separate until its full lifecycle
+// has been validated.
+pub(crate) fn virtual_streaming() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIRTUAL_TEXTURE_STREAMING")
+        .is_some_and(|v| v == "1") && crate::pool::fence_reclaim())
+}
+
+fn trim_under_pressure(memory: Option<[u64; 4]>, pressure: bool) -> bool {
+    pressure || memory.is_some_and(|[budget, used, ..]| {
+        budget != 0 && used >= crate::resource::room_line(budget)
+    })
+}
+
+// A heap is charged at its full physical size, not at the number of tiles
+// requested. Do not spend the renderer's reserve for non-texture allocations.
+// Additional heaps created since the sample are conservatively charged again
+// if DXGI has already counted them. Never credit concurrent heap destruction.
+fn growth_room(line: u64, used: u64, reserve: u64, extra: u64) -> bool {
+    line.saturating_sub(used).saturating_sub(reserve).saturating_sub(extra)
+        >= u64::from(HEAP_TILES) * TILE
+}
+
+/// Follow the renderer's existing DXGI budget tick, including decreases.
+/// Unknown budgets alone do not trigger trimming. No live mappings are removed.
+pub(crate) fn budget_tick(memory: Option<[u64; 4]>, pressure: bool) {
+    if virtual_streaming() {
+        TRIM_IDLE.store(trim_under_pressure(memory, pressure), Ordering::Relaxed);
+    }
+}
 
 fn account_return((bytes, heaps): (u64, u64)) {
     STATS[2].fetch_sub(bytes, Ordering::Relaxed);
@@ -230,6 +340,14 @@ fn account_return((bytes, heaps): (u64, u64)) {
 pub(crate) fn completed(finished: u64) {
     if let Ok(mut pool) = POOL.try_lock() {
         account_return(pool.reclaim(finished));
+        let released = if TRIM_IDLE.load(Ordering::Relaxed) {
+            pool.trim_idle()
+        } else {
+            Vec::new()
+        };
+        account_return((0, released.len() as u64));
+        drop(pool);
+        drop(released);
     }
 }
 
@@ -237,17 +355,46 @@ pub(crate) fn completed(finished: u64) {
 /// tiles first (single free tiles are used up before a long run is cut):
 /// the heap, its place in the pool and the runs (first tile, tiles). A new
 /// heap is made when no heap has that many free.
-fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
+fn take(device: &ID3D12Device, count: u32, required: bool) -> Option<(ID3D12Heap, TileLease)> {
     if count == 0 || count > HEAP_TILES {
         return None;
     }
+    // Fast path: reuse already committed tiles without another DXGI query.
     let mut held = POOL.lock().unwrap_or_else(|e| e.into_inner());
     account_return(held.reclaim(crate::host::submissions().1));
+    if let Some(index) = held.heaps.iter().position(|h| h.as_ref().is_some_and(|h| h.free_tiles() >= count)) {
+        let heap = held.heaps[index].as_ref()?.heap.clone();
+        let lease = held.take_runs(index, count)?;
+        return Some((heap, lease));
+    }
+    // Query outside POOL: the renderer's budget and reserve queries may use
+    // other subsystem locks. Recheck the free list after reacquiring POOL.
+    let budget = if virtual_streaming() && !required {
+        let before = HEAP_GROWTH.load(Ordering::Relaxed);
+        drop(held);
+        let memory = host().and_then(|h| h.video_memory());
+        let terms = memory.map(|[budget, used, ..]| {
+            let reserve = crate::shadow::card_room_kept().saturating_add(crate::resource::targets_room_kept(budget));
+            (crate::resource::room_line(budget), used, reserve, before)
+        });
+        held = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        account_return(held.reclaim(crate::host::submissions().1));
+        Some(terms)
+    } else {
+        None
+    };
+    let current = HEAP_GROWTH.load(Ordering::Relaxed);
     let pool = &mut held.heaps;
     let found = pool.iter().position(|h| h.as_ref().is_some_and(|h| h.free_tiles() >= count));
     let index = match found {
         Some(index) => index,
         None => {
+            if let Some(terms) = budget {
+                if !terms.is_some_and(|(line, used, reserve, before)|
+                    growth_room(line, used, reserve, current.saturating_sub(before))) {
+                    return None;
+                }
+            }
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: u64::from(HEAP_TILES) * TILE,
                 Properties: D3D12_HEAP_PROPERTIES {
@@ -268,6 +415,7 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
                 free: vec![(0, HEAP_TILES)],
             };
             STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
+            HEAP_GROWTH.fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
             match pool.iter().position(Option::is_none) {
                 Some(index) => {
                     pool[index] = Some(fresh);
@@ -280,31 +428,18 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
             }
         }
     };
-    let h = pool[index].as_mut()?;
-    let mut runs = Vec::new();
-    let mut left = count;
-    while left > 0 {
-        let &(start, tiles) = h.free.first()?;
-        let part = tiles.min(left);
-        runs.push((start, part));
-        if part == tiles {
-            h.free.remove(0);
-        } else {
-            h.free[0] = (start + part, tiles - part);
-        }
-        left -= part;
-    }
-    Some((h.heap.clone(), index, runs))
+    let heap = pool[index].as_ref()?.heap.clone();
+    let lease = held.take_runs(index, count)?;
+    Some((heap, lease))
 }
 
 /// Returns unmapped scratch runs used by the physical allocator fixture.
 #[cfg(test)]
-fn give_back(index: usize, runs: &[(u32, u32)]) {
+fn give_back(lease: TileLease) {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    if pool.free_now(index, runs) {
-        STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
-        STATS[8].fetch_add(1, Ordering::Relaxed);
-    }
+    // Test scratch runs were never counted as mapped tile bytes.
+    let (_, heaps) = pool.return_lease(lease, 0, 0);
+    account_return((0, heaps));
 }
 
 /// What is given so far to one texture.
@@ -313,8 +448,8 @@ struct Given {
     levels: Vec<bool>,
     /// Whether the small levels the card packs together have theirs.
     packed: bool,
-    /// The runs taken: the heap's place, first tile, tiles.
-    runs: Vec<(usize, u32, u32)>,
+    /// Exact leases held by the resource until its final native reference.
+    leases: Vec<TileLease>,
 }
 
 /// A host texture made without memory, and the tiles its levels have been
@@ -343,6 +478,71 @@ pub(crate) struct Tiled {
     claimed: AtomicU32,
 }
 
+impl Given {
+    #[cfg(test)]
+    fn physical_runs(&self) -> Vec<(usize, u32, u32)> {
+        self.leases.iter().flat_map(|lease| lease.runs.iter().map(|&(start, count)| (lease.index, start, count))).collect()
+    }
+}
+
+// Single-layer 2D layout supported by the current mapping recorder.
+// GetResourceTiling returns offsets in the *whole resource*, not offsets
+// relative to the requested subresource. Validate every physical interval
+// before attaching the lifetime owner or making a mapping.
+fn tile_layout(
+    total: u32,
+    levels: u32,
+    packed: D3D12_PACKED_MIP_INFO,
+    count: u32,
+    tilings: &[D3D12_SUBRESOURCE_TILING],
+) -> Option<(Vec<u32>, u32)> {
+    let standard_levels = u32::from(packed.NumStandardMips);
+    let packed_levels = u32::from(packed.NumPackedMips);
+    if total == 0 || levels == 0 || levels > 16
+        || standard_levels.checked_add(packed_levels)? != levels
+        || standard_levels > count || count > levels
+    {
+        return None;
+    }
+    let mut standard = Vec::with_capacity(standard_levels as usize);
+    let mut ranges = Vec::with_capacity(standard_levels as usize + 1);
+    for tiling in tilings.get(..standard_levels as usize)? {
+        let tiles = tiling.WidthInTiles.checked_mul(u32::from(tiling.HeightInTiles))?;
+        let start = tiling.StartTileIndexInOverallResource;
+        let end = start.checked_add(tiles)?;
+        if tiling.DepthInTiles != 1 || tiles == 0 || tiles > HEAP_TILES
+            || start == D3D12_PACKED_TILE || end > total
+        {
+            return None;
+        }
+        standard.push(tiles);
+        ranges.push((start, end));
+    }
+    let packed_tiles = packed.NumTilesForPackedMips;
+    if packed_levels == 0 {
+        if packed_tiles != 0 { return None; }
+    } else {
+        let start = packed.StartTileIndexInOverallResource;
+        let end = start.checked_add(packed_tiles)?;
+        if packed_tiles == 0 || packed_tiles > HEAP_TILES
+            || start == D3D12_PACKED_TILE || end > total
+        {
+            return None;
+        }
+        ranges.push((start, end));
+    }
+    // This recorder maps the complete linear extent of each mip group.
+    // Refuse unexplained gaps or overlaps; an unsupported layout gets the
+    // ordinary resource, not guessed mapping coordinates.
+    ranges.sort_unstable();
+    let mut next = 0;
+    for (start, end) in ranges {
+        if start != next { return None; }
+        next = end;
+    }
+    (next == total).then_some((standard, packed_tiles))
+}
+
 impl Tiled {
     /// For `texture`, just made reserved with `levels` levels and one
     /// layer: how the card cuts it into tiles. `None` if the card will not
@@ -350,6 +550,16 @@ impl Tiled {
     /// the texture the old way.
     pub(crate) fn make(device: &ID3D12Device, texture: &ID3D12Resource, levels: u32) -> Option<Arc<Tiled>> {
         if levels == 0 || levels > 16 {
+            return None;
+        }
+        // GetResourceTiling must never be queried for a committed/placed
+        // resource accidentally returned by the ordinary allocation path.
+        let desc = unsafe { texture.GetDesc() };
+        if desc.Layout != D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE
+            || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1
+            || u32::from(desc.MipLevels) != levels || desc.Flags.0 & 0x7 != 0
+        {
             return None;
         }
         let mut total = 0u32;
@@ -369,26 +579,7 @@ impl Tiled {
                 tilings.as_mut_ptr(),
             );
         }
-        let standard_levels = u32::from(packed.NumStandardMips);
-        if total == 0 || standard_levels + u32::from(packed.NumPackedMips) != levels || standard_levels > count {
-            return None;
-        }
-        let mut standard = Vec::with_capacity(standard_levels as usize);
-        for tiling in &tilings[..standard_levels as usize] {
-            let tiles = tiling
-                .WidthInTiles
-                .checked_mul(u32::from(tiling.HeightInTiles))
-                .and_then(|n| n.checked_mul(u32::from(tiling.DepthInTiles)))
-                .unwrap_or(0);
-            if tiles == 0 || tiles > HEAP_TILES || tiling.StartTileIndexInOverallResource == D3D12_PACKED_TILE {
-                return None;
-            }
-            standard.push(tiles);
-        }
-        let packed_tiles = if packed.NumPackedMips > 0 { packed.NumTilesForPackedMips } else { 0 };
-        if (packed.NumPackedMips > 0 && packed_tiles == 0) || packed_tiles > HEAP_TILES {
-            return None;
-        }
+        let (standard, packed_tiles) = tile_layout(total, levels, packed, count, &tilings)?;
         let full = u64::from(total) * TILE;
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(full, Ordering::Relaxed);
@@ -396,7 +587,7 @@ impl Tiled {
             given: Mutex::new(Given {
                 levels: vec![false; standard.len()],
                 packed: false,
-                runs: Vec::new(),
+                leases: Vec::new(),
             }),
             standard,
             packed: packed_tiles,
@@ -461,7 +652,7 @@ impl Tiled {
         let named = held | card;
         // The levels the card itself writes are few and are not kept
         // waiting: a write of the card's into no memory is lost.
-        let changed = self.give_locked(&mut given, queue, device, texture, named, if room { named } else { card });
+        let changed = self.give_locked(&mut given, queue, device, texture, named, if room { named } else { card }, card);
         let missing = self.without_locked(&given, named) != 0;
         (changed, missing)
     }
@@ -497,6 +688,7 @@ impl Tiled {
             device,
             texture,
             prev | levels | self.held.load(Ordering::Relaxed),
+            levels,
             levels,
         );
         // Only levels that actually received tiles (or already had them) saw
@@ -587,7 +779,7 @@ impl Tiled {
         may: u32,
     ) -> bool {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        self.give_locked(&mut given, queue, device, texture, named, may)
+        self.give_locked(&mut given, queue, device, texture, named, may, may)
     }
 
     fn give_locked(
@@ -598,6 +790,7 @@ impl Tiled {
         texture: &ID3D12Resource,
         named: u32,
         may: u32,
+        required: u32,
     ) -> bool {
         let has = |level: u32| level < 32 && named & (1 << level) != 0;
         let now = |level: u32| level < 32 && named & may & (1 << level) != 0;
@@ -612,10 +805,18 @@ impl Tiled {
         if self.packed > 0 && !given.packed && (first_packed..self.levels).any(now) {
             wanted.push((first_packed, self.packed, None));
         }
+        if virtual_streaming() {
+            // Required GPU writes first; then coarse levels first, so new
+            // detail cannot exhaust the pool before the small mip tail.
+            wanted.sort_by_key(|&(subresource, _, _)| {
+                (required & self.with_level(subresource) == 0, std::cmp::Reverse(subresource))
+            });
+        }
         for (subresource, tiles, level) in wanted {
-            let Some((heap, index, runs)) = take(device, tiles) else {
+            let Some((heap, lease)) = take(device, tiles, required & self.with_level(subresource) != 0) else {
                 continue;
             };
+            let runs = &lease.runs;
             let at = D3D12_TILED_RESOURCE_COORDINATE {
                 X: 0,
                 Y: 0,
@@ -657,9 +858,7 @@ impl Tiled {
                 Some(level) => given.levels[level] = true,
                 None => given.packed = true,
             }
-            for &(start, count) in &runs {
-                given.runs.push((index, start, count));
-            }
+            given.leases.push(lease);
             STATS[2].fetch_add(u64::from(tiles) * TILE, Ordering::Relaxed);
             STATS[5].fetch_add(1, Ordering::Relaxed);
         }
@@ -707,26 +906,22 @@ impl Tiled {
     /// The bytes of the tiles it has now.
     pub(crate) fn given_bytes(&self) -> u64 {
         let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        given.runs.iter().map(|run| u64::from(run.2) * TILE).sum()
+        given.leases.iter().flat_map(|lease| &lease.runs).map(|run| u64::from(run.1) * TILE).sum()
     }
 }
 
 impl Drop for Tiled {
     fn drop(&mut self) {
         let given = self.given.get_mut().unwrap_or_else(|e| e.into_inner());
-        let mut by_heap: std::collections::BTreeMap<usize, Vec<(u32, u32)>> = std::collections::BTreeMap::new();
-        for &(index, start, tiles) in &given.runs {
-            by_heap.entry(index).or_default().push((start, tiles));
-        }
-        if !by_heap.is_empty() {
+        if !given.leases.is_empty() {
             // Same opt-in boundary as staging and placed texture returns.
             // Sample before locking the pool, and check completion under
             // its lock so a racing completion cannot strand a ready return.
             let after = crate::pool::return_after();
             let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
             let finished = crate::host::submissions().1;
-            for (index, runs) in by_heap {
-                account_return(pool.return_runs(index, runs, after, finished));
+            for lease in given.leases.drain(..) {
+                account_return(pool.return_lease(lease, after, finished));
             }
         }
         STATS[0].fetch_sub(1, Ordering::Relaxed);
@@ -1373,12 +1568,12 @@ void look() {
         let upload = rig.filled(&layout, |_| 0xa5);
         let read = rig.round_trip(&first, &layout, Some(&upload));
         assert!(all(&read[level as usize], 0xa5));
-        let runs = first_tiles.given.lock().unwrap().runs.clone();
+        let runs = first_tiles.given.lock().unwrap().physical_runs();
         drop(first_tiles);
         drop(first);
         let (second, second_tiles) = rig.reserved(&desc);
         rig.give(&second_tiles, &second, 1 << level);
-        let reused = second_tiles.given.lock().unwrap().runs == runs;
+        let reused = second_tiles.given.lock().unwrap().physical_runs() == runs;
         let unwritten = rig.round_trip(&second, &layout, None);
         eprintln!(
             "a level given tiles and not written reads {:?} (its tiles are the first texture's: {reused})",
@@ -1408,7 +1603,7 @@ void look() {
         rig.give(&first_tiles, &first, 1 << level);
         let upload = rig.filled(&layout, |_| 0xa5);
         assert!(all(&rig.round_trip(&first, &layout, Some(&upload))[level as usize], 0xa5));
-        let runs = first_tiles.given.lock().unwrap().runs.clone();
+        let runs = first_tiles.given.lock().unwrap().physical_runs();
         let owner = Arc::downgrade(&first_tiles);
         let native = first.clone();
         drop(first_tiles);
@@ -1416,7 +1611,7 @@ void look() {
         assert!(owner.upgrade().is_some(), "native clone retains tile owner");
         let (second, second_tiles) = rig.reserved(&desc);
         rig.give(&second_tiles, &second, 1 << level);
-        let other = second_tiles.given.lock().unwrap().runs.clone();
+        let other = second_tiles.given.lock().unwrap().physical_runs();
         assert!(!runs.iter().any(|&(h, a, n)| other.iter().any(|&(j, b, m)| h == j && a < b + m && b < a + n)),
             "live native mappings must not overlap a new allocation");
         let upload = rig.filled(&layout, |_| 0x3c);
@@ -1427,7 +1622,7 @@ void look() {
         assert!(owner.upgrade().is_none(), "last native reference releases tile owner");
         let (third, third_tiles) = rig.reserved(&desc);
         rig.give(&third_tiles, &third, 1 << level);
-        assert_eq!(third_tiles.given.lock().unwrap().runs, runs, "finished runs reusable after native release");
+        assert_eq!(third_tiles.given.lock().unwrap().physical_runs(), runs, "finished runs reusable after native release");
         let upload = rig.filled(&layout, |_| 0x7e);
         assert!(all(&rig.round_trip(&third, &layout, Some(&upload))[level as usize], 0x7e));
         rig.check("native clone lifetime complete");
@@ -1440,22 +1635,22 @@ void look() {
         rig.step = "step 4, a level on several ranges of the heap";
         // Three single tiles; the first and the last go back, the middle
         // one stays taken.
-        let singles: Vec<_> = (0..3).map(|_| take(&rig.device, 1).expect("a tile")).collect();
-        give_back(singles[0].1, &singles[0].2);
-        give_back(singles[2].1, &singles[2].2);
+        let singles: Vec<_> = (0..3).map(|_| take(&rig.device, 1, true).expect("a tile")).collect();
+        give_back(singles[0].1.clone());
+        give_back(singles[2].1.clone());
         let desc = Rig::desc(DXGI_FORMAT_BC7_UNORM, SIDE, LEVELS, true);
         let layout = rig.footprints(&desc);
         let (texture, tiled) = rig.reserved(&desc);
         // Level 1 of a 1024 texture: four tiles.
         assert!(tiled.standard.len() > 1 && tiled.standard[1] >= 2);
         rig.give(&tiled, &texture, 1 << 1);
-        let runs = tiled.given.lock().unwrap().runs.len();
+        let runs = tiled.given.lock().unwrap().physical_runs().len();
         eprintln!("level 1 ({} tiles) was mapped on {runs} ranges", tiled.standard[1]);
         assert!(runs >= 2, "the single free tiles were not used first");
         let upload = rig.filled(&layout, |_| 0x77);
         let read = rig.round_trip(&texture, &layout, Some(&upload));
         assert!(all(&read[1], 0x77), "level 1 reads {:?}", read[1]);
-        give_back(singles[1].1, &singles[1].2);
+        give_back(singles[1].1.clone());
     }
 
     /// (v) A view made by [`show_from`] of a texture whose level 0 has no
@@ -1679,7 +1874,7 @@ void look() {
         STATS[1].fetch_add(TILE, Ordering::Relaxed);
         Tiled {
             standard: vec![1], packed: 0, levels: 1, full: TILE,
-            given: Mutex::new(Given { levels: vec![false], packed: false, runs: Vec::new() }),
+            given: Mutex::new(Given { levels: vec![false], packed: false, leases: Vec::new() }),
             shown: AtomicU32::new(u32::MAX), held: AtomicU32::new(0),
             card: AtomicU32::new(0), claimed: AtomicU32::new(0),
         }
@@ -1721,6 +1916,130 @@ void look() {
         assert_eq!(pool.reclaim(9), (4 * TILE, 1));
         assert!(pool.heaps[0].is_none());
         assert_eq!(pool.reclaim(10), (0, 0), "return exactly once");
+    }
+
+    #[test]
+    fn virtual_tile_budget_tracks_real_budget_changes() {
+        let gib = 1u64 << 30;
+        assert!(!trim_under_pressure(Some([12*gib, 6*gib, 0, 0]), false));
+        assert!(trim_under_pressure(Some([8*gib, 8*gib, 0, 0]), false));
+        assert!(!trim_under_pressure(Some([16*gib, 8*gib, 0, 0]), false));
+        assert!(!trim_under_pressure(None, false));
+        assert!(trim_under_pressure(None, true));
+        assert!(!trim_under_pressure(Some([0, 8*gib, 0, 0]), false));
+    }
+
+    #[test]
+    fn virtual_tile_growth_accounts_for_full_heap_and_reserve() {
+        let gib = 1u64 << 30;
+        let heap = u64::from(HEAP_TILES) * TILE;
+        for budget in [8*gib, 12*gib, 16*gib, 24*gib] {
+            let line = crate::resource::room_line(budget);
+            let reserve = gib;
+            let used = line - reserve - heap;
+            assert!(growth_room(line, used, reserve, 0));
+            assert!(!growth_room(line, used+1, reserve, 0));
+            assert!(!growth_room(line, used, reserve, heap));
+            assert!(!growth_room(line, budget, reserve, 0));
+        }
+        assert!(!growth_room(0, 0, 0, 0));
+        assert!(!growth_room(u64::MAX, u64::MAX, u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn virtual_tile_layout_validates_packed_tail_and_rejects_bad_geometry() {
+        let normal = D3D12_SUBRESOURCE_TILING {
+            WidthInTiles: 4, HeightInTiles: 2, DepthInTiles: 1,
+            StartTileIndexInOverallResource: 0,
+        };
+        let next = D3D12_SUBRESOURCE_TILING {
+            WidthInTiles: 2, HeightInTiles: 1, DepthInTiles: 1,
+            StartTileIndexInOverallResource: 8,
+        };
+        let packed = D3D12_PACKED_MIP_INFO {
+            NumStandardMips: 2, NumPackedMips: 3,
+            NumTilesForPackedMips: 1, StartTileIndexInOverallResource: 10,
+        };
+        assert_eq!(tile_layout(11, 5, packed, 2, &[normal, next]), Some((vec![8, 2], 1)));
+        assert!(tile_layout(10, 5, packed, 2, &[normal, next]).is_none());
+        assert!(tile_layout(11, 5, packed, 1, &[normal, next]).is_none());
+        assert!(tile_layout(11, 5, packed, 6, &[normal, next]).is_none());
+        assert!(tile_layout(12, 5, packed, 2, &[normal, next]).is_none());
+        let overlaps = D3D12_SUBRESOURCE_TILING { StartTileIndexInOverallResource: 7, ..next };
+        assert!(tile_layout(11, 5, packed, 2, &[normal, overlaps]).is_none());
+        let no_tail = D3D12_PACKED_MIP_INFO { NumTilesForPackedMips: 0, ..packed };
+        assert!(tile_layout(10, 5, no_tail, 2, &[normal, next]).is_none());
+        let overflow = D3D12_SUBRESOURCE_TILING { WidthInTiles: u32::MAX, ..normal };
+        assert!(tile_layout(11, 5, packed, 2, &[overflow, next]).is_none());
+        let array = D3D12_SUBRESOURCE_TILING { DepthInTiles: 2, ..normal };
+        assert!(tile_layout(11, 5, packed, 2, &[array, next]).is_none());
+        let all_tail = D3D12_PACKED_MIP_INFO {
+            NumStandardMips: 0, NumPackedMips: 5,
+            NumTilesForPackedMips: 2, StartTileIndexInOverallResource: 0,
+        };
+        assert_eq!(tile_layout(2, 5, all_tail, 0, &[]), Some((vec![], 2)));
+    }
+
+    #[test]
+    fn virtual_tile_trim_keeps_pending_and_live_heaps() {
+        let mut pool = TilePool::new();
+        pool.heaps.push(Some(Heap { heap: 1u8, free: vec![(0, HEAP_TILES)] }));
+        pool.heaps.push(Some(Heap { heap: 2u8, free: vec![(4, HEAP_TILES - 4)] }));
+        pool.heaps.push(Some(Heap { heap: 3u8, free: vec![(1, HEAP_TILES - 1)] }));
+        assert_eq!(pool.return_runs(1, vec![(0, 4)], 9, 3), (0, 0));
+        assert_eq!(pool.trim_idle(), vec![1]);
+        assert_eq!(pool.reclaim(8), (0, 0));
+        assert!(pool.trim_idle().is_empty());
+        assert!(pool.heaps[1].is_some());
+        assert_eq!(pool.reclaim(9), (4*TILE, 1));
+        assert!(pool.heaps[2].is_some());
+        assert_eq!(pool.return_runs(2, vec![(0, 1)], 10, 10), (TILE, 0));
+        assert_eq!(pool.trim_idle(), vec![3]);
+        assert!(pool.trim_idle().is_empty());
+    }
+
+    #[test]
+    fn virtual_tile_lease_rejects_stale_generation_after_reuse() {
+        let mut pool = TilePool::new();
+        pool.heaps.push(Some(Heap { heap: 1u8, free: vec![(0, HEAP_TILES)] }));
+        let first = pool.take_runs(0, 4).unwrap();
+        let old = first.clone();
+        assert_eq!(pool.return_lease(first, 8, 0), (0, 0));
+        assert_eq!(pool.reclaim(7), (0, 0));
+        let second = pool.take_runs(0, 4).unwrap();
+        assert_ne!(old.runs, second.runs);
+        assert_eq!(pool.reclaim(8), (4*TILE, 0));
+        let reused = pool.take_runs(0, 4).unwrap();
+        assert_eq!(old.runs, reused.runs);
+        assert_ne!(old.id, reused.id);
+        assert_eq!(pool.return_lease(old, 8, 8), (0, 0));
+        let mut wrong = reused.clone();
+        wrong.runs = second.runs.clone();
+        assert_eq!(pool.return_lease(wrong, 8, 8), (0, 0));
+        assert!(pool.trim_idle().is_empty());
+        assert_eq!(pool.return_lease(second, 8, 8), (4*TILE, 0));
+        assert_eq!(pool.return_lease(reused, 8, 8), (4*TILE, 0));
+        assert_eq!(pool.trim_idle(), vec![1]);
+        pool.heaps[0] = Some(Heap { heap: 2u8, free: vec![(0, HEAP_TILES)] });
+        let next = pool.take_runs(0, 4).unwrap();
+        assert_eq!(next.id, 4);
+    }
+
+    #[test]
+    fn virtual_tile_return_refuses_overlapping_or_invalid_runs() {
+        let mut pool = TilePool::new();
+        pool.heaps.push(Some(Heap { heap: 1u8, free: vec![(8, HEAP_TILES - 8)] }));
+        assert_eq!(pool.return_runs(0, vec![(0, 4)], 8, 0), (0, 0));
+        for runs in [vec![(2, 4)], vec![(4, 2), (5, 1)], vec![(7, 2)],
+                     vec![(HEAP_TILES, 1)], vec![(u32::MAX, 2)], vec![(4, 0)], vec![]] {
+            assert_eq!(pool.return_runs(0, runs, 9, 0), (0, 0));
+        }
+        assert_eq!(pool.pending.len(), 1);
+        assert_eq!(pool.return_runs(0, vec![(4, 4)], 0, 0), (4*TILE, 0));
+        assert_eq!(pool.return_runs(0, vec![(4, 4)], 0, 0), (0, 0));
+        assert_eq!(pool.reclaim(8), (4*TILE, 0));
+        assert_eq!(pool.heaps[0].as_ref().unwrap().free, vec![(0, HEAP_TILES)]);
+        assert_eq!(pool.return_runs(0, vec![(0, 4)], 0, 0), (0, 0));
     }
 
     #[test]
@@ -1834,7 +2153,7 @@ void look() {
             given: Mutex::new(Given {
                 levels: vec![false, false],
                 packed: false,
-                runs: Vec::new(),
+                leases: Vec::new(),
             }),
             shown: AtomicU32::new(u32::MAX),
             held: AtomicU32::new(0),

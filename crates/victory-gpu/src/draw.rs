@@ -3355,9 +3355,13 @@ impl State {
             before(0, || host.texture_slots_waiting(frame));
         }
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        // Reorder existing due work only. Required bake inputs and pressure
+        // reclamation keep their original order and admission/budget rules.
+        let prioritize = crate::asked_for!("VICTORY_VIRTUAL_TEXTURE_STREAMING")
+            && !required && !baking && sync.is_none() && room;
         // (And what the queue knew of each, `known`: see `Tells`.)
         let (mut due, mut known, census) =
-            before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }));
+            before(2, || host.texture_slots_due_ordered(frame, if baking { 1 << 16 } else { 4096 }, prioritize));
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
@@ -3462,6 +3466,16 @@ impl State {
                 served = false;
                 break;
             }
+            let scheduled = if prioritize {
+                // A replacement/remap has its own queue write; the next
+                // pass serves it. Never apply old fingerprint work to it.
+                let Some(checked) = rest(0, || host.texture_slot_scheduled_check(index, write, knew, queue_batch())) else {
+                    continue;
+                };
+                checked
+            } else {
+                knew
+            };
             outcome(slot_outcome::TAKEN);
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
@@ -3491,7 +3505,8 @@ impl State {
             // What the queue knew of it when the slots due were taken, while
             // its marks say it holds the write handed out still; else (or with
             // `VICTORY_QUEUE_BATCH=0`) asked now.
-            let checked = match knew {
+            let checked = match scheduled {
+                knew if prioritize => knew,
                 knew if queue_batch() && host.texture_slot_write(index) == Some(write) => knew,
                 _ => rest(0, || host.texture_slot_checked(index)),
             };
