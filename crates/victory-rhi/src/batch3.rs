@@ -50,6 +50,8 @@ static BARRIER_FALLBACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 #[path = "barrier_recording.rs"]
 mod barrier_recording;
+#[path = "compute_continuation.rs"]
+mod compute_continuation;
 #[cfg(test)]
 #[path = "barrier_recording_test.rs"]
 mod barrier_recording_test;
@@ -408,6 +410,7 @@ fn barrier_index(name: &str) -> Option<usize> {
 /// Installs check wrappers and optional typed recording replacements. Called once, before the title runs.
 pub(super) fn install(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
     shadow::BASE.store(base, Relaxed);
+    compute_continuation::configure(base,size);
     if let Some(tls) = tls.filter(|t| t.index_rva as usize == TLS_INDEX_RVA) {
         TITLE_TLS_SLOT.store(tls.index as usize, Relaxed);
         TITLE_TLS_BLOCK_SIZE.store(tls.block_size, Relaxed);
@@ -1513,6 +1516,9 @@ fn execute_dispatch_prologue(ctx: usize, f: Flavor, plan: DispatchPlan) -> (usiz
 }
 
 fn replace_dispatch(ctx: usize, f: Flavor, x: u32, y: u32, z: u32, allow_flush: bool) -> bool {
+    if compute_continuation::enabled() {
+        return compute_continuation::dispatch(ctx,f,x,y,z);
+    }
     let Some(plan) = prepare_dispatch(ctx, f, ls::DISPATCH, allow_flush) else { return false; };
     let (list, entry) = execute_dispatch_prologue(ctx, f, plan);
     unsafe {
@@ -1602,6 +1608,9 @@ fn indirect_arguments(image: usize, kind: usize, arg: usize, offset: u32) -> Opt
 }
 
 fn replace_indirect(ctx: usize, kind: usize, arg: usize, offset: u32, allow_flush: bool) -> bool {
+    if compute_continuation::enabled() {
+        return compute_continuation::indirect(ctx,kind,arg,offset);
+    }
     let Some((signature, resource, at)) = indirect_arguments(base(), kind, arg, offset) else { return false; };
     // SAFETY: live argument/signature objects are required by the original call.
     if !unsafe { victory_gpu::list::single_dispatch_arguments_fit(signature, resource, at, kind == 2) } {

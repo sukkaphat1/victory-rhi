@@ -2410,6 +2410,14 @@ pub unsafe fn single_dispatch_arguments_fit(
 /// The caller owns a live recording-thread list, as for its draw methods.
 #[cfg(windows)]
 pub unsafe fn graphics_wrapper_list(address: usize) -> bool {
+    unsafe { recording_wrapper_list(address, 0) }
+}
+
+/// The same known retail recording layout for the original compute
+/// wrappers. Only admit an exact requested list kind; the no-inline
+/// packet invariant is shared with graphics.
+#[cfg(windows)]
+pub unsafe fn recording_wrapper_list(address: usize, kind: u32) -> bool {
     let this = address as This;
     let mut table = [0; size_of::<usize>()];
     if !crate::host::read_into(this.cast(), &mut table) { return false; }
@@ -2419,7 +2427,7 @@ pub unsafe fn graphics_wrapper_list(address: usize) -> bool {
         return false;
     }
     let list = unsafe { &*this.cast::<List>() };
-    list.kind == 0 && list.put.iter().all(|&v| v == 0)
+    list.kind == kind && list.put.iter().all(|&v| v == 0)
 }
 
 /// Read the optional argument object for preflight without dereferencing

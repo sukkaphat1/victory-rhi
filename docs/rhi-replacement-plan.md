@@ -667,6 +667,34 @@ contract; it does not replace the lazy allocator or callback bodies.
 The separate switch and all six wrapper switches remain disabled by
 default until runtime comparison.
 
+### Guarded compute recording continuation
+
+`VICTORY_COMPUTE_CONTINUATION=1` extends the five existing typed
+compute wrapper replacements (main and compute-list direct dispatch,
+object and ring indirect dispatch, compute-list Xbox mesh indirect).
+It requires the complete original wrapper, lazy-helper, compute-flush
+and dirty-mask fingerprints before installing the continuation. The
+individual existing wrapper switches remain required. The supported
+newer list layouts have no inline packet room; main lists must be
+direct, separate compute lists may be direct or compute. Unsupported
+list kinds and arguments retain the original.
+
+The main path merges both dirty lanes, clears pending, calls the
+callback for the second lane with the same captured shared-word
+credit protocol as graphics, reloads that lane, calls the existing
+compute flush at its original position, and re-dirties the first lane
+based on the initial second lane. The separate compute list uses its
+pending word directly, never merges the graphics lanes, and reloads
+pending after the callback. Both capture their list before callbacks
+and flushes. Indirect arguments and the final vtable entry are read
+after the helper calls, with the original wrapping offset arithmetic.
+Missing lists invoke the checked original lazy helper once; after
+publication an unsupported preflight may return to the original
+without duplicating creation. Failure to publish a list is terminal.
+This does not replace the original allocator, callback, or every
+compute flush body. The Xbox mesh gate remains independently required.
+Keep continuation disabled pending runtime comparison.
+
 ### Guarded close-thread tracker operations
 
 Four independent default-off switches add the original packet and chain

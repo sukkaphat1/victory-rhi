@@ -288,9 +288,53 @@ struct Plan {
 }
 
 #[derive(Clone, Copy)]
-struct Callback {
+pub(super) struct Callback {
     function: usize,
     shared: usize,
+}
+
+impl Callback {
+    /// None outside means refuse; Some(None) means no active callback.
+    pub(super) unsafe fn capture(
+        ctx: usize,
+        mask: u64,
+        enabled: bool,
+        shared_ok: impl FnOnce(usize) -> bool,
+    ) -> Option<Option<Self>> {
+        unsafe {
+            if mask & CALLBACK_BITS == 0 || q(ctx + CALLBACK_AT) == 0 {
+                return Some(None);
+            }
+            let shared = q(ctx + SHARED_WORD);
+            if !enabled
+                || shared == 0
+                || shared % std::mem::align_of::<AtomicU32>() != 0
+                || !shared_ok(shared)
+            {
+                return None;
+            }
+            Some(Some(Self {
+                function: q(ctx + CALLBACK_AT),
+                shared,
+            }))
+        }
+    }
+
+    pub(super) unsafe fn invoke(
+        self,
+        ctx: usize,
+        mask: u64,
+        call: impl FnOnce(usize, usize, u64, usize),
+    ) {
+        unsafe {
+            // Match the original captured shared-word pointer, even
+            // if callback execution changes the context pointer.
+            let shared = &*(self.shared as *const AtomicU32);
+            shared.fetch_add(CALLBACK_CREDIT, SeqCst);
+            call(self.function, ctx, mask, q(ctx + CALLBACK_ARG));
+            shared.fetch_sub(CALLBACK_CREDIT, SeqCst);
+        }
+    }
 }
 
 /// Safety: all original context fields must be live and exclusively
@@ -332,22 +376,7 @@ unsafe fn prepare_continuation(
         let pending = q(ctx + 0x20) as u64;
         let first = q(ctx + 0x12520) as u64 | (pending & masks[0]);
         let second = q(ctx + 0x12528) as u64 | (pending & masks[1]);
-        let callback = if first & CALLBACK_BITS != 0 && q(ctx + CALLBACK_AT) != 0 {
-            let shared = q(ctx + SHARED_WORD);
-            if !callbacks
-                || shared == 0
-                || shared % std::mem::align_of::<AtomicU32>() != 0
-                || !shared_ok(shared)
-            {
-                return None;
-            }
-            Some(Callback {
-                function: q(ctx + CALLBACK_AT),
-                shared,
-            })
-        } else {
-            None
-        };
+        let callback = Callback::capture(ctx, first, callbacks, shared_ok)?;
         if !args_ok(tail) {
             return None;
         }
@@ -407,10 +436,7 @@ unsafe fn execute_continuation(
             // The original captures the shared pointer before the call
             // and uses that exact word on return, even if the callback
             // changes the context's pointer. No mutex is held here.
-            let shared = &*(cb.shared as *const AtomicU32);
-            shared.fetch_add(CALLBACK_CREDIT, SeqCst);
-            invoke(cb.function, ctx, first, q(ctx + CALLBACK_ARG));
-            shared.fetch_sub(CALLBACK_CREDIT, SeqCst);
+            cb.invoke(ctx, first, invoke);
             q(ctx + 0x12520) as u64
         } else {
             first
@@ -438,13 +464,28 @@ unsafe fn execute_continuation(
 /// initializer has published a list, a later original fallback sees
 /// that list and continues at exactly the original post-init branch.
 unsafe fn initialize_if_missing(ctx: usize, initialize: impl FnOnce(usize)) -> bool {
-    if ctx == 0 || ctx.checked_add(0x32150).is_none() {
+    unsafe { initialize_if_missing_at(ctx, LIST_AT, LIST_CONTEXT, initialize) }
+}
+
+pub(super) unsafe fn initialize_if_missing_at(
+    ctx: usize,
+    list_at: usize,
+    obj_at: usize,
+    initialize: impl FnOnce(usize),
+) -> bool {
+    if ctx == 0
+        || ctx
+            .checked_add(list_at)
+            .and_then(|p| p.checked_add(8))
+            .is_none()
+        || ctx.checked_add(obj_at).is_none()
+    {
         return false;
     }
     unsafe {
-        if q(ctx + LIST_AT) == 0 {
-            initialize(ctx + LIST_CONTEXT);
-            if q(ctx + LIST_AT) == 0 {
+        if q(ctx + list_at) == 0 {
+            initialize(ctx + obj_at);
+            if q(ctx + list_at) == 0 {
                 // The original caller has no recoverable null-list path.
                 // Do not run its initializer a second time or fake a draw.
                 return false;
