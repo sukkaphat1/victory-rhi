@@ -5021,8 +5021,14 @@ impl State {
             return true;
         };
         if let Some(view) = host.mirror(index, handle, true) {
+            if crate::descriptor::host::reserved_view_refused(&view) {
+                return false;
+            }
             let descriptor_serial = crate::descriptor::host::descriptor_serial(&view);
             readable(list, u.kind, &view);
+            if crate::descriptor::host::reserved_view_refused(&view) {
+                return false;
+            }
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 let recovering = crate::descriptor::host::deferred_ahead_view(&view);
@@ -5077,7 +5083,8 @@ impl State {
                                     let k = index.byte_offset.wrapping_add(constant << index.shift) / 32;
                                     table.checked_add(u64::from(k) * 32)
                                         .and_then(crate::descriptor::view)
-                                        .is_some_and(|view| crate::descriptor::host::strict_ahead_view(&view))
+                                        .is_some_and(|view| crate::descriptor::host::strict_ahead_view(&view)
+                                            || crate::descriptor::host::reserved_view_refused(&view))
                                 }))
                     }),
                     _ => false,
@@ -5165,25 +5172,35 @@ impl State {
                             _ => false,
                         }
                 }));
-            let (key, mut strict) = {
+            let (key, mut strict, mut reserved_refused) = {
                 let mut h = RecordHash::default();
                 let mut strict = false;
+                let mut reserved_refused = false;
                 for k in 0..n {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
                     h.add(native_views.as_ref().map_or_else(
                         || unsafe { (at as *const [u32; 3]).read_unaligned() },
                         |views| views[k as usize].0));
-                    strict |= if let Some(views) = &native_views {
-                        views[k as usize].1.as_ref()
-                            .is_some_and(|(view, _)| crate::descriptor::host::strict_ahead_view(view))
+                    if let Some(views) = &native_views {
+                        if let Some((view, _)) = &views[k as usize].1 {
+                            strict |= crate::descriptor::host::strict_ahead_view(view);
+                            reserved_refused |= crate::descriptor::host::reserved_view_refused(view);
+                        }
                     } else {
-                        crate::descriptor::view(at)
-                            .is_some_and(|view| crate::descriptor::host::strict_ahead_view(&view))
-                    };
+                        if let Some(view) = crate::descriptor::view(at) {
+                            strict |= crate::descriptor::host::strict_ahead_view(&view);
+                            reserved_refused |= crate::descriptor::host::reserved_view_refused(&view);
+                        }
+                    }
                 }
-                ((table, n, h.0), strict)
+                ((table, n, h.0), strict, reserved_refused)
             };
+            if reserved_refused {
+                self.fresh_tables.remove(&key);
+                made.push((slot, u32::MAX));
+                return made;
+            }
             // A prior table may contain a null descriptor from a refused
             // refresh, or a now-replaced native serial. Never mutate a
             // table referenced by earlier recorded draws; allocate a new
@@ -5213,7 +5230,15 @@ impl State {
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
+                        if crate::descriptor::host::reserved_view_refused(&view) {
+                            made.push((slot, u32::MAX));
+                            return made;
+                        }
                         readable(list, u.kind, &view);
+                        if crate::descriptor::host::reserved_view_refused(&view) {
+                            made.push((slot, u32::MAX));
+                            return made;
+                        }
                     }
                 }
                 for k in selected {
@@ -5224,7 +5249,15 @@ impl State {
                     if let Some(view) = crate::descriptor::view(handle)
                         && let Some(kind) = view_kind(&view)
                     {
+                        if crate::descriptor::host::reserved_view_refused(&view) {
+                            made.push((slot, u32::MAX));
+                            return made;
+                        }
                         readable(list, kind, &view);
+                        if crate::descriptor::host::reserved_view_refused(&view) {
+                            made.push((slot, u32::MAX));
+                            return made;
+                        }
                     }
                 }
                 let depth = TESTED_DEPTH.get().1;
@@ -5290,6 +5323,11 @@ impl State {
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
                     let view = crate::descriptor::host::listed_view(recording, words);
+                    if view.as_ref().is_some_and(crate::descriptor::host::reserved_view_refused) {
+                        complete = false;
+                        reserved_refused = true;
+                        break;
+                    }
                     let requires_preparation = view.as_ref().is_some_and(crate::descriptor::host::strict_ahead_view);
                     let recovering = view.as_ref().is_some_and(crate::descriptor::host::deferred_ahead_view);
                     strict |= requires_preparation;
@@ -5315,6 +5353,11 @@ impl State {
                                 listed.ready = (list.epoch(), tested.0, depth);
                             }
                         }
+                    }
+                    if view.as_ref().is_some_and(crate::descriptor::host::reserved_view_refused) {
+                        complete = false;
+                        reserved_refused = true;
+                        break;
                     }
                     if !view.as_ref().is_some_and(|v| recovery_ready(list, v, listed.serial)) {
                         if let Some(view) = &view {
@@ -5398,6 +5441,11 @@ impl State {
                         host.constant_at_with_upload(index, &buffer, gpu, size, upload);
                     }
                     Some(view) => {
+                        if crate::descriptor::host::reserved_view_refused(&view) {
+                            complete = false;
+                            reserved_refused = true;
+                            break;
+                        }
                         let descriptor_serial = host.make_at(index, &view);
                         let requires_preparation = crate::descriptor::host::strict_ahead_view(&view);
                         let recovering = crate::descriptor::host::deferred_ahead_view(&view);
@@ -5407,6 +5455,11 @@ impl State {
                         }).or_else(|| requires_preparation.then_some(ResourceType::Srv));
                         if let Some(kind) = kind {
                             readable(list, kind, &view);
+                        }
+                        if crate::descriptor::host::reserved_view_refused(&view) {
+                            complete = false;
+                            reserved_refused = true;
+                            break;
                         }
                         if !recovery_ready(list, &view, descriptor_serial) {
                             host.make_null_like(index, &view);
@@ -5438,7 +5491,7 @@ impl State {
                     }
                 }
             }
-            if strict {
+            if strict || reserved_refused {
                 self.fresh_tables.remove(&key);
             }
             made.push((slot, if complete { first * 32 } else { u32::MAX }));

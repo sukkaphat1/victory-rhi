@@ -5439,6 +5439,148 @@ pub(crate) fn descriptor_serial(view: &View) -> Option<u64> {
     descriptor_candidate_serial(view)
 }
 
+/// No production path yet owns a completed, immutable initialized-range
+/// proof through the lifetime of every descriptor (including bindless
+/// descriptors). Reserved creation must use this gate, even on opt-in
+/// hardware. Keep the ordinary full committed texture available instead.
+pub(crate) const RESERVED_VIEW_ADMISSION: bool = false;
+
+/// A view can expose every mip it names, including explicit integer Load
+/// indices. A minimum LOD clamp is not a proof that those mips are unused.
+/// Only the single-plane, single-slice, non-MSAA 2D shape is supported by
+/// the current reserved allocation path.
+fn sparse_srv_range(own: &D3D12_RESOURCE_DESC, desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) -> Option<u32> {
+    let levels = u32::from(own.MipLevels);
+    if own.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || own.DepthOrArraySize != 1 || own.SampleDesc.Count != 1
+        || !(1..=32).contains(&levels)
+    {
+        return None;
+    }
+    let (first, count) = if let Some(desc) = desc {
+        if desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D {
+            return None;
+        }
+        // SAFETY: checked the union's dimension.
+        let view = unsafe { desc.Anonymous.Texture2D };
+        if view.PlaneSlice != 0 || !view.ResourceMinLODClamp.is_finite()
+            || view.ResourceMinLODClamp < 0.0
+        {
+            return None;
+        }
+        (view.MostDetailedMip, view.MipLevels)
+    } else {
+        (0, u32::MAX)
+    };
+    let remaining = levels.checked_sub(first)?;
+    let count = if count == u32::MAX { remaining } else { count };
+    if count == 0 || count > remaining {
+        return None;
+    }
+    let mask = if count == 32 { u32::MAX } else { (1u32 << count) - 1 };
+    Some(mask << first)
+}
+
+/// The supplied mask must describe fully initialized mip levels of the
+/// exact native resource, after the relevant queue completion. Mapping
+/// ownership, a packed-tail allocation, or first_shown alone is not proof.
+fn sparse_srv_initialized(serial: u64, requested: Option<u32>, completed: Option<(u64, u32)>) -> bool {
+    serial != 0 && requested.is_some_and(|mask| mask != 0
+        && completed.is_some_and(|(generation, initialized)| generation == serial
+            && initialized & mask == mask))
+}
+
+#[cfg(test)]
+mod sparse_descriptor20_tests {
+    use super::*;
+
+    fn texture(levels: u16) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            DepthOrArraySize: 1,
+            MipLevels: levels,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        }
+    }
+
+    fn view(first: u32, count: u32, clamp: f32, plane: u32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+        D3D12_SHADER_RESOURCE_VIEW_DESC {
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: first, MipLevels: count,
+                    ResourceMinLODClamp: clamp, PlaneSlice: plane,
+                },
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cpu_sparse_descriptor20_exact_range() {
+        let own = texture(6);
+        assert_eq!(sparse_srv_range(&own, None), Some(0b111111));
+        assert_eq!(sparse_srv_range(&own, Some(&view(2, 2, 4.0, 0))), Some(0b001100));
+        assert_eq!(sparse_srv_range(&own, Some(&view(3, u32::MAX, 0.0, 0))), Some(0b111000));
+        assert_eq!(sparse_srv_range(&texture(32), None), Some(u32::MAX));
+        assert_eq!(sparse_srv_range(&texture(32), Some(&view(31, 1, 0.0, 0))), Some(1 << 31));
+    }
+
+    #[test]
+    fn cpu_sparse_descriptor20_holes_and_generation() {
+        let requested = sparse_srv_range(&texture(6), Some(&view(1, 4, 4.0, 0)));
+        assert!(sparse_srv_initialized(7, requested, Some((7, 0b011110))));
+        assert!(!sparse_srv_initialized(7, requested, Some((7, 0b011010))));
+        assert!(!sparse_srv_initialized(7, requested, Some((7, 0b111000))));
+        assert!(!sparse_srv_initialized(8, requested, Some((7, u32::MAX))));
+        assert!(!sparse_srv_initialized(7, requested, None));
+        assert!(!sparse_srv_initialized(0, requested, Some((0, u32::MAX))));
+    }
+
+    #[test]
+    fn cpu_sparse_descriptor20_unsupported_views_refused() {
+        let own = texture(6);
+        for bad in [
+            view(6, 1, 0.0, 0), view(u32::MAX, 1, 0.0, 0),
+            view(4, 3, 0.0, 0), view(0, 0, 0.0, 0),
+            view(0, 1, 0.0, 1), view(0, 1, f32::NAN, 0),
+        ] {
+            let mask = sparse_srv_range(&own, Some(&bad));
+            assert_eq!(mask, None);
+            assert!(!sparse_srv_initialized(7, mask, Some((7, u32::MAX))));
+        }
+        let mut bad_dimension = view(0, 1, 0.0, 0);
+        bad_dimension.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        assert_eq!(sparse_srv_range(&own, Some(&bad_dimension)), None);
+        let mut array = own;
+        array.DepthOrArraySize = 2;
+        assert_eq!(sparse_srv_range(&array, None), None);
+        let mut msaa = own;
+        msaa.SampleDesc.Count = 4;
+        assert_eq!(sparse_srv_range(&msaa, None), None);
+        assert_eq!(sparse_srv_range(&texture(0), None), None);
+        assert_eq!(sparse_srv_range(&texture(33), None), None);
+        assert!(!RESERVED_VIEW_ADMISSION);
+    }
+}
+
+/// Defence for an already-existing reserved identity. The resource
+/// constructor's gate also covers unknown/dynamically indexed views.
+pub(crate) fn reserved_view_refused(view: &View) -> bool {
+    // The opt-in is immutable for a process. Avoid a resource lookup for
+    // every ordinary descriptor when no reserved copies can have existed.
+    if !crate::tiles::wanted() {
+        return false;
+    }
+    let resource = match view {
+        View::Unordered(resource, ..) => Some(*resource as crate::object::This),
+        _ => ahead_view_resource(view),
+    };
+    resource.and_then(crate::resource::existing_copy)
+        .is_some_and(|copy| copy.tiled.is_some())
+}
+
 /// The current candidate serial without admitting it to an ordinary
 /// consumer. Used only to compare a prior static descriptor with the exact
 /// identity a worker or recovery is about to publish.
@@ -5567,31 +5709,17 @@ fn make_twinned_record(
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
-                // Levels on demand (`crate::tiles`): a texture made level by
-                // level is shown from the first level that is the title's
-                // and has memory, if the title's view starts before it (a
-                // level without memory reads zeros: a black texture). The
-                // title's own view mostly starts there already.
-                if let Some(first) = copy.tiled.as_ref().and_then(|tiled| tiled.first_shown())
-                    && first > 0
-                {
-                    // SAFETY: a live resource.
+                if copy.tiled.is_some() {
+                    // SAFETY: the copy owns this exact native resource.
                     let own = unsafe { texture.GetDesc() };
-                    // The texture's own view (the title gave none): all of it.
-                    let whole = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                        Format: own.Format,
-                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                        Shader4ComponentMapping: 5768,
-                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                            Texture2D: D3D12_TEX2D_SRV {
-                                MostDetailedMip: 0,
-                                MipLevels: u32::MAX,
-                                PlaneSlice: 0,
-                                ResourceMinLODClamp: 0.0,
-                            },
-                        },
-                    };
-                    crate::tiles::show_from(desc.get_or_insert(whole), first, u32::from(own.MipLevels));
+                    let requested = sparse_srv_range(&own, desc.as_ref());
+                    // There is no completed, pinned range proof here yet.
+                    // Never adjust MostDetailedMip or publish mapped but
+                    // uninitialized texels, including through static slots.
+                    if !sparse_srv_initialized(copy.serial, requested, None) {
+                        once!("reserved SRV has no completed initialized range proof");
+                        return None;
+                    }
                 }
                 if copy.base > 0
                     && let Some(desc) = &mut desc
@@ -5617,6 +5745,9 @@ fn make_twinned_record(
         }
         View::Unordered(resource, _counter, desc) => {
             let resource = *resource as crate::object::This;
+            if reserved_view_refused(view) {
+                return None;
+            }
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
