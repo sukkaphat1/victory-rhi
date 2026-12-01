@@ -363,6 +363,12 @@ fn dump_on() -> bool {
 
 /// Notes a title texture the frame being built renders to or writes.
 pub(crate) fn note_target(resource: crate::object::This) {
+    // Capture is called only for render/depth targets; those flags exclude
+    // ahead copies. Keep the diagnostic path from sampling one if a title
+    // changes its resource description unexpectedly.
+    if crate::resource::ahead_publication_deferred(resource) {
+        return;
+    }
     if resource.is_null() || !dump_on() || !listed(crate::queue::presented() + 1) {
         return;
     }

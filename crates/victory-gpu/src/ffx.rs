@@ -99,7 +99,7 @@ pub fn stretch_on(
             };
             let done = stretch.record(&host.list, &c, &o, render, upscale);
             if done {
-                crate::external::output_written(output);
+                crate::external::output_written(host, output, &o);
             }
             done
         }),

@@ -13,6 +13,7 @@
 pub mod batch;
 pub mod batch2;
 pub mod batch3;
+mod batch4;
 pub mod descriptor_flush;
 mod format_lookup;
 pub mod inline_packets;
@@ -202,6 +203,7 @@ pub fn install_hooks(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
     tracker_close::install(base, size);
     batch2::install(base, size);
     batch3::install(base, size, tls);
+    batch4::install(base, size);
 }
 
 /// The summary line of the hooks that are installed (one INFO line; nothing when none is). Registered with
@@ -268,6 +270,9 @@ fn log_summary() {
     }
     if let Some(line) = batch3::summary() {
         tracing::info!("shadow (batch 3), since the start: {line}");
+    }
+    if let Some(line) = batch4::summary() {
+        tracing::info!("{line}");
     }
 }
 

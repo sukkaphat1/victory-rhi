@@ -278,6 +278,141 @@ fn open_region(device: &ID3D12Device, section: usize, layout: (u64, u64, u64)) -
     }
 }
 
+/// A new title buffer backed by one owned section rather than an arbitrary
+/// driver Map pointer. Keep its CPU address within the guest's normal
+/// 40-bit graphics address space. The heap's private-data owner keeps the
+/// exact mapping (and budget) alive even through descriptor-only references.
+pub(crate) fn allocate_owned_title_buffer(
+    device: &ID3D12Device,
+    size: u64,
+    admit: impl FnOnce(u64) -> bool,
+) -> Option<(ID3D12Resource, *mut u8, std::sync::Weak<()>)> {
+    if size == 0 || crate::residency::pressured() || crate::residency::critical_commit() {
+        return None;
+    }
+    owner::collect();
+    let bytes = size.checked_next_multiple_of(K64)?;
+    let (address, mut mapping) = owned_title_view(bytes)?;
+    if !admit(address as u64) { return None; }
+    let lifetime = mapping.track_lifetime();
+    let heap = crate::inplace::open(device, crate::inplace::From::Part(address, bytes as usize)).ok()?;
+    const KEY: GUID = GUID::from_u128(0x47ee2a14_8ce2_4c50_aed8_c971b5368459);
+    let notice = mapping.into_notice();
+    // SAFETY: private data takes its own reference; on failure the heap
+    // drops before the local notice and no pointer escapes to the title.
+    if unsafe { heap.SetPrivateDataInterface(&KEY, &notice) }.is_err() {
+        drop(heap);
+        drop(notice);
+        return None;
+    }
+    let buffer = crate::inplace::place_owned(device, &heap, 0, bytes).ok()?;
+    crate::host::mapped(device).ok()?;
+    Some((buffer, address as *mut u8, lifetime))
+}
+
+fn owned_title_view(bytes: u64) -> Option<(usize, owner::View)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if bytes == 0 || !bytes.is_multiple_of(K64) { return None; }
+    let budget = owner::TitleBudget::reserve(bytes)?;
+    // SAFETY: a new pagefile-backed, committed section of checked size.
+    let section = unsafe { mem::CreateFileMappingW(
+        INVALID_HANDLE_VALUE, std::ptr::null(),
+        mem::PAGE_READWRITE | mem::SEC_COMMIT,
+        (bytes >> 32) as u32, bytes as u32, std::ptr::null(),
+    ) };
+    if section.is_null() { return None; }
+    let mut requirements = mem::MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: LOW as *mut _,
+        HighestEndingAddress: ((1u64 << 40) - 1) as *mut _,
+        // MapViewOfFile3 accepts zero (the system's normal allocation
+        // granularity). An explicit 64 KiB alignment is rejected on Windows.
+        Alignment: 0,
+    };
+    let mut parameter = mem::MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = mem::MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: the address constraints and section are live for this call.
+    let view = unsafe { mem::MapViewOfFile3(
+        section, GetCurrentProcess(), std::ptr::null_mut(), 0, bytes as usize,
+        0, mem::PAGE_READWRITE, &mut parameter, 1,
+    ) };
+    // This mapping itself owns the pages; a second handle is unnecessary.
+    unsafe { CloseHandle(section) };
+    let address = view.Value as usize;
+    if address == 0 { return None; }
+    let mapping = unsafe { owner::View::from_raw(address) }.with_budget(budget);
+    if (address as u64) < LOW || !address.is_multiple_of(K64 as usize)
+        || (address as u64).checked_add(bytes)? > 1u64 << 40
+    { return None; }
+    Some((address, mapping))
+}
+
+#[cfg(test)]
+pub(crate) fn native_title_cpu_fixture() -> (usize, windows::core::IUnknown, std::sync::Weak<()>) {
+    let (at, mut view) = owned_title_view(K64).expect("constrained CPU section");
+    let lifetime = view.track_lifetime();
+    (at, view.into_notice(), lifetime)
+}
+
+#[cfg(test)]
+pub(crate) fn native_title_cpu_fixture_at(at: usize) -> (windows::core::IUnknown, std::sync::Weak<()>) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    assert!(at >= LOW as usize && at.is_multiple_of(K64 as usize));
+    let budget = owner::TitleBudget::reserve(K64).expect("fixture budget");
+    let section = unsafe { mem::CreateFileMappingW(
+        INVALID_HANDLE_VALUE, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT,
+        0, K64 as u32, std::ptr::null(),
+    ) };
+    assert!(!section.is_null());
+    // Map a different section at the precise retired virtual address.
+    let mapping = unsafe { mem::MapViewOfFile3(
+        section, GetCurrentProcess(), at as *mut _, 0, K64 as usize,
+        0, mem::PAGE_READWRITE, std::ptr::null_mut(), 0,
+    ) };
+    unsafe { CloseHandle(section) };
+    assert_eq!(mapping.Value as usize, at, "fixture must reproduce actual VA reuse");
+    let mut view = unsafe { owner::View::from_raw(at) }.with_budget(budget);
+    let lifetime = view.track_lifetime();
+    (view.into_notice(), lifetime)
+}
+
+#[cfg(test)]
+pub(crate) fn native_title_cpu_collect() {
+    owner::collect();
+}
+
+#[cfg(test)]
+#[test]
+fn native_title_section_obeys_guest_bounds_and_last_reference() {
+    assert!(owned_title_view(0).is_none());
+    assert!(owned_title_view(K64 - 1).is_none());
+    let (at, mut view) = owned_title_view(K64).expect("constrained CPU section");
+    let lifetime = view.track_lifetime();
+    assert!((at as u64) >= LOW && (at as u64) + K64 <= 1u64 << 40);
+    assert_eq!(at % K64 as usize, 0);
+    let notice = view.into_notice();
+    let descriptor = notice.clone();
+    drop(notice);
+    owner::collect();
+    assert_ne!(lifetime.strong_count(), 0);
+    // CPU-only: the retained notice stands in for the COM owner.
+    unsafe {
+        (at as *mut u8).write(0x23);
+        ((at + K64 as usize - 1) as *mut u8).write(0xA7);
+        assert_eq!((at as *const u8).read(), 0x23);
+        assert_eq!(((at + K64 as usize - 1) as *const u8).read(), 0xA7);
+    }
+    assert!(committed(at, K64 as usize));
+    drop(descriptor);
+    // Last COM release only queues the unmap, it does not free the range.
+    assert_ne!(lifetime.strong_count(), 0);
+    owner::collect();
+    assert_eq!(lifetime.strong_count(), 0);
+    assert!(!committed(at, K64 as usize));
+}
+
 /// Whether every page of `[at, at + len)` is committed.
 fn committed(at: usize, len: usize) -> bool {
     let Some(end) = at.checked_add(len) else { return false; };

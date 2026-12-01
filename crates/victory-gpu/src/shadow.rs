@@ -99,6 +99,12 @@ pub(crate) struct Shadow {
     wc: AtomicU8,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// The title's pointer is already the native host resource's mapping:
+    /// no second copy, write watch, snapshot or copy-back is needed.
+    direct: bool,
+    /// Keeps the native resource and its mapping alive while recorded lists
+    /// still hold this Shadow.
+    _native_owner: Option<Arc<crate::resource::NativeTitleBuffer>>,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -2693,6 +2699,11 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        if self.direct {
+            // Not counted with copies (`Shadow::native`). The owner releases
+            // its mapping and native resource after the last list reference.
+            return;
+        }
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
@@ -3137,7 +3148,16 @@ impl Shadow {
 
     /// Whether it is no copy but title memory in place (`crate::inplace`).
     pub(crate) fn in_place(&self) -> bool {
-        self.place.is_some()
+        self.place.is_some() || self.direct
+    }
+
+    pub(crate) fn direct_title(&self) -> bool {
+        self.direct
+    }
+
+    pub(crate) fn native_owner_matches(&self, owner: &Arc<crate::resource::NativeTitleBuffer>) -> bool {
+        self._native_owner.as_ref().is_some_and(|held|
+            held.generation == owner.generation && Arc::ptr_eq(held, owner))
     }
 
     /// Only the established section-owned placements have a native
@@ -3164,6 +3184,7 @@ impl Shadow {
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
+            + self._native_owner.as_ref().map_or(0, |owner| self.start - owner.cpu as u64)
     }
 
     /// Title memory `[start, start + len)` in place: `placed` is a buffer
@@ -3180,6 +3201,31 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias, placed.section_backed));
+        shadow
+    }
+
+    /// A title buffer whose original allocator now returns a native mapped
+    /// resource. CPU and GPU already see the same bytes, so it is shaped like
+    /// a Shadow for binding and lifetime but never refreshed or copied back.
+    fn native(native: Arc<crate::resource::NativeTitleBuffer>, start: u64, len: u64) -> Shadow {
+        crate::host::name(native.buffer(), || {
+            format!("native title buffer {start:#x}+{len:#x}")
+        });
+        // The Resource may describe an interior view of the original
+        // allocation. Keep the same physical buffer and include its bias in
+        // GPUVA, CPU access and every resource-relative descriptor/copy.
+        let bias = start - native.cpu as u64;
+        debug_assert!(bias.checked_add(len).is_some_and(|end| end <= native.size));
+        let data = unsafe { native.data.add(bias as usize) };
+        let mut shadow = Shadow::new(native.buffer().clone(), data, native.gpu + bias, start, len);
+        LIVE[0].fetch_sub(1, Ordering::Relaxed);
+        LIVE[1].fetch_sub(len, Ordering::Relaxed);
+        // The mapped allocation may be rounded for the title allocator's
+        // alignment. Views must remain bounded by the logical resource width.
+        let _ = shadow.width.set(bias + len);
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.direct = true;
+        shadow._native_owner = Some(native);
         shadow
     }
 
@@ -3232,6 +3278,8 @@ impl Shadow {
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
             mapped: false,
+            direct: false,
+            _native_owner: None,
             place: None,
         }
     }
@@ -3258,6 +3306,16 @@ impl Shadow {
         // shortcut: another host copy of the same bytes (a title buffer
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
+        if self.direct {
+            // Direct bytes need no copy-back, but CPU consumers of later
+            // submissions must wait for these GPU writes just the same.
+            let len = len.min(self.left(address));
+            if len != 0 {
+                self.written.store(true, Ordering::Relaxed);
+                list.defer_gpu_write(self, address as usize, len as usize);
+            }
+            return;
+        }
         if self.place.is_some() {
             return;
         }
@@ -3308,7 +3366,7 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
-        if self.place.is_some() {
+        if self.place.is_some() || self.direct {
             return;
         }
         let range = (address, address + len);
@@ -3426,7 +3484,7 @@ impl Shadow {
     /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
-        if self.place.is_some() {
+        if self.place.is_some() || self.direct {
             return 0;
         }
         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -3630,7 +3688,7 @@ impl Shadow {
     /// those of one of them (each once), and a range is done with when the
     /// last submission that declared it is ([`Flights`]).
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
-        if self.place.is_some() {
+        if self.place.is_some() || self.direct {
             return;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -3952,7 +4010,7 @@ impl Shadow {
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
         // In place: the card reads title memory itself.
-        if self.place.is_some() {
+        if self.place.is_some() || self.direct {
             return 0;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -3992,7 +4050,7 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
-        if self.place.is_some() {
+        if self.place.is_some() || self.direct {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -4422,7 +4480,7 @@ impl Shadow {
     /// is declared written by it, and its sends are taken.
     pub(crate) fn placed_copy(&self, address: usize, bytes: &[u8]) {
         let (from, to) = self.inside(address, bytes.len());
-        if from >= to || self.place.is_some() {
+        if from >= to || self.place.is_some() || self.direct {
             return;
         }
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
@@ -5032,6 +5090,9 @@ struct Entry {
     // resources can also have a stable identity when renderer port 1 has
     // already placed their exact section-backed range.
     committed: bool,
+    // The resource itself is already a native mapped host buffer. The first
+    // Shadow for it uses this exact resource rather than allocating a copy.
+    native: Option<Arc<crate::resource::NativeTitleBuffer>>,
 }
 
 /// A registered resource's identity, not an arbitrary address. Thin
@@ -5121,14 +5182,29 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    register_entry(resource, start, len, false);
+    register_entry(resource, start, len, false, None);
 }
 
-pub(crate) fn register_resource(resource: usize, start: u64, len: u64, committed: bool) {
-    register_entry(resource, start, len, committed);
+pub(crate) fn register_resource(
+    resource: usize,
+    start: u64,
+    len: u64,
+    committed: bool,
+    native: Option<Arc<crate::resource::NativeTitleBuffer>>,
+) {
+    // Native allocation admission explicitly requires CPU/guest identity.
+    // Register the actual view, not another entry at the owner's base.
+    debug_assert!(native.as_ref().is_none_or(|owner| owner.cpu == owner.mapped));
+    register_entry(resource, start, len, committed, native);
 }
 
-fn register_entry(resource: usize, start: u64, len: u64, committed: bool) {
+fn register_entry(
+    resource: usize,
+    start: u64,
+    len: u64,
+    committed: bool,
+    native: Option<Arc<crate::resource::NativeTitleBuffer>>,
+) {
     #[cfg(all(windows, feature = "diagnostics"))]
     let _census = crate::heapcensus::scope(crate::heapcensus::Sub::Shadow);
     let Some(end) = start.checked_add(len) else { return };
@@ -5138,6 +5214,7 @@ fn register_entry(resource: usize, start: u64, len: u64, committed: bool) {
             end,
             shadow: None,
             committed,
+            native,
         },
     );
 }
@@ -5151,6 +5228,19 @@ fn register_entry(resource: usize, start: u64, len: u64, committed: bool) {
 pub(crate) fn pin_buffer(address: u64, len: Option<u64>) -> Option<BufferKey> {
     if address == 0 || len == Some(0) { return None; }
     let end = address.checked_add(len.unwrap_or(1))?;
+    match crate::resource::native_title_lease(address, len.unwrap_or(1)) {
+        crate::resource::NativeRange::Owned(owner, _) => {
+            // Strong lease outlives free and pins this generation only.
+            // Do not use the ordinary cached owner classifier here.
+            let map = buffers_read();
+            let key = buffer_owner(&map, address, end, len.is_none())?;
+            let entry = map.get(&(key.start, key.resource))?;
+            if !native_entry_matches(entry, &owner) { return None; }
+            return unsafe { crate::object::try_add_live_ref(key.resource as crate::object::This) }.then_some(key);
+        }
+        crate::resource::NativeRange::Conflict => return None,
+        crate::resource::NativeRange::Unknown => {}
+    }
     let map = buffers_read();
     let size = len.unwrap_or(0);
     let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
@@ -5168,6 +5258,9 @@ pub(crate) fn pin_buffer(address: u64, len: Option<u64>) -> Option<BufferKey> {
         key
     })?;
     let entry = map.get(&(key.start, key.resource))?;
+    // A newly published native Resource must not be acquired via an older
+    // Unknown classification; restart at the caller with a fresh lease.
+    if entry.native.is_some() { return None; }
     if entry.committed || section_backed_entry(entry) {
         // The Resource unregisters before its Box storage is freed. The lock
         // prevents that removal; try_add_live_ref cannot resurrect refcount 0.
@@ -5182,6 +5275,7 @@ pub(crate) fn pin_buffer(address: u64, len: Option<u64>) -> Option<BufferKey> {
     // merely to manufacture an owner key.
     let mut map = buffers();
     let entry = map.get_mut(&(key.start, key.resource))?;
+    if entry.native.is_some() { return None; }
     let len = entry.end.checked_sub(key.start)?;
     if !entry.committed && entry.shadow.is_none() {
         if !crate::port::wanted(key.start, len) || make_section_shadow(key, entry).is_none() {
@@ -5193,6 +5287,23 @@ pub(crate) fn pin_buffer(address: u64, len: Option<u64>) -> Option<BufferKey> {
     }
     // SAFETY: the write lock still prevents unregister/free of the Resource.
     unsafe { crate::object::try_add_live_ref(key.resource as crate::object::This) }.then_some(key)
+}
+
+fn native_entry_matches(entry: &Entry, owner: &Arc<crate::resource::NativeTitleBuffer>) -> bool {
+    entry.native.as_ref().is_some_and(|held|
+        held.generation == owner.generation && Arc::ptr_eq(held, owner))
+}
+
+/// Called with the original object's live Resource pointer (not a naked
+/// address). The registry lock protects the entry through cloning its owner.
+/// A destructor can then release the Resource without losing that identity.
+pub(crate) fn native_resource_owner(resource: usize, start: u64, width: Option<u64>) -> Option<Arc<crate::resource::NativeTitleBuffer>> {
+    let map = buffers_read();
+    let entry = map.get(&(start, resource))?;
+    if width.is_some_and(|width| start.checked_add(width) != Some(entry.end)) {
+        return None;
+    }
+    entry.native.clone()
 }
 
 fn section_backed_entry(entry: &Entry) -> bool {
@@ -5240,14 +5351,16 @@ fn buffer_owner(map: &BTreeMap<(u64, usize), Entry>, address: u64, end: u64, roo
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    let entry = { buffers().remove(&(start, resource)) };
+    let entry = buffers().remove(&(start, resource));
     // Native backing must not disappear under a pending submission when the
     // title resource is released. Recorded lists and descriptors retain
     // their existing owners; this covers the queued completion watermark.
-    if let Some(shadow) = entry.and_then(|e| e.shadow)
-        && shadow.place.as_ref().is_some_and(|p| p.2)
-    {
-        crate::host::retire(shadow);
+    if let Some(entry) = entry {
+        if let Some(shadow) = entry.shadow
+            && (shadow.direct || shadow.place.as_ref().is_some_and(|p| p.2))
+        {
+            crate::host::retire(shadow);
+        }
     }
 }
 
@@ -5378,7 +5491,17 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
-    buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
+    let lease = crate::resource::native_title_lease(address, len);
+    let map = buffers_read();
+    match lease {
+        crate::resource::NativeRange::Owned(owner, _) => map.range(..=(address, usize::MAX)).rev()
+            .find(|(_, e)| e.end >= end && native_entry_matches(e, &owner))
+            .and_then(|(_, e)| e.shadow.clone())
+            .filter(|s| s.native_owner_matches(&owner)),
+        crate::resource::NativeRange::Conflict => None,
+        crate::resource::NativeRange::Unknown => map.range(..=(address, usize::MAX)).rev().take(64)
+            .find(|(_, e)| e.end >= end && e.native.is_none()).and_then(|(_, e)| e.shadow.clone()),
+    }
 }
 
 /// An already opened section-backed buffer belonging to the explicit live
@@ -5386,6 +5509,25 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// open a new heap, or extend the copy to the rounded host allocation.
 pub(crate) fn peek_section_source(resource: usize, start: u64, address: u64, len: u64) -> Option<Arc<Shadow>> {
     section_source(&buffers_read(), resource, start, address, len)
+}
+
+/// Resolve a live explicit copy resource, not whichever address alias
+/// happens to be first in the registry. Native allocations need no
+/// separate host copy and can be materialized here before their first use.
+pub(crate) fn explicit_copy_shadow(resource: usize, start: u64, address: u64, len: u64, native_only: bool) -> Option<Arc<Shadow>> {
+    let end = address.checked_add(len)?;
+    if resource == 0 || len == 0 || address < start { return None; }
+    let key = (start, resource);
+    {
+        let map = buffers_read();
+        let entry = map.get(&key)?;
+        if end > entry.end || native_only && entry.native.is_none() { return None; }
+        if let Some(shadow) = &entry.shadow { return Some(shadow.clone()); }
+    }
+    let mut map = buffers();
+    let entry = map.get_mut(&key)?;
+    if end > entry.end || native_only && entry.native.is_none() { return None; }
+    make_buffer_shadow(key, entry)
 }
 
 fn section_source(map: &BTreeMap<(u64, usize), Entry>, resource: usize, start: u64, address: u64, len: u64) -> Option<Arc<Shadow>> {
@@ -5401,15 +5543,32 @@ fn section_source(map: &BTreeMap<(u64, usize), Entry>, resource: usize, start: u
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    let end = address.checked_add(len.max(1))?;
+    match crate::resource::native_title_lease(address, len) {
+        crate::resource::NativeRange::Owned(owner, _) => {
+            // The lease was linearized before free. Even if the allocation
+            // has since been retired, only this exact owner may be selected.
+            // No ordinary loose window or stale quick-cache answer is legal.
+            let mut map = buffers();
+            let key = map.range(..=(address, usize::MAX)).rev()
+                .find(|(_, e)| e.end >= end && native_entry_matches(e, &owner))
+                .map(|(&key, _)| key)?;
+            let entry = map.get_mut(&key)?;
+            let shadow = make_buffer_shadow(key, entry)?;
+            return shadow.native_owner_matches(&owner).then_some(shadow);
+        }
+        crate::resource::NativeRange::Conflict => return None,
+        crate::resource::NativeRange::Unknown => {}
+    }
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
-        return Some(shadow);
+        return (!shadow.direct_title()).then_some(shadow);
     }
-    let end = address.checked_add(len.max(1))?;
     {
         let map = buffers_read();
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
+            Some((_, Entry { native: Some(_), .. })) => return None,
             Some((_, Entry { shadow: Some(shadow), .. })) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
@@ -5436,12 +5595,17 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         return loose(address, end, len <= 1, any);
     };
     let entry = map.get_mut(&key)?;
+    if entry.native.is_some() { return None; }
     make_buffer_shadow(key, entry)
 }
 
 fn make_buffer_shadow(key: (u64, usize), entry: &mut Entry) -> Option<Arc<Shadow>> {
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
+        if let Some(native) = entry.native.clone() {
+            entry.shadow = Some(Arc::new(Shadow::native(native, key.0, len)));
+            return entry.shadow.clone();
+        }
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
         let size = len.next_multiple_of(1 << 16);
@@ -5691,6 +5855,11 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    // The by-address arena path creates a new independent host copy, not
+    // a view of the exact native owner. It has no native UAV state contract.
+    if !matches!(crate::resource::native_title_lease(start, len), crate::resource::NativeRange::Unknown) {
+        return None;
+    }
     let host = host()?;
     if !cards() || !host.card_ready() {
         return None;
@@ -5878,6 +6047,11 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     /// The largest, and no view the title made on purpose: off its dwords.
     const MOST: u64 = 64 << 20;
     if len == 0 || len > MOST || !address.is_multiple_of(4) {
+        return None;
+    }
+    // The ordinary exact-view cache must not manufacture a second backing
+    // for a native allocation, even on a cache hit.
+    if !matches!(crate::resource::native_title_lease(address, len), crate::resource::NativeRange::Unknown) {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -6195,9 +6369,33 @@ mod remap_tests {
         let native = make(true);
         let other = make(false);
         let mut map = BTreeMap::from([
-            ((start, 1), Entry { end: start + 1024, shadow: Some(native.clone()), committed: false }),
-            ((start, 2), Entry { end: start + 1024, shadow: Some(other), committed: false }),
-            ((start, 3), Entry { end: start + 1024, shadow: None, committed: false }),
+            (
+                (start, 1),
+                Entry {
+                    end: start + 1024,
+                    shadow: Some(native.clone()),
+                    committed: false,
+                    native: None,
+                },
+            ),
+            (
+                (start, 2),
+                Entry {
+                    end: start + 1024,
+                    shadow: Some(other),
+                    committed: false,
+                    native: None,
+                },
+            ),
+            (
+                (start, 3),
+                Entry {
+                    end: start + 1024,
+                    shadow: None,
+                    committed: false,
+                    native: None,
+                },
+            ),
         ]);
         let selected = section_source(&map, 1, start, start + 32, 992).unwrap();
         assert!(Arc::ptr_eq(&selected, &native));
@@ -6233,10 +6431,10 @@ mod remap_tests {
         };
         let section = make(true);
         let private = make(false);
-        let committed = Entry { end: start + 0x6000 + 1024, shadow: None, committed: true };
-        let section_entry = Entry { end: start + 1024, shadow: Some(section), committed: false };
-        let private_entry = Entry { end: start + 0x2000 + 1024, shadow: Some(private), committed: false };
-        let address_entry = Entry { end: start + 0x4000 + 1024, shadow: None, committed: false };
+        let committed = Entry { end: start + 0x6000 + 1024, shadow: None, committed: true, native: None };
+        let section_entry = Entry { end: start + 1024, shadow: Some(section), committed: false, native: None };
+        let private_entry = Entry { end: start + 0x2000 + 1024, shadow: Some(private), committed: false, native: None };
+        let address_entry = Entry { end: start + 0x4000 + 1024, shadow: None, committed: false, native: None };
 
         assert!(owned_entry(&committed));
         assert!(owned_entry(&section_entry));
@@ -6264,7 +6462,7 @@ mod remap_tests {
             Some(BufferKey { start: start + 0x6000, resource: 4 })
         );
         let mut aliased = map;
-        aliased.insert((start + 40, 9), Entry { end: start + 512, shadow: None, committed: true });
+        aliased.insert((start + 40, 9), Entry { end: start + 512, shadow: None, committed: true, native: None });
         assert!(buffer_owner(&aliased, start + 48, start + 64, false).is_none(), "overlapping owners remain ambiguous");
     }
 
@@ -6287,14 +6485,62 @@ mod remap_tests {
 
     #[test]
     fn remapping_finds_buffers_behind_more_than_256_other_entries() {
-        let mut map = BTreeMap::from([((0, 0), Entry { end: 1000, shadow: None, committed: false })]);
+        let mut map = BTreeMap::from([(
+            (0, 0),
+            Entry {
+                end: 1000,
+                shadow: None,
+                committed: false,
+                native: None,
+            },
+        )]);
         for start in 1..=300u64 {
-            map.insert((start, 0), Entry { end: start + 1, shadow: None, committed: false });
+            map.insert(
+                (start, 0),
+                Entry {
+                    end: start + 1,
+                    shadow: None,
+                    committed: false,
+                    native: None,
+                },
+            );
         }
-        map.insert((399, 0), Entry { end: 400, shadow: None, committed: false });
-        map.insert((400, 0), Entry { end: 401, shadow: None, committed: false });
-        map.insert((400, 1), Entry { end: 400, shadow: None, committed: false });
-        map.insert((401, 0), Entry { end: 402, shadow: None, committed: false });
+        map.insert(
+            (399, 0),
+            Entry {
+                end: 400,
+                shadow: None,
+                committed: false,
+                native: None,
+            },
+        );
+        map.insert(
+            (400, 0),
+            Entry {
+                end: 401,
+                shadow: None,
+                committed: false,
+                native: None,
+            },
+        );
+        map.insert(
+            (400, 1),
+            Entry {
+                end: 400,
+                shadow: None,
+                committed: false,
+                native: None,
+            },
+        );
+        map.insert(
+            (401, 0),
+            Entry {
+                end: 402,
+                shadow: None,
+                committed: false,
+                native: None,
+            },
+        );
         let mut found: Vec<_> = buffers_overlapping(&mut map, 400, 401).map(|(key, _)| *key).collect();
         found.sort_unstable();
         assert_eq!(found, vec![(0, 0), (400, 0)]);

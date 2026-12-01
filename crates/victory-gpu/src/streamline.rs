@@ -822,6 +822,9 @@ pub fn forwarded() {
 /// thread (the title's own runs if not): host textures, in states they can
 /// be in.
 fn validate(up: &Upscale) -> Result<(), &'static str> {
+    // This is a preflight only: inputs are admitted and uploaded by
+    // external::prepare_input in evaluate(); the output is a UAV target and
+    // is excluded from ahead-copy eligibility by its resource flags.
     for (i, &(resource, state)) in up.resources.iter().enumerate() {
         if resource.is_null() || i == 5 {
             continue;
@@ -847,6 +850,14 @@ fn validate(up: &Upscale) -> Result<(), &'static str> {
 /// Frame generation: what the present after this list's submission tags,
 /// noted on the host list ([`submitted`] then makes it the latest).
 fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
+    // Frame-generation depth/motion are render/depth targets, not title-filled
+    // copy candidates. Refuse a deferred identity rather than retaining it
+    // as a present-time source if a future title uses an unusual descriptor.
+    if crate::resource::ahead_publication_deferred(up.resources[DEPTH].0)
+        || crate::resource::ahead_publication_deferred(up.resources[MOTION].0)
+    {
+        return;
+    }
     let (Some(depth), Some(motion)) =
         (crate::resource::host_copy(up.resources[DEPTH].0), crate::resource::host_copy(up.resources[MOTION].0))
     else {
@@ -952,7 +963,9 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
-    crate::external::output_written(up.resources[OUTPUT].0);
+    if let Some((texture, _)) = &textures[OUTPUT] {
+        crate::external::output_written(host, up.resources[OUTPUT].0, texture);
+    }
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
     if all == 1 || recorded.changed {
@@ -1192,6 +1205,11 @@ pub(crate) fn before_target_draw(
     triangle: bool,
 ) {
     let Some(texture) = crate::resource::host_resource(target) else { return };
+    // The interface composite target is a render target (ineligible for an
+    // ahead copy); keep this explicit for title versions that change flags.
+    if crate::resource::ahead_publication_deferred(target) {
+        return;
+    }
     let shown = texture.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Relaxed) == shown) {
         return;

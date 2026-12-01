@@ -11,18 +11,55 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 use windows_sys::Win32::System::Memory as mem;
 
-static RELEASED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+type PendingView = (usize, Option<TitleBudget>, Option<std::sync::Arc<()>>);
+static RELEASED: Mutex<Vec<PendingView>> = Mutex::new(Vec::new());
+
+// Independent title allocations use the same native section owner as the
+// existing port. Bound their committed bytes, including retired mappings
+// which the driver has not yet released.
+static TITLE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const TITLE_LIMIT: u64 = 512 << 20;
+
+pub(super) struct TitleBudget(u64);
+
+impl TitleBudget {
+    pub(super) fn reserve(bytes: u64) -> Option<Self> {
+        if bytes == 0 { return None; }
+        TITLE_BYTES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            used.checked_add(bytes).filter(|&next| next <= TITLE_LIMIT)
+        }).ok()?;
+        Some(Self(bytes))
+    }
+}
+
+impl Drop for TitleBudget {
+    fn drop(&mut self) {
+        TITLE_BYTES.fetch_sub(self.0, Ordering::AcqRel);
+    }
+}
 
 /// A successful MapViewOfFile of our own. Its eventual unmap is independent
 /// of the title's aliases or the numeric section handle.
-pub(super) struct View(usize);
+pub(super) struct View(usize, Option<TitleBudget>, Option<std::sync::Arc<()>>);
 
 impl View {
     /// # Safety
     /// `address` is a non-null, exclusively owned MapViewOfFile result.
     pub(super) unsafe fn from_raw(address: usize) -> Self {
         debug_assert_ne!(address, 0);
-        Self(address)
+        Self(address, None, None)
+    }
+
+    pub(super) fn with_budget(mut self, budget: TitleBudget) -> Self {
+        self.1 = Some(budget);
+        self
+    }
+
+    /// The allocation registry only keeps a Weak reference. Even a bare
+    /// descriptor COM reference keeps this token alive via the heap notice.
+    /// A failed unmap must keep it alive too.
+    pub(super) fn track_lifetime(&mut self) -> std::sync::Weak<()> {
+        std::sync::Arc::downgrade(self.2.get_or_insert_with(|| std::sync::Arc::new(())))
     }
 
     pub(super) fn into_notice(self) -> IUnknown {
@@ -40,26 +77,26 @@ impl Drop for View {
     fn drop(&mut self) {
         // A native heap may be in its final Release call. Do not reenter
         // Win32 from the private-data callback; collect outside it.
-        RELEASED.lock().unwrap_or_else(|e| e.into_inner()).push(self.0);
+        RELEASED.lock().unwrap_or_else(|e| e.into_inner()).push((self.0, self.1.take(), self.2.take()));
     }
 }
 
 /// Return a failed unmap to the queue rather than dropping its identity.
 /// A driver's last heap release can still be unwinding when another
 /// thread collects. The next collection retries, without reusing the view.
-fn collect_with(released: &Mutex<Vec<usize>>, mut unmap: impl FnMut(usize) -> bool) {
+fn collect_with<T>(released: &Mutex<Vec<T>>, mut unmap: impl FnMut(&T) -> bool) {
     let pending = std::mem::take(&mut *released.lock().unwrap_or_else(|e| e.into_inner()));
-    let failed: Vec<_> = pending.into_iter().filter(|&at| !unmap(at)).collect();
+    let failed: Vec<_> = pending.into_iter().filter(|item| !unmap(item)).collect();
     if !failed.is_empty() {
         released.lock().unwrap_or_else(|e| e.into_inner()).extend(failed);
     }
 }
 
 pub(super) fn collect() {
-    collect_with(&RELEASED, |at| {
+    collect_with(&RELEASED, |(at, _, _)| {
         // SAFETY: exactly the mapping address we took ownership of, never
         // a title address. It is no longer owned by a live native heap.
-        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }) != 0 }
+        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: *at as *mut c_void }) != 0 }
     });
 }
 
@@ -117,12 +154,23 @@ mod tests {
     fn native18_failed_unmap_is_retried_without_duplicate_or_lost_addresses() {
         let released = Mutex::new(vec![11, 22, 33]);
         let mut attempts = Vec::new();
-        collect_with(&released, |at| { attempts.push(at); at != 22 });
+        collect_with(&released, |&at| { attempts.push(at); at != 22 });
         assert_eq!(attempts, [11, 22, 33]);
         assert_eq!(*released.lock().unwrap(), [22]);
-        collect_with(&released, |at| { attempts.push(at); true });
+        collect_with(&released, |&at| { attempts.push(at); true });
         assert_eq!(attempts, [11, 22, 33, 22]);
         assert!(released.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn native_title_retired_mapping_lifetime_survives_failed_unmap() {
+        let token = std::sync::Arc::new(());
+        let lifetime = std::sync::Arc::downgrade(&token);
+        let pending = Mutex::new(vec![(0x1000usize, token)]);
+        collect_with(&pending, |_| false);
+        assert_ne!(lifetime.strong_count(), 0);
+        collect_with(&pending, |_| true);
+        assert_eq!(lifetime.strong_count(), 0);
     }
 
     #[test]

@@ -729,7 +729,7 @@ mod tests {
                 .CopyTextureRegion(&rows(&before, 0), 0, 0, 0, &sub, None);
             list.list.ResourceBarrier(&[transition(&texture, src, dst)]);
         }
-        crate::texture::zeros(&list, host, &texture);
+        assert_eq!(crate::texture::zeros_native(&list, host, &texture), Some(1));
         if enabled {
             assert_eq!(list.scratch.lock().unwrap().ring.len(), 3);
         }

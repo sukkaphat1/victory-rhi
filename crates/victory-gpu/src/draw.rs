@@ -318,8 +318,28 @@ static BAKE_UPLOAD: std::sync::Mutex<Option<BakeList>> = std::sync::Mutex::new(N
 /// stay on `neutral()` (or their previous compatible view) until the dedicated
 /// upload list has finished executing on the host GPU.
 struct BakeSync {
-    publish: Vec<(u32, u64, u64)>,
+    publish: Vec<(u32, u64, u64, Option<u64>)>,
     keep: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+}
+
+impl BakeSync {
+    fn queue(&mut self, list: &HostList, index: u32, handle: u64, key: u64, view: &View) {
+        let resolved = crate::descriptor::host::placed_texture(view);
+        let first = crate::descriptor::host::view_first_mip(resolved.as_ref().unwrap_or(view));
+        let serial = match resolved.as_ref().unwrap_or(view) {
+            View::Shader(resource, _) => {
+                let resource = *resource as This;
+                crate::resource::made_copy(resource).and_then(|copy| {
+                    let prepared = list.texture_prepared(copy.serial, first);
+                    let serial = copy.serial;
+                    self.keep.push(copy);
+                    prepared.then_some(serial)
+                })
+            }
+            _ => None,
+        };
+        self.publish.push((index, handle, key, serial));
+    }
 }
 
 /// The pixel shaders of the title's decoration bake (the title:
@@ -576,6 +596,9 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// A synchronous recording with private GPU CBVs can execute again:
+    /// its tables must survive until reset, not just the first fence.
+    native_table_snapshots: bool,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
@@ -604,6 +627,9 @@ impl Drop for State {
 }
 
 impl State {
+    pub(crate) fn retains_native_tables(&self) -> bool {
+        self.native_table_snapshots
+    }
     #[cfg(test)]
     pub(crate) fn test_hold_table(&mut self, heap: usize, id: u64, first: u32) {
         self.dynamic.push((heap, id, first, 1));
@@ -632,6 +658,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, id, first, n);
         }
         self.fresh_tables.clear();
+        self.native_table_snapshots = false;
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1089,6 +1116,28 @@ fn queue_batch() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_BATCH").is_none_or(|v| v != "0"))
 }
 
+fn reserve_predictive_bytes(spent: &AtomicU64, charge: u64, limit: u64) -> bool {
+    charge != 0 && spent.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+        old.checked_add(charge).filter(|&sum| sum <= limit)
+    }).is_ok()
+}
+
+const MAX_PREDICTIVE_BYTES: u64 = 2 << 20;
+fn predictive_charge(source: u64, footprint: u64, allocation: u64) -> Option<u64> {
+    if source == 0 || footprint == 0 || allocation == 0 {
+        return None;
+    }
+    footprint.checked_next_multiple_of(512)?.checked_add(allocation)
+        .filter(|&charge| charge >= source && charge <= MAX_PREDICTIVE_BYTES)
+}
+
+fn reserve_predictive_attempt(last: &AtomicU64, frame: u64) -> bool {
+    // Zero means no attempt, even in frame zero. A late recording from
+    // an older frame cannot reopen the budget of the current frame.
+    let Some(stamp) = frame.checked_add(1) else { return false };
+    last.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| (stamp > old).then_some(stamp)).is_ok()
+}
+
 /// What the pass over textures picked by index found of its slots, told to
 /// the queue [`Tells::BATCH`] slots at a time and when the pass ends
 /// (`HostHeap::texture_slots_told`): a take of the queue's lock for a batch,
@@ -1238,11 +1287,20 @@ fn root_view(list: &HostList, address: u64, srv: bool, key: Option<crate::shadow
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
     let gpu = shadow.gpu(address);
+    if !srv && shadow.direct_title() {
+        return list.native_constant_view(&shadow, address, len).map(|(_, gpu)| gpu);
+    }
     if srv || gpu % 256 == 0 {
         shadow.refresh(list, address, len);
         #[cfg(feature = "diagnostics")]
         crate::book::root(gpu, len);
         return Some(gpu);
+    }
+    if let Some((_, gpu)) = list.mixed_constant_view(&shadow, address, len) {
+        return Some(gpu);
+    }
+    if list.native_gpu_dependent(address, len) {
+        crate::host::fail(format_args!("unsupported native-dependent root CBV range"));
     }
     list.fill_scratch(address as *const u8, len)
 }
@@ -1585,7 +1643,9 @@ impl State {
                 );
                 continue;
             };
-            let Some(texture) = crate::resource::host_resource(record.resource) else {
+            let Some(texture) = crate::resource::host_resource(record.resource)
+                .filter(|_| !crate::resource::ahead_publication_deferred(record.resource))
+            else {
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
                 // into it and the pixel shader's outputs reach the wrong
@@ -1611,6 +1671,9 @@ impl State {
         self.depth_state = DEPTH_WRITE;
         let dsv = self.bound_targets.depth_record().and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
+            if crate::resource::ahead_publication_deferred(record.resource) {
+                return None;
+            }
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
             if crate::resource::depth_and_unordered(record.resource) {
@@ -1990,8 +2053,17 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        list.begin_native_binding();
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
+        // Decoration bakes discover texture slots through CPU reads. A
+        // pending GPU producer cannot supply those values on the CPU.
+        if !compute && crate::resource::native_title_used() && self.is_bake_draw(p)
+            && self.bake_has_gpu_dependencies(list, p)
+        {
+            tracing::warn!("native-dependent bake texture selection needs command-position GPU discovery");
+            return false;
+        }
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
@@ -2608,7 +2680,10 @@ impl State {
         mut sync: Option<&mut BakeSync>,
     ) {
         static RESCUED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-        let drained = crate::texture::ahead::drain();
+        let (drained, unresolved) = crate::texture::ahead::drain();
+        if unresolved != 0 {
+            tracing::warn!(unresolved, "ahead drain incomplete; bake sources use ordinary admission and recovery");
+        }
         let mut settled = false;
         let mut flipped = 0usize;
         for _ in 0..4 {
@@ -2667,8 +2742,8 @@ impl State {
                             sync.keep.push(copy);
                         }
                         if title_fills
-                            && !crate::texture::ahead::there(resource)
-                            && (sync.is_some() || !crate::texture::unchanged(resource, first))
+                            && (sync.is_some() || (!crate::texture::ahead::there(resource)
+                                && !crate::texture::unchanged(resource, first)))
                         {
                             let was_staged = crate::texture::is_staged(resource);
                             let _ = crate::residency::take_staging_deferred();
@@ -2685,7 +2760,9 @@ impl State {
                     }
                 }
                 if let Some(sync) = sync.as_deref_mut() {
-                    sync.publish.push((index, handle, key));
+                    sync.queue(list, index, handle, key, &view);
+                } else if crate::descriptor::host::deferred_ahead_view(&view) {
+                    host.texture_slot_show_after(list, index, handle);
                 } else {
                     let _ = host.mirror(index, handle, true);
                 }
@@ -2748,6 +2825,25 @@ impl State {
     /// first 64 KiB. A word that is a slot number by chance costs one look
     /// at that texture's memory (and its upload if the card's copy is not
     /// what that memory holds).
+    fn bake_has_gpu_dependencies(&self, list: &HostList, p: &HostPipeline) -> bool {
+        p.stages.iter().any(|stage| {
+            stage.translated().used.iter()
+                .filter(|u| u.root == RootType::Table && matches!(u.kind, ResourceType::Cbv | ResourceType::Srv))
+                .any(|u| {
+                    let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(u.slot)) else {
+                        return false;
+                    };
+                    let Some(view) = table.checked_add(u64::from(u.table_offset_dwords) * 4)
+                        .and_then(crate::descriptor::view) else { return false; };
+                    let range = match view {
+                        View::Constant(at, len) => Some((at, u64::from(len))),
+                        _ => crate::descriptor::host::buffer_range(&view),
+                    };
+                    range.is_some_and(|(at, len)| list.native_gpu_dependent(at, len))
+                })
+        })
+    }
+
     fn bake_sources(&self, p: &HostPipeline, heap: &crate::descriptor::Heap) -> Vec<u32> {
         const MOST_BYTES: u64 = 64 << 10;
         let read = |address: u64, len: u64, words: &mut Vec<u32>| {
@@ -2874,6 +2970,22 @@ impl State {
                 bake_source_failed(index, &view, "the host has no copy of it (refused)");
                 continue;
             };
+            // A refused/abandoned worker copy can be returned by ordinary
+            // admission, but it is not bake-ready. Record the same-list
+            // recovery upload before allowing a new static descriptor flip.
+            if crate::resource::ahead_publication_deferred(resource) {
+                readable(list, ResourceType::Srv, &view);
+                let prepared = crate::resource::made_copy(resource)
+                    .is_some_and(|copy| list.texture_prepared(copy.serial, first));
+                if prepared {
+                    n[5] += 1;
+                    sync.queue(list, index, handle, key, &view);
+                } else {
+                    n[8] += 1;
+                    bake_source_failed(index, &view, "its ahead copy is not ready in this list");
+                }
+                continue;
+            }
             // A view placed in the memory of a texture the host writes, in
             // another format (`crate::resource::alias_of`): `readable`
             // copies that texture's texels into it on the host, no upload.
@@ -2883,7 +2995,7 @@ impl State {
                 readable(list, ResourceType::Srv, &view);
                 n[if shown { 2 } else { 5 }] += 1;
                 if !shown {
-                    sync.publish.push((index, handle, key));
+                    sync.queue(list, index, handle, key, &view);
                 }
                 continue;
             }
@@ -2894,7 +3006,7 @@ impl State {
                     n[2] += 1;
                 } else {
                     n[5] += 1;
-                    sync.publish.push((index, handle, key));
+                    sync.queue(list, index, handle, key, &view);
                 }
                 continue;
             }
@@ -2909,7 +3021,7 @@ impl State {
             // The pass recorded its upload on this list already (with
             // `BAKING`: read exactly at submission): nothing more to do.
             if crate::texture::upload_listed(list, resource, first) {
-                sync.publish.push((index, handle, key));
+                sync.queue(list, index, handle, key, &view);
                 continue;
             }
             let was_staged = crate::texture::is_staged(resource);
@@ -2936,7 +3048,7 @@ impl State {
             if let Some(copy) = crate::resource::host_copy(resource) {
                 sync.keep.push(copy);
             }
-            sync.publish.push((index, handle, key));
+            sync.queue(list, index, handle, key, &view);
         }
         Some(n)
     }
@@ -3038,8 +3150,8 @@ impl State {
                 } else if !sync.publish.is_empty() {
                     crate::host::settle_for_fence();
                 }
-                for (index, handle, key) in sync.publish {
-                    let _ = host.publish_uploaded_slot(index, handle, key);
+                for (index, handle, key, serial) in sync.publish {
+                    let _ = host.publish_uploaded_slot(index, handle, key, serial);
                 }
                 host.texture_views_remade();
                 host.texture_slots_flip();
@@ -3267,7 +3379,7 @@ impl State {
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
         // Reorder existing due work only. Required bake inputs and pressure
         // reclamation keep their original order and admission/budget rules.
-        let prioritize = crate::asked_for!("VICTORY_VIRTUAL_TEXTURE_STREAMING")
+        let prioritize = crate::tiles::virtual_streaming()
             && !required && !baking && sync.is_none() && room;
         // (And what the queue knew of each, `known`: see `Tells`.)
         let (mut due, mut known, census) =
@@ -3564,18 +3676,23 @@ impl State {
                 && !sync_bake
                 && crate::descriptor::host::show_after()
                 && rest(1, || heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle)));
-            let (view, bake_key) = timed(6, || {
+            let (view, bake_key, ahead_key) = timed(6, || {
                 if sync_bake {
                     match heap.handle(index).and_then(|handle| host.prepare_bake_slot(index, handle)) {
-                        Some((view, key)) => (Some(view), Some(key)),
-                        None => (None, None),
+                        Some((view, key)) => (Some(view), Some(key), None),
+                        None => (None, None, None),
                     }
-                } else if shows_other || late {
+                } else if late {
+                    match heap.handle(index).and_then(|handle| host.prepare_bake_slot(index, handle)) {
+                        Some((view, key)) => (Some(view), None, Some(key)),
+                        None => (None, None, None),
+                    }
+                } else if shows_other {
                     // The view read at the start of this slot's turn (read
                     // again, the views' table was asked twice a slot).
-                    (held.clone(), None)
+                    (held.clone(), None, None)
                 } else {
-                    (heap.handle(index).and_then(|handle| host.mirror(index, handle, true)), None)
+                    (heap.handle(index).and_then(|handle| host.mirror(index, handle, true)), None, None)
                 }
             });
             // (`nothing`: the slot has nothing to bring up to date.)
@@ -3602,6 +3719,37 @@ impl State {
                     continue;
                 }
             };
+            // Decide whether a first upload can use the isolated worker
+            // before any ordinary consumer receives the native resource.
+            let tabled = rest(6, || crate::texture::is_staged(resource));
+            let first = match (&placed, &view) {
+                (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
+                _ => 0,
+            };
+            if late && !tabled && placed.is_some() && partly.is_none()
+                && let Some(ahead) = rest(3, || {
+                    crate::texture::ahead::take(resource, first, there.unwrap_or(u64::MAX))
+                })
+            {
+                use crate::texture::ahead::Taken;
+                let (Taken::New(job) | Taken::Known(job)) = &ahead;
+                rest(3, || {
+                    // The job must be queued before a descriptor lock can
+                    // block this thread behind an ordinary waiting consumer.
+                    if let Taken::New(job) = &ahead {
+                        crate::texture::ahead::send(job);
+                    }
+                    if let (Some(handle), Some(key)) = (heap.handle(index), ahead_key) {
+                        host.texture_slot_show_ahead(job, index, handle, key);
+                    }
+                });
+                outcome(slot_outcome::AHEAD);
+                // Pending and refused jobs never permanently serve a slot.
+                // The next pass can publish a completed copy or record the
+                // ordinary upload after a pre-submit refusal.
+                tells.tell(index, write, Told::Later(frame, 1));
+                continue;
+            }
             let texture = timed(5, || crate::resource::host_resource(resource));
             if crate::residency::upload_refused() {
                 served = false;
@@ -3619,12 +3767,7 @@ impl State {
             // A texture that has a staging buffer now is one draws read
             // through a table: they upload it, and check it at every
             // submission that samples it.
-            let tabled = rest(6, || crate::texture::is_staged(resource));
             // The host copy holds these very bytes: nothing to upload.
-            let first = match (&placed, &view) {
-                (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
-                _ => 0,
-            };
             let same = if tabled { None } else {
                 timed(2, || crate::texture::unchanged_recheck(resource, first, partly.is_none() && heap_recheck()))
             };
@@ -3635,7 +3778,9 @@ impl State {
                     if let Some(copy) = crate::resource::host_copy(resource) {
                         sync.keep.push(copy);
                     }
-                    sync.publish.push((index, handle, key));
+                    if let Some(view) = &view {
+                        sync.queue(list, index, handle, key, view);
+                    }
                 } else {
                     if shows_other && let Some(handle) = heap.handle(index) {
                         shown(2, || {
@@ -3665,36 +3810,12 @@ impl State {
                 });
                 continue;
             }
-            // The first upload of a texture no list has used: on a queue of
-            // its own, and the slot shows it as soon as that has run.
-            let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
-                rest(3, || {
-                    crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
-                })
-            } else {
-                None
-            };
-            if let Some(ahead) = &ahead {
-                use crate::texture::ahead::Taken;
-                let (Taken::New(job) | Taken::Known(job)) = ahead;
-                rest(3, || {
-                    if let Some(handle) = heap.handle(index) {
-                        host.texture_slot_show_ahead(job, index, handle);
-                    }
-                    if let Taken::New(job) = ahead {
-                        crate::texture::ahead::send(job);
-                    }
-                });
-            }
-            if ahead.is_none() && crate::residency::upload_refused() {
+            if crate::residency::upload_refused() {
                 served = false;
                 break;
             }
-            let late = late && ahead.is_none();
             let _ = crate::residency::take_staging_deferred();
-            if let Some(view) = &view
-                && ahead.is_none()
-            {
+            if let Some(view) = &view {
                 // (What was found mapped of it a moment ago is not asked
                 // again, unless the host copy may need more.)
                 crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
@@ -3704,8 +3825,7 @@ impl State {
             // A failed or deferred staging allocation leaves this slot due.
             // Publishing it or marking it served would lose the only retry for
             // some materials.
-            if ahead.is_none()
-                && (crate::residency::take_staging_deferred() || crate::residency::upload_refused())
+            if crate::residency::take_staging_deferred() || crate::residency::upload_refused()
             {
                 served = false;
                 break;
@@ -3714,13 +3834,20 @@ impl State {
                 if let Some(copy) = crate::resource::host_copy(resource) {
                     sync.keep.push(copy);
                 }
-                sync.publish.push((index, handle, key));
+                if let Some(view) = &view {
+                    sync.queue(list, index, handle, key, view);
+                }
             }
             if shows_other && let Some(handle) = heap.handle(index) {
                 shown(2, || host.texture_slot_flip(list, index, handle));
             }
-            if late && let Some(handle) = heap.handle(index) {
+            let recovering = crate::resource::ahead_publication_deferred(resource);
+            if (late || recovering) && let Some(handle) = heap.handle(index) {
                 shown(1, || host.texture_slot_show_after(list, index, handle));
+            }
+            if recovering {
+                tells.tell(index, write, Told::Later(frame, 1));
+                continue;
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()
@@ -3777,7 +3904,7 @@ impl State {
             // yet, makes it anew. (Kept for those until now: every partly
             // streamed texture of the heap held a staging buffer of its full
             // size for good.)
-            outcome(if ahead.is_some() { slot_outcome::AHEAD } else { slot_outcome::LISTED });
+            outcome(slot_outcome::LISTED);
             let memory = rest(2, || {
                 let memory = if again.is_none() && heap_recheck() { crate::texture::staged_memory(resource) } else { None };
                 memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
@@ -3799,6 +3926,14 @@ impl State {
         }
         // Told before anything after the loop looks at the queue.
         tells.flush();
+        // No early/bake pass may spend a required draw's budget. Only an
+        // ordinary pass that exhausted its due work can try prediction;
+        // the queue is checked again for newly due work inside the helper.
+        if crate::tiles::virtual_streaming() && prioritize && served && room && kind == 0 && !required
+            && census[1] == on_time as u64
+        {
+            Self::predict_texture(heap, host, frame, began, span, &SPENT, bytes_at_most);
+        }
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }
@@ -3806,6 +3941,98 @@ impl State {
         HEAP_TEXTURE_NANOS[4].fetch_add(took, Ordering::Relaxed);
         HEAP_TEXTURE_PASSES[3 + kind].fetch_add(took, Ordering::Relaxed);
         served
+    }
+
+    /// Warm one exact, imminent table-demand texture without publishing a
+    /// descriptor, changing its due date or admitting a speculative native
+    /// allocation. Normal draw/upload admission remains authoritative.
+    fn predict_texture(
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        frame: u64,
+        began: std::time::Instant,
+        span: std::time::Duration,
+        spent: &AtomicU64,
+        limit: u64,
+    ) {
+        static TRIED: AtomicU64 = AtomicU64::new(0);
+        let room = || {
+            !crate::residency::pressured()
+                && !crate::residency::critical_commit()
+                && !crate::residency::limited_host_ram()
+                && !crate::residency::upload_refused()
+                && crate::residency::allow_staging_growth(false)
+                && began.elapsed() < span
+                && spent.load(Ordering::Acquire) < limit
+        };
+        if !crate::texture::ahead::on() || !room()
+            || !reserve_predictive_attempt(&TRIED, frame)
+        {
+            return;
+        }
+        let Some(candidate) = host.predicted_texture(frame) else { return };
+        let Some(handle) = heap.handle(candidate.index) else { return };
+        let Some((View::Placed(false, desc, view), key)) = host.prepare_bake_slot(candidate.index, handle) else { return };
+        if key != candidate.key || crate::resource::first_mip(&view) != 0 {
+            return;
+        }
+        let address = u64::from(view[10]) | u64::from(view[11]) << 32;
+        let Some(bytes) = crate::resource::placed_bytes(&desc).filter(|&bytes| bytes != 0 && bytes <= MAX_PREDICTIVE_BYTES) else { return };
+        if address == 0 || address.checked_add(bytes).is_none()
+            || !crate::texture::committed(address as *const u8, bytes as usize)
+        {
+            return;
+        }
+        // Only cached placed identities. Use the normal checked address
+        // lookup as well, so a native-buffer range cannot enter this path.
+        let Some(old) = crate::resource::texture_at_made(address, &desc) else { return };
+        let Some(resource) = crate::resource::texture_at(address, &desc).filter(|&r| r == old) else { return };
+        let Some(copy) = crate::resource::existing_copy(resource) else { return };
+        if copy.base != 0 || !copy.ahead_committed || copy.pooled || copy.tiled.is_some()
+            || copy.ahead.load(Ordering::Acquire) != crate::texture::ahead::NONE
+            || copy.state.load(Ordering::Acquire) != 0 || copy.flags() & 7 != 0
+            || crate::resource::has_alias_target(resource)
+            || crate::texture::is_staged(resource)
+        {
+            return;
+        }
+        let Some(_pin) = crate::resource::pin_texture_identity(resource, &copy) else { return };
+        // The Arc prevents an idle sweep; base zero cannot be grown by
+        // want_level. The worker independently arbitrates NONE -> PENDING.
+        let shape = unsafe { copy.texture.GetDesc() };
+        if shape.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || shape.DepthOrArraySize != 1
+            || shape.SampleDesc.Count != 1 || shape.MipLevels == 0
+        {
+            return;
+        }
+        let Some(renderer) = crate::host::host() else { return };
+        let mut footprint = 0;
+        // SAFETY: query a live committed texture, all mips, no output arrays.
+        unsafe {
+            renderer.device.GetCopyableFootprints(
+                &shape, 0, u32::from(shape.MipLevels), 0, None, None, None, Some(&mut footprint),
+            );
+        }
+        // Charge the worker's actual retained storage, not just the
+        // smaller title swizzled bytes. Reserve before starting the job;
+        // even a rejected attempt is charged conservatively for this frame.
+        let Some(charge) = predictive_charge(bytes, footprint, copy.ahead_bytes()) else { return };
+        if !room() || !crate::resource::room(renderer.video_memory())
+            || host.predicted_texture(frame) != Some(candidate)
+            || !host.slot_still_at(handle, key)
+            || !room()
+            || !reserve_predictive_bytes(spent, charge, limit)
+        {
+            return;
+        }
+        // No descriptor callback: ordinary consumers and the ordinary due
+        // pass use the worker's completed cache or recover on refusal.
+        // Never take a job without sending it, even if the slot changed.
+        if let Some(crate::texture::ahead::Taken::New(job)) =
+            crate::texture::ahead::take_existing_exact(resource, &copy, 0, bytes, charge)
+        {
+            crate::texture::ahead::send(&job);
+        }
     }
 
     /// For the frame listing, after a dropped dispatch's line: its group
@@ -3991,6 +4218,12 @@ impl State {
                 None => self.user_value(true, slot, RootType::Table, 0),
             };
             let host = crate::resource::host_resource(resource as This)?;
+            // This helper only reads metadata here; the matching `t.used`
+            // entry has already passed through readable() and its descriptor
+            // retains the prior safe view until the exact serial is ready.
+            if crate::resource::ahead_publication_deferred(resource as This) {
+                return None;
+            }
             // SAFETY: a live resource.
             let desc = unsafe { host.GetDesc() };
             Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
@@ -4133,6 +4366,9 @@ impl State {
                     }
                     let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
                     let View::Shader(resource, _) = view else { continue };
+                    if crate::resource::ahead_publication_deferred(resource as This) {
+                        continue;
+                    }
                     let Some(host) = crate::resource::host_resource(resource as This) else { continue };
                     // SAFETY: a live resource.
                     let d = unsafe { host.GetDesc() };
@@ -4773,26 +5009,46 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) -> bool {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-            return;
+            return true;
         };
         let handle = table + u64::from(u.table_offset_dwords) * 4;
         let Some(heap) = self.heap_of(handle) else {
-            return;
+            return true;
         };
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
-            return;
+            return true;
         };
         if let Some(view) = host.mirror(index, handle, true) {
+            if crate::descriptor::host::reserved_view_refused(&view) {
+                return false;
+            }
+            let descriptor_serial = crate::descriptor::host::descriptor_serial(&view);
             readable(list, u.kind, &view);
+            if crate::descriptor::host::reserved_view_refused(&view) {
+                return false;
+            }
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
-                host.texture_slot_tabled(index, true);
+                let recovering = crate::descriptor::host::deferred_ahead_view(&view);
+                let strict = crate::descriptor::host::strict_ahead_view(&view);
+                let ready = !strict || recovery_ready(list, &view, descriptor_serial);
+                host.texture_slot_tabled(index, ready && !recovering);
+                if recovering && ready {
+                    host.mirror_after(list, index, handle);
+                }
+                // The shared slot may be referenced by other recordings.
+                // Do not replace it with null for a failed local refresh;
+                // reject this draw instead.
+                if !ready {
+                    return false;
+                }
             } else {
                 host.slot_tabled(index);
             }
         }
+        true
     }
 
     /// The descriptors a shader reads through tables. Tables holding a
@@ -4820,7 +5076,16 @@ impl State {
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
-                            .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
+                            .is_some_and(|host| group.needs_snapshot(heap, host.count(), table)
+                                || group.indexed.iter().any(|index| {
+                                    let constant = self.user_value(compute, index.constant_slot,
+                                        RootType::Constants, index.constant_dword);
+                                    let k = index.byte_offset.wrapping_add(constant << index.shift) / 32;
+                                    table.checked_add(u64::from(k) * 32)
+                                        .and_then(crate::descriptor::view)
+                                        .is_some_and(|view| crate::descriptor::host::strict_ahead_view(&view)
+                                            || crate::descriptor::host::reserved_view_refused(&view))
+                                }))
                     }),
                     _ => false,
                 };
@@ -4828,13 +5093,16 @@ impl State {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
         }
+        let mut made = Few::default();
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
-            if !selected_slot(&fresh, group.slot) {
-                self.table_entry(list, &group.entries[e], compute);
+            if !selected_slot(&fresh, group.slot)
+                && !self.table_entry(list, &group.entries[e], compute)
+            {
+                made.push((group.slot, u32::MAX));
+                return made;
             }
         }
-        let mut made = Few::default();
         for group in &plan.groups {
             let slot = group.slot;
             if !selected_slot(&fresh, slot) {
@@ -4875,21 +5143,74 @@ impl State {
                 || last.and_then(|handle| heap.index(handle)).is_none()
             {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
+                made.push((slot, u32::MAX));
                 continue;
             }
             // The table and what its entries hold (record words).
-            let key = {
+            // GPU-produced constants are command-position snapshots, not
+            // immutable descriptor records. Bypass even a cache hit from
+            // before the copy; never overwrite the old table's live slots.
+            // Capture the address-only records once in native mode; do
+            // not classify one descriptor then build from a changed one.
+            let native_views = crate::resource::native_title_used().then(|| {
+                (0..n).map(|k| {
+                    let at = table + u64::from(k) * 32;
+                    // SAFETY: the table's complete span was checked above.
+                    let words = unsafe { (at as *const [u32; 3]).read_unaligned() };
+                    (words, crate::descriptor::view_record_pinned(words))
+                }).collect::<Vec<_>>()
+            });
+            let native_snapshot = native_views.as_ref().is_some_and(|views|
+                views.iter().any(|(words, view)| {
+                    // Even a stale native token must bypass an earlier
+                    // cached table with the same descriptor record words.
+                    crate::descriptor::native_record_words(*words)
+                        || match view {
+                            Some((View::Constant(at, len), _)) => list.native_constant_sensitive(*at, u64::from(*len)),
+                            Some((_, Some(_))) => true,
+                            None => words[0] != 0,
+                            _ => false,
+                        }
+                }));
+            let (key, mut strict, mut reserved_refused) = {
                 let mut h = RecordHash::default();
+                let mut strict = false;
+                let mut reserved_refused = false;
                 for k in 0..n {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
-                    h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+                    h.add(native_views.as_ref().map_or_else(
+                        || unsafe { (at as *const [u32; 3]).read_unaligned() },
+                        |views| views[k as usize].0));
+                    if let Some(views) = &native_views {
+                        if let Some((view, _)) = &views[k as usize].1 {
+                            strict |= crate::descriptor::host::strict_ahead_view(view);
+                            reserved_refused |= crate::descriptor::host::reserved_view_refused(view);
+                        }
+                    } else {
+                        if let Some(view) = crate::descriptor::view(at) {
+                            strict |= crate::descriptor::host::strict_ahead_view(&view);
+                            reserved_refused |= crate::descriptor::host::reserved_view_refused(&view);
+                        }
+                    }
                 }
-                (table, n, h.0)
+                ((table, n, h.0), strict, reserved_refused)
             };
+            if reserved_refused {
+                self.fresh_tables.remove(&key);
+                made.push((slot, u32::MAX));
+                return made;
+            }
+            // A prior table may contain a null descriptor from a refused
+            // refresh, or a now-replaced native serial. Never mutate a
+            // table referenced by earlier recorded draws; allocate a new
+            // dynamic span and revalidate the actual strict preparation.
+            if strict {
+                self.fresh_tables.remove(&key);
+            }
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
-            if let Some(known) = self.fresh_tables.get_mut(&key) {
+            if !native_snapshot && let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -4909,7 +5230,15 @@ impl State {
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
+                        if crate::descriptor::host::reserved_view_refused(&view) {
+                            made.push((slot, u32::MAX));
+                            return made;
+                        }
                         readable(list, u.kind, &view);
+                        if crate::descriptor::host::reserved_view_refused(&view) {
+                            made.push((slot, u32::MAX));
+                            return made;
+                        }
                     }
                 }
                 for k in selected {
@@ -4920,7 +5249,15 @@ impl State {
                     if let Some(view) = crate::descriptor::view(handle)
                         && let Some(kind) = view_kind(&view)
                     {
+                        if crate::descriptor::host::reserved_view_refused(&view) {
+                            made.push((slot, u32::MAX));
+                            return made;
+                        }
                         readable(list, kind, &view);
+                        if crate::descriptor::host::reserved_view_refused(&view) {
+                            made.push((slot, u32::MAX));
+                            return made;
+                        }
                     }
                 }
                 let depth = TESTED_DEPTH.get().1;
@@ -4941,6 +5278,7 @@ impl State {
                 continue;
             }
             let Some(first) = host.dynamic(n).or_else(|| {
+                if native_snapshot { return None; }
                 crate::host::settle_for_fence();
                 host.dynamic(n)
             }) else {
@@ -4949,7 +5287,11 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            if native_snapshot {
+                self.native_table_snapshots = true;
+            } else if !strict {
+                self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            }
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             // The title's own slots of this table: what the draw reads of
@@ -4971,22 +5313,33 @@ impl State {
             let recording = self.recording;
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
+            let mut complete = true;
             for k in 0..n {
                 let index = first + k;
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
-                if list_views
+                if list_views && native_views.is_none()
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
-                    let kind = group
+                    let view = crate::descriptor::host::listed_view(recording, words);
+                    if view.as_ref().is_some_and(crate::descriptor::host::reserved_view_refused) {
+                        complete = false;
+                        reserved_refused = true;
+                        break;
+                    }
+                    let requires_preparation = view.as_ref().is_some_and(crate::descriptor::host::strict_ahead_view);
+                    let recovering = view.as_ref().is_some_and(crate::descriptor::host::deferred_ahead_view);
+                    strict |= requires_preparation;
+                    let mut kind = group
                         .entry(k)
                         .map(|u| u.kind)
-                        .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
+                        .or_else(|| selected.binary_search(&k).ok().and(listed.kind))
+                        .or_else(|| requires_preparation.then_some(ResourceType::Srv));
                     let was = (listed.ready, listed.tabled);
                     if let Some(kind) = kind {
                         let tested = TESTED_DEPTH.get();
-                        if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
+                        if !requires_preparation && kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
@@ -5001,18 +5354,31 @@ impl State {
                             }
                         }
                     }
+                    if view.as_ref().is_some_and(crate::descriptor::host::reserved_view_refused) {
+                        complete = false;
+                        reserved_refused = true;
+                        break;
+                    }
+                    if !view.as_ref().is_some_and(|v| recovery_ready(list, v, listed.serial)) {
+                        if let Some(view) = &view {
+                            host.make_null_like(index, view);
+                        }
+                        kind = None;
+                        listed.ready = (0, 0, false);
+                    }
+                    let tabled_read = kind.is_some() && !recovering;
                     // (Told once per record and recording; with
                     // `VICTORY_TABLED_REREAD=1` also of a slot the queue
                     // holds again since: written after its first read.)
                     if let Some(title) = title_first
                         && listed.texture
-                        && (listed.tabled != Some((title + k, kind.is_some()))
+                        && (recovering || listed.tabled != Some((title + k, tabled_read))
                             || (crate::descriptor::host::tabled_reread()
                                 && kind.is_some()
                                 && host.texture_slot_queued(title + k)))
                     {
-                        listed.tabled = Some((title + k, kind.is_some()));
-                        host.texture_slot_tabled(title + k, kind.is_some());
+                        listed.tabled = Some((title + k, tabled_read));
+                        host.texture_slot_tabled(title + k, tabled_read);
                         if kind.is_some() {
                             host.mirror_after(list, title + k, table + u64::from(k) * 32);
                         }
@@ -5023,8 +5389,35 @@ impl State {
                     continue;
                 }
                 let used = group.entry(k);
-                match crate::descriptor::view(table + u64::from(k) * 32) {
+                let expected_native = native_views.as_ref()
+                    .and_then(|views| views[k as usize].1.as_ref())
+                    .and_then(|(_, owner)| owner.as_ref());
+                let view = if let Some(views) = &native_views {
+                    views[k as usize].1.as_ref().map(|(view, _)| view.clone())
+                } else {
+                    crate::descriptor::view(table + u64::from(k) * 32)
+                };
+                match view {
                     Some(View::Constant(address, size)) => {
+                        let len = u64::from(size);
+                        if expected_native.is_some() || list.native_constant_sensitive(address, len) {
+                            // If the preflight did not classify this table
+                            // (e.g. a concurrent descriptor rewrite), never
+                            // cache a command-position view as timeless.
+                            if !native_snapshot {
+                                self.fresh_tables.remove(&key);
+                                self.native_table_snapshots = true;
+                                complete = false;
+                                host.make_null(index);
+                                continue;
+                            }
+                            let snapshot = list.native_table_constant(address, len, expected_native);
+                            if !snapshot.is_some_and(|(buffer, gpu)| host.native_constant_at(index, &buffer, gpu, size)) {
+                                host.make_null(index);
+                                complete = false;
+                            }
+                            continue;
+                        }
                         // An owned section already contains the GPU's bytes.
                         // Only exact aligned views use it; every other case
                         // retains the existing scratch path.
@@ -5048,12 +5441,29 @@ impl State {
                         host.constant_at_with_upload(index, &buffer, gpu, size, upload);
                     }
                     Some(view) => {
-                        host.make_at(index, &view);
-                        let kind = used.map(|u| u.kind).or_else(|| {
+                        if crate::descriptor::host::reserved_view_refused(&view) {
+                            complete = false;
+                            reserved_refused = true;
+                            break;
+                        }
+                        let descriptor_serial = host.make_at(index, &view);
+                        let requires_preparation = crate::descriptor::host::strict_ahead_view(&view);
+                        let recovering = crate::descriptor::host::deferred_ahead_view(&view);
+                        strict |= requires_preparation;
+                        let mut kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
-                        });
+                        }).or_else(|| requires_preparation.then_some(ResourceType::Srv));
                         if let Some(kind) = kind {
                             readable(list, kind, &view);
+                        }
+                        if crate::descriptor::host::reserved_view_refused(&view) {
+                            complete = false;
+                            reserved_refused = true;
+                            break;
+                        }
+                        if !recovery_ready(list, &view, descriptor_serial) {
+                            host.make_null_like(index, &view);
+                            kind = None;
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -5063,7 +5473,7 @@ impl State {
                         if let Some(title) = title_first
                             && crate::descriptor::host::is_texture_view(&view)
                         {
-                            host.texture_slot_tabled(title + k, kind.is_some());
+                            host.texture_slot_tabled(title + k, kind.is_some() && !recovering);
                             if kind.is_some() {
                                 host.mirror_after(list, title + k, table + u64::from(k) * 32);
                             }
@@ -5071,13 +5481,20 @@ impl State {
                     }
                     None => {
                         host.make_null(index);
+                        if native_views.as_ref().is_some_and(|views|
+                            crate::descriptor::native_record_words(views[k as usize].0)) {
+                            complete = false;
+                        }
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
                         }
                     }
                 }
             }
-            made.push((slot, first * 32));
+            if strict || reserved_refused {
+                self.fresh_tables.remove(&key);
+            }
+            made.push((slot, if complete { first * 32 } else { u32::MAX }));
         }
         made
     }
@@ -5468,6 +5885,7 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        list.begin_native_binding();
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -5995,6 +6413,21 @@ impl RecordHash {
     }
 }
 
+fn recovery_ready(list: &HostList, view: &View, descriptor_serial: Option<u64>) -> bool {
+    let current = crate::descriptor::host::descriptor_serial(view);
+    if descriptor_serial != current {
+        return false;
+    }
+    if !crate::descriptor::host::strict_ahead_view(view) {
+        return true;
+    }
+    crate::descriptor::host::dynamic_descriptor_ready(
+        descriptor_serial,
+        current,
+        descriptor_serial.is_some_and(|serial| list.texture_prepared(serial, crate::descriptor::host::view_first_mip(view))),
+    )
+}
+
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
@@ -6026,8 +6459,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // the host (title memory does not have them).
             let aliased = crate::resource::alias_of(*resource as This)
                 .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            let copy = crate::resource::host_copy(*resource as This);
             if !aliased
-                && let Some(t) = crate::resource::host_copy(*resource as This)
+                && let Some(t) = copy.as_ref()
                 && t.flags() & 0x7 == 0
             {
                 // (A texture the title writes: no target, depth or unordered
@@ -6037,7 +6471,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                     (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
                     _ => 0,
                 };
-                crate::texture::upload_from(list, *resource as This, first);
+                crate::texture::upload_from_copy(list, *resource as This, first, t.clone());
             }
             // A depth texture shaders also write: what they wrote, first.
             list.twin_use(*resource as This, false, false);
@@ -6050,7 +6484,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             } else {
                 SHADER_RESOURCE
             };
-            crate::list::ensure_state(list, *resource as This, state);
+            if let Some(copy) = copy {
+                crate::list::ensure_state_copy(list, copy, state);
+            }
             #[cfg(feature = "diagnostics")]
             if tracing::enabled!(tracing::Level::DEBUG)
                 && let Some(t) = crate::resource::host_resource(*resource as This)
@@ -6138,13 +6574,13 @@ fn texture_state(this: This) -> String {
         None => "staged=no".into(),
     };
     format!(
-        "{}x{} f{} levels={} host_copy={} {staged} host_written={} title_fills={} {}",
+        "{}x{} f{} levels={} host_copy={} {staged} host_written={:?} title_fills={} {}",
         u64::from(words[4]) | u64::from(words[5]) << 32,
         words[6],
         words[8],
         words[7] >> 16,
         crate::resource::host_made(this).is_some(),
-        crate::texture::host_wrote(this as usize),
+        crate::texture::host_write_visibility(this as usize),
         crate::resource::title_fills(this),
         memory_state(at as u64, bytes)
     )
@@ -6286,6 +6722,30 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn texture_predictive_prefetch_bounds_charge_and_attempt() {
+        use super::*;
+        let limit = MAX_PREDICTIVE_BYTES;
+        assert_eq!(predictive_charge(100, 128, 128), Some(640));
+        assert_eq!(predictive_charge(641, 128, 128), None);
+        assert_eq!(predictive_charge(100, 513, 128), Some(1152));
+        assert_eq!(predictive_charge(0, 128, 128), None);
+        assert_eq!(predictive_charge(1, 0, 128), None);
+        assert_eq!(predictive_charge(1, 128, 0), None);
+        assert_eq!(predictive_charge(1, u64::MAX, 1), None);
+        assert_eq!(predictive_charge(1, limit, 1), None);
+        let spent = AtomicU64::new(limit - 256);
+        assert!(reserve_predictive_bytes(&spent, 256, limit));
+        assert!(!reserve_predictive_bytes(&spent, 1, limit));
+        assert!(!reserve_predictive_bytes(&spent, 0, limit));
+        assert_eq!(spent.load(Ordering::Acquire), limit);
+        let last = AtomicU64::new(0);
+        assert!(reserve_predictive_attempt(&last, 0));
+        assert!(!reserve_predictive_attempt(&last, 0));
+        assert!(reserve_predictive_attempt(&last, 1));
+        assert!(!reserve_predictive_attempt(&last, 0));
+        assert!(!reserve_predictive_attempt(&last, u64::MAX));
+    }
     use super::staging_budget_per_frame;
 
     fn target_keys(bindings: &super::TargetBindings) -> (Vec<Option<(usize, [u32; 7])>>, Option<(usize, [u32; 7])>) {

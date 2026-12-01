@@ -672,6 +672,17 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_impl(start, end, guarded, false)
+}
+
+/// As [`writes`], but asks the kernel even when the submission has an
+/// ahead-cached answer. Persistent host-written outputs use this to observe
+/// guest writes that happened after `ask_ahead` or `ask_once` ran.
+pub(crate) fn writes_fresh(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_impl(start, end, guarded, true)
+}
+
+fn writes_impl(start: usize, end: usize, guarded: bool, fresh: bool) -> Option<(u64, Vec<(usize, u64)>)> {
     // Guarding asks Windows about the pages and protects them: a lazy view
     // is none to it yet. (Not so a view in the books alone, which is
     // guarded there: [`use_soft_views`].)
@@ -682,7 +693,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
     // Asked ahead with the submission's other ranges: the journal has it.
     let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
-    if let Some(known) = ahead(&journal()) {
+    if !fresh && let Some(known) = ahead(&journal()) {
         return Some(known);
     }
     // Read-only since an asking noted it: the bits first, then the journal.
@@ -698,7 +709,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.
     let _range = Asking::hold(first, last);
-    if let Some(known) = ahead(&journal()) {
+    if !fresh && let Some(known) = ahead(&journal()) {
         return Some(known);
     }
     let mut guards_asked = false;
@@ -741,6 +752,9 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         }
         (now, of(&j))
     };
+    if !pages.is_empty() {
+        note_hot(&pages);
+    }
     // Noted: what the guards made clean of it is known by its bits from
     // now on. (The range is still held: no other asking of any of it came
     // between.)
@@ -3062,6 +3076,7 @@ pub fn title_memory_made_real(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    crate::texture::invalidate_host_written_range(at, len);
     let mut g = guards();
     open(&mut g, at, at.saturating_add(len));
 }
@@ -3119,6 +3134,9 @@ pub(crate) fn install() {
                 None => EXCEPTION_CONTINUE_SEARCH,
             };
         }
+        // Leave the page fault in the watch state. Host-written publication
+        // takes its baseline after deferred title steps, so eagerly clearing
+        // it here would mistake an earlier Step::Copy for a later guest write.
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
         if ours.is_none()

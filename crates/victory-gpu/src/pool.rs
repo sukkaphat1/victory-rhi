@@ -751,6 +751,11 @@ fn local_eligible(desc: &D3D12_RESOURCE_DESC, list_owned: bool, enabled: bool, p
         && desc.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
 }
 
+/// A fresh native buffer may use at most half of one 64 MiB pool block.
+pub(crate) const fn native_title_max_width() -> u64 {
+    BLOCK / 2
+}
+
 #[derive(Clone, Copy)]
 enum NativeKind {
     Upload,
@@ -1170,6 +1175,8 @@ pub(crate) fn native_upload(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -
     let mut data = std::ptr::null_mut();
     unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
     if data.is_null() {
+        // SAFETY: Map succeeded, but did not provide a usable pointer.
+        unsafe { buffer.Unmap(0, None) };
         return None;
     }
     // Committed upload callers expect fresh zeroed storage.
@@ -1218,6 +1225,8 @@ pub(crate) fn native_title_shared(device: &ID3D12Device, desc: &D3D12_RESOURCE_D
     let mut data = std::ptr::null_mut();
     unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
     if data.is_null() {
+        // SAFETY: Map succeeded but did not return a usable pointer.
+        unsafe { buffer.Unmap(0, None) };
         return None;
     }
     // Shadow refreshes only the ranges used; preserve zero initial bytes
