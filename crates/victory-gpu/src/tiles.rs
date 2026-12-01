@@ -827,6 +827,15 @@ impl MipInitialization {
         })
     }
 
+    // These writes have been sent with a successful signal. They are
+    // usable as predecessors ONLY by later commands on the same queue.
+    // This is not completed/sampleable coverage.
+    fn ordered(&self) -> u32 {
+        self.first_after.iter().enumerate().fold(0, |mask, (level, &after)| {
+            if after != 0 && after != u64::MAX { mask | (1 << level) } else { mask }
+        })
+    }
+
     fn clear(&mut self, mask: u32) {
         for (level, first) in self.first_after.iter_mut().enumerate() {
             if mask & (1 << level) != 0 { *first = 0; }
@@ -1219,6 +1228,42 @@ impl Tiled {
     pub(crate) fn mapped_mask(&self) -> u32 {
         let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         if given.failed { 0 } else { self.every_level() & !self.without_locked(&given, self.every_level()) }
+    }
+
+    pub(crate) fn write_group(&self, subresource: Option<u32>) -> Option<u32> {
+        match subresource {
+            None => Some(self.every_level()),
+            Some(sub) if self.levels != 0 && sub < self.levels.checked_mul(self.layers)? =>
+                Some(self.with_level(sub % self.levels)),
+            _ => None,
+        }
+    }
+
+    /// Same ordinary queue's ordered predecessor, not CPU-side physical
+    /// completion. Other queues must have their own wait/proof.
+    pub(crate) fn ordered_initialized_mask(&self, fence: &ID3D12Fence) -> u32 {
+        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        if given.failed || given.upload_fence.as_ref().is_none_or(|old| old.as_raw() != fence.as_raw())
+            || unsafe { fence.GetCompletedValue() } == u64::MAX
+        { return 0; }
+        given.initialized.ordered() & !self.without_locked(&given, self.every_level())
+    }
+
+    /// A GPU-written group had its missing storage initialized in the
+    /// ordered prelude before the actual write. Record only a successful
+    /// signal, and do not make it a title-source snapshot.
+    pub(crate) fn note_written_initialized(&self, mask: u32, fence: &ID3D12Fence, after: u64) -> bool {
+        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        if given.failed || mask == 0 || mask & !self.every_level() != 0
+            || self.without_locked(&given, mask) != 0 || after == 0 || after == u64::MAX
+        { return false; }
+        if let Some(old) = &given.upload_fence {
+            if old.as_raw() != fence.as_raw() { return false; }
+        } else { given.upload_fence = Some(fence.clone()); }
+        given.gpu_written = true;
+        given.snapshot = None;
+        given.initialized.note(mask, after);
+        true
     }
 
     /// Called after the same ordinary queue has received the full copy
@@ -2630,6 +2675,7 @@ void look() {
         assert!(!proof.note(0b100, 0));
         assert!(!proof.note(0b100, u64::MAX));
         assert!(proof.note(0b1100, 9));
+        assert_eq!(proof.ordered(), 0b1100);
         assert_eq!(proof.completed(8), 0);
         assert_eq!(proof.completed(9), 0b1100);
         assert!(proof.note(0b0010, 12));
@@ -2671,6 +2717,23 @@ void look() {
         pins.0[2] = u32::MAX;
         assert!(!pins.acquire(0b101, 0b111));
         assert_eq!(pins.0[0], 0);
+    }
+
+    #[test]
+    fn virtual_tile_write_groups_preserve_array_mip_and_packed_siblings() {
+        let mut tiled = ownership_fixture();
+        tiled.levels = 5;
+        tiled.layers = 3;
+        tiled.standard = vec![1, 1];
+        tiled.standard_widths = vec![1, 1];
+        tiled.packed = 1;
+        assert_eq!(tiled.write_group(None), Some(0b11111));
+        assert_eq!(tiled.write_group(Some(0)), Some(1));
+        assert_eq!(tiled.write_group(Some(6)), Some(2));
+        assert_eq!(tiled.write_group(Some(12)), Some(0b11100));
+        assert_eq!(tiled.write_group(Some(14)), Some(0b11100));
+        assert_eq!(tiled.write_group(Some(15)), None);
+        assert_eq!(tiled.write_group(Some(u32::MAX)), None);
     }
 
     #[test]

@@ -2756,6 +2756,7 @@ struct Deferred {
     /// occurrence keeps its own allocator and closed prelude until the
     /// exact flight lands; never reset one still named by a queue send.
     reserved_preludes: Vec<Prelude>,
+    reserved_writes: std::collections::HashMap<u64, crate::texture::ReservedWriteIntent>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -6949,12 +6950,14 @@ impl Host {
         }
         stage.next("submit: the lists' steps");
         let mut snapshots = crate::texture::SnapshotPlan::default();
+        let mut reserved_write_plan = crate::texture::ReservedWritePlan::default();
         for (run, list) in runs.iter().enumerate() {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch, &mut snapshots);
-            if let Some(prelude) = list.prelude(&uploads, &mut aliasing_planned) {
+            let writes = list.prepare_reserved_writes(self, &mut reserved_write_plan);
+            if let Some(prelude) = list.prelude(&uploads, &writes, &mut aliasing_planned) {
                 lists.push(Some(prelude));
             }
             let mut traffic = list.deferred().direct_texture_upload;
@@ -6964,8 +6967,8 @@ impl Host {
             ordinary_uploads.push(traffic);
             let reserved: Vec<_> = uploads.into_iter().filter_map(|(upload, _)|
                 upload.is_reserved().then_some(upload)).collect();
-            if !reserved.is_empty() {
-                reserved_maps.push((run, reserved));
+            if !reserved.is_empty() || !writes.is_empty() {
+                reserved_maps.push((run, reserved, writes));
             }
             lists.push(Some(list.list.cast().unwrap_or_else(|e| fail(format_args!("host main list interface unavailable ({e})")))));
             list.finish_snapshot_writes(&mut snapshots);
@@ -7061,9 +7064,12 @@ impl Host {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
                     send_mapping_segments(from, to,
-                        reserved_maps.iter().map(|(run, maps)| (firsts[*run], maps)),
+                        reserved_maps.iter().map(|(run, maps, writes)| (firsts[*run], (maps, writes))),
                         |range| self.queue.ExecuteCommandLists(&lists[range]),
-                        |maps| maps.iter().for_each(crate::texture::PreludeUpload::map_reserved));
+                        |(maps, writes)| {
+                            maps.iter().for_each(crate::texture::PreludeUpload::map_reserved);
+                            writes.iter().for_each(crate::texture::PreparedReservedWrite::map);
+                        });
                     from = to;
                 }
                 self.queue.Signal(&self.fence, *submitted)
@@ -7076,8 +7082,9 @@ impl Host {
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
-            for (_, maps) in &reserved_maps {
+            for (_, maps, writes) in &reserved_maps {
                 maps.iter().for_each(|upload| upload.note_reserved_submitted(&self.fence, *submitted));
+                writes.iter().for_each(|write| write.submitted(&self.fence, *submitted));
             }
             for traffic in ordinary_uploads {
                 crate::texture::note_ordinary_submitted(traffic);
@@ -7130,16 +7137,20 @@ impl Host {
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 send_mapping_segments(group.start, group.end,
-                    reserved_maps.iter().map(|(run, maps)| (firsts[*run], maps)),
+                    reserved_maps.iter().map(|(run, maps, writes)| (firsts[*run], (maps, writes))),
                     |range| self.queue.ExecuteCommandLists(&lists[range]),
-                    |maps| maps.iter().for_each(crate::texture::PreludeUpload::map_reserved));
+                    |(maps, writes)| {
+                        maps.iter().for_each(crate::texture::PreludeUpload::map_reserved);
+                        writes.iter().for_each(crate::texture::PreparedReservedWrite::map);
+                    });
                 self.card_sent();
                 if let Err(e) = self.queue.Signal(&self.fence, *submitted) {
                     fail(format_args!("host submission could not be followed by a signal ({e})"));
                 }
-                for (run, maps) in &reserved_maps {
+                for (run, maps, writes) in &reserved_maps {
                     if group.contains(&firsts[*run]) {
                         maps.iter().for_each(|upload| upload.note_reserved_submitted(&self.fence, *submitted));
+                        writes.iter().for_each(|write| write.submitted(&self.fence, *submitted));
                     }
                 }
                 for (run, traffic) in ordinary_uploads.iter().enumerate() {
@@ -8211,7 +8222,9 @@ impl HostList {
     /// `crate::texture::prelude_uploads`) are copied into their host copies
     /// here, right before the list runs (Belobug/VIctory-Belobug-AMD
     /// 5d6bd84).
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)], planned: &mut std::collections::HashSet<u64>) -> Option<ID3D12CommandList> {
+    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)],
+        writes: &[crate::texture::PreparedReservedWrite],
+        planned: &mut std::collections::HashSet<u64>) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -8255,6 +8268,9 @@ impl HostList {
         // every subresource (including the packed tail).
         for (upload, _) in uploads.iter().filter(|(upload, _)| upload.is_reserved()) {
             aliasing.push(aliasing_barrier(&upload.copy));
+        }
+        for write in writes.iter().filter(|write| write.new_mapping) {
+            aliasing.push(aliasing_barrier(&write.copy));
         }
         // A copy runs with its textures in the copy states: each moves
         // there from its real state, and from there to the state the list
@@ -8303,16 +8319,29 @@ impl HostList {
             }
             copying.insert(key, COPY_DEST);
         }
+        for write in writes.iter().filter(|write| write.needs_zeroes()) {
+            let copy = &write.copy;
+            let key = Arc::as_ptr(copy) as usize;
+            let real = copying.get(&key).copied().unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
+            if real != COPY_DEST {
+                to_copy.push(transition(&copy.texture, host_state(real), host_state(COPY_DEST)));
+                if !states.contains_key(&key) {
+                    barriers.push(transition(&copy.texture, host_state(COPY_DEST), host_state(real)));
+                }
+            }
+            copying.insert(key, COPY_DEST);
+        }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = copying.get(key).copied().unwrap_or(real);
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        if barriers.is_empty() && aliasing.is_empty() && syncs.is_empty() && uploads.is_empty() {
+        if barriers.is_empty() && aliasing.is_empty() && syncs.is_empty() && uploads.is_empty()
+            && !writes.iter().any(|write| write.needs_zeroes()) {
             return None;
         }
-        let fresh = self.deferred().prelude_uploads.iter().any(|upload| upload.is_reserved())
+        let fresh = (!writes.is_empty() || self.deferred().prelude_uploads.iter().any(|upload| upload.is_reserved()))
             .then(|| host().and_then(|h| h.make_prelude())
                 .unwrap_or_else(|| fail(format_args!("no private reserved texture prelude"))));
         let Some((allocator, list)) = fresh.as_ref().or_else(|| self
@@ -8336,6 +8365,9 @@ impl HostList {
                 }
                 for (upload, _) in uploads {
                     upload.record(list);
+                }
+                for write in writes {
+                    write.record(list);
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
@@ -8922,6 +8954,20 @@ impl HostList {
     pub(crate) fn keep_descriptor_pin<T: Send + Sync + 'static>(&self, pin: Arc<T>) {
         let key = Arc::as_ptr(&pin) as usize;
         self.deferred().descriptor_pins.entry(key).or_insert(pin);
+    }
+
+    pub(crate) fn defer_reserved_write(&self, intent: crate::texture::ReservedWriteIntent) {
+        self.deferred().reserved_writes.entry(intent.copy.serial)
+            .and_modify(|prior| prior.levels |= intent.levels).or_insert(intent);
+    }
+
+    fn prepare_reserved_writes(&self, host: &Host, plan: &mut crate::texture::ReservedWritePlan)
+        -> Vec<crate::texture::PreparedReservedWrite> {
+        let intents: Vec<_> = self.deferred().reserved_writes.values().cloned().collect();
+        intents.into_iter().map(|intent|
+            crate::texture::PreparedReservedWrite::prepare(intent, self, host, &host.fence, plan)
+                .unwrap_or_else(|| fail(format_args!("reserved write initialization could not be prepared")))
+        ).collect()
     }
 
     /// Whether this is the first time since the reset that the list asks

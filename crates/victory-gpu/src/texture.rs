@@ -319,7 +319,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: crate::resource::Alia
     if !first && before.is_none() && !recovering {
         return true;
     }
-    card_writes(list, placed, to, None);
+    card_writes(list, &destination, None);
     if let Some((texture, before)) = list.transition_copy(destination.clone(), COPY_DEST) {
         let state = crate::host::legal_state(texture, COPY_DEST);
         let barrier = crate::host::transition(texture, D3D12_RESOURCE_STATES(before as i32), D3D12_RESOURCE_STATES(state as i32));
@@ -2217,25 +2217,106 @@ fn fill_plane(
     });
 }
 
-/// Levels on demand: the levels a list claimed for its zeros
-/// (`crate::tiles::Tiled::claim`), held by the list's submission-time
-/// step. A list that is reset without having been submitted gives the
-/// claim up, or the next list that writes those levels would send no zeros
-/// and what its write does not cover would be what the tiles' last owner
-/// left.
-struct Claimed {
-    on_demand: crate::resource::OnDemand,
-    fresh: u32,
-    ran: std::sync::atomic::AtomicBool,
+/// A recorded write owns the exact native destination. No recording-time
+/// claim, mapping, zero fill or completion publication is made.
+#[derive(Clone)]
+pub(crate) struct ReservedWriteIntent {
+    pub(crate) copy: Arc<crate::resource::HostTexture>,
+    pub(crate) levels: u32,
 }
 
-impl Drop for Claimed {
-    fn drop(&mut self) {
-        if self.fresh != 0
-            && !*self.ran.get_mut()
-            && let Some(tiled) = self.on_demand.tiled()
-        {
-            tiled.unclaim(self.fresh);
+/// Submission-local predecessors, in actual list order, not record order.
+#[derive(Default)]
+pub(crate) struct ReservedWritePlan(HashMap<u64, u32>);
+
+impl ReservedWritePlan {
+    fn prepare(&mut self, serial: u64, initialized: u32, mapped: u32, required: u32) -> (u32, u32) {
+        let known = self.0.entry(serial).or_insert(initialized & mapped);
+        let zero = required & !*known;
+        let mapping = zero & !mapped;
+        *known |= required;
+        (zero, mapping)
+    }
+}
+
+struct ReservedZero {
+    buffer: ID3D12Resource,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    subresource: u32,
+}
+
+pub(crate) struct PreparedReservedWrite {
+    pub(crate) copy: Arc<crate::resource::HostTexture>,
+    levels: u32,
+    pub(crate) new_mapping: bool,
+    zeroes: Vec<ReservedZero>,
+}
+
+impl PreparedReservedWrite {
+    pub(crate) fn prepare(intent: ReservedWriteIntent, list: &HostList, host: &crate::host::Host,
+        fence: &ID3D12Fence, plan: &mut ReservedWritePlan) -> Option<Self> {
+        let tiled = intent.copy.tiled.as_ref()?;
+        let mapped = tiled.mapped_mask();
+        let (zero, mapping) = plan.prepare(intent.copy.serial,
+            tiled.ordered_initialized_mask(fence), mapped, intent.levels);
+        let desc = unsafe { intent.copy.texture.GetDesc() };
+        let mips = u32::from(desc.MipLevels);
+        if mips == 0 || mips > 16 || u32::from(desc.DepthOrArraySize) != tiled.layers()
+            || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D { return None; }
+        let mut zeroes = Vec::new();
+        for subresource in 0..mips.checked_mul(tiled.layers())? {
+            if zero & (1 << (subresource % mips)) == 0 { continue; }
+            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut bytes = 0;
+            // SAFETY: live texture description and writable outputs.
+            unsafe { host.device.GetCopyableFootprints(&desc, subresource, 1, 0,
+                Some(&mut footprint), None, None, Some(&mut bytes)); }
+            let len = usize::try_from(bytes).ok()?;
+            if len == 0 || len > isize::MAX as usize { return None; }
+            let (buffer, base, data) = list.copy_upload(host, bytes)?;
+            if data.is_null() { return None; }
+            footprint.Offset = footprint.Offset.checked_add(base)?;
+            // SAFETY: private list-owned upload range.
+            unsafe { std::ptr::write_bytes(data, 0, len); }
+            zeroes.push(ReservedZero { buffer, footprint, subresource });
+        }
+        Some(Self { copy: intent.copy, levels: intent.levels, new_mapping: mapping != 0, zeroes })
+    }
+
+    pub(crate) fn needs_zeroes(&self) -> bool { !self.zeroes.is_empty() }
+
+    pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
+        for zero in &self.zeroes {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: unsafe { std::mem::transmute_copy(&self.copy.texture) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: zero.subresource },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: unsafe { std::mem::transmute_copy(&zero.buffer) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: zero.footprint },
+            };
+            // SAFETY: closed over exact retained resources and private
+            // source footprint; prelude transitions to COPY_DEST.
+            unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None); }
+        }
+    }
+
+    pub(crate) fn map(&self) {
+        let tiled = self.copy.tiled.as_ref().expect("reserved write owner");
+        tiled.card_wrote(&self.copy.texture, self.levels);
+        if tiled.mapped_mask() & self.levels != self.levels {
+            // Admission remains closed until allocation refusal can
+            // recover before any native identity is recorded.
+            crate::host::fail(format_args!("reserved write could not map all required mip groups"));
+        }
+    }
+
+    pub(crate) fn submitted(&self, fence: &ID3D12Fence, after: u64) {
+        let tiled = self.copy.tiled.as_ref().expect("reserved write owner");
+        if !tiled.note_written_initialized(self.levels, fence, after) {
+            crate::host::fail(format_args!("reserved write lost its exact initialization proof"));
         }
     }
 }
@@ -2249,6 +2330,7 @@ pub(crate) fn zeros(
     copy: &std::sync::Arc<crate::resource::HostTexture>,
 ) {
     let Some(count) = zeros_native(list, host, &copy.texture) else { return };
+    card_writes(list, copy, None);
     if crate::resource::texture_subresources(resource) == Some(count) {
         full_host_write(list, resource, copy);
     } else {
@@ -2303,99 +2385,15 @@ pub(crate) fn zeros_native(
     Some(count)
 }
 
-/// Levels on demand (`crate::tiles`): the card itself is about to write
-/// title texture `resource` in `list` (a copy or a resolve into level
-/// `level`, or into every level). If its host copy `texture` was made
-/// without memory, the levels written get theirs when the list is
-/// submitted, ahead of it on the queue; the ones that have none yet are
-/// first written with zeros, here in the same list, so that what the
-/// card's write does not cover is not what the tiles' last owner left.
-/// To be called before the list is brought to the state of that write.
-/// shortcut: two lists that write the same new level, submitted in the
-/// other order than recorded, lose the first one's write under the zeros
-/// of the other; so does an upload recorded and not yet submitted.
-pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resource, level: Option<u32>) {
-    let Some(on_demand) = crate::resource::made_copy(resource)
-        .and_then(|copy| crate::resource::OnDemand::from_copy(&copy))
-        .filter(|copy| copy.matches_resource(texture)) else {
-        return;
-    };
-    let Some(tiled) = on_demand.tiled() else {
-        return;
-    };
+/// Capture the actual native destination of a recorded GPU write. The
+/// submission prelude maps and initializes its group in actual send order,
+/// rather than letting an earlier-recorded list claim initialization.
+pub(crate) fn card_writes(list: &HostList, copy: &Arc<crate::resource::HostTexture>, subresource: Option<u32>) {
+    let Some(tiled) = &copy.tiled else { return; };
+    let levels = tiled.write_group(subresource).filter(|&mask| mask != 0)
+        .unwrap_or_else(|| crate::host::fail(format_args!("invalid reserved write subresource")));
     tiled.note_gpu_written();
-    let levels = match level {
-        Some(level) => tiled.with_level(level),
-        None => tiled.every_level(),
-    };
-    if levels == 0 {
-        return;
-    }
-    let fresh = tiled.claim(levels);
-    // Of them, the ones whose zeros could not be recorded.
-    let mut unzeroed = if host().is_none() { fresh } else { 0 };
-    if fresh != 0
-        && let Some(host) = host()
-    {
-        const COPY_DEST: u32 = 0x400;
-        crate::list::ensure_state(list, resource, COPY_DEST);
-        // SAFETY: a live resource.
-        let d = unsafe { texture.GetDesc() };
-        for level in (0..u32::from(d.MipLevels).min(32)).filter(|&level| fresh & (1u32 << level) != 0) {
-            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-            let mut bytes = 0u64;
-            // SAFETY: outputs for one subresource.
-            unsafe {
-                host.device
-                    .GetCopyableFootprints(&d, level, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes));
-            }
-            let Some((buffer, base, data)) = list.copy_upload(host, bytes) else {
-                // (With the levels that share its tiles, if it is one of
-                // the small ones.)
-                unzeroed |= tiled.with_level(level);
-                continue;
-            };
-            // SAFETY: a mapped buffer of `bytes` bytes, just made.
-            unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
-            footprint.Offset += base;
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                // SAFETY: a borrowed pointer the location never releases.
-                pResource: unsafe { std::mem::transmute_copy(texture) },
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: level },
-            };
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                // SAFETY: as above; the list holds the buffer until it is reset.
-                pResource: unsafe { std::mem::transmute_copy(&buffer) },
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-            };
-            // SAFETY: an open list; both locations name live resources.
-            unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
-        }
-    }
-    // A new level without its zeros gets no tiles from this list: the
-    // card's write into it is lost (the level reads zeros, as before the
-    // write), which is less wrong than a part write over what the tiles'
-    // last owner left. The next list that writes it claims it again.
-    unzeroed &= fresh;
-    if unzeroed != 0 {
-        tiled.unclaim(unzeroed);
-    }
-    let levels = levels & !unzeroed;
-    if levels == 0 {
-        return;
-    }
-    let memory = crate::resource::texture_memory(resource).map_or(0, |(memory, _)| memory as u64);
-    let step = Claimed {
-        on_demand,
-        fresh: fresh & !unzeroed,
-        ran: std::sync::atomic::AtomicBool::new(false),
-    };
-    list.defer_host(move || {
-        step.ran.store(true, std::sync::atomic::Ordering::Relaxed);
-        step.on_demand.card_wrote(levels, memory);
-    });
+    list.defer_reserved_write(ReservedWriteIntent { copy: copy.clone(), levels });
 }
 
 impl Staging {
@@ -4259,6 +4257,34 @@ mod ahead_staging_reuse_tests {
         plan.written(8);
         assert!(!plan.reserved_may_reuse(8));
         assert!(super::SnapshotPlan::default().reserved_may_reuse(7));
+    }
+
+    #[test]
+    fn cpu_reserved_write_plan_follows_submission_not_recording_order() {
+        let mut plan = super::ReservedWritePlan::default();
+        // Two lists recorded against the same unmapped packed group can
+        // arrive in either order. Only the first sent initializes it.
+        assert_eq!(plan.prepare(7, 0, 0, 0b11100), (0b11100, 0b11100));
+        assert_eq!(plan.prepare(7, 0, 0, 0b11100), (0, 0));
+        // The next list adds a new standard mip; it never zeroes the
+        // already ordered tail or an unrelated native serial.
+        assert_eq!(plan.prepare(7, 0, 0, 0b11110), (0b10, 0b10));
+        assert_eq!(plan.prepare(8, 0, 0, 0b11100), (0b11100, 0b11100));
+        // Abandonment of the entire assembly cannot persist its plan.
+        let mut next = super::ReservedWritePlan::default();
+        assert_eq!(next.prepare(7, 0, 0, 0b11100), (0b11100, 0b11100));
+    }
+
+    #[test]
+    fn cpu_reserved_write_plan_preserves_ordered_initialized_groups() {
+        let mut plan = super::ReservedWritePlan::default();
+        // Only actual ordered initialization, not mapping alone, prevents
+        // zero-fill. A mapped uninitialized level needs a copy but no
+        // additional mapping or alias barrier.
+        assert_eq!(plan.prepare(9, 0b0100, 0b1100, 0b1110), (0b1010, 0b0010));
+        assert_eq!(plan.prepare(9, 0, 0b1100, 0b1110), (0, 0));
+        // Initialization proof of an evicted mip must not be reused.
+        assert_eq!(plan.prepare(10, 0b0100, 0, 0b0100), (0b0100, 0b0100));
     }
 
     #[test]

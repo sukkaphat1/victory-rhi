@@ -1250,7 +1250,6 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.twin_use(src, false, false);
             // A destination made level by level gets its levels' memory
             // ahead of this list (`crate::tiles`).
-            crate::texture::card_writes(list, dst, to, None);
             if same {
                 SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1263,6 +1262,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 });
                 return;
             }
+            crate::texture::card_writes(list, &to_copy, None);
             if crate::texture::ahead::publication_deferred(&to_copy)
                 && !crate::texture::upload(list, dst, to)
             {
@@ -1612,11 +1612,11 @@ extern "system" fn copy_texture_region(
         // of this list (`crate::tiles`): the title's bake copies each level
         // of its result into a block-compressed texture of that kind, and
         // a copy into a level without memory is dropped.
-        crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
         if same {
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
         }
+        crate::texture::card_writes(list, &to_copy, Some(dst.footprint.offset as u32));
         ensure_state_copy(list, to_copy.clone(), COPY_DEST);
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
@@ -1863,8 +1863,6 @@ extern "system" fn resolve(
         // Depth textures shaders also write: what they wrote, first.
         list.twin_use(dst, false, true);
         list.twin_use(src, false, false);
-        // As for a copy (`crate::tiles`).
-        crate::texture::card_writes(list, dst, to, Some(dst_sub));
         ensure_state_copy(list, to_copy.clone(), RESOLVE_DEST);
         ensure_state_copy(list, from_copy.clone(), RESOLVE_SOURCE);
         let destination_dimensions = texture_subresource_dimensions(to, dst_sub);
@@ -1906,6 +1904,7 @@ extern "system" fn resolve(
         if !resolved {
             return;
         }
+        crate::texture::card_writes(list, &to_copy, Some(dst_sub));
         let coverage = match (destination_dimensions, source_dimensions) {
             (Some(destination), Some(source)) => {
                 let right = destination[0].min(source[0]);
