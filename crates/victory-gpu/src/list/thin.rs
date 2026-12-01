@@ -78,7 +78,8 @@ impl Front {
     /// Lets go of the recording there is: one never submitted is not run any
     /// further.
     fn leave(&mut self) {
-        if let Some(recording) = self.recording.take()
+        let recording = self.recording.take();
+        if let Some(recording) = &recording
             && !self.submitted
         {
             recording.abandoned.store(true, Release);
@@ -87,6 +88,9 @@ impl Front {
         // have not been taken by a translator.
         discard_pending(&self.words);
         self.words.clear();
+        // Keep the recording's object references until the pending owned
+        // arguments have been destroyed as well.
+        drop(recording);
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -378,7 +382,23 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            if self.abandoned.load(Acquire) {
+                // No submission took this recording. Its private back list
+                // can still hold translated uploads, dynamic descriptor
+                // slots and wait-cut parts. Dispose of them while the
+                // recording's ResourceRefs are live, rather than keeping
+                // them in BACKS until an unrelated recording resets it.
+                // A legacy wait is keyed by the wrapper's address, so it
+                // must be removed before that address can be reused.
+                held(&super::VALUE_WAITS).retain(|&(list, _)| list != inner.back);
+                // SAFETY: back_list transfers the Box to the recording
+                // without handing it to the title (its COM count is zero).
+                // This is the last recording reference, and abandonment
+                // excludes submission, so no translator or queue uses it.
+                drop(unsafe { Box::from_raw(inner.back as *mut List) });
+            } else {
+                held(&BACKS).push(inner.back);
+            }
         }
     }
 }
@@ -1442,6 +1462,74 @@ mod tests {
         assert!(crate::upload::block(a).is_some(), "queued upload remains owned");
         drop(recording);
         assert!(crate::upload::block(a).is_none(), "queued upload returned");
+    }
+
+    #[test]
+    fn auto_recording25_abandoned_translated_back_releases_upload_and_wait() {
+        let mut front_list = command_replay_list(&super::super::NEWER_THIN_FUNCTIONS);
+        let this = std::ptr::addr_of_mut!(front_list).cast::<Object>().cast_const();
+        let null = std::ptr::null();
+        let allocator = std::ptr::NonNull::<Object>::dangling().as_ptr().cast_const();
+        assert_eq!(list_reset(this, allocator, null), S_OK);
+        let recording = front_list.thin.recording.clone().unwrap();
+        let upload = allocate_upload(this, 128, 16) as usize;
+        assert_ne!(upload, 0);
+        assert!(crate::upload::block(upload).is_some(), "run with VICTORY_UPLOAD_LOW=1");
+        let back = Box::into_raw(Box::new(command_replay_list(&super::super::NEWER_LIST_FUNCTIONS)));
+        let back_this = back.cast::<Object>().cast_const();
+        // As the actual translator does, consume the first handed-over
+        // chunk and transfer the allocation into the private back list.
+        let chunk = std::mem::take(&mut front_list.thin.words);
+        assert_eq!(translate(back_this, &chunk, || false), (2, false));
+        {
+            let mut inner = held(&recording.inner);
+            inner.back = back as usize;
+            inner.kept.push(chunk);
+        }
+        // Exercise the legacy wait registration, independently of the
+        // process-wide wait mode (cut lists instead own their waits).
+        let wait = super::ValueWait { address: upload as u64, comparison: 3, reference: 1, wide: false };
+        held(&super::VALUE_WAITS).push((back as usize, wait));
+        assert_eq!(list_reset(this, allocator, null), S_OK);
+        assert!(recording.abandoned.load(Acquire));
+        assert!(crate::upload::block(upload).is_some(), "translator still owns recording");
+        drop(recording);
+        assert!(crate::upload::block(upload).is_none(), "translated upload released before an unrelated reset");
+        assert!(!held(&super::VALUE_WAITS).iter().any(|&(list, _)| list == back as usize));
+        assert!(!held(&BACKS).contains(&(back as usize)), "abandoned back is not pooled");
+    }
+
+    #[test]
+    fn auto_recording25_unhanded_work_drops_before_recorded_resource_owners() {
+        struct ObserveOwner {
+            buffer: usize,
+            observed: Arc<std::sync::atomic::AtomicU32>,
+        }
+        impl Drop for ObserveOwner {
+            fn drop(&mut self) {
+                let buffer = self.buffer as This;
+                // The fixture retains the caller's reference throughout.
+                self.observed.store(object::add_ref(buffer), Relaxed);
+                release_object(buffer);
+            }
+        }
+        let mut list = cpu_front_list();
+        let this = std::ptr::addr_of_mut!(list).cast::<Object>().cast_const();
+        list.thin.begin(0, std::ptr::null());
+        let buffer = crate::resource::test_buffer(64);
+        copy_resource(this, buffer, buffer);
+        let observed = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let guard = ObserveOwner { buffer: buffer as usize, observed: observed.clone() };
+        let work: super::super::External = Box::new(move |_| {
+            let _kept = &guard;
+            panic!("discarded work must not execute");
+        });
+        list.thin.put(EXTERNAL, &[Box::into_raw(Box::new(work)) as u64]);
+        list.thin.begin(0, std::ptr::null());
+        assert_eq!(observed.load(Relaxed), 3, "caller, recording, and probe references at work drop");
+        assert_eq!(object::add_ref(buffer), 2, "only the caller remains after reset");
+        assert_eq!(release_object(buffer), 1);
+        assert_eq!(release_object(buffer), 0);
     }
 
     /// A view's record is the one at the call, also if its slot is written
