@@ -3107,6 +3107,156 @@ impl LandingReceipt {
 }
 pub(crate) type Landing = std::sync::Arc<LandingReceipt>;
 
+/// Deferred title signals are independent progress obligations only after
+/// they have entered the actual relay landing line. A queue job that has
+/// not been admitted (or is held at a wait) never creates this receipt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SignalPhase { Pending, Landed, Abandoned }
+
+struct SignalState {
+    fence: crate::fence::FenceRef,
+    value: u64,
+    phase: Mutex<SignalPhase>,
+    changed: std::sync::Condvar,
+}
+
+type SignalRegistry = Mutex<Vec<std::sync::Weak<SignalState>>>;
+static SIGNALS: SignalRegistry = Mutex::new(Vec::new());
+
+struct SignalProducer(std::sync::Arc<SignalState>);
+impl SignalProducer {
+    fn new(fence: &crate::fence::FenceRef, value: u64) -> Self {
+        let state = std::sync::Arc::new(SignalState {
+            fence: fence.clone(), value, phase: Mutex::new(SignalPhase::Pending),
+            changed: std::sync::Condvar::new(),
+        });
+        let mut all = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|s| s.strong_count() != 0);
+        all.push(std::sync::Arc::downgrade(&state));
+        Self(state)
+    }
+    fn finish(&self) {
+        let mut phase = self.0.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if *phase == SignalPhase::Pending {
+            *phase = SignalPhase::Landed;
+            self.0.changed.notify_all();
+        }
+    }
+}
+impl Drop for SignalProducer {
+    fn drop(&mut self) {
+        let mut phase = self.0.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if *phase == SignalPhase::Pending {
+            *phase = SignalPhase::Abandoned;
+            self.0.changed.notify_all();
+        }
+    }
+}
+
+/// Holds the exact live fence and one actual deferred signal, not the
+/// queue or a raw address that could later name a replacement fence.
+pub struct FenceLandingWait(std::sync::Arc<SignalState>);
+impl FenceLandingWait {
+    pub fn wait(self) -> bool {
+        let mut phase = self.0.phase.lock().unwrap_or_else(|e| e.into_inner());
+        while *phase == SignalPhase::Pending {
+            phase = self.0.changed.wait(phase).unwrap_or_else(|e| e.into_inner());
+        }
+        *phase == SignalPhase::Landed
+    }
+}
+
+/// Nonblocking snapshot of an actual relay-admitted signal, including
+/// signals already taken by the landing thread. Callers must recheck
+/// their original fence/token and allocation generation after the wait.
+/// Never dereferences a caller-supplied fence address.
+pub fn pending_fence_landing(
+    fence: usize,
+    meets: impl Fn(u64) -> bool,
+) -> Option<FenceLandingWait> {
+    if fence == 0 { return None; }
+    let registry = SIGNALS.try_lock().ok()?;
+    registry.iter().filter_map(std::sync::Weak::upgrade)
+        .find(|s| s.fence.this() as usize == fence && meets(s.value)
+            && s.phase.try_lock().is_ok_and(|p| *p == SignalPhase::Pending))
+        .map(FenceLandingWait)
+}
+
+fn land_signal(fence: crate::fence::FenceRef, value: u64, receipt: Option<SignalProducer>) {
+    crate::fence::set(fence.this(), value);
+    if let Some(receipt) = receipt {
+        // Publish only after the exact fence value and event wakeups.
+        receipt.finish();
+    }
+}
+
+#[cfg(test)]
+mod signal52_tests {
+    use super::*;
+    fn fence(initial: u64) -> (crate::object::This, crate::fence::FenceRef) {
+        let mut f = std::ptr::null();
+        assert_eq!(crate::fence::create(std::ptr::null(), initial, 0,
+            &crate::fence::FENCE_IIDS[0], &mut f), crate::object::S_OK);
+        (f, crate::fence::FenceRef::new(f))
+    }
+    fn release(f: crate::object::This) -> u32 {
+        crate::object::slot::<extern "system" fn(crate::object::This)->u32>(f,0x10)(f)
+    }
+    #[test]
+    fn signal52_exact_fence_and_value_landing_before_sleep() {
+        let (f,pin) = fence(1);
+        let (other,other_pin) = fence(1);
+        let producer = SignalProducer::new(&pin, 7);
+        assert!(pending_fence_landing(other as usize, |_| true).is_none());
+        assert!(pending_fence_landing(f as usize, |v| v >= 8).is_none());
+        let wait = pending_fence_landing(f as usize, |v| v >= 7).unwrap();
+        assert_eq!(crate::fence::completed(f),1);
+        assert_eq!(release(f),2); // producer and landing item retain fence
+        land_signal(pin,7,Some(producer));
+        assert_eq!(crate::fence::completed(f),7);
+        assert!(pending_fence_landing(f as usize, |_| true).is_none());
+        assert!(wait.wait()); // completion before sleep must not be lost
+        drop(other_pin);
+        assert_eq!(release(other),0);
+    }
+    #[test]
+    fn signal52_wait_only_exact_signal_and_refuses_abandonment() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let (f,pin) = fence(0);
+        let (other,other_pin) = fence(0);
+        let producer = SignalProducer::new(&pin,12);
+        let unrelated = SignalProducer::new(&other_pin,12);
+        let wait = pending_fence_landing(f as usize, |v|v==12).unwrap();
+        let (tx,rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || tx.send(wait.wait()).unwrap());
+        land_signal(other_pin,12,Some(unrelated));
+        assert!(rx.recv_timeout(Duration::from_millis(20)).is_err());
+        drop(producer);
+        assert!(!rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        thread.join().unwrap();
+        assert_eq!(crate::fence::completed(f),0);
+        assert!(pending_fence_landing(f as usize, |_| true).is_none());
+        drop(pin);
+        assert_eq!(release(f),0);
+        assert_eq!(release(other),0);
+    }
+    #[test]
+    fn signal52_ring_token_wrap_predicate_uses_exact_signal() {
+        let (f,pin)=fence(0);
+        let token=0x02ff_ffff_ffff_fffd;
+        let reached=|v:u64| ((v.wrapping_sub(token)>>55)&1)==0;
+        let old=SignalProducer::new(&pin,token-1);
+        assert!(pending_fence_landing(f as usize,reached).is_none());
+        let next=SignalProducer::new(&pin,0x0200_0000_0000_0002);
+        let wait=pending_fence_landing(f as usize,reached).unwrap();
+        drop(old);
+        land_signal(pin,0x0200_0000_0000_0002,Some(next));
+        assert!(wait.wait());
+        assert_eq!(release(f),0);
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn test_landing(number:u64)->Landing{
     std::sync::Arc::new(LandingReceipt::new(number))
@@ -3140,7 +3290,7 @@ enum Late {
     /// A bottom-of-pipe write of the flight before it: address, what, bytes.
     Write(usize, crate::queue::Written, usize),
     /// A fence (its address) signalled behind the flights before it.
-    Signal(crate::fence::FenceRef, u64),
+    Signal(crate::fence::FenceRef, u64, Option<SignalProducer>),
     /// Ordered immediately after this flight's writes/readbacks.
     Complete(Landing),
 }
@@ -3689,7 +3839,13 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     if line.line.is_empty() && !line.settling {
         return false;
     }
-    line.line.push(Late::Signal(crate::fence::FenceRef::new(fence as crate::object::This), value));
+    let fence = crate::fence::FenceRef::new(fence as crate::object::This);
+    // Reserve before registration. Once the receipt is visible the
+    // real signal must be in the line before the relay can consume it.
+    line.line.reserve(1);
+    let receipt = (relay() && crate::queue::strict_wait_evidence())
+        .then(|| SignalProducer::new(&fence, value));
+    line.line.push(Late::Signal(fence, value, receipt));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -5521,8 +5677,8 @@ impl Host {
                     what.write(at as *mut u8, bytes);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
-                Late::Signal(fence, value) => {
-                    crate::fence::set(fence.this(), value);
+                Late::Signal(fence, value, receipt) => {
+                    land_signal(fence, value, receipt);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
                 Late::Complete(receipt) => {
@@ -6012,7 +6168,7 @@ impl Host {
                         landed.push((flight.lists, flight.order));
                     }
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
-                    Late::Signal(fence, value) => crate::fence::set(fence.this(), value),
+                    Late::Signal(fence, value, receipt) => land_signal(fence, value, receipt),
                     Late::Complete(receipt) => receipt.complete(),
                 }
             }
