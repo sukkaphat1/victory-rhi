@@ -243,7 +243,10 @@ pub(crate) fn tables_done(lists: &[This]) {
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
         if list.earlier.is_empty() {
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+            let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.retains_native_tables() {
+                state.tables_done();
+            }
         }
     }
 }
@@ -1166,7 +1169,13 @@ extern "system" fn copy_buffer_region(
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
-        buffer_copy(this, list, to, from, len as usize);
+        if list.place_native_copy(dst, to as usize, src, from as usize, len as usize) {
+            with_state_on(Some(list), this, |_, state| state.copied());
+        } else if len != 0 && (crate::resource::native_title_resource(dst) || crate::resource::native_title_resource(src)) {
+            crate::host::fail(format_args!("unsupported native CopyBufferRegion; CPU fallback would change command order"));
+        } else {
+            buffer_copy(this, list, to, from, len as usize);
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_offset, src, src_offset, len);
@@ -1250,7 +1259,14 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
         ) {
-            buffer_copy(this, list, to, from, a.min(b) as usize);
+            let len = a.min(b) as usize;
+            if list.place_native_copy(dst, to as usize, src, from as usize, len) {
+                with_state_on(Some(list), this, |_, state| state.copied());
+            } else if len != 0 && (crate::resource::native_title_resource(dst) || crate::resource::native_title_resource(src)) {
+                crate::host::fail(format_args!("unsupported native CopyResource; CPU fallback would change command order"));
+            } else {
+                buffer_copy(this, list, to, from, len);
+            }
         }
     }
     #[cfg(not(windows))]
@@ -1307,6 +1323,9 @@ extern "system" fn copy_texture_region(
             static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             let made = read_back(list, dst, x, y, z, src, source_box);
+            if crate::resource::native_title_resource(dst.resource) && let Err(reason) = made {
+                crate::host::fail(format_args!("unsupported native texture readback: {reason}"));
+            }
             if n <= 16 || n.is_multiple_of(4096) || made.is_err() {
                 static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if made.is_err() && REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 16 {
@@ -1331,22 +1350,63 @@ extern "system" fn copy_texture_region(
             return;
         };
         if unlike(dst.resource, src.resource) {
+            if crate::resource::native_title_resource(src.resource) || crate::resource::native_title_resource(dst.resource) {
+                crate::host::fail(format_args!("unsupported native texture transfer between unlike formats"));
+            }
             return;
         }
         let mut from = src;
         // Both sides are the same subresource of one host texture (set below).
         let mut same = false;
         let _upload; // keeps the source alive while this call records it
+        let mut native_source = None;
+        let is_native_source = crate::resource::native_title_resource(src.resource);
+        if is_native_source && src.kind != FOOTPRINT {
+            crate::host::fail(format_args!("native texture source has no placed footprint"));
+        }
         #[cfg(feature = "diagnostics")]
         let mut read = None;
         if src.kind == FOOTPRINT {
             let (Some(host), Some(bytes)) = (crate::host::host(), src.footprint.bytes()) else {
+                if is_native_source { crate::host::fail(format_args!("invalid native texture source footprint")); }
                 return;
             };
             let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
+                if is_native_source { crate::host::fail(format_args!("native texture source footprint exceeds its resource")); }
                 return;
             };
-            let (buffer, base) = match list.place_source_owned(src.resource, data as usize, bytes as usize) {
+            // Native source bytes may have been written by a previous GPU
+            // command in this same list. Match the actual destination plane
+            // before recording a direct source or exact row repack.
+            let native = if dst.kind == 0 && crate::resource::native_title_resource(src.resource) {
+                use windows::Win32::Graphics::Direct3D12::*;
+                let desc = unsafe { to.GetDesc() };
+                let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 0 };
+                let known = unsafe { host.device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, (&raw mut info).cast(), size_of::<D3D12_FEATURE_DATA_FORMAT_INFO>() as u32) }.is_ok();
+                let layers = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
+                let count = u32::from(desc.MipLevels).checked_mul(layers).and_then(|n|n.checked_mul(u32::from(info.PlaneCount)));
+                let subresource = dst.footprint.offset as u32;
+                if known && desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+                    && desc.SampleDesc.Count == 1 && count.is_some_and(|n|subresource<n) {
+                    let mut layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+                    let mut rows = 0;
+                    let mut row = 0;
+                    let mut total = 0;
+                    unsafe { host.device.GetCopyableFootprints(&desc,subresource,1,0,Some(&mut layout),Some(&mut rows),Some(&mut row),Some(&mut total)) };
+                    if layout.Offset == 0 && total != 0 && total != u64::MAX {
+                        let whole_only = desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || info.PlaneCount > 1;
+                        src.footprint.native_upload_rows(&layout.Footprint,rows,row,[x,y,z],unsafe { source_box.as_ref() }.copied(),whole_only)
+                            .and_then(|(packed,plan)|list.place_native_texture_source(src.resource,data as usize,src.footprint,packed,plan))
+                    } else { None }
+                } else { None }
+            } else { None };
+            let (buffer, base) = if let Some((buffer, footprint, private)) = native {
+                from.footprint = footprint;
+                native_source = Some((buffer.clone(),private));
+                (buffer,footprint.offset)
+            } else if is_native_source {
+                crate::host::fail(format_args!("unsupported native texture source footprint; CPU staging would read stale bytes"))
+            } else { match list.place_source_owned(src.resource, data as usize, bytes as usize) {
                 // What shaders wrote to it, at this place of the list.
                 Some(buffer) => (buffer, 0),
                 None => {
@@ -1359,13 +1419,13 @@ extern "system" fn copy_texture_region(
                     list.defer_fill_buffer(&buffer, staging, data, bytes as usize);
                     (buffer, base)
                 }
-            };
+            }};
             from.resource = buffer.as_raw().cast_const().cast();
             from.footprint.offset = base;
             #[cfg(feature = "diagnostics")]
             {
                 // SAFETY: a live buffer.
-                read = Some((unsafe { buffer.GetGPUVirtualAddress() } + base, bytes));
+                read = Some((unsafe { buffer.GetGPUVirtualAddress() } + base, from.footprint.bytes().unwrap_or(bytes)));
             }
             _upload = buffer;
         } else {
@@ -1475,6 +1535,9 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        if let Some((buffer,private)) = native_source {
+            list.finish_native_texture_source(&buffer,private);
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -1503,15 +1566,67 @@ fn read_back(
     if dst.kind != FOOTPRINT || src.kind == FOOTPRINT {
         return Err("not a texture subresource into a placed footprint");
     }
+    let host = crate::host::host().ok_or("no host")?;
+    let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    // Native buffers are the title's actual storage. The selected source
+    // plane and destination footprint govern which bytes are written.
+    if crate::resource::native_title_resource(dst.resource) && src.kind == 0 {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let desc = unsafe { texture.GetDesc() };
+        let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 0 };
+        let known = unsafe { host.device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, (&raw mut info).cast(), size_of::<D3D12_FEATURE_DATA_FORMAT_INFO>() as u32) }.is_ok();
+        let layers = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
+        let count = u32::from(desc.MipLevels).checked_mul(layers).and_then(|n| n.checked_mul(u32::from(info.PlaneCount)));
+        let subresource = src.footprint.offset as u32;
+        if known && desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+            && desc.SampleDesc.Count == 1 && count.is_some_and(|n| subresource < n)
+        {
+            let mut layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut host_rows = 0u32;
+            let mut host_row = 0u64;
+            let mut total = 0u64;
+            unsafe {
+                host.device.GetCopyableFootprints(&desc, subresource, 1, 0,
+                    Some(&mut layout), Some(&mut host_rows), Some(&mut host_row), Some(&mut total));
+            }
+            let source_box_value = unsafe { source_box.as_ref() }.copied();
+            let whole_only = desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || info.PlaneCount > 1;
+            if layout.Offset == 0 && total != 0 && total != u64::MAX
+                && let Some((footprint, plan)) = dst.footprint.native_readback_rows(&layout.Footprint, host_rows, host_row, [x,y,z], source_box_value, whole_only)
+                && let Some(data) = buffer_range(dst.resource, dst.footprint.offset, plan.span)
+                && list.place_native_readback(dst.resource, data as usize, plan, |buffer, offset| {
+                        list.twin_use(src.resource, false, false);
+                        if crate::texture::title_written(texture) {
+                            crate::texture::upload(list, src.resource, texture);
+                        }
+                        ensure_state(list, src.resource, COPY_SOURCE);
+                        let mut from = src;
+                        from.resource = texture.as_raw().cast_const().cast();
+                        from.footprint.offset = u64::from(subresource);
+                        let mut to = dst;
+                        to.resource = buffer.as_raw().cast_const().cast();
+                        to.footprint = footprint;
+                        to.footprint.offset = offset;
+                        unsafe { list.list.CopyTextureRegion(
+                            (&raw const to).cast(), x, y, z, (&raw const from).cast(),
+                            (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>())
+                        ) };
+                    })
+            {
+                return Ok(());
+            }
+        }
+    }
+    if crate::resource::native_title_resource(dst.resource) {
+        return Err("native destination requires a supported command-position readback");
+    }
     if (x, y, z) != (0, 0, 0) {
         return Err("a destination corner other than the footprint's");
     }
-    let host = crate::host::host().ok_or("no host")?;
     let (footprint, [size, row, rows, pitch]) = dst.footprint.host_rows().ok_or("an unknown format")?;
     // The title's buffer holds every row at its own pitch.
-    let bytes = pitch * (rows - 1) + row;
+    let bytes = pitch.checked_mul(rows - 1).and_then(|n| n.checked_add(row)).ok_or("read-back extent overflow")?;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
-    let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.

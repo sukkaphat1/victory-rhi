@@ -178,6 +178,10 @@ pub(crate) struct HostHeap {
     /// Only opt-in ring-backed constant slots have a range owner. Keep it
     /// even after the recording resets: the old slot may still be read.
     upload_ranges: std::sync::OnceLock<Mutex<std::collections::BTreeMap<u32, std::sync::Arc<crate::host::UploadReservation>>>>,
+    /// Dynamic GPU constant slots own their private resource even when
+    /// VICTORY_SLOT_HOLDS is disabled. The slot and raw twin are retired
+    /// together before the dynamic range can be reused.
+    native_constant_slots: Mutex<std::collections::BTreeSet<u32>>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -2191,6 +2195,7 @@ impl HostHeap {
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             upload_ranges: Default::default(),
+            native_constant_slots: Default::default(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -3535,6 +3540,7 @@ impl HostHeap {
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let end = at.saturating_add(n).min(self.dynamic) as usize;
         let mut released = Vec::new();
+        let mut native_released = Vec::new();
         if let Some(slots) = guard.1.get_mut(at as usize..end) {
             // Dynamic table ownership ends here (completed or abandoned
             // recording). The slot's old ring range must not occupy upload
@@ -3561,6 +3567,22 @@ impl HostHeap {
                     }
                 }
             }
+            {
+                let mut native = self.native_constant_slots.lock().unwrap_or_else(|e| e.into_inner());
+                let keys: Vec<_> = native.range(first..self.count + end as u32).copied().collect();
+                for index in keys {
+                    if !slots[(index - first) as usize] { continue; }
+                    native.remove(&index);
+                    let mut kept = self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner());
+                    null_view(self.at(index));
+                    self.put(index);
+                    self.clear_twin(index);
+                    self.write_stride(index, 0);
+                    if let Some(resource) = kept.take() {
+                        native_released.push(resource);
+                    }
+                }
+            }
             let given = slots.iter().filter(|taken| **taken).count() as u32;
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
@@ -3571,6 +3593,9 @@ impl HostHeap {
         // completion boundary in addition to the list's own range reference.
         if !released.is_empty() {
             crate::host::retire(released);
+        }
+        if !native_released.is_empty() {
+            crate::host::retire(native_released);
         }
     }
 
@@ -3887,6 +3912,23 @@ impl HostHeap {
     /// permission to drop these owners.
     pub(crate) fn section_constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
         self.constant_at_owned(index, buffer, gpu, size, None, true);
+    }
+
+    pub(crate) fn native_constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) -> bool {
+        if self.sampler || host().is_none() { return false; }
+        let Some(at) = index.checked_sub(self.count) else { return false; };
+        // SAFETY: the caller holds this exact host resource.
+        let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
+        if !native_constant_extent(base, width, gpu, size) { return false; }
+        // Serialize against releasing this dynamic allocation. A table
+        // cannot publish into a title slot or an unreserved dynamic slot.
+        let guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.1.get(at as usize) != Some(&true) { return false; }
+        let mut native = self.native_constant_slots.lock().unwrap_or_else(|e| e.into_inner());
+        // Never rewrite an earlier recording's GPU snapshot.
+        if !native.insert(index) { return false; }
+        self.constant_at_owned(index, buffer, gpu, size, None, true);
+        true
     }
 
     fn constant_at_owned(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32, upload: Option<std::sync::Arc<crate::host::UploadReservation>>, holds: bool) {
@@ -5023,6 +5065,26 @@ fn twin_uav(
 fn constant_bytes(size: u32) -> u32 {
     const LARGEST: u32 = 64 << 10;
     size.min(LARGEST).next_multiple_of(256)
+}
+
+fn native_constant_extent(base: u64, width: u64, gpu: u64, size: u32) -> bool {
+    size != 0 && size <= 65536 && gpu != 0 && gpu.is_multiple_of(256)
+        && gpu.checked_sub(base).and_then(|offset| offset.checked_add(u64::from(constant_bytes(size))))
+            .is_some_and(|end| end <= width)
+        && gpu.checked_add(u64::from(constant_bytes(size))).is_some()
+}
+
+#[cfg(test)]
+#[test]
+fn native_dynamic_cbv_extent_checks_padded_twin() {
+    assert!(native_constant_extent(0x1000, 256, 0x1000, 16));
+    assert!(native_constant_extent(0x1000, 512, 0x1100, 240));
+    assert!(!native_constant_extent(0x1000, 511, 0x1100, 240));
+    assert!(!native_constant_extent(0x1000, 512, 0x1010, 16));
+    assert!(!native_constant_extent(0x1000, 512, 0x0f00, 16));
+    assert!(!native_constant_extent(0x1000, 512, 0x1000, 0));
+    assert!(!native_constant_extent(0x1000, 65537, 0x1000, 65537));
+    assert!(!native_constant_extent(u64::MAX - 255, 256, u64::MAX - 255, 256));
 }
 
 /// Makes the host descriptor for `view` at `at`: the host resource it

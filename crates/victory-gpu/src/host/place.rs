@@ -46,6 +46,26 @@ pub(super) fn on() -> bool {
 /// The most bytes copied out of memory shaders do not write.
 const MOST: usize = 8 << 20;
 
+/// A retained GPU producer intermediate, in COMMON outside its copy.
+pub(super) struct MixedConstantCopy {
+    ticket: super::native_order::CopyTicket,
+    source: ID3D12Resource,
+    // The identity in the ticket must never be recycled during recording.
+    _owner: std::sync::Arc<Shadow>,
+}
+
+/// A live reference acquired under the buffer registry lock. The private
+/// CBV does not depend on the title resource after recording its GPU copy,
+/// but its producer's ordinary shadow must still publish into that exact
+/// allocation when the list completes.
+pub(super) struct ConstantOwner(usize);
+
+impl Drop for ConstantOwner {
+    fn drop(&mut self) {
+        crate::resource::resource_release(self.0 as crate::object::This);
+    }
+}
+
 /// Since the last frame-rate line: copies at their place, their bytes, those
 /// out of a host copy, and texture copies out of one.
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -193,6 +213,155 @@ fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
 }
 
 impl HostList {
+    /// Texture readback to an exact native title buffer. The intermediate
+    /// texture footprint is copied row by row at the original command position;
+    /// title pitch padding is never overwritten. No CPU landing copy follows.
+    /// All admission and allocation checks precede the source recording callback.
+    pub(crate) fn place_native_readback(
+        &self, resource: crate::object::This, address: usize,
+        plan: crate::resource::NativeReadbackRows,
+        record: impl FnOnce(&ID3D12Resource, u64),
+    ) -> bool {
+        if !crate::resource::native_title_used() { return false; }
+        let Some((base, _)) = crate::resource::buffer_bytes(resource) else { return false; };
+        let bytes = plan.span;
+        let Some(to) = crate::shadow::explicit_copy_shadow(resource as usize, base as u64, address as u64, bytes, true) else { return false; };
+        if !to.direct_title() { return false; }
+        let offset = to.offset(address as u64);
+        let physical = unsafe { to.buffer.GetDesc().Width };
+        if offset.checked_add(bytes).is_none_or(|end| end > physical) { return false; }
+        let Some(host) = host() else { return false; };
+        // When the title already uses a legal placed footprint, copy into
+        // the native buffer itself, without allocating a staging resource.
+        if offset.is_multiple_of(512) && plan.pitch == plan.host_pitch {
+            to.refresh(self, address as u64, bytes);
+            unsafe { wait_for_all(host, &self.list) };
+            record(&to.buffer, offset);
+            unsafe { wait_for_all(host, &self.list) };
+            for (dst, _, row) in plan.ranges() {
+                to.gpu_writes(self, address as u64 + dst, row);
+            }
+            self.deferred().title_written();
+            self.changed_something();
+            return true;
+        }
+        let Some(scratch) = host.uav_buffer(plan.size) else { return false; };
+        self.keep(&scratch);
+        to.refresh(self, address as u64, bytes);
+        unsafe {
+            self.list.ResourceBarrier(&[transition(&scratch, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        }
+        record(&scratch, 0);
+        unsafe {
+            self.list.ResourceBarrier(&[transition(&scratch, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            wait_for_all(host, &self.list);
+            for (dst, src, row) in plan.ranges() {
+                self.list.CopyBufferRegion(&to.buffer, offset + dst, &scratch, src, row);
+            }
+            wait_for_all(host, &self.list);
+            self.list.ResourceBarrier(&[transition(&scratch, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+        }
+        for (dst, _, row) in plan.ranges() {
+            to.gpu_writes(self, address as u64 + dst, row);
+        }
+        self.deferred().title_written();
+        self.changed_something();
+        true
+    }
+
+    /// A native allocation already is the title's memory. Record the copy
+    /// at its actual command position rather than overwriting it on the CPU
+    /// during submission. Both endpoints are resolved by Resource identity.
+    pub(crate) fn place_native_copy(
+        &self, dst_resource: crate::object::This, dst: usize,
+        src_resource: crate::object::This, src: usize, len: usize,
+    ) -> bool {
+        if len == 0 || !crate::resource::native_title_used() {
+            return false;
+        }
+        let Some((dst_base, _)) = crate::resource::buffer_bytes(dst_resource) else { return false; };
+        let Some((src_base, _)) = crate::resource::buffer_bytes(src_resource) else { return false; };
+        let exact = |resource: crate::object::This, base: *mut u8, at: usize, native_only| {
+            crate::shadow::explicit_copy_shadow(resource as usize, base as u64, at as u64, len as u64, native_only)
+        };
+        let native_to = exact(dst_resource, dst_base, dst, true);
+        let native_from = exact(src_resource, src_base, src, true);
+        if native_to.is_none() && native_from.is_none() { return false; }
+        let Some(to) = native_to.or_else(|| exact(dst_resource, dst_base, dst, false)) else { return false; };
+        let Some(from) = native_from.or_else(|| exact(src_resource, src_base, src, false)) else { return false; };
+        // Existing placed-title sections use a separate ownership and
+        // publication protocol. Do not change that path here.
+        if to.in_place() && !to.direct_title() { return false; }
+        let Some(host) = host() else { return false; };
+        let same = from.buffer.as_raw() == to.buffer.as_raw();
+        if same && from.offset(src as u64) == to.offset(dst as u64) { return true; }
+        // A small native->ordinary transfer may immediately supply an
+        // unaligned root CBV. Retain its exact GPU bytes in a private
+        // intermediate; the consumer never has to guess the state of the
+        // shared destination or read its stale CPU mirror.
+        let retain_for_constants = from.direct_title() && !to.direct_title() && len <= 65536;
+        let between = if same {
+            let Some(buffer) = self.between(host, len as u64) else { return false; };
+            Some(buffer)
+        } else if retain_for_constants {
+            self.between(host, len as u64)
+        } else {
+            None
+        };
+        // All fallible allocation and extent checks preceded recording.
+        // The Refresh steps retain both exact Shadow owners until reset.
+        from.refresh(self, src as u64, len as u64);
+        to.refresh(self, dst as u64, len as u64);
+        unsafe {
+            wait_for_all(host, &self.list);
+            if let Some(between) = &between {
+                self.list.ResourceBarrier(&[transition(between, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                self.list.CopyBufferRegion(between, 0, &from.buffer, from.offset(src as u64), len as u64);
+                self.list.ResourceBarrier(&[transition(between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                if same { wait_for_all(host, &self.list); }
+                self.list.CopyBufferRegion(&to.buffer, to.offset(dst as u64), between, 0, len as u64);
+                self.list.ResourceBarrier(&[transition(between, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+            } else {
+                self.list.CopyBufferRegion(&to.buffer, to.offset(dst as u64), &from.buffer, from.offset(src as u64), len as u64);
+            }
+            wait_for_all(host, &self.list);
+        }
+        let before_write = self.deferred().copies.len();
+        to.gpu_writes(self, dst as u64, len as u64);
+        let mut deferred = self.deferred();
+        if !from.direct_title() {
+            deferred.native_mixed_reads.insert((std::sync::Arc::as_ptr(&from) as usize, src, len));
+        }
+        if !to.direct_title() {
+            deferred.native_mixed_writes.insert((std::sync::Arc::as_ptr(&to) as usize, dst, len));
+        }
+        // Only a producer whose ordinary destination has an actual
+        // publication declaration is eligible. This is an optional narrow
+        // consumer path, not a replacement for unsupported copy-back.
+        if retain_for_constants
+            && let Some(buffer) = &between
+            && matches!(deferred.copies.get(before_write),
+                Some(Step::GpuWrite(shadow, at, bytes))
+                    if std::sync::Arc::ptr_eq(shadow, &to) && *at == dst && *bytes == len)
+            && let Some(ticket) = super::native_order::CopyTicket::new(
+                std::sync::Arc::as_ptr(&to) as usize, dst, len,
+                self.title_calls(), deferred.native_binding, deferred.copies.len())
+        {
+            deferred.mixed_constant_copies.push(MixedConstantCopy {
+                ticket, source: buffer.clone(), _owner: to.clone(),
+            });
+        }
+        // Ordinary shadows still need their existing CPU mirror/copy-back
+        // protocol. For a direct destination the GPU writes the actual
+        // title bytes, so a speculative CPU write would change command order.
+        if !to.direct_title() && !from.direct_title() {
+            deferred.copies.push(Step::Placed(Placed { dst, src, len, shadow: to, from: None }));
+        }
+        deferred.title_written();
+        self.changed_something();
+        true
+    }
+
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
     /// the list (see the file). `false` if it is to be done at submission.
     pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> bool {
@@ -280,12 +449,245 @@ impl HostList {
     /// section-backed native source already contains the GPU's writes;
     /// staging its CPU address before execution would lose same-list writes.
     pub(crate) fn place_source_owned(&self, resource: crate::object::This, src: usize, len: usize) -> Option<ID3D12Resource> {
-        if !on() || len == 0 { return None; }
+        if len == 0 { return None; }
         let (start, _) = crate::resource::buffer_bytes(resource)?;
+        if crate::resource::native_title_used()
+            && let Some(from) = crate::shadow::explicit_copy_shadow(resource as usize, start as u64, src as u64, len as u64, true)
+        {
+            return self.copy_texture_source(&from, src, len);
+        }
+        if !on() { return None; }
         if let Some(from) = crate::shadow::peek_section_source(resource as usize, start as u64, src as u64, len as u64) {
             return self.copy_texture_source(&from, src, len);
         }
         self.place_source(src, len)
+    }
+
+    /// Native title buffer -> texture: use the actual GPU bytes, not a
+    /// deferred CPU snapshot. Repack the exact copied rows if the title's
+    /// offset or pitch does not satisfy the host footprint constraints.
+    pub(crate) fn place_native_texture_source(
+        &self, resource: crate::object::This, address: usize,
+        footprint: crate::resource::PlacedFootprint,
+        mut packed: crate::resource::PlacedFootprint,
+        plan: crate::resource::NativeReadbackRows,
+    ) -> Option<(ID3D12Resource, crate::resource::PlacedFootprint, bool)> {
+        let (base, _) = crate::resource::buffer_bytes(resource)?;
+        let from = crate::shadow::explicit_copy_shadow(resource as usize,base as u64,address as u64,plan.span,true)?;
+        if !from.direct_title() { return None; }
+        let offset = from.offset(address as u64);
+        let physical = unsafe { from.buffer.GetDesc().Width };
+        if offset.checked_add(plan.span)? > physical { return None; }
+        let host = host()?;
+        if offset.is_multiple_of(512) && plan.pitch.is_multiple_of(256) {
+            from.refresh(self,address as u64,plan.span);
+            unsafe { wait_for_all(host,&self.list) };
+            let mut direct = footprint;
+            direct.offset = offset;
+            return Some((from.buffer.clone(),direct,false));
+        }
+        let scratch = host.uav_buffer(plan.size)?;
+        self.keep(&scratch);
+        from.refresh(self,address as u64,plan.span);
+        unsafe {
+            wait_for_all(host,&self.list);
+            self.list.ResourceBarrier(&[transition(&scratch,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST)]);
+            for (src,dst,row) in plan.ranges() {
+                self.list.CopyBufferRegion(&scratch,dst,&from.buffer,offset+src,row);
+            }
+            self.list.ResourceBarrier(&[transition(&scratch,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        }
+        packed.offset = 0;
+        Some((scratch,packed,true))
+    }
+
+    pub(crate) fn finish_native_texture_source(&self, buffer: &ID3D12Resource, private: bool) {
+        if let Some(host) = host() {
+            unsafe {
+                wait_for_all(host,&self.list);
+                if private {
+                    self.list.ResourceBarrier(&[transition(buffer,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON)]);
+                }
+            }
+        }
+    }
+
+    /// CBVs of GPU-written native buffers must read the bytes at their
+    /// command position, not a CPU snapshot taken before the list executes.
+    /// A misaligned CBV is copied into a separate GPU buffer; its rounded
+    /// tail is explicitly cleared rather than reading past the guest view.
+    pub(crate) fn native_constant_view(
+        &self, from: &std::sync::Arc<Shadow>, address: u64, len: u64,
+    ) -> Option<(ID3D12Resource, u64)> {
+        if !from.direct_title() { return None; }
+        from.offset_in(address)?;
+        let offset = from.offset(address);
+        let gpu = from.gpu(address);
+        let physical = unsafe { from.buffer.GetDesc() }.Width;
+        let plan = native_constant_plan(offset, len, from.left(address), gpu, physical)?;
+        if matches!(plan, ConstantPlan::Direct) {
+            from.refresh(self, address, len);
+            return Some((from.buffer.clone(), gpu));
+        }
+        let ConstantPlan::Copy { padded } = plan else { unreachable!() };
+        let host = host()?;
+        let buffer = host.uav_buffer(padded)?;
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        if gpu == 0 || !gpu.is_multiple_of(256) || gpu.checked_add(padded).is_none() {
+            return None;
+        }
+        let zero = if padded > len {
+            let (zero, at, data) = self.copy_upload(host, padded - len)?;
+            // This is private upload memory, not the title's pointer.
+            unsafe { std::ptr::write_bytes(data, 0, (padded - len) as usize) };
+            Some((zero, at))
+        } else { None };
+        // Explicitly bracket the dedicated destination's write/read states
+        // so the same recorded list can be executed again.
+        self.deferred().native_constants.push(buffer.clone());
+        from.refresh(self, address, len);
+        unsafe {
+            wait_for_all(host, &self.list);
+            self.list.ResourceBarrier(&[transition(
+                &buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+            self.list.CopyBufferRegion(&buffer, 0, &from.buffer, from.offset(address), len);
+            if let Some((zero, at)) = &zero {
+                self.list.CopyBufferRegion(&buffer, len, zero, *at, padded - len);
+            }
+            self.list.ResourceBarrier(&[transition(
+                &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
+                constant_read_state(),
+            )]);
+        }
+        Some((buffer, gpu))
+    }
+
+    /// Each real bind starts a new GPU consumer epoch. Indirect execution
+    /// also advances it before any held/merged command can change a source.
+    pub(crate) fn begin_native_binding(&self) {
+        if crate::resource::native_title_used() {
+            let mut deferred = self.deferred();
+            deferred.native_binding = deferred.native_binding.saturating_add(1);
+        }
+    }
+
+    /// Earlier native/mixed GPU writes, including partially covered ranges
+    /// for which no exact producer ticket can be used.
+    pub(crate) fn native_gpu_dependent(&self, address: u64, len: u64) -> bool {
+        if !crate::resource::native_title_used() { return false; }
+        let (Ok(at), Ok(bytes)) = (usize::try_from(address), usize::try_from(len)) else { return true; };
+        let deferred = self.deferred();
+        super::native_order::dependent_range(at, bytes,
+            deferred.native_mixed_writes.iter().map(|&(_, at, len)| (at, len))
+                .chain(deferred.copies.iter().filter_map(|step| match step {
+                    Step::GpuWrite(shadow, at, len) if shadow.direct_title() => Some((*at, *len)),
+                    _ => None,
+                })))
+    }
+
+    /// Native-owned ranges also need recording-local constant descriptors.
+    pub(crate) fn native_constant_sensitive(&self, address: u64, len: u64) -> bool {
+        if !crate::resource::native_title_used() { return false; }
+        self.native_gpu_dependent(address, len)
+            || !matches!(crate::resource::native_title_lease(address, len), crate::resource::NativeRange::Unknown)
+    }
+
+    /// Address-only descriptors cannot prove an allocation by their record
+    /// words. Pin a unique live range and require the producer's exact
+    /// Shadow identity; an overlapping/replaced Resource cannot inherit it.
+    pub(crate) fn native_table_constant(
+        &self, address: u64, len: u64, expected: Option<&std::sync::Arc<crate::resource::NativeTitleBuffer>>,
+    ) -> Option<(ID3D12Resource, u64)> {
+        let key = crate::shadow::pin_buffer(address, Some(len))?;
+        let owner = ConstantOwner(key.resource);
+        let shadow = crate::shadow::find_bound(Some(key), address, len, false)?;
+        // A fresh address lookup must not acquire a native generation
+        // that was absent from the source descriptor's captured record.
+        if match expected {
+            Some(expected) => !shadow.native_owner_matches(expected),
+            None => shadow.direct_title(),
+        } { return None; }
+        let snapshot = if shadow.direct_title() {
+            self.native_constant_view(&shadow, address, len)
+        } else {
+            self.mixed_constant_view(&shadow, address, len)
+        }?;
+        self.deferred().native_table_owners.push(owner);
+        Some(snapshot)
+    }
+
+    /// Replace a root or table CBV's submission-time Fill with a command-position
+    /// copy from the private intermediate of its exact preceding producer.
+    /// The source and destination are private, so only their barriers are
+    /// needed here. No list cut, queue fence or global GPU barrier is added.
+    pub(crate) fn mixed_constant_view(
+        &self, from: &std::sync::Arc<Shadow>, address: u64, len: u64,
+    ) -> Option<(ID3D12Resource, u64)> {
+        use super::native_order::Span;
+        if from.direct_title() || !crate::resource::native_title_used() { return None; }
+        let at = usize::try_from(address).ok()?;
+        let bytes = usize::try_from(len).ok()?;
+        from.offset_in(address)?;
+        if len == 0 || len > from.left(address) || len > 65536 { return None; }
+        let (source, offset) = {
+            let deferred = self.deferred();
+            let owner = std::sync::Arc::as_ptr(from) as usize;
+            deferred.mixed_constant_copies.iter().rev().find_map(|copy| {
+                let later = deferred.copies.get(copy.ticket.step_end..)?;
+                let writes = later.iter().filter_map(|step| match step {
+                    Step::Copy(dst, _, len) => Some(Span::new(*dst, *len)),
+                    Step::Placed(p) => Some(Span::new(p.dst, p.len)),
+                    Step::GpuWrite(_, at, len) => Some(Span::new(*at, *len)),
+                    Step::Run(_) => Some(None),
+                    _ => None,
+                });
+                let offset = copy.ticket.source_offset(
+                    owner, at, bytes, self.title_calls(), deferred.native_binding, writes)?;
+                Some((copy.source.clone(), offset))
+            })?
+        };
+        let physical = unsafe { source.GetDesc() }.Width;
+        if offset.checked_add(len)? > physical { return None; }
+        let padded = len.checked_next_multiple_of(256)?;
+        let host = host()?;
+        let buffer = host.uav_buffer(padded)?;
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        if gpu == 0 || !gpu.is_multiple_of(256) || gpu.checked_add(padded).is_none() { return None; }
+        let zero = if padded > len {
+            let (zero, at, data) = self.copy_upload(host, padded - len)?;
+            unsafe { std::ptr::write_bytes(data, 0, (padded - len) as usize) };
+            Some((zero, at))
+        } else { None };
+        // The retained intermediate ended its producer in COMMON. Restore
+        // it after every consumer, including repeated list executions.
+        self.deferred().native_constants.push(buffer.clone());
+        unsafe {
+            self.list.ResourceBarrier(&[
+                transition(&source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            self.list.CopyBufferRegion(&buffer, 0, &source, offset, len);
+            if let Some((zero, at)) = &zero {
+                self.list.CopyBufferRegion(&buffer, len, zero, *at, padded - len);
+            }
+            self.list.ResourceBarrier(&[
+                transition(&source, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+                transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, constant_read_state()),
+            ]);
+        }
+        Some((buffer, gpu))
+    }
+
+    pub(super) fn native_constants_common(&self) {
+        let deferred = self.deferred();
+        if deferred.native_constants.is_empty() { return; }
+        let barriers: Vec<_> = deferred.native_constants.iter().map(|buffer| {
+            transition(buffer, constant_read_state(), D3D12_RESOURCE_STATE_COMMON)
+        }).collect();
+        // SAFETY: the buffers are retained by this recording and every
+        // one was transitioned to constant_read_state before its use.
+        unsafe { self.list.ResourceBarrier(&barriers) };
     }
 
     fn copy_texture_source(&self, from: &std::sync::Arc<Shadow>, src: usize, len: usize) -> Option<ID3D12Resource> {
@@ -312,8 +714,88 @@ impl HostList {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ConstantPlan {
+    Direct,
+    Copy { padded: u64 },
+}
+
+/// Returns the logical destination span, checking both row layouts.
+#[cfg(test)]
+fn native_readback_span(row: u64, rows: u64, pitch: u64, host_pitch: u64, size: u64) -> Option<u64> {
+    if row == 0 || rows == 0 || pitch < row || host_pitch < row || !host_pitch.is_multiple_of(256) {
+        return None;
+    }
+    if host_pitch.checked_mul(rows)? > size { return None; }
+    pitch.checked_mul(rows - 1)?.checked_add(row)
+}
+
+fn constant_read_state() -> D3D12_RESOURCE_STATES {
+    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+}
+
+fn native_constant_plan(offset: u64, len: u64, remaining: u64, gpu: u64, physical: u64) -> Option<ConstantPlan> {
+    if len == 0 || len > 65536 || len > remaining || gpu == 0
+        || offset.checked_add(len)? > physical || gpu.checked_add(len).is_none()
+    { return None; }
+    let padded = len.checked_next_multiple_of(256)?;
+    if gpu.is_multiple_of(256) && len == padded && offset.checked_add(padded)? <= physical
+        && gpu.checked_add(padded).is_some()
+    { Some(ConstantPlan::Direct) } else { Some(ConstantPlan::Copy { padded }) }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_table_constant_owner_holds_exact_title_allocation() {
+        let resource = crate::resource::test_buffer(256);
+        let (data, _) = crate::resource::buffer_bytes(resource).unwrap();
+        let address = data as u64 + 16;
+        let key = crate::shadow::pin_buffer(address, Some(16)).unwrap();
+        assert_eq!(key.resource, resource as usize);
+        let retained = super::ConstantOwner(key.resource);
+        // The title drops its reference while the recording still owns
+        // the copy-back destination. A second pin proves it remains live.
+        assert_eq!(crate::resource::resource_release(resource), 1);
+        let again = crate::shadow::pin_buffer(address, Some(16)).unwrap();
+        assert_eq!(again, key);
+        assert_eq!(crate::resource::resource_release(resource), 1);
+        drop(retained);
+        assert!(crate::shadow::pin_buffer(address, Some(16)).is_none());
+    }
+
+    #[test]
+    fn native_readback_rows_preserve_padding_and_reject_invalid_extents() {
+        use super::native_readback_span as span;
+        assert_eq!(span(80, 1, 80, 256, 256), Some(80));
+        assert_eq!(span(80, 3, 96, 256, 768), Some(272));
+        assert_eq!(span(256, 2, 256, 256, 512), Some(512));
+        assert_eq!(span(80, 0, 80, 256, 256), None);
+        assert_eq!(span(0, 1, 80, 256, 256), None);
+        assert_eq!(span(80, 2, 79, 256, 512), None);
+        assert_eq!(span(80, 2, 80, 128, 512), None);
+        assert_eq!(span(80, 2, 80, 256, 511), None);
+        assert_eq!(span(80, 2, u64::MAX, 256, 512), None);
+        assert_eq!(span(80, u64::MAX, 80, 256, u64::MAX), None);
+    }
+
+    #[test]
+    fn native_constant_plan_preserves_exact_range_and_alignment() {
+        use super::{ConstantPlan::*, native_constant_plan as plan};
+        assert_eq!(plan(0, 64, 64, 0x1000, 256), Some(Copy { padded: 256 }));
+        assert_eq!(plan(0, 256, 256, 0x1000, 256), Some(Direct));
+        assert_eq!(plan(16, 64, 240, 0x1010, 256), Some(Copy { padded: 256 }));
+        assert_eq!(plan(256, 16, 16, 0x1100, 272), Some(Copy { padded: 256 }));
+        assert_eq!(plan(0, 65536, 65536, 0x1000, 65536), Some(Direct));
+        assert_eq!(plan(0, 0, 256, 0x1000, 256), None);
+        assert_eq!(plan(0, 65537, 65537, 0x1000, 65537), None);
+        assert_eq!(plan(16, 64, 63, 0x1010, 256), None);
+        assert_eq!(plan(240, 32, 32, 0x10f0, 256), None);
+        assert_eq!(plan(u64::MAX, 16, 16, 0x1000, u64::MAX), None);
+        assert_eq!(plan(0, 16, 16, u64::MAX - 7, 256), None);
+    }
     /// What copies with two sides cost to make (ignored: a measurement for
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.

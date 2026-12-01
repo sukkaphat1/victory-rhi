@@ -2642,6 +2642,21 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// CPU pointers in deferred operations also name native allocations.
+    /// Hold their exact owner through abandonment or fence-confirmed reset.
+    native_owners: std::collections::HashMap<u64, std::sync::Arc<crate::resource::NativeTitleBuffer>>,
+    /// Ordinary shadow endpoints of a native GPU copy participate in the
+    /// same ordering contract. Match their exact deferred refresh/write.
+    native_mixed_reads: std::collections::HashSet<(usize, usize, usize)>,
+    native_mixed_writes: std::collections::HashSet<(usize, usize, usize)>,
+    /// Exact private copies of small native-to-ordinary GPU transfers.
+    mixed_constant_copies: Vec<place::MixedConstantCopy>,
+    /// The exact live title Resource behind an address-only table CBV.
+    native_table_owners: Vec<place::ConstantOwner>,
+    native_binding: u64,
+    /// Dedicated native CBV copies end in COMMON, including when this
+    /// recording is submitted more than once in the same execute group.
+    native_constants: Vec<ID3D12Resource>,
     uploads: Vec<ID3D12Resource>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     plane_uploads: Vec<(Chunk, u64)>,
@@ -2694,6 +2709,56 @@ struct Deferred {
 }
 
 impl Deferred {
+    /// A raw CPU consumer after an earlier native GPU access cannot be
+    /// prepared before the entire command list. Retained owners are not
+    /// synchronization. Native admission remains closed until these
+    /// conflicts have a command-position implementation.
+    fn native_cpu_conflict(&self) -> Option<usize> {
+        use native_order::{EarlierGpu, Span};
+        let mut earlier = EarlierGpu::default();
+        for (i, step) in self.copies.iter().enumerate() {
+            let reads = |at, len| Span::new(at, len)
+                .is_some_and(|span| earlier.cpu_read_conflicts(span));
+            let writes = |at, len| Span::new(at, len)
+                .is_some_and(|span| earlier.cpu_write_conflicts(span));
+            let conflict = match step {
+                Step::Refresh(shadow, at, len) if shadow.direct_title()
+                    || self.native_mixed_reads.contains(&(std::sync::Arc::as_ptr(shadow) as usize, *at, *len)) => {
+                    if let Some(span) = Span::new(*at, *len) { earlier.read(span); }
+                    false
+                }
+                Step::GpuWrite(shadow, at, len) if shadow.direct_title()
+                    || self.native_mixed_writes.contains(&(std::sync::Arc::as_ptr(shadow) as usize, *at, *len)) => {
+                    if let Some(span) = Span::new(*at, *len) { earlier.write(span); }
+                    false
+                }
+                Step::Copy(dst, src, len) => reads(*src, *len) || writes(*dst, *len),
+                Step::Fill(_, src, len, _) => reads(*src, *len),
+                Step::Plane((at, len), _) => reads(*at, *len),
+                Step::Host(_, (from, to)) => reads(*from, to.saturating_sub(*from)),
+                Step::Texture(staging) => {
+                    let (at, len) = staging.memory();
+                    reads(at, len)
+                }
+                Step::Refresh(_, at, len) => reads(*at, *len),
+                Step::Placed(p) => reads(p.src, p.len) || writes(p.dst, p.len),
+                Step::Run(_) => earlier.unknown_cpu_conflicts(),
+                Step::GpuWrite(..) => false,
+            };
+            if conflict { return Some(i); }
+        }
+        None
+    }
+
+    fn hold_native_range(&mut self, address: usize, len: usize) {
+        let Some(owners) = crate::resource::native_title_range_owners(address, len) else {
+            fail(format_args!("deferred CPU access to retired native title range {address:#x}+{len:#x}"));
+        };
+        for owner in owners {
+            self.native_owners.entry(owner.generation).or_insert(owner);
+        }
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -3473,6 +3538,9 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
 /// block that the title (or an earlier flight's copy-back) also wrote, or
 /// for the first time, is read as it was before that flight.
 fn fill_is_titles(src: usize, len: usize) -> bool {
+    // The native allocator can supply GPU-written bytes directly. The
+    // write-watch heuristic cannot prove those bytes belong to the CPU.
+    if crate::resource::native_title_used() { return false; }
     const SMALL: usize = 64 << 10;
     static ON: OnceLock<bool> = OnceLock::new();
     let on = *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_TITLE").is_some_and(|v| v == "1"));
@@ -3688,6 +3756,9 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         return Some(WHY_READ);
                     }
                 },
+                Step::Host(_, (from, to)) if crate::resource::native_title_used() && touches(written, *from, *to) => {
+                    return Some(WHY_READ);
+                }
                 Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(..) => {}
             }
         }
@@ -4201,7 +4272,7 @@ struct RelayBack {
 fn relay_hand_back(back: &[Declared]) -> RelayBack {
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     for (shadow, declared) in back {
-        if shadow.carded() {
+        if shadow.carded() || shadow.direct_title() {
             continue;
         }
         let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -4393,6 +4464,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod native_order;
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
@@ -4617,7 +4689,7 @@ fn hand_back(back: &[Declared]) {
         // threads), then the merges, in order, as below.
         let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
         for (shadow, declared) in back {
-            if shadow.carded() {
+            if shadow.carded() || shadow.direct_title() {
                 continue;
             }
             let mut sorted = declared.clone();
@@ -5872,6 +5944,15 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
+        if crate::resource::native_title_used() {
+            // Each recording's CPU preparation must follow the preceding
+            // recording's confirmed GPU completion. In particular, repeated
+            // list identities cannot share mutable upload snapshots.
+            for run in runs {
+                let _ = self.submit(&[*run], &[], false);
+            }
+            return;
+        }
         let _ = self.submit(runs, &[], false);
     }
 
@@ -5904,6 +5985,17 @@ impl Host {
             }
             crate::list::recycle(lists, &order);
             return None;
+        }
+        if crate::resource::native_title_used() {
+            // Do not detach/recycle between repeated uses of one recording.
+            // Synchronous submission settles older flights and confirms this
+            // list's fence before preparing the next list's CPU reads.
+            let mut receipt = None;
+            for &i in &order {
+                let _ = self.submit_with_landing(&[lists[i].host()], &[], false, Some(&mut receipt));
+            }
+            crate::list::recycle(lists, &order);
+            return receipt;
         }
         late_threads();
         if let Some(cut) = {
@@ -6234,6 +6326,17 @@ impl Host {
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        self.submit_with_landing(runs, parts, late, None)
+    }
+
+    fn submit_with_landing<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool, synchronous_receipt: Option<&mut Option<Landing>>) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        if crate::resource::native_title_used() {
+            for (i, run) in runs.iter().enumerate() {
+                if let Some(step) = run.deferred().native_cpu_conflict() {
+                    fail(format_args!("native list {i} has an unsupported CPU/GPU dependency at deferred step {step}"));
+                }
+            }
+        }
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
@@ -6683,6 +6786,16 @@ impl Host {
         }
         batch.give_back();
         working(was_working);
+        // The synchronous route has confirmed its own fence and performed
+        // all CPU readbacks and bottom-of-pipe writes. Publish only that
+        // submission's receipt, never a sampled global completion counter.
+        if let Some(out) = synchronous_receipt
+            && crate::queue::strict_wait_evidence()
+        {
+            let receipt = std::sync::Arc::new(LandingReceipt::new(this_submission));
+            receipt.complete();
+            *out = Some(receipt);
+        }
         None
     }
 
@@ -7063,6 +7176,7 @@ impl HostList {
             self.indirect_common(&scratch);
         }
         self.batches_common();
+        self.native_constants_common();
         self.card_budget_out();
         self.take_coming();
         #[cfg(feature = "diagnostics")]
@@ -7786,6 +7900,8 @@ impl HostList {
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize) {
         let mut deferred = self.deferred();
+        deferred.hold_native_range(src as usize, len);
+        deferred.hold_native_range(dst as usize, len);
         COPIES_JOINED[0].fetch_add(1, Ordering::Relaxed);
         // A copy that goes on where the one recorded just before it ended,
         // source and destination both: with `join_copies` the two are one
@@ -7809,9 +7925,9 @@ impl HostList {
     /// Copies `len` bytes of title memory at `src` into the list's upload
     /// memory at `dst` when the list is submitted.
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
-        self.deferred()
-            .copies
-            .push(Step::Fill(dst as usize, src as usize, len, None));
+        let mut deferred = self.deferred();
+        deferred.hold_native_range(src as usize, len);
+        deferred.copies.push(Step::Fill(dst as usize, src as usize, len, None));
     }
 
     /// The host address of `len` bytes of scratch memory that hold the title
@@ -7832,16 +7948,18 @@ impl HostList {
     /// As [`HostList::defer_fill`], for upload memory that only `slot` (a
     /// title heap's address, and the slot) shows.
     pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
-        self.deferred()
-            .copies
-            .push(Step::Fill(dst as usize, src as usize, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
+        let mut deferred = self.deferred();
+        deferred.hold_native_range(src as usize, len);
+        deferred.copies.push(Step::Fill(dst as usize, src as usize, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
     }
 
     /// As [`HostList::defer_fill`], for the beginning of a buffer
     /// [`HostList::upload`] made.
     pub(crate) fn defer_fill_buffer(&self, buffer: &ID3D12Resource, dst: *mut u8, src: *const u8, len: usize) {
         let to = (card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone()));
-        self.deferred().copies.push(Step::Fill(dst as usize, src as usize, len, to));
+        let mut deferred = self.deferred();
+        deferred.hold_native_range(src as usize, len);
+        deferred.copies.push(Step::Fill(dst as usize, src as usize, len, to));
     }
 
     /// Brings `[address, address + len)` of a buffer's host copy up to date
@@ -7885,12 +8003,18 @@ impl HostList {
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
-        self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+        let mut deferred = self.deferred();
+        if let Some(len) = rows.checked_sub(1).and_then(|n| n.checked_mul(pitch)).and_then(|n| n.checked_add(row)) {
+            deferred.hold_native_range(dst as usize, len);
+        }
+        deferred.backs.push((buffer, dst as usize, [row, rows, pitch]));
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
-        self.deferred().writes.push((dst as usize, what, bytes));
+        let mut deferred = self.deferred();
+        deferred.hold_native_range(dst as usize, bytes);
+        deferred.writes.push((dst as usize, what, bytes));
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
@@ -8292,13 +8416,18 @@ impl HostList {
     /// As [`HostList::defer_host`], for work that reads `len` bytes of title
     /// memory at `from`.
     pub(crate) fn defer_host_read(&self, from: usize, len: usize, work: impl Fn() + Send + 'static) {
-        self.deferred().copies.push(Step::Host(Box::new(work), (from, from + len)));
+        let mut deferred = self.deferred();
+        deferred.hold_native_range(from, len);
+        deferred.copies.push(Step::Host(Box::new(work), (from, from + len)));
     }
 
     /// Brings a texture's staging buffer up to date when the list is
     /// submitted, keeping it alive until the list is reset.
     pub(crate) fn defer_texture(&self, staging: std::sync::Arc<crate::texture::Staging>) {
-        self.deferred().copies.push(Step::Texture(staging));
+        let (at, len) = staging.memory();
+        let mut deferred = self.deferred();
+        deferred.hold_native_range(at, len);
+        deferred.copies.push(Step::Texture(staging));
     }
 
     /// [`HostList::defer_texture`] of a texture whose upload the list's
@@ -8306,7 +8435,10 @@ impl HostList {
     /// (`crate::texture::prelude_uploads`; [`HostList::prelude_uploads`]).
     pub(crate) fn defer_prelude_upload(&self, upload: crate::texture::PreludeUpload) {
         let mut deferred = self.deferred();
-        deferred.copies.push(Step::Texture(upload.staging()));
+        let staging = upload.staging();
+        let (at, len) = staging.memory();
+        deferred.hold_native_range(at, len);
+        deferred.copies.push(Step::Texture(staging));
         deferred.prelude_uploads.push(upload);
     }
 
@@ -8343,6 +8475,7 @@ impl HostList {
             let destination = data as usize;
             let mut deferred = self.deferred();
             deferred.plane_pieces.push(piece);
+            deferred.hold_native_range(read.0, read.1);
             deferred.copies.push(Step::Plane(read, Box::new(move || fill(destination))));
             return Some((source, base));
         }
@@ -8351,6 +8484,7 @@ impl HostList {
         let destination = chunk.data;
         let mut deferred = self.deferred();
         deferred.plane_uploads.push((chunk, size));
+        deferred.hold_native_range(read.0, read.1);
         deferred.copies.push(Step::Plane(read, Box::new(move || fill(destination))));
         Some((source, 0))
     }

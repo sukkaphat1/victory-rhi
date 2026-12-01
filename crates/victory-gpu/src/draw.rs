@@ -576,6 +576,9 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// A synchronous recording with private GPU CBVs can execute again:
+    /// its tables must survive until reset, not just the first fence.
+    native_table_snapshots: bool,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
@@ -604,6 +607,9 @@ impl Drop for State {
 }
 
 impl State {
+    pub(crate) fn retains_native_tables(&self) -> bool {
+        self.native_table_snapshots
+    }
     #[cfg(test)]
     pub(crate) fn test_hold_table(&mut self, heap: usize, id: u64, first: u32) {
         self.dynamic.push((heap, id, first, 1));
@@ -632,6 +638,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, id, first, n);
         }
         self.fresh_tables.clear();
+        self.native_table_snapshots = false;
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1238,11 +1245,20 @@ fn root_view(list: &HostList, address: u64, srv: bool, key: Option<crate::shadow
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
     let gpu = shadow.gpu(address);
+    if !srv && shadow.direct_title() {
+        return list.native_constant_view(&shadow, address, len).map(|(_, gpu)| gpu);
+    }
     if srv || gpu % 256 == 0 {
         shadow.refresh(list, address, len);
         #[cfg(feature = "diagnostics")]
         crate::book::root(gpu, len);
         return Some(gpu);
+    }
+    if let Some((_, gpu)) = list.mixed_constant_view(&shadow, address, len) {
+        return Some(gpu);
+    }
+    if list.native_gpu_dependent(address, len) {
+        crate::host::fail(format_args!("unsupported native-dependent root CBV range"));
     }
     list.fill_scratch(address as *const u8, len)
 }
@@ -1990,8 +2006,17 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        list.begin_native_binding();
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
+        // Decoration bakes discover texture slots through CPU reads. A
+        // pending GPU producer cannot supply those values on the CPU.
+        if !compute && crate::resource::native_title_used() && self.is_bake_draw(p)
+            && self.bake_has_gpu_dependencies(list, p)
+        {
+            tracing::warn!("native-dependent bake texture selection needs command-position GPU discovery");
+            return false;
+        }
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
@@ -2748,6 +2773,25 @@ impl State {
     /// first 64 KiB. A word that is a slot number by chance costs one look
     /// at that texture's memory (and its upload if the card's copy is not
     /// what that memory holds).
+    fn bake_has_gpu_dependencies(&self, list: &HostList, p: &HostPipeline) -> bool {
+        p.stages.iter().any(|stage| {
+            stage.translated().used.iter()
+                .filter(|u| u.root == RootType::Table && matches!(u.kind, ResourceType::Cbv | ResourceType::Srv))
+                .any(|u| {
+                    let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(u.slot)) else {
+                        return false;
+                    };
+                    let Some(view) = table.checked_add(u64::from(u.table_offset_dwords) * 4)
+                        .and_then(crate::descriptor::view) else { return false; };
+                    let range = match view {
+                        View::Constant(at, len) => Some((at, u64::from(len))),
+                        _ => crate::descriptor::host::buffer_range(&view),
+                    };
+                    range.is_some_and(|(at, len)| list.native_gpu_dependent(at, len))
+                })
+        })
+    }
+
     fn bake_sources(&self, p: &HostPipeline, heap: &crate::descriptor::Heap) -> Vec<u32> {
         const MOST_BYTES: u64 = 64 << 10;
         let read = |address: u64, len: u64, words: &mut Vec<u32>| {
@@ -4863,18 +4907,45 @@ impl State {
                 continue;
             }
             // The table and what its entries hold (record words).
+            // GPU-produced constants are command-position snapshots, not
+            // immutable descriptor records. Bypass even a cache hit from
+            // before the copy; never overwrite the old table's live slots.
+            // Capture the address-only records once in native mode; do
+            // not classify one descriptor then build from a changed one.
+            let native_views = crate::resource::native_title_used().then(|| {
+                (0..n).map(|k| {
+                    let at = table + u64::from(k) * 32;
+                    // SAFETY: the table's complete span was checked above.
+                    let words = unsafe { (at as *const [u32; 3]).read_unaligned() };
+                    (words, crate::descriptor::view_record_pinned(words))
+                }).collect::<Vec<_>>()
+            });
+            let native_snapshot = native_views.as_ref().is_some_and(|views|
+                views.iter().any(|(words, view)| {
+                    // Even a stale native token must bypass an earlier
+                    // cached table with the same descriptor record words.
+                    crate::descriptor::native_record_words(*words)
+                        || match view {
+                            Some((View::Constant(at, len), _)) => list.native_constant_sensitive(*at, u64::from(*len)),
+                            Some((_, Some(_))) => true,
+                            None => words[0] != 0,
+                            _ => false,
+                        }
+                }));
             let key = {
                 let mut h = RecordHash::default();
                 for k in 0..n {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
-                    h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+                    h.add(native_views.as_ref().map_or_else(
+                        || unsafe { (at as *const [u32; 3]).read_unaligned() },
+                        |views| views[k as usize].0));
                 }
                 (table, n, h.0)
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
-            if let Some(known) = self.fresh_tables.get_mut(&key) {
+            if !native_snapshot && let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -4926,6 +4997,7 @@ impl State {
                 continue;
             }
             let Some(first) = host.dynamic(n).or_else(|| {
+                if native_snapshot { return None; }
                 crate::host::settle_for_fence();
                 host.dynamic(n)
             }) else {
@@ -4934,7 +5006,11 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            if native_snapshot {
+                self.native_table_snapshots = true;
+            } else {
+                self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            }
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             // The title's own slots of this table: what the draw reads of
@@ -4956,11 +5032,12 @@ impl State {
             let recording = self.recording;
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
+            let mut complete = true;
             for k in 0..n {
                 let index = first + k;
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
-                if list_views
+                if list_views && native_views.is_none()
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
@@ -5008,8 +5085,35 @@ impl State {
                     continue;
                 }
                 let used = group.entry(k);
-                match crate::descriptor::view(table + u64::from(k) * 32) {
+                let expected_native = native_views.as_ref()
+                    .and_then(|views| views[k as usize].1.as_ref())
+                    .and_then(|(_, owner)| owner.as_ref());
+                let view = if let Some(views) = &native_views {
+                    views[k as usize].1.as_ref().map(|(view, _)| view.clone())
+                } else {
+                    crate::descriptor::view(table + u64::from(k) * 32)
+                };
+                match view {
                     Some(View::Constant(address, size)) => {
+                        let len = u64::from(size);
+                        if expected_native.is_some() || list.native_constant_sensitive(address, len) {
+                            // If the preflight did not classify this table
+                            // (e.g. a concurrent descriptor rewrite), never
+                            // cache a command-position view as timeless.
+                            if !native_snapshot {
+                                self.fresh_tables.remove(&key);
+                                self.native_table_snapshots = true;
+                                complete = false;
+                                host.make_null(index);
+                                continue;
+                            }
+                            let snapshot = list.native_table_constant(address, len, expected_native);
+                            if !snapshot.is_some_and(|(buffer, gpu)| host.native_constant_at(index, &buffer, gpu, size)) {
+                                host.make_null(index);
+                                complete = false;
+                            }
+                            continue;
+                        }
                         // An owned section already contains the GPU's bytes.
                         // Only exact aligned views use it; every other case
                         // retains the existing scratch path.
@@ -5056,13 +5160,17 @@ impl State {
                     }
                     None => {
                         host.make_null(index);
+                        if native_views.as_ref().is_some_and(|views|
+                            crate::descriptor::native_record_words(views[k as usize].0)) {
+                            complete = false;
+                        }
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
                         }
                     }
                 }
             }
-            made.push((slot, first * 32));
+            made.push((slot, if complete { first * 32 } else { u32::MAX }));
         }
         made
     }
@@ -5453,6 +5561,7 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        list.begin_native_binding();
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {

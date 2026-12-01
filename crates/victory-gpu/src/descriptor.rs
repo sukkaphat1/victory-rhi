@@ -1471,6 +1471,10 @@ const KIND_SHIFT: u32 = 30;
 const GENERATIONS: u32 = (1 << KIND_SHIFT) - 1;
 const CONSTANT: u32 = 1;
 const PLACED: u32 = 2;
+// A source-side address view of native memory carries an allocation identity
+// in its copied record. Zero is reserved for refused records.
+#[cfg(windows)]
+const NATIVE: u32 = 3;
 /// Bits of a constant buffer view's address in its record: any address a
 /// program can have. The 15 bits above them are its size.
 const CONSTANT_ADDRESS_BITS: u32 = 47;
@@ -1504,6 +1508,105 @@ fn kind_words(kind: u32, payload: u64) -> [u32; 2] {
 /// The 62 bits two record words carry beside their kind.
 fn payload(i: u32, generation: u32) -> u64 {
     u64::from(generation & GENERATIONS) << 32 | u64::from(i)
+}
+
+#[cfg(windows)]
+struct NativeRecord {
+    view: View,
+    owner: std::sync::Weak<crate::resource::NativeTitleBuffer>,
+    generation: u64,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct NativeRecords {
+    next: u64,
+    by_id: std::collections::BTreeMap<u64, NativeRecord>,
+    by_view: std::collections::BTreeMap<(u64, View), u64>,
+}
+
+#[cfg(windows)]
+fn native_records() -> &'static std::sync::Mutex<NativeRecords> {
+    static RECORDS: std::sync::OnceLock<std::sync::Mutex<NativeRecords>> = std::sync::OnceLock::new();
+    RECORDS.get_or_init(Default::default)
+}
+
+#[cfg(windows)]
+fn address_view_range(view: &View) -> Option<(u64, u64)> {
+    match view {
+        View::Constant(address, size) => Some((*address, u64::from(*size).max(1))),
+        View::Placed(_, resource, desc) => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let size = if resource[0] == 1 {
+                u64::from(resource[4]) | u64::from(resource[5]) << 32
+            } else {
+                crate::resource::placed_bytes(resource).unwrap_or(u64::MAX)
+            };
+            Some((address, size.max(1)))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn native_words(view: &View) -> Option<[u32; 2]> {
+    use crate::resource::NativeRange;
+    if !crate::resource::native_title_used() { return None; }
+    let (address, len) = address_view_range(view)?;
+    let owner = match crate::resource::native_title_lease(address, len) {
+        NativeRange::Unknown => return None,
+        NativeRange::Conflict => return Some(kind_words(NATIVE, 0)),
+        NativeRange::Owned(owner, _) => owner,
+    };
+    let mut records = native_records().lock().unwrap_or_else(|e| e.into_inner());
+    // Retirement closes accessibility before removing records. Do not insert
+    // a late source record once a destructor has closed this generation.
+    if !owner.accessible() { return Some(kind_words(NATIVE, 0)); }
+    let key = (owner.generation, view.clone());
+    if let Some(id) = records.by_view.get(&key) { return Some(kind_words(NATIVE, *id)); }
+    let Some(id) = records.next.checked_add(1).filter(|&id| id < (1u64 << 62)) else {
+        return Some(kind_words(NATIVE, 0));
+    };
+    records.next = id;
+    records.by_id.insert(id, NativeRecord { view: view.clone(), owner: std::sync::Arc::downgrade(&owner), generation: owner.generation });
+    records.by_view.insert(key, id);
+    Some(kind_words(NATIVE, id))
+}
+
+#[cfg(windows)]
+pub(crate) fn forget_native_records(generation: u64) {
+    let mut records = native_records().lock().unwrap_or_else(|e| e.into_inner());
+    records.by_id.retain(|_, record| record.generation != generation);
+    records.by_view.retain(|(owner, _), _| *owner != generation);
+}
+
+#[cfg(windows)]
+fn native_record(id: u64) -> Option<(View, std::sync::Arc<crate::resource::NativeTitleBuffer>)> {
+    // Release the records lock before entering the allocator registry.
+    let (view, owner, generation) = {
+        let records = native_records().lock().unwrap_or_else(|e| e.into_inner());
+        let record = records.by_id.get(&id)?;
+        (record.view.clone(), record.owner.upgrade()?, record.generation)
+    };
+    let (address, len) = address_view_range(&view)?;
+    match crate::resource::native_title_lease(address, len) {
+        crate::resource::NativeRange::Owned(live, _)
+            if live.generation == generation && std::sync::Arc::ptr_eq(&live, &owner) => Some((view, owner)),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn ordinary_address_view(view: View) -> Option<View> {
+    if !crate::resource::native_title_used() { return Some(view); }
+    // An inline record made before a native allocation must never silently
+    // become a view of that new allocation.
+    if let Some((address, len)) = address_view_range(&view)
+        && !matches!(crate::resource::native_title_lease(address, len), crate::resource::NativeRange::Unknown)
+    {
+        return None;
+    }
+    Some(view)
 }
 
 /// The record words that name the constant buffer view of `size` bytes at
@@ -1615,6 +1718,10 @@ impl Views {
 /// kind allows ([`Views`]), else its table entry.
 fn words_for(view: View) -> [u32; 2] {
     use std::sync::atomic::Ordering::Relaxed;
+    #[cfg(windows)]
+    if let Some(words) = native_words(&view) {
+        return words;
+    }
     if inline() {
         match &view {
             View::Constant(address, size) => {
@@ -1869,7 +1976,7 @@ pub(crate) fn forget(resource: usize) {
 
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
-fn view_at(i: u32, generation: u32) -> Option<View> {
+fn view_at_unchecked_address(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
             let views = views_read();
@@ -1880,6 +1987,39 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
         PLACED => views_read().placed_of(i, generation),
         _ => None,
     }
+}
+
+fn view_at(i: u32, generation: u32) -> Option<View> {
+    #[cfg(windows)]
+    {
+        if generation >> KIND_SHIFT == NATIVE {
+            // This legacy API returns a naked View, so its caller cannot
+            // retain the allocation through binding or a deferred read.
+            // Only the pinned decoder may expose native address records.
+            return None;
+        }
+        return ordinary_address_view(view_at_unchecked_address(i, generation)?);
+    }
+    #[cfg(not(windows))]
+    view_at_unchecked_address(i, generation)
+}
+
+/// Capture the native allocation lease along with the exact copied record.
+/// Recording callers keep this lease until the resource/descriptor holds
+/// have been installed, preventing reuse between decoding and binding.
+#[cfg(windows)]
+pub(crate) fn view_record_pinned([tag, i, generation]: [u32; 3]) -> Option<(View, Option<std::sync::Arc<crate::resource::NativeTitleBuffer>>)> {
+    if tag != VIEW_TAG { return None; }
+    if generation >> KIND_SHIFT == NATIVE {
+        let (view, owner) = native_record(payload(i, generation))?;
+        return Some((view, Some(owner)));
+    }
+    Some((view_at(i, generation)?, None))
+}
+
+#[cfg(windows)]
+pub(crate) fn native_record_words([tag, _, generation]: [u32; 3]) -> bool {
+    tag == VIEW_TAG && generation >> KIND_SHIFT == NATIVE
 }
 
 /// The words of the record at `handle`, if they are a view's.
@@ -1898,7 +2038,12 @@ pub(crate) fn view(handle: u64) -> Option<View> {
         return None;
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    view_record(unsafe { (handle as *const [u32; 3]).read_unaligned() })
+}
+
+/// Decode exactly the record words that a recording captured for a table.
+/// Do not reread a descriptor slot after classifying its dependency.
+pub(crate) fn view_record([tag, i, generation]: [u32; 3]) -> Option<View> {
     if tag != VIEW_TAG {
         return None;
     }
@@ -2895,6 +3040,13 @@ mod tests {
         let (s0, s1, s2, s3) = (at(0), at(1), at(2), at(3));
         create_cbv(null, &[0x1000, 1, 256, 0], s0);
         assert_eq!(view(s0), Some(View::Constant(0x1_0000_1000, 256)));
+        let captured = record_at(s0).unwrap();
+        // The exact captured record decodes independently of a later
+        // rewrite of the title descriptor slot.
+        create_cbv(null, &[0x2000, 1, 128, 0], s0);
+        assert_eq!(view_record(captured), Some(View::Constant(0x1_0000_1000, 256)));
+        assert_eq!(view(s0), Some(View::Constant(0x1_0000_2000, 128)));
+        create_cbv(null, &[0x1000, 1, 256, 0], s0);
         create_srv(null, null, std::ptr::null(), s1);
         assert_eq!(view(s1), Some(View::Shader(0, None)));
         // The same view twice is one entry.
