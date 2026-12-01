@@ -2749,6 +2749,9 @@ struct Deferred {
     /// Title textures whose upload the list's prelude records if the check at
     /// submission finds it due (`crate::texture::prelude_uploads`).
     prelude_uploads: Vec<crate::texture::PreludeUpload>,
+    /// Direct texture commands actually recorded, retained across repeated
+    /// execution; reset/abandonment alone does not publish this traffic.
+    direct_texture_upload: crate::texture::UploadTraffic,
     /// A reserved upload may occur more than once in a submission. Each
     /// occurrence keeps its own allocator and closed prelude until the
     /// exact flight lands; never reset one still named by a queue send.
@@ -6890,6 +6893,7 @@ impl Host {
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
         let mut reserved_maps = Vec::new();
+        let mut ordinary_uploads = Vec::with_capacity(runs.len());
         let mut aliasing_planned = std::collections::HashSet::new();
         let mut batch = Batch::reused();
         let split = Split::begin();
@@ -6949,6 +6953,11 @@ impl Host {
             if let Some(prelude) = list.prelude(&uploads, &mut aliasing_planned) {
                 lists.push(Some(prelude));
             }
+            let mut traffic = list.deferred().direct_texture_upload;
+            for (upload, _) in &uploads {
+                traffic.add(upload.ordinary_traffic());
+            }
+            ordinary_uploads.push(traffic);
             let reserved: Vec<_> = uploads.into_iter().filter_map(|(upload, _)|
                 upload.is_reserved().then_some(upload)).collect();
             if !reserved.is_empty() {
@@ -7066,6 +7075,9 @@ impl Host {
             for (_, maps) in &reserved_maps {
                 maps.iter().for_each(crate::texture::PreludeUpload::note_reserved_submitted);
             }
+            for traffic in ordinary_uploads {
+                crate::texture::note_ordinary_submitted(traffic);
+            }
             // ExecuteCommandLists and its following signal succeeded. Only
             // now may later recordings skip title uploads for these serials.
             for list in runs {
@@ -7124,6 +7136,11 @@ impl Host {
                 for (run, maps) in &reserved_maps {
                     if group.contains(&firsts[*run]) {
                         maps.iter().for_each(crate::texture::PreludeUpload::note_reserved_submitted);
+                    }
+                }
+                for (run, traffic) in ordinary_uploads.iter().enumerate() {
+                    if group.contains(&firsts[run]) {
+                        crate::texture::note_ordinary_submitted(*traffic);
                     }
                 }
                 let range = if groups.len() == runs.len() { i..i + 1 } else { 0..runs.len() };
@@ -8972,6 +8989,10 @@ impl HostList {
 
     pub(crate) fn defer_after_submit(&self, f: impl FnOnce(u64) + Send + 'static) {
         self.deferred().after_submit.push(Box::new(f));
+    }
+
+    pub(crate) fn note_direct_texture_upload(&self, traffic: crate::texture::UploadTraffic) {
+        self.deferred().direct_texture_upload.add(traffic);
     }
 
     fn run_after_submit(&self, submission: u64) {

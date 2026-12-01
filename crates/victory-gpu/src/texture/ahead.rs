@@ -170,6 +170,12 @@ static DISABLED: AtomicBool = AtomicBool::new(false);
 /// copy had run, the longest; askings turned down; waits of lists.
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static COMPLETED_UPLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
+static COMPLETED_UPLOAD_PAYLOAD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [logical copy bytes, unmeasured commands] after genuine worker completion.
+pub(crate) fn completed_upload_payload() -> [u64; 2] {
+    super::read_upload_traffic(&COMPLETED_UPLOAD_PAYLOAD)
+}
 
 /// Copy footprints whose worker fence actually completed, including stale
 /// snapshots that were not published. Not an estimate of GPU bus traffic.
@@ -753,6 +759,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
     let mut publishable = Vec::with_capacity(jobs.len());
     for job in &jobs {
         COMPLETED_UPLOAD_BYTES.fetch_add(job.staging.bytes, Relaxed);
+        job.staging.full_upload_traffic().publish(&COMPLETED_UPLOAD_PAYLOAD);
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
         let current = job.staging.worker_snapshot_current();

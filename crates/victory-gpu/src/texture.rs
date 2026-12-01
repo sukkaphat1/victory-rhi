@@ -49,6 +49,7 @@ pub(crate) struct Staging {
     data: *mut u8,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
+    row_bytes: Vec<u64>,
     layout: victory_formats::texture::Layout,
     /// Mips per array slice, of the title's texture.
     mips: u32,
@@ -1655,6 +1656,58 @@ struct ReservedCoverage {
 
 static RESERVED_SUBMITTED_UPLOAD_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Logical copy payload, excluding alignment/pitch padding. An unsupported
+/// copy is counted separately rather than silently estimating its bytes.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct UploadTraffic {
+    bytes: u64,
+    unmeasured: u64,
+}
+
+impl UploadTraffic {
+    fn add_copy(&mut self, bytes: Option<u64>) {
+        match bytes {
+            Some(bytes) => self.bytes = self.bytes.saturating_add(bytes),
+            None => self.unmeasured = self.unmeasured.saturating_add(1),
+        }
+    }
+
+    pub(crate) fn add(&mut self, other: Self) {
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.unmeasured = self.unmeasured.saturating_add(other.unmeasured);
+    }
+
+    pub(crate) fn publish(self, counters: &[std::sync::atomic::AtomicU64; 2]) {
+        use std::sync::atomic::Ordering::Relaxed;
+        for (counter, value) in counters.iter().zip([self.bytes, self.unmeasured]) {
+            counter.fetch_add(value, Relaxed);
+        }
+    }
+}
+
+static ORDINARY_LOGICAL_UPLOAD: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static RESERVED_LOGICAL_UPLOAD: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+pub(crate) fn read_upload_traffic(counters: &[std::sync::atomic::AtomicU64; 2]) -> [u64; 2] {
+    counters.each_ref().map(|counter| counter.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// [logical copy bytes, unmeasured copy commands], after queue signal.
+pub(crate) fn ordinary_submitted_upload_payload() -> [u64; 2] {
+    read_upload_traffic(&ORDINARY_LOGICAL_UPLOAD)
+}
+
+/// Same metric for the reserved texture prelude (including zero-filled mips).
+pub(crate) fn reserved_submitted_upload_payload() -> [u64; 2] {
+    read_upload_traffic(&RESERVED_LOGICAL_UPLOAD)
+}
+
+pub(crate) fn note_ordinary_submitted(traffic: UploadTraffic) {
+    traffic.publish(&ORDINARY_LOGICAL_UPLOAD);
+}
+
 /// Sum of immutable copy footprint spans whose ordinary queue submission
 /// received a successful signal. Excludes refused freezes; not completed
 /// transfer bytes or a measurement of bandwidth.
@@ -1684,6 +1737,15 @@ impl PreludeUpload {
     pub(crate) fn note_reserved_submitted(&self) {
         if self.reserved.is_some() && self.reserved_coverage.is_some() && self.strict_source.is_some() {
             RESERVED_SUBMITTED_UPLOAD_BYTES.fetch_add(self.staging.bytes, std::sync::atomic::Ordering::Relaxed);
+            self.staging.full_upload_traffic().publish(&RESERVED_LOGICAL_UPLOAD);
+        }
+    }
+
+    pub(crate) fn ordinary_traffic(&self) -> UploadTraffic {
+        if self.is_reserved() {
+            UploadTraffic::default()
+        } else {
+            self.staging.full_upload_traffic()
         }
     }
 
@@ -1856,6 +1918,41 @@ struct UploadBox {
     back: u32,
 }
 
+fn copy_payload(
+    f: D3D12_SUBRESOURCE_FOOTPRINT, rows: u32, row_bytes: u64, region: UploadBox,
+) -> Option<u64> {
+    if rows == 0 || row_bytes == 0 || row_bytes > u64::from(f.RowPitch)
+        || region.left >= region.right || region.top >= region.bottom || region.front >= region.back
+        || region.right > f.Width || region.bottom > f.Height || region.back > f.Depth {
+        return None;
+    }
+    if region == (UploadBox { left: 0, top: 0, front: 0, right: f.Width, bottom: f.Height, back: f.Depth }) {
+        // Exact device-reported row size, including formats that cannot
+        // be described by a single generic bytes-per-element value.
+        return row_bytes.checked_mul(u64::from(rows))?.checked_mul(u64::from(f.Depth));
+    }
+    let format = f.Format.0 as u32;
+    // Packed YUV and multi-plane formats are not ordinary square blocks.
+    // Do not infer a partial box's payload from an average element size.
+    if matches!(format, 68 | 69 | 118..=120) {
+        return None;
+    }
+    let (element, block) = crate::resource::element(format)?;
+    let block = u32::try_from(block).ok().filter(|&b| b != 0)?;
+    // Confirm the format interpretation against D3D's actual footprint.
+    if u64::from(f.Width.div_ceil(block)).checked_mul(element)? != row_bytes
+        || f.Height.div_ceil(block) != rows
+        || region.left % block != 0 || region.top % block != 0
+        || (region.right != f.Width && region.right % block != 0)
+        || (region.bottom != f.Height && region.bottom % block != 0) {
+        return None;
+    }
+    u64::from((region.right - region.left).div_ceil(block))
+        .checked_mul(element)?
+        .checked_mul(u64::from((region.bottom - region.top).div_ceil(block)))?
+        .checked_mul(u64::from(region.back - region.front))
+}
+
 fn subtract_upload_box(source: UploadBox, written: UploadBox) -> Vec<UploadBox> {
     let left = source.left.max(written.left);
     let top = source.top.max(written.top);
@@ -1945,6 +2042,7 @@ fn record_upload(
     let texture = &copy.texture;
     crate::list::ensure_state_copy(list, copy.clone(), COPY_DEST);
     // The staging/plane upload buffer lives until the list is reset.
+    let mut traffic = UploadTraffic::default();
     for (i, footprint) in staging.footprints.iter().enumerate() {
         let subresource = staging.first - staging.level0 + i as u32;
         if list.texture_subresource_written(copy.serial, subresource) {
@@ -2034,8 +2132,10 @@ fn record_upload(
                     )
                 };
             }
+            traffic.add_copy(copy_payload(f, staging.rows[i], staging.row_bytes[i], region));
         }
     }
+    list.note_direct_texture_upload(traffic);
 }
 
 fn fill_plane(
@@ -2247,6 +2347,17 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
 }
 
 impl Staging {
+    fn full_upload_traffic(&self) -> UploadTraffic {
+        let mut traffic = UploadTraffic::default();
+        for (i, footprint) in self.footprints.iter().enumerate() {
+            let f = footprint.Footprint;
+            traffic.add_copy(copy_payload(f, self.rows[i], self.row_bytes[i], UploadBox {
+                left: 0, top: 0, front: 0, right: f.Width, bottom: f.Height, back: f.Depth,
+            }));
+        }
+        traffic
+    }
+
     fn normal_buffer(&self) -> &ID3D12Resource {
         self.buffer.as_ref().expect("ordinary upload requires staging storage")
     }
@@ -3411,7 +3522,7 @@ fn make_staging_bounded(resource: This, copy: &crate::resource::HostTexture, fir
     };
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
     let mut rows = vec![0u32; count as usize];
-    let mut row_bytes = (strict || on_demand).then(|| vec![0u64; count as usize]);
+    let mut row_bytes = vec![0u64; count as usize];
     let mut total = 0;
     // SAFETY: outputs for `count` subresources.
     unsafe {
@@ -3422,7 +3533,7 @@ fn make_staging_bounded(resource: This, copy: &crate::resource::HostTexture, fir
             0,
             Some(footprints.as_mut_ptr()),
             Some(rows.as_mut_ptr()),
-            row_bytes.as_mut().map(|bytes| bytes.as_mut_ptr()),
+            Some(row_bytes.as_mut_ptr()),
             Some(&mut total),
         );
     }
@@ -3435,7 +3546,7 @@ fn make_staging_bounded(resource: This, copy: &crate::resource::HostTexture, fir
         || total.next_multiple_of(512) > max_staging {
         return None;
     }
-    if let Some(row_bytes) = row_bytes {
+    if strict || on_demand {
         if level0 != 0 || first != 0
             || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
             || d.DepthOrArraySize != 1 || d.SampleDesc.Count != 1
@@ -3497,6 +3608,7 @@ fn make_staging_bounded(resource: This, copy: &crate::resource::HostTexture, fir
         data,
         footprints,
         rows,
+        row_bytes,
         layout,
         mips,
         first,
@@ -3789,6 +3901,68 @@ mod ahead_staging_reuse_tests {
     };
     use std::sync::{Arc, Weak};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, AcqRel, Relaxed}};
+
+    #[test]
+    fn cpu_upload19_logical_payload_counts_only_copied_boxes() {
+        use super::{copy_payload, upload_boxes, D3D12_SUBRESOURCE_FOOTPRINT, UploadTraffic};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        let f = D3D12_SUBRESOURCE_FOOTPRINT {
+            Format: DXGI_FORMAT(28), Width: 8, Height: 4, Depth: 2, RowPitch: 256,
+        };
+        let whole = UploadBox { left: 0, top: 0, front: 0, right: 8, bottom: 4, back: 2 };
+        assert_eq!(copy_payload(f, 4, 32, whole), Some(256));
+        let boxes = upload_boxes(8, 4, 2, &[super::TextureWriteRegion {
+            subresource: 0, left: 2, top: 1, front: 0, right: 6, bottom: 3, back: 1,
+        }], 1);
+        let mut traffic = UploadTraffic::default();
+        for region in boxes {
+            traffic.add_copy(copy_payload(f, 4, 32, region));
+        }
+        assert_eq!(traffic, UploadTraffic { bytes: 224, unmeasured: 0 });
+        // Full earlier write leaves no upload commands.
+        assert!(upload_boxes(8, 4, 2, &[super::TextureWriteRegion {
+            subresource: 0, left: 0, top: 0, front: 0, right: 8, bottom: 4, back: 2,
+        }], 1).is_empty());
+    }
+
+    #[test]
+    fn cpu_upload19_block_edges_and_unknown_partial_geometry() {
+        use super::{copy_payload, D3D12_SUBRESOURCE_FOOTPRINT};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        let f = D3D12_SUBRESOURCE_FOOTPRINT {
+            Format: DXGI_FORMAT(71), Width: 10, Height: 7, Depth: 1, RowPitch: 256,
+        };
+        let whole = UploadBox { left: 0, top: 0, front: 0, right: 10, bottom: 7, back: 1 };
+        let edge = UploadBox { left: 8, top: 4, ..whole };
+        assert_eq!(copy_payload(f, 2, 24, whole), Some(48));
+        assert_eq!(copy_payload(f, 2, 24, edge), Some(8));
+        assert_eq!(copy_payload(f, 2, 24, UploadBox { left: 7, ..edge }), None);
+        assert_eq!(copy_payload(f, 2, 16, edge), None);
+        assert_eq!(copy_payload(f, 2, 257, whole), None);
+        let unknown = D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(999), ..f };
+        assert_eq!(copy_payload(unknown, 2, 24, whole), Some(48));
+        assert_eq!(copy_payload(unknown, 2, 24, edge), None);
+    }
+
+    #[test]
+    fn cpu_upload19_traffic_only_publishes_when_explicitly_submitted() {
+        use super::{read_upload_traffic, UploadTraffic};
+        let counters = [AtomicU64::new(0), AtomicU64::new(0)];
+        let mut recording = UploadTraffic::default();
+        recording.add_copy(Some(128));
+        recording.add_copy(None);
+        assert_eq!(read_upload_traffic(&counters), [0, 0]);
+        // An abandoned record never publishes; a skipped prelude adds zero.
+        let abandoned = UploadTraffic { bytes: 900, unmeasured: 4 };
+        let _ = abandoned;
+        let mut occurrence = recording;
+        occurrence.add(UploadTraffic::default());
+        occurrence.publish(&counters);
+        assert_eq!(read_upload_traffic(&counters), [128, 1]);
+        // A recording submitted twice sends its original copies twice.
+        occurrence.publish(&counters);
+        assert_eq!(read_upload_traffic(&counters), [256, 2]);
+    }
 
     /// Synthetic independent source bytes with real console layout and
     /// synthetic D3D12 footprints. No D3D device or host is initialized.
