@@ -16,6 +16,9 @@ use super::tramp::{Jump, ShadowSite};
 use super::{Site, descriptor_flush};
 use std::sync::atomic::Ordering::Relaxed;
 
+#[path = "texture_views.rs"]
+mod texture_views;
+
 // ---- reading the title's memory (inputs, and the globals the original reads too) ----
 
 fn r8(a: usize) -> u8 {
@@ -218,11 +221,26 @@ fn all() -> [(&'static Shadow, usize); 10] {
     ]
 }
 
-/// Installs the wrappers whose switch is `check` (or `VICTORY_HOOK_SHADOW_ALL=1`). Called once, before the title runs.
+/// Installs checked shadows or explicit texture-view replacements before the title runs.
 pub(super) fn install(base: usize, size: usize) {
     shadow::BASE.store(base, Relaxed);
-    // A function whose own switch is `1` is the replacement's (`descriptor_flush`), not ours.
     for (s, wrapper) in all() {
+        if super::Mode::of(s.name) == super::Mode::On
+            && let Some((i, target, end)) = texture_views::replacement(s)
+        {
+            // Keep the descriptor comparison experiment on the original.
+            // The chooser requires the already-installed notification layer.
+            if super::layer_descriptors::mode() == super::Mode::Check
+                || (s.name == "TEXTURE_SRV" && !super::layer_descriptors::installed())
+                || end > size {
+                eprintln!("VIctory: {} replacement skipped: descriptor layer or globals unavailable", s.name);
+                continue;
+            }
+            if shadow::install_replacement(base, size, s, target).is_ok() {
+                texture_views::mark(i);
+            }
+            continue;
+        }
         if !shadow::wanted(s.name) {
             continue;
         }
@@ -239,9 +257,14 @@ pub(super) fn install(base: usize, size: usize) {
 #[cfg(feature = "diagnostics")]
 pub(super) fn summary() -> Option<String> {
     let parts: Vec<String> =
-        all().iter().filter(|(s, _)| s.stats.installed.load(Relaxed)).map(|(s, _)| s.stats.line()).collect();
+        all().iter().filter(|(s, _)| s.stats.installed.load(Relaxed)
+            && !texture_views::replacement(s).is_some_and(|(i,_,_)| texture_views::installed(i)))
+            .map(|(s, _)| s.stats.line()).collect();
     (!parts.is_empty()).then(|| parts.join("; "))
 }
+
+#[cfg(feature = "diagnostics")]
+pub(super) fn texture_view_summary() -> Option<String> { texture_views::summary() }
 
 // ---- the wrapper machinery ----
 
@@ -507,16 +530,22 @@ extern "win64" fn dsv_w(obj: usize, desc: usize) {
 /// dimension's part of the union.
 pub fn copy_ranges(dim: u32) -> Vec<(usize, usize)> {
     let mut v = vec![(0, 12)];
-    match dim.wrapping_sub(1) {
-        0 | 4 => v.push((0x10, 0x18)),
-        1 | 7 | 8 => v.push((0x10, 0xC)),
-        2 | 9 => v.push((0x10, 0x14)),
-        3 => v.push((0x10, 0x10)),
-        5 => v.push((0x10, 4)),
-        6 => v.push((0x10, 8)),
-        _ => {}
+    if let Some(len) = copy_union_len(dim) {
+        v.push((0x10, len));
     }
     v
+}
+
+fn copy_union_len(dim: u32) -> Option<usize> {
+    match dim.wrapping_sub(1) {
+        0 | 4 => Some(0x18),
+        1 | 7 | 8 => Some(0xC),
+        2 | 9 => Some(0x14),
+        3 => Some(0x10),
+        5 => Some(4),
+        6 => Some(8),
+        _ => None,
+    }
 }
 
 extern "win64" fn copy_w(dst: usize, src: usize) {
@@ -589,6 +618,31 @@ fn put(buf: &mut [u8], at: usize, v: u32) {
 /// The chooser's decision, from the texture's fields: pure (`limit` is the word at `0xA943AB8`, `gpu` the address from
 /// `0x4ECC8F0`, or none when not known).
 pub fn choose(t: &Texture, mip_arg: u32, mode: u32, limit: u16, gpu: Option<u64>) -> Choice {
+    let (mut s, dim, union_len, mip, total) = texture_srv_fields(t, mip_arg, mode);
+    let srv = (t.sampler_limit_id.wrapping_sub(1)) < limit;
+    // A cube (dimension 9) of a texture that is not pre-tiled, placed, and not at its last mip: the shift of the
+    // mip goes into the resource description, and the view starts at mip 0.
+    let shifted = dim == 9 && t.flags44 & 0x10 == 0 && !srv && mip != total.wrapping_sub(1);
+    if srv && !shifted {
+        return Choice::Srv { desc: s, defined: vec![0..12, 16..16 + union_len] };
+    }
+    if shifted {
+        put(&mut s, 16, 0);
+    }
+    let mut view = [0u8; 64];
+    for (off, len) in copy_ranges(dim) {
+        view[off..off + len].copy_from_slice(&s[off..off + len]);
+    }
+    if let Some(g) = gpu {
+        view[0x28..0x30].copy_from_slice(&g.to_le_bytes());
+    }
+    put(&mut view, 0x3C, if t.flags45 & 0x40 != 0 { 0xFFFF_FFFC } else { 3 });
+    Choice::Placed { view, gpu_at: gpu.is_some() }
+}
+
+/// Shared field construction; the live native SRV path does not allocate
+/// the comparison-only vector of defined ranges.
+fn texture_srv_fields(t: &Texture, mip_arg: u32, mode: u32) -> ([u8; 40], u32, usize, u32, u32) {
     let fmt = u32::from(t.format);
     let total = u32::from(t.levels);
     let mip = if mip_arg == 0xF { total.wrapping_sub(1) } else { mip_arg };
@@ -633,25 +687,7 @@ pub fn choose(t: &Texture, mip_arg: u32, mode: u32, limit: u16, gpu: Option<u64>
         union_len = 16;
     }
     put(&mut s, 4, dim);
-    let srv = (t.sampler_limit_id.wrapping_sub(1)) < limit;
-    // A cube (dimension 9) of a texture that is not pre-tiled, placed, and not at its last mip: the shift of the
-    // mip goes into the resource description, and the view starts at mip 0.
-    let shifted = dim == 9 && t.flags44 & 0x10 == 0 && !srv && mip != total.wrapping_sub(1);
-    if srv && !shifted {
-        return Choice::Srv { desc: s, defined: vec![0..12, 16..16 + union_len] };
-    }
-    if shifted {
-        put(&mut s, 16, 0);
-    }
-    let mut view = [0u8; 64];
-    for (off, len) in copy_ranges(dim) {
-        view[off..off + len].copy_from_slice(&s[off..off + len]);
-    }
-    if let Some(g) = gpu {
-        view[0x28..0x30].copy_from_slice(&g.to_le_bytes());
-    }
-    put(&mut view, 0x3C, if t.flags45 & 0x40 != 0 { 0xFFFF_FFFC } else { 3 });
-    Choice::Placed { view, gpu_at: gpu.is_some() }
+    (s, dim, union_len, mip, total)
 }
 
 fn read_texture(tex: usize) -> Texture {

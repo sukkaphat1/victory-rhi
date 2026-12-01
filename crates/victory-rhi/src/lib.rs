@@ -222,6 +222,9 @@ fn log_summary() {
     if let Some(line) = batch::summary() {
         tracing::info!("shadow, since the start: {line}");
     }
+    if let Some(line) = batch::texture_view_summary() {
+        tracing::info!("title texture view replacements, since the start: {line}");
+    }
     if let Some(line) = batch2::summary() {
         tracing::info!("shadow (batch 2), since the start: {line}");
     }

@@ -437,6 +437,25 @@ ambiguous output aliasing call the original before any write. These are
 allocation queries only, not replacement of the original allocator,
 release, residency, or ring ownership. All remain off by default.
 
+The batch 1 texture-view family also supports individually selected
+`VICTORY_HOOK_SRV_DESC_COPY=1` (0x4ECC890),
+`VICTORY_HOOK_VIEW_GPU_ADDRESS=1` (0x4ECC8F0), and
+`VICTORY_HOOK_TEXTURE_SRV=1` (0x4ECC510). The description copy preserves
+all uninitialized padding and the dimension-specific union range.
+Distinct overlapping ranges retain the original. The address lookup
+uses the original half-open remap only when the resource pointer is
+null; virtual-object and invalid remap cases retain the original. The
+texture chooser uses the established resource SRV field construction,
+not an inferred XG layout. It requires the installed descriptor layer
+in on mode, a live resource and descriptor handle, a documented native
+shape/mip/id, and a usable 32-byte device SRV path. It performs the
+same creation followed by the layer's flush/notification. Placed/XG
+paths and unsupported inputs retain the original trampoline before
+any device write. No new heap allocation in the replacement copy or
+chooser. Descriptor comparison mode suppresses the three switches;
+all three are off by default. Counts are separate from shadow checks.
+These entrypoints do not create or retire the underlying texture.
+
 `VICTORY_TRACKER_BARRIER_GROUPS=1` (off by default) makes the host list's
 existing slot 0x490 consume the documented texture and buffer groups, rather
 than dropping their contents in the thin recording path. The recorder copies

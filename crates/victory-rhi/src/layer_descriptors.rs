@@ -271,11 +271,43 @@ fn device_fn(slot: usize) -> (usize, usize) {
 }
 
 extern "win64" fn create_srv(resource: usize, desc: usize, handle: usize) {
-    STATS[SRV].fetch_add(1, Relaxed);
     let (device, f) = device_fn(0x90);
+    call_create_srv(device, f, resource, desc, handle);
+}
+
+fn call_create_srv(device: usize, f: usize, resource: usize, desc: usize, handle: usize) {
+    STATS[SRV].fetch_add(1, Relaxed);
     // SAFETY: the device's `CreateShaderResourceView`, called as the title's function called it.
     unsafe { std::mem::transmute::<usize, extern "win64" fn(usize, usize, usize, usize)>(f)(device, resource, desc, handle) };
     flush(handle, 0);
+}
+
+/// The texture chooser already owns its resource and descriptor slot.
+/// Preflight the same device method and reuse the layer's notification
+/// path; never fall back after a device write.
+pub(super) fn try_create_texture_srv(resource: usize, desc: &[u8; 40], handle: usize) -> bool {
+    if !installed() || CHECKING.load(Relaxed) || resource == 0
+        || handle == 0 || handle.checked_add(32).is_none()
+        || r32(gp(INCREMENT)) != 32 {
+        return false;
+    }
+    let device = r64(gp(DEVICE));
+    if device == 0 || device.checked_add(0x19).is_none() || r8(device + 0x18) == 0 { return false; }
+    let table = r64(device);
+    if table == 0 || table.checked_add(0x98).is_none() { return false; }
+    let f = r64(table + 0x90);
+    if f == 0 { return false; }
+    call_create_srv(device, f, resource, desc.as_ptr() as usize, handle);
+    true
+}
+
+#[cfg(test)]
+pub(super) fn texture_view23_fixture_base(base: usize) {
+    // Only used inside the dedicated child-process fixture.
+    BASE.store(base, Relaxed);
+    INSTALLED.store(true, Relaxed);
+    CHECKING.store(false, Relaxed);
+    descriptor_flush::set_base(base);
 }
 extern "win64" fn create_placed_srv(resource: usize, view: usize, handle: usize) {
     STATS[PLACED_SRV].fetch_add(1, Relaxed);
