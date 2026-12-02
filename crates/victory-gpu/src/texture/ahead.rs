@@ -752,11 +752,12 @@ impl InPlaceRestore {
     /// must acquire a range pin; ordinary consumers use the other copy.
     pub(crate) fn start(resource: This, copy: Arc<HostTexture>,
         permit: crate::tiles::RestorePermit) -> Option<Self> {
-        Self::start_inner(resource, copy, permit, &mut false)
+        Self::start_inner(resource, copy, permit, &mut false, &mut false)
     }
 
     fn start_inner(resource: This, copy: Arc<HostTexture>,
-        mut permit: crate::tiles::RestorePermit, uncertain: &mut bool) -> Option<Self> {
+        mut permit: crate::tiles::RestorePermit, uncertain: &mut bool,
+        allocation_refused: &mut bool) -> Option<Self> {
         let submission = permit.submission_refresh();
         let required = permit.required_restore();
         if INITIAL_DISABLED.load(Acquire)
@@ -834,7 +835,7 @@ impl InPlaceRestore {
             return None;
         }
         use crate::tiles::RequiredMapping;
-        match permit.map(&queue, &host.device, &copy.texture) {
+        match permit.map(&queue, &host.device, &copy.texture, allocation_refused) {
             RequiredMapping::Ready { mapped, changed }
                 if mapped == permit.coverage() && changed == permit.changes_mapping() => {}
             RequiredMapping::Refused => return None,
@@ -865,23 +866,52 @@ impl InPlaceRestore {
         let Some(tiled) = copy.tiled.as_ref() else { return Refused; };
         if tiled.restore_uncertain() { return Uncertain; }
         let Some(permit) = tiled.begin_submission_refresh(requested, proof) else { return Refused; };
-        Self::restore_required(resource, copy, requested, permit)
+        let bytes = permit.extra_bytes();
+        let (result, allocation_refused) = Self::restore_required_inner(resource, copy.clone(), requested, permit);
+        if result != Refused || !allocation_refused || bytes == 0 { return result; }
+        // The failed reservation rolled back every unsent tile, and the
+        // target permit/transfer/queue lock have all been dropped. Only
+        // the settled occurrence may retire other exact recoverable owners.
+        // Never repeat a mutation with uncertain completion.
+        match crate::resource::relieve_required_pressure(resource, &copy, requested, bytes, proof) {
+            crate::tiles::RequiredPressureRelief::Refused => Refused,
+            crate::tiles::RequiredPressureRelief::Uncertain => Uncertain,
+            crate::tiles::RequiredPressureRelief::Reclaimed => {
+                if !crate::resource::single_native_refresh_owner(resource, &copy) { return Refused; }
+                if tiled.restore_uncertain() { return Uncertain; }
+                let Some(permit) = tiled.begin_submission_refresh(requested, proof) else { return Refused; };
+                // A fresh source capture and real allocation, not a
+                // promise that another allocation left bytes free.
+                Self::restore_required_inner(resource, copy, requested, permit).0
+            }
+        }
     }
 
     /// The caller holds either an exclusive quiescent permit or the
     /// settled occurrence's permit. No resource lock may span the wait.
     pub(crate) fn restore_required(resource: This, copy: Arc<HostTexture>,
         requested: u32, permit: crate::tiles::RestorePermit) -> SubmissionRefresh {
+        Self::restore_required_inner(resource, copy, requested, permit).0
+    }
+
+    fn restore_required_inner(resource: This, copy: Arc<HostTexture>,
+        requested: u32, permit: crate::tiles::RestorePermit) -> (SubmissionRefresh, bool) {
         use SubmissionRefresh::*;
-        if !permit.required_restore() { return Refused; }
+        if !permit.required_restore() { return (Refused, false); }
+        // Collect completed retirements before the new transaction; no
+        // resource, tile or queue lock is held by this caller.
+        crate::tiles::reclaim_required_retirements(crate::tiles::retirement_credit(),
+            std::time::Duration::ZERO);
         let mut uncertain = false;
-        if let Some(flight) = Self::start_inner(resource, copy.clone(), permit, &mut uncertain) {
+        let mut allocation_refused = false;
+        if let Some(flight) = Self::start_inner(resource, copy.clone(), permit, &mut uncertain,
+            &mut allocation_refused) {
             // Only this exact private queue fence can establish safety.
             // Timeout/failure retains all flight owners in quarantine.
             loop {
                 match flight.status() {
                     InitialStatus::Complete => break,
-                    InitialStatus::Failed => return Uncertain,
+                    InitialStatus::Failed => return (Uncertain, false),
                     InitialStatus::Pending => std::thread::sleep(std::time::Duration::from_millis(1)),
                 }
             }
@@ -891,12 +921,12 @@ impl InPlaceRestore {
             let _ = flight.finish(resource);
         }
         if uncertain || copy.tiled.as_ref().is_some_and(|tiled| tiled.restore_uncertain()) {
-            return Uncertain;
+            return (Uncertain, false);
         }
         if crate::resource::single_native_source_current(resource, &copy, requested) {
-            Ready
+            (Ready, false)
         } else {
-            Refused
+            (Refused, allocation_refused)
         }
     }
 

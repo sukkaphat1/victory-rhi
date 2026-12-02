@@ -5381,6 +5381,220 @@ pub(crate) fn evict_active_sparse() {
     }
 }
 
+/// Mandatory recovery may reclaim only other exact paired sparse owners.
+/// A sole-native owner has no independently ready fallback; do not trade
+/// one mandatory restore failure for another. An active worker claim also
+/// protects its candidate even before a descriptor acquires a range pin.
+#[cfg(windows)]
+fn required_pressure_victim(serial: u64, excluded: u64, paired: bool,
+    idle: bool, raw_exposed: bool, claimed: bool) -> bool {
+    serial != 0 && serial != excluded && paired && idle && !raw_exposed && !claimed
+}
+
+#[cfg(windows)]
+#[test]
+fn cpu_b91_required_pressure_excludes_target_unpaired_and_busy_owners() {
+    assert!(required_pressure_victim(2, 1, true, true, false, false));
+    assert!(!required_pressure_victim(1, 1, true, true, false, false));
+    assert!(!required_pressure_victim(0, 1, true, true, false, false));
+    assert!(!required_pressure_victim(2, 1, false, true, false, false));
+    assert!(!required_pressure_victim(2, 1, true, false, false, false));
+    assert!(!required_pressure_victim(2, 1, true, true, true, false));
+    assert!(!required_pressure_victim(2, 1, true, true, false, true));
+}
+
+/// Self relief is distinct from choosing other victims: only the exact
+/// sole owner of the required read can shrink, preserving its demand.
+#[cfg(windows)]
+fn self_pressure_eligible(exact: bool, sole: bool, ready: bool,
+    fallback_requested: bool, claimed: bool, aliased: bool) -> bool {
+    exact && sole && ready && !fallback_requested && !claimed && !aliased
+}
+
+#[cfg(windows)]
+#[test]
+fn cpu_b91_self_pressure_requires_exact_unclaimed_sole_owner() {
+    assert!(self_pressure_eligible(true, true, true, false, false, false));
+    assert!(!self_pressure_eligible(false, true, true, false, false, false));
+    assert!(!self_pressure_eligible(true, false, true, false, false, false));
+    assert!(!self_pressure_eligible(true, true, false, false, false, false));
+    assert!(!self_pressure_eligible(true, true, true, true, false, false));
+    assert!(!self_pressure_eligible(true, true, true, false, true, false));
+    assert!(!self_pressure_eligible(true, true, true, false, false, true));
+}
+
+/// Issue a bounded unmap only after proving the target's existing
+/// contents are reproducible. The settled token excludes older GPU
+/// execution; the tile owner still protects all outstanding demand.
+#[cfg(windows)]
+fn issue_required_self_relief(this: This, target: &std::sync::Arc<HostTexture>,
+    requested: u32, remaining: u64, proof: &crate::host::SettledPrivateSubmission<'_>)
+    -> crate::tiles::ActiveEviction {
+    use crate::tiles::ActiveEviction::*;
+    use std::sync::atomic::Ordering::Acquire;
+    let Some(tiled) = &target.tiled else { return Refused; };
+    if requested == 0 || requested & !tiled.every_level() != 0
+        || remaining == 0 { return Refused; }
+    if target.single_native_restore_uncertain.load(Acquire) || tiled.restore_uncertain() {
+        return Uncertain;
+    }
+    if !single_native_refresh_owner(this, target)
+        || target.single_native_fallback_requested.load(Acquire) { return Refused; }
+    // Full source capture can enter descriptor/watch locks. No resource
+    // generation or worker-claim lock may be held across this proof.
+    let recoverable = crate::texture::recoverable_sparse_mask(this, target);
+    if recoverable == 0 { return Refused; }
+    let r = resource(this);
+    let Ok(made) = r.host.made.try_lock() else { return Refused; };
+    let Ok(ordinary) = r.host.ordinary.try_lock() else { return Refused; };
+    let Ok(claim) = r.host.sparse_demand.try_lock() else { return Refused; };
+    if target.single_native_restore_uncertain.load(Acquire) || tiled.restore_uncertain() {
+        return Uncertain;
+    }
+    if !self_pressure_eligible(made.as_ref().is_some_and(|(current, twin)|
+        twin.is_none() && std::sync::Arc::ptr_eq(current, target)),
+        ordinary.is_none(), single_native_owner_ready(target),
+        target.single_native_fallback_requested.load(Acquire),
+        claim.is_some(), has_alias_target(this)) {
+        return Refused;
+    }
+    // Non-waiting issue under exact resource/claim exclusion. The tile
+    // permit protects requested, pinned, pending and coarsest groups.
+    tiled.evict_required_self(&target.texture, recoverable, requested, remaining, proof)
+}
+
+/// Bounded mandatory pressure relief at an already-settled, serialized
+/// private submission. This is a retry opportunity, NOT a reservation:
+/// only landed tile returns count, and the caller must repeat the normal
+/// exact capacity checks. Returning pool tiles does not prove capacity for
+/// a separate committed ordinary allocation.
+#[cfg(windows)]
+pub(crate) fn relieve_required_pressure(resource: This, target: &std::sync::Arc<HostTexture>,
+    requested: u32, bytes: u64,
+    proof: &crate::host::SettledPrivateSubmission<'_>) -> crate::tiles::RequiredPressureRelief {
+    use crate::tiles::RequiredPressureRelief::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::{Acquire, Relaxed}};
+    if !SINGLE_NATIVE_ADMISSION || !crate::tiles::sparse_policy_enabled()
+        || resource.is_null() || target.serial == 0 || requested == 0 || bytes == 0 { return Refused; }
+    let Some(_identity) = pin_texture_identity_live(resource) else { return Refused; };
+    let exclude_serial = target.serial;
+    let Some(tiled) = &target.tiled else { return Refused; };
+    if target.single_native_restore_uncertain.load(Acquire) || tiled.restore_uncertain() {
+        return Uncertain;
+    }
+    if requested & !tiled.every_level() != 0 || !single_native_refresh_owner(resource, target)
+        || target.single_native_fallback_requested.load(Acquire) { return Refused; }
+    const SCAN: usize = 256;
+    const PROOFS: usize = 8;
+    static FROM: AtomicUsize = AtomicUsize::new(0);
+    let mut remaining = proof.claim_pressure_relief(bytes);
+    if remaining == 0 { return Refused; }
+    let since = crate::tiles::retirement_credit();
+    // Collect a previously issued, now landed return before evicting more.
+    if crate::tiles::reclaim_required_retirements(since, std::time::Duration::ZERO) {
+        return Reclaimed;
+    }
+    // Prefer reclaiming unneeded groups of the target itself, rather
+    // than sacrificing another texture. Issued bytes are only a work
+    // cap. Wait for this exact target's mapping to land before retry.
+    let self_since = tiled.native_retirement_credit();
+    let mut self_reclaimed = false;
+    let mut wait_spent = std::time::Duration::ZERO;
+    match issue_required_self_relief(resource, target, requested, remaining, proof) {
+        crate::tiles::ActiveEviction::Queued { bytes, .. } => {
+            remaining = remaining.saturating_sub(bytes);
+            let Some(tiled) = &target.tiled else { return Uncertain; };
+            let began = std::time::Instant::now();
+            match tiled.reclaim_required_self(self_since, std::time::Duration::from_millis(16)) {
+                Reclaimed => self_reclaimed = true,
+                // Never substitute unrelated reclaimed bytes for the
+                // exact target's missing mapping completion proof.
+                Refused => return Refused,
+                Uncertain => return Uncertain,
+            }
+            wait_spent = began.elapsed();
+        }
+        crate::tiles::ActiveEviction::Refused => {}
+        crate::tiles::ActiveEviction::Uncertain => return Uncertain,
+    }
+    if remaining == 0 { return if self_reclaimed { Reclaimed } else { Refused }; }
+    let Ok(all) = TEXTURES.try_lock() else {
+        return if self_reclaimed { Reclaimed } else { Refused };
+    };
+    let from = FROM.load(Relaxed);
+    let mut next = 0;
+    let mut candidates = Vec::new();
+    for &at in all.range(from..).take(SCAN) {
+        next = at.saturating_add(1);
+        if at == resource as usize { continue; }
+        let r = unsafe { &*(at as *const Resource) };
+        if !fills(&r.desc) { continue; }
+        let Ok(made) = r.host.made.try_lock() else { continue; };
+        let Ok(ordinary) = r.host.ordinary.try_lock() else { continue; };
+        let Ok(claim) = r.host.sparse_demand.try_lock() else { continue; };
+        if made.as_ref().zip(ordinary.as_ref()).is_some_and(|(sparse, fallback)|
+            required_pressure_victim(sparse.0.serial, exclude_serial,
+                !sparse.0.single_native_private && range_eviction_pair_ready(sparse, fallback),
+                crate::host::long_ago(r.host.sparse_used.load(Relaxed), 2000, 8),
+                sparse.0.raw_exposed.load(Acquire), claim.is_some()))
+            && unsafe { object::try_add_live_ref(at as This) } {
+            candidates.push(TextureIdentityPin(at));
+            if candidates.len() == PROOFS { break; }
+        }
+    }
+    if next == 0 || next == from || all.range(next..).next().is_none() { next = 0; }
+    FROM.store(next, Relaxed);
+    drop(all);
+    let paired_since = crate::tiles::retirement_credit();
+    for pin in candidates {
+        if remaining == 0 { break; }
+        let this = pin.resource();
+        let r = self::resource(this);
+        let Some((sparse, fallback)) = sparse_work_generations(r) else { continue; };
+        if sparse.0.serial == exclude_serial || sparse.0.single_native_private
+            || !range_eviction_pair_ready(&sparse, &fallback) || has_alias_target(this) {
+            continue;
+        }
+        // Hash the immutable source geometry outside every resource lock.
+        let recoverable = crate::texture::recoverable_sparse_mask(this, &sparse.0);
+        if recoverable == 0 { continue; }
+        let result = {
+            let Ok(made) = r.host.made.try_lock() else { continue; };
+            let Ok(ordinary) = r.host.ordinary.try_lock() else { continue; };
+            let Ok(claim) = r.host.sparse_demand.try_lock() else { continue; };
+            if !made.as_ref().is_some_and(|(current, twin)|
+                twin.is_none() && std::sync::Arc::ptr_eq(current, &sparse.0))
+                || !ordinary.as_ref().is_some_and(|(current, twin)|
+                    twin.is_none() && std::sync::Arc::ptr_eq(current, &fallback.0))
+                || !required_pressure_victim(sparse.0.serial, exclude_serial,
+                    !sparse.0.single_native_private && range_eviction_pair_ready(&sparse, &fallback),
+                    crate::host::long_ago(r.host.sparse_used.load(Relaxed), 2000, 8),
+                    sparse.0.raw_exposed.load(Acquire), claim.is_some())
+                || has_alias_target(this) { continue; }
+            let Some(tiled) = &sparse.0.tiled else { continue; };
+            // Non-waiting issue; the tile owner excludes every live read,
+            // pending demand, write, reservation and inseparable sibling.
+            tiled.evict_required_pressure(&sparse.0.texture, recoverable, remaining, proof)
+        };
+        match result {
+            crate::tiles::ActiveEviction::Queued { bytes, .. } => {
+                // Issued bytes limit work only, never grant allocation credit.
+                remaining = remaining.saturating_sub(bytes);
+            }
+            crate::tiles::ActiveEviction::Refused => {}
+            crate::tiles::ActiveEviction::Uncertain => return Uncertain,
+        }
+    }
+    // No registry, resource, claim or tile lock spans the bounded wait.
+    let paired_reclaimed = crate::tiles::reclaim_required_retirements(paired_since,
+        std::time::Duration::from_millis(16).saturating_sub(wait_spent));
+    if self_reclaimed || paired_reclaimed {
+        Reclaimed
+    } else {
+        Refused
+    }
+}
+
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
 /// longest one's.
 #[cfg(windows)]

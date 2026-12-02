@@ -414,6 +414,9 @@ struct MappingFlight {
     // Unmapped leases remain charged until this exact queue fence lands.
     // The mip group tag is retained so a pre-submit refusal can restore it.
     retired: Vec<(u32, TileLease)>,
+    // Exact native owner's completed-return counter. This is separate
+    // from global telemetry; an unrelated unmap cannot satisfy it.
+    retirement_credit: Option<Arc<AtomicU64>>,
 }
 
 struct MappingQueue {
@@ -453,6 +456,13 @@ pub(crate) enum RequiredMapping {
 pub(crate) enum ActiveEviction {
     Refused,
     Queued { mask: u32, bytes: u64 },
+    Uncertain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequiredPressureRelief {
+    Reclaimed,
+    Refused,
     Uncertain,
 }
 
@@ -506,6 +516,7 @@ fn queue_mapping(
     queue: &ID3D12CommandQueue,
     texture: &ID3D12Resource,
     retired: &mut Vec<(u32, TileLease)>,
+    retirement_credit: Option<Arc<AtomicU64>>,
     record: impl FnOnce(),
 ) -> MappingResult {
     let mut queues = MAPPING_QUEUES.lock().unwrap_or_else(|e| e.into_inner());
@@ -531,7 +542,8 @@ fn queue_mapping(
     // sending mappings. Even an uncertain signal retains that owner.
     let after = owner.next;
     owner.next += 1;
-    owner.flights.push(MappingFlight { after, _texture: texture.clone(), retired: std::mem::take(retired) });
+    owner.flights.push(MappingFlight { after, _texture: texture.clone(),
+        retired: std::mem::take(retired), retirement_credit });
     MAPPING_ISSUED.fetch_add(1, Ordering::Relaxed);
     MAPPING_PENDING.store(true, Ordering::Release);
     record();
@@ -576,12 +588,46 @@ fn collect_mapping_flights() {
                 // that this physical range has no remaining users.
                 let returned = pool.return_lease(lease, 0, 0);
                 MIP_RECLAIMED_BYTES.fetch_add(returned.0, Ordering::Relaxed);
+                if let Some(credit) = &flight.retirement_credit {
+                    credit.fetch_add(returned.0, Ordering::Release);
+                }
                 account_return(returned);
             }
         }
         // The native lifetime notice may itself return other tiles.
         drop(flight);
     }
+}
+
+/// Only a physically landed unmap with an accepted live lease return
+/// advances this credit. The value is a retry trigger, not a reservation.
+pub(crate) fn retirement_credit() -> u64 {
+    MIP_RECLAIMED_BYTES.load(Ordering::Acquire)
+}
+
+fn reclaimed_since(before: u64, now: u64) -> bool {
+    now > before
+}
+
+/// Called without resource, tile, queue or pool locks. A concurrent
+/// allocator may consume the reclaimed ranges; the required allocation
+/// must run its full normal budget and ownership checks again.
+pub(crate) fn reclaim_required_retirements(since: u64, wait: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    let wait = wait.min(std::time::Duration::from_millis(16));
+    loop {
+        collect_mapping_flights();
+        if reclaimed_since(since, retirement_credit()) { return true; }
+        if start.elapsed() >= wait { return false; }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn cpu_b91_retirement_retry_requires_actual_completed_credit() {
+    assert!(!reclaimed_since(32*TILE, 32*TILE));
+    assert!(!reclaimed_since(32*TILE, 31*TILE));
+    assert!(reclaimed_since(32*TILE, 33*TILE));
 }
 
 // The new policy is opt-in and requires fenced reclamation. The existing
@@ -1044,17 +1090,34 @@ fn reserve_required_groups<T>(
 
 type RequiredReservations<T> = Vec<(RequiredGroup, Vec<Vec<T>>)>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReservationRefusal {
+    Allocation,
+    Queue,
+}
+
 /// Allocation failure and queue preflight refusal both return every new
 /// lease before returning None. Once any queue operation is issued the
 /// returned ownership is mandatory, even if its signal fails.
+#[cfg(test)]
 fn required_transaction<T>(
     wanted: &[RequiredGroup],
     allocate: impl FnMut(RequiredGroup) -> Option<Vec<Vec<T>>>,
     mut rollback: impl FnMut(T),
     submit: impl FnOnce(&RequiredReservations<T>) -> MappingResult,
 ) -> Option<(MappingResult, RequiredReservations<T>)> {
-    let reserved = reserve_required_groups(wanted, allocate, &mut rollback)?;
-    submit_required_transaction(reserved, rollback, submit)
+    required_transaction_report(wanted, allocate, &mut rollback, submit).ok()
+}
+
+fn required_transaction_report<T>(
+    wanted: &[RequiredGroup],
+    allocate: impl FnMut(RequiredGroup) -> Option<Vec<Vec<T>>>,
+    mut rollback: impl FnMut(T),
+    submit: impl FnOnce(&RequiredReservations<T>) -> MappingResult,
+) -> Result<(MappingResult, RequiredReservations<T>), ReservationRefusal> {
+    let reserved = reserve_required_groups(wanted, allocate, &mut rollback)
+        .ok_or(ReservationRefusal::Allocation)?;
+    submit_required_transaction(reserved, rollback, submit).ok_or(ReservationRefusal::Queue)
 }
 
 fn submit_required_transaction<T>(
@@ -1472,7 +1535,7 @@ impl RestorePermit {
     }
 
     pub(crate) fn map(&mut self, queue: &ID3D12CommandQueue, device: &ID3D12Device,
-        texture: &ID3D12Resource) -> RequiredMapping {
+        texture: &ID3D12Resource, allocation_refused: &mut bool) -> RequiredMapping {
         let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
         if self.mapped || !given.restoring || given.refreshing != 1 || !self.pins_allowed(given.pins.mask(), given.pending_pins.mask())
             || given.gpu_written || given.failed || given.reservation.active.is_some()
@@ -1481,8 +1544,8 @@ impl RestorePermit {
             return RequiredMapping::Refused;
         }
         let result = if self.changes_mapping() {
-            self.owner.map_required_locked(&mut given, queue, device, texture,
-                self.coverage, 0, true)
+            self.owner.map_required_locked_report(&mut given, queue, device, texture,
+                self.coverage, 0, true, allocation_refused)
         } else {
             RequiredMapping::Ready { mapped: self.before, changed: false }
         };
@@ -1646,6 +1709,7 @@ pub(crate) struct Tiled {
     // liveness bit before a later unrelated COM object can reuse the address.
     native: usize,
     native_attached: AtomicBool,
+    retirement_credit: Arc<AtomicU64>,
     /// Tiles of each level that has tiles of its own (level 0 first).
     standard: Vec<u32>,
     standard_widths: Vec<u32>,
@@ -1858,6 +1922,7 @@ impl Tiled {
         let tiled = retain_tiled(Tiled {
             native: texture.as_raw() as usize,
             native_attached: AtomicBool::new(false),
+            retirement_credit: Arc::new(AtomicU64::new(0)),
             given: Mutex::new(Given {
                 levels: vec![false; standard.len()],
                 packed: false,
@@ -2083,6 +2148,13 @@ impl Tiled {
     fn map_required_locked(&self, given: &mut Given, queue: &ID3D12CommandQueue,
         device: &ID3D12Device, texture: &ID3D12Resource,
         requested: u32, required: u32, room: bool) -> RequiredMapping {
+        self.map_required_locked_report(given, queue, device, texture, requested, required, room, &mut false)
+    }
+
+    fn map_required_locked_report(&self, given: &mut Given, queue: &ID3D12CommandQueue,
+        device: &ID3D12Device, texture: &ID3D12Resource,
+        requested: u32, required: u32, room: bool, allocation_refused: &mut bool) -> RequiredMapping {
+        *allocation_refused = false;
         if given.failed { return RequiredMapping::Uncertain; }
         if given.reservation.active.is_some() || !self.matches_native(texture) {
             return RequiredMapping::Refused;
@@ -2095,18 +2167,24 @@ impl Tiled {
         }
         // Reserve every group and every slice first. The same pool and
         // required/optional budget decisions as give_locked are used.
-        let Some((result, reserved)) = required_transaction(&wanted,
+        let (result, reserved) = match required_transaction_report(&wanted,
             |group| self.reserve_group(device, group), return_part, |reserved| {
             // A single mapping flight covers the entire batch. The queue's
             // preflight (fence creation, available value) precedes every call.
-            queue_mapping(device, queue, texture, &mut Vec::new(), || {
+            queue_mapping(device, queue, texture, &mut Vec::new(), None, || {
                 for (group, slices) in reserved {
                     self.record_required_group(queue, texture, *group, slices);
                 }
             })
-        }) else {
-            GROUP_REFUSED.fetch_add(1, Ordering::Relaxed);
-            return RequiredMapping::Refused;
+        }) {
+            Ok(result) => result,
+            Err(reason) => {
+                // All unissued leases rolled back. Only actual allocation
+                // refusal (not queue preflight) can justify pressure relief.
+                *allocation_refused = reason == ReservationRefusal::Allocation;
+                GROUP_REFUSED.fetch_add(1, Ordering::Relaxed);
+                return RequiredMapping::Refused;
+            }
         };
         self.commit_required_leases(given, result, before, requested, reserved)
     }
@@ -2129,7 +2207,7 @@ impl Tiled {
             return RequiredMapping::Ready { mapped: before, changed: false };
         }
         let Some((result, reserved)) = submit_required_transaction(reserved, return_part, |reserved| {
-            queue_mapping(device, queue, texture, &mut Vec::new(), || {
+            queue_mapping(device, queue, texture, &mut Vec::new(), None, || {
                 for (group, slices) in reserved {
                     self.record_required_group(queue, texture, *group, slices);
                 }
@@ -2672,10 +2750,91 @@ impl Tiled {
         if !virtual_streaming() || !crate::descriptor::host::reserved_view_admission() {
             return ActiveEviction::Refused;
         }
-        let Some(host) = crate::host::host_made() else { return ActiveEviction::Refused; };
         let mut budget = ACTIVE_EVICT_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
         let max_bytes = max_bytes.min(*budget);
+        let result = self.evict_active_inner(texture, recoverable, max_bytes, 0);
+        match result {
+            ActiveEviction::Queued { bytes, .. } => *budget -= bytes,
+            ActiveEviction::Uncertain => *budget = 0,
+            ActiveEviction::Refused => {}
+        }
+        result
+    }
+
+    /// A bounded mandatory allocation retry can reclaim recoverable
+    /// paired texture groups even if the last periodic budget tick did
+    /// not request eviction. Caller owns the settled submission proof
+    /// and spends its separate pressure-relief allowance.
+    pub(crate) fn evict_required_pressure(&self, texture: &ID3D12Resource,
+        recoverable: u32, max_bytes: u64,
+        _proof: &crate::host::SettledPrivateSubmission<'_>) -> ActiveEviction {
+        if !virtual_streaming() || !crate::descriptor::host::reserved_view_admission() {
+            return ActiveEviction::Refused;
+        }
+        let mut budget = ACTIVE_EVICT_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+        let result = self.evict_active_inner(texture, recoverable, max_bytes.min(ACTIVE_EVICT_LIMIT), 0);
+        match result {
+            ActiveEviction::Queued { bytes, .. } => *budget = budget.saturating_sub(bytes),
+            ActiveEviction::Uncertain => *budget = 0,
+            ActiveEviction::Refused => {}
+        }
+        result
+    }
+
+    /// A settled mandatory expansion may exchange unused groups on
+    /// its own source-backed sole allocation. Keep every current and
+    /// future read lease and the coarsest group; never evict a group
+    /// needed by this occurrence, even if the request is still pending.
+    pub(crate) fn evict_required_self(&self, texture: &ID3D12Resource,
+        recoverable: u32, requested: u32, max_bytes: u64,
+        _proof: &crate::host::SettledPrivateSubmission<'_>) -> ActiveEviction {
+        if requested == 0 || requested & !self.every_level() != 0
+            || !virtual_streaming() || !crate::descriptor::host::reserved_view_admission()
+            || !native_mapping_idle(self.native) { return ActiveEviction::Refused; }
+        let mut budget = ACTIVE_EVICT_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+        let result = self.evict_active_inner(texture, recoverable, max_bytes.min(ACTIVE_EVICT_LIMIT), requested);
+        match result {
+            ActiveEviction::Queued { bytes, .. } => *budget = budget.saturating_sub(bytes),
+            ActiveEviction::Uncertain => *budget = 0,
+            ActiveEviction::Refused => {}
+        }
+        result
+    }
+
+    pub(crate) fn native_retirement_credit(&self) -> u64 {
+        self.retirement_credit.load(Ordering::Acquire)
+    }
+
+    /// Wait only for a completed return from this exact native owner.
+    /// Its previous mapped range is not reusable until the unmap's
+    /// fence lands and its leases actually return to the shared pool.
+    pub(crate) fn reclaim_required_self(&self, since: u64,
+        wait: std::time::Duration) -> RequiredPressureRelief {
+        let start = std::time::Instant::now();
+        let wait = wait.min(std::time::Duration::from_millis(16));
+        loop {
+            collect_mapping_flights();
+            if self.restore_uncertain() { return RequiredPressureRelief::Uncertain; }
+            let (idle, uncertain) = {
+                let queues = MAPPING_QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+                let uncertain = queues.iter().any(|owner| owner.flights.iter().any(|flight|
+                    flight._texture.as_raw() as usize == self.native)
+                    && (owner.failed || unsafe { owner.fence.GetCompletedValue() } == u64::MAX));
+                (mapping_predecessors_locked(&queues, self.native, None), uncertain)
+            };
+            if uncertain { return RequiredPressureRelief::Uncertain; }
+            if idle && reclaimed_since(since, self.native_retirement_credit()) {
+                return RequiredPressureRelief::Reclaimed;
+            }
+            if start.elapsed() >= wait { return RequiredPressureRelief::Refused; }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn evict_active_inner(&self, texture: &ID3D12Resource,
+        recoverable: u32, max_bytes: u64, protected_extra: u32) -> ActiveEviction {
         if max_bytes == 0 { return ActiveEviction::Refused; }
+        let Some(host) = crate::host::host_made() else { return ActiveEviction::Refused; };
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         if given.failed { return ActiveEviction::Uncertain; }
         if !self.matches_native(texture) || given.gpu_written || given.refreshing != 0
@@ -2688,18 +2847,11 @@ impl Tiled {
         let initialized = given.initialized.completed(finished);
         let mapped = self.every_level() & !self.without_locked(&given, self.every_level());
         let sampleable = snapshot.sampleable(mapped, initialized, finished, given.gpu_written);
-        let protected = self.card.load(Ordering::Relaxed) | self.claimed.load(Ordering::Relaxed) | given.pins.mask() | given.pending_pins.mask();
+        let protected = self.card.load(Ordering::Relaxed) | self.claimed.load(Ordering::Relaxed)
+            | given.pins.mask() | given.pending_pins.mask() | protected_extra;
         let groups = active_groups(&self.standard, self.packed, self.levels, self.layers,
             mapped, sampleable, initialized, recoverable, protected, max_bytes);
-        let result = self.retire_groups_locked(&mut given, host.queue(), &host.device, texture, &groups, true);
-        match result {
-            ActiveEviction::Queued { bytes, .. } => *budget -= bytes,
-            // Do not issue another pressure-driven mutation this tick
-            // after a failed queue signal.
-            ActiveEviction::Uncertain => *budget = 0,
-            ActiveEviction::Refused => {}
-        }
-        result
+        self.retire_groups_locked(&mut given, host.queue(), &host.device, texture, &groups, true)
     }
 
     fn retire_groups_locked(&self, given: &mut Given, queue: &ID3D12CommandQueue,
@@ -2721,7 +2873,7 @@ impl Tiled {
         }
         // Until the queue's preflight succeeds, the original ordered
         // lease vector and all logical coverage remain untouched.
-        let result = queue_mapping(device, queue, texture, &mut retired, || {
+        let result = queue_mapping(device, queue, texture, &mut retired, Some(self.retirement_credit.clone()), || {
             for &(mip, _) in groups {
                 let count = group_tiles(mip);
                 for slice in 0..self.layers {
@@ -2873,7 +3025,7 @@ impl Tiled {
                 }
             };
             let result = if virtual_streaming() {
-                queue_mapping(device, queue, texture, &mut Vec::new(), record)
+                queue_mapping(device, queue, texture, &mut Vec::new(), None, record)
             } else {
                 record();
                 MappingResult::Queued
@@ -3942,6 +4094,7 @@ void look() {
         STATS[1].fetch_add(TILE, Ordering::Relaxed);
         Tiled {
             native: 0, native_attached: AtomicBool::new(false),
+            retirement_credit: Arc::new(AtomicU64::new(0)),
             standard: vec![1], standard_widths: vec![1], packed: 0, levels: 1, layers: 1, full: TILE,
             given: Mutex::new(Given { levels: vec![false], packed: false, leases: Vec::new(), failed: false,
                 initialized: MipInitialization::default(), upload_fence: None, initial_after: None, snapshot: None, private_levels: None, gpu_written: false,
@@ -4154,6 +4307,85 @@ void look() {
         assert_eq!(pool.return_lease(second, 0, 0).0, 4*TILE);
         assert_eq!(pool.reserved_bytes(), 2*TILE);
         assert_eq!(pool.live.get(&keep.id), Some(&keep));
+    }
+
+    #[test]
+    fn cpu_b91_full_pool_self_exchange_waits_for_retirement_and_new_upload() {
+        use std::cell::RefCell;
+        let pool = RefCell::new(TilePool::new());
+        pool.borrow_mut().heaps.push(Some(Heap { heap: 1u8, free: vec![(0, 6)] }));
+        let old = pool.borrow_mut().take_runs(0, 4).unwrap();
+        let keep = pool.borrow_mut().take_runs(0, 1).unwrap();
+        let tail = pool.borrow_mut().take_runs(0, 1).unwrap();
+        let standard = [4, 4, 1];
+        let before = 0b11101;
+        let requested = 0b00010;
+        let protected = requested | 0b00100;
+        let all = 0b11111;
+        let cap = 6*TILE;
+        let attempt = |mapped, outcome| {
+            let (coverage, _) = refresh_or_restore_plan(&standard, 1, 5, 1, mapped, requested).unwrap();
+            let groups = required_groups(&standard, 1, 5, mapped, coverage, 0, true).unwrap();
+            required_transaction_report(&groups, |group| {
+                let mut p = pool.borrow_mut();
+                if !within_texture_cap(Some(cap), 0, p.reserved_bytes(), group.tiles) { return None; }
+                Some(vec![vec![p.take_runs(0, group.tiles)?]])
+            }, |lease| { pool.borrow_mut().return_lease(lease, 0, 0); }, |_| outcome)
+        };
+        assert!(matches!(attempt(before, MappingResult::Queued), Err(ReservationRefusal::Allocation)));
+        let groups = active_groups(&standard, 1, 5, 1, before, before, before,
+            before, protected, 4*TILE);
+        assert_eq!(groups, [(0, 1)]);
+        assert!(active_groups(&standard, 1, 5, 1, before, before, before,
+            before, protected | 1, 4*TILE).is_empty());
+        let digest = crate::texture::digest(b"complete source");
+        let snapshot = ResidentSnapshot { held: before, source_held: all, mapped: before,
+            digest, after: 7, reusable: false };
+        let reduced = snapshot.retire(1).unwrap();
+        let mapped = before & !1;
+        // Model the exact unmap flight. No early pool credit, even though
+        // the logical coverage already excludes the retired group.
+        assert_eq!(pool.borrow_mut().return_lease(old, 9, 8), (0, 0));
+        assert!(matches!(attempt(mapped, MappingResult::Queued), Err(ReservationRefusal::Allocation)));
+        assert!(!mapping_landed(8, 9));
+        assert!(!mapping_landed(u64::MAX, 9));
+        assert_eq!(pool.borrow_mut().reclaim(8), (0, 0));
+        assert!(mapping_landed(9, 9));
+        assert_eq!(pool.borrow_mut().reclaim(9).0, 4*TILE);
+        // A queue preflight refusal is distinct from allocation refusal;
+        // it rolls back without consuming the reclaimed capacity.
+        assert!(matches!(attempt(mapped, MappingResult::NotSubmitted), Err(ReservationRefusal::Queue)));
+        let (status, leases) = attempt(mapped, MappingResult::Queued).unwrap();
+        assert_eq!(status, MappingResult::Queued);
+        assert_eq!(leases[0].0.mask, requested);
+        assert_eq!(pool.borrow().reserved_bytes(), cap);
+        assert_eq!(pool.borrow().live.get(&keep.id), Some(&keep));
+        assert_eq!(pool.borrow().live.get(&tail.id), Some(&tail));
+        assert_eq!(reduced.sampleable(mapped, mapped, 9, false), mapped);
+        let restored_mask = mapped | requested;
+        let restored = ResidentSnapshot { held: restored_mask, mapped: restored_mask, after: 11, ..reduced };
+        // Mapping is not initialization. After alias activation the
+        // entire mapped union receives a new upload proof.
+        assert_eq!(restored.sampleable(restored_mask, mapped, 10, false), 0);
+        assert_eq!(restored.sampleable(restored_mask, restored_mask, 11, false), restored_mask);
+        assert_eq!(restored_mask & 1, 0);
+        assert!(pool.borrow().ledger_matches());
+    }
+
+    #[test]
+    fn cpu_b91_exact_native_retirement_credit_rejects_unrelated_progress() {
+        let target = ownership_fixture();
+        let other = ownership_fixture();
+        let since = target.native_retirement_credit();
+        other.retirement_credit.fetch_add(4*TILE, Ordering::Release);
+        assert_eq!(target.reclaim_required_self(since, std::time::Duration::ZERO),
+            RequiredPressureRelief::Refused);
+        target.retirement_credit.fetch_add(TILE, Ordering::Release);
+        assert_eq!(target.reclaim_required_self(since, std::time::Duration::ZERO),
+            RequiredPressureRelief::Reclaimed);
+        target.given.lock().unwrap().failed = true;
+        assert_eq!(target.reclaim_required_self(since, std::time::Duration::ZERO),
+            RequiredPressureRelief::Uncertain);
     }
 
     #[test]
@@ -4921,6 +5153,7 @@ void look() {
         STATS[1].fetch_add(TILE, Ordering::Relaxed);
         let mut tiled = Tiled {
             native: 0, native_attached: AtomicBool::new(false),
+            retirement_credit: Arc::new(AtomicU64::new(0)),
             // Level 0 demands > HEAP_TILES so `take()` fails deterministically.
             standard: vec![HEAP_TILES + 1, 1],
             standard_widths: vec![HEAP_TILES + 1, 1],

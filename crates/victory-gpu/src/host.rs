@@ -7240,7 +7240,8 @@ impl Host {
                 && !crate::resource::native_title_used() && !two_queues::on()
                 && settled_private_predecessor(*submitted, unsafe { self.fence.GetCompletedValue() },
                     this_submission - 1, FINISHED.load(Ordering::Acquire)) {
-                Some(SettledPrivateSubmission { _locked_fence: &*submitted })
+                Some(SettledPrivateSubmission { _locked_fence: &*submitted,
+                    pressure_relief_left: std::cell::Cell::new(64 << 20) })
             } else { None };
             let mut uploads = list.prelude_uploads(&mut batch, &mut snapshots, settled_private.as_ref());
             if list.prelude_refused() {
@@ -7918,6 +7919,32 @@ const FALLBACK_SRV: u32 = 0x40 | 0x80;
 /// outlive that lock. Only one private read-only occurrence may use it.
 pub(crate) struct SettledPrivateSubmission<'a> {
     _locked_fence: &'a u64,
+    pressure_relief_left: std::cell::Cell<u64>,
+}
+
+impl SettledPrivateSubmission<'_> {
+    pub(crate) fn claim_pressure_relief(&self, bytes: u64) -> u64 {
+        claim_pressure_bytes(&self.pressure_relief_left, bytes)
+    }
+}
+
+fn claim_pressure_bytes(left: &std::cell::Cell<u64>, bytes: u64) -> u64 {
+    let grant = bytes.min(16 << 20).min(left.get());
+    left.set(left.get() - grant);
+    grant
+}
+
+#[test]
+fn cpu_b91_required_pressure_relief_is_bounded_per_occurrence() {
+    let left = std::cell::Cell::new(64 << 20);
+    for _ in 0..4 {
+        assert_eq!(claim_pressure_bytes(&left, u64::MAX), 16 << 20);
+    }
+    assert_eq!(claim_pressure_bytes(&left, 1 << 20), 0);
+    let left = std::cell::Cell::new(1 << 20);
+    assert_eq!(claim_pressure_bytes(&left, 0), 0);
+    assert_eq!(claim_pressure_bytes(&left, 64 << 10), 64 << 10);
+    assert_eq!(left.get(), (1 << 20) - (64 << 10));
 }
 
 fn settled_private_predecessor(fence: u64, completed: u64, preceding: u64, landed: u64) -> bool {
