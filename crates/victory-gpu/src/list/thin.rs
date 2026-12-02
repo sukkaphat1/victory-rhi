@@ -1182,6 +1182,8 @@ mod tests {
             state: Default::default(),
             earlier: Vec::new(),
             gate: Vec::new(),
+            retained: None,
+            degraded_cut: false,
             thin: Front::default(),
         }
     }
@@ -1562,6 +1564,8 @@ mod tests {
             state: Default::default(),
             earlier: Vec::new(),
             gate: Vec::new(),
+            retained: None,
+            degraded_cut: false,
             thin: Front::default(),
         };
         list.thin.begin(0, std::ptr::null());
@@ -1731,6 +1735,8 @@ mod tests {
             state: Default::default(),
             earlier: Vec::new(),
             gate: Vec::new(),
+            retained: None,
+            degraded_cut: false,
             thin: Front::default(),
         }
     }

@@ -2772,6 +2772,9 @@ struct Deferred {
     /// at that draw. Submission may rewrite its descriptor but cannot add
     /// barriers inside the already-closed main list.
     sparse_fallback_states: std::collections::HashMap<u64, SparseFallbackState>,
+    /// A sibling of a private cut recording also needs occurrence ordering
+    /// when its exact command list can be detached again.
+    detached_replay: bool,
     /// Closed main-list barriers cannot be rewritten during submission.
     texture_state_changes: std::collections::HashSet<usize>,
     /// Sealed private spans owned only by this unsubmitted recording. They
@@ -2807,6 +2810,9 @@ struct Deferred {
     /// Cancels host-write publication recorded before a later title-memory
     /// write in this list.
     texture_write_epoch: Arc<AtomicU64>,
+    /// Whole native texture writes retain their immutable recording recipe.
+    /// Publication tokens/baselines are owned by individual occurrences.
+    recorded_host_writes: Vec<Arc<crate::texture::RecordedHostWrite>>,
     /// Alias source/destination serial pairs already copied in this list.
     alias_pairs: std::collections::HashSet<(u64, u64)>,
     /// Visibility commits that must run only after ExecuteCommandLists.
@@ -7149,9 +7155,7 @@ impl Host {
         // A host-written output follows this list's deferred title-memory
         // steps. Capture its dirty-page baseline after those writes, before
         // the GPU command lists execute.
-        for list in runs {
-            list.run_before_submit();
-        }
+        let mut host_writes: Vec<_> = runs.iter().map(|list| list.run_before_submit()).collect();
         split.part(2);
         stage.next("submit: snapshots");
         // The snapshots of the ranges shaders may write, if they were left
@@ -7260,8 +7264,8 @@ impl Host {
             }
             // ExecuteCommandLists and its following signal succeeded. Only
             // now may later recordings skip title uploads for these serials.
-            for list in runs {
-                list.run_after_submit(this_submission);
+            for (list, writes) in runs.iter().zip(host_writes) {
+                list.run_after_submit(this_submission, writes);
             }
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
@@ -7328,8 +7332,8 @@ impl Host {
                     }
                 }
                 let range = if groups.len() == runs.len() { i..i + 1 } else { 0..runs.len() };
-                for list in &runs[range] {
-                    list.run_after_submit(this_submission);
+                for run in range {
+                    runs[run].run_after_submit(this_submission, std::mem::take(&mut host_writes[run]));
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
@@ -9387,9 +9391,13 @@ impl HostList {
         self.deferred().prelude_refused
     }
 
-    fn needs_serial_execution(&self) -> bool {
+    pub(crate) fn needs_serial_execution(&self) -> bool {
         let deferred = self.deferred();
-        !deferred.private_spans.is_empty() || !deferred.sparse_descriptor_pins.is_empty()
+        deferred.detached_replay || !deferred.private_spans.is_empty() || !deferred.sparse_descriptor_pins.is_empty()
+    }
+
+    pub(crate) fn retain_detached_replay(&self) {
+        self.deferred().detached_replay = true;
     }
 
     pub(crate) fn defer_reserved_write(&self, intent: crate::texture::ReservedWriteIntent) {
@@ -9493,18 +9501,32 @@ impl HostList {
         self.deferred().direct_texture_upload.add(traffic);
     }
 
-    fn run_after_submit(&self, submission: u64) {
+    pub(crate) fn record_host_write(&self, write: crate::texture::RecordedHostWrite) {
+        self.deferred().recorded_host_writes.push(Arc::new(write));
+    }
+
+    fn run_after_submit(&self, submission: u64, writes: Vec<crate::texture::PendingHostWrite>) {
+        // Per-occurrence write evidence is published only after the
+        // corresponding ExecuteCommandLists and fence signal succeeded.
+        for mut write in writes {
+            write.commit(submission);
+        }
         let callbacks = self.deferred().take_after_submit();
         for callback in callbacks {
             callback(submission);
         }
     }
 
-    fn run_before_submit(&self) {
-        let callbacks = self.deferred().take_before_submit();
+    fn run_before_submit(&self) -> Vec<crate::texture::PendingHostWrite> {
+        let (callbacks, writes) = {
+            let mut deferred = self.deferred();
+            (deferred.take_before_submit(), deferred.recorded_host_writes.clone())
+        };
         for callback in callbacks {
             callback();
         }
+        // No recording lock during guest identity or write-watch queries.
+        writes.iter().filter_map(|write| write.prepare_occurrence()).collect()
     }
 
     /// The list recorded upscaling `id` (`crate::streamline`).

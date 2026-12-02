@@ -99,9 +99,44 @@ struct InitialFlight {
     _source: ID3D12Resource,
     _command: ClosedTransferList,
     _queue: ID3D12CommandQueue,
+    // Retain the alias command, mapping signal and COPY queue even if
+    // any step of the cross-queue transfer fails after the first send.
+    handoff: Option<PrivateCopyHandoff>,
     fence: ID3D12Fence,
     signalled: bool,
     began: std::time::Instant,
+}
+
+struct PrivateCopyHandoff {
+    queue: ID3D12CommandQueue,
+    alias: ClosedTransferList,
+    mapped: ID3D12Fence,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrivateCopyStep {
+    Alias,
+    SignalMapping,
+    WaitMapping,
+    Copy,
+    SignalComplete,
+}
+
+// Unlike the ordinary reserved prelude, the destination is private.
+// No consumer needs a queue wait: it can only acquire a completed
+// generation after the final COPY fence has physically landed.
+fn send_private_copy<E>(mut step: impl FnMut(PrivateCopyStep) -> Result<(), E>) -> Result<(), E> {
+    use PrivateCopyStep::*;
+    for op in [Alias, SignalMapping, WaitMapping, Copy, SignalComplete] {
+        step(op)?;
+    }
+    Ok(())
+}
+
+fn private_copy_requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIRTUAL_TEXTURE_PRIVATE_COPY")
+        .is_some_and(|value| value == "1"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,7 +228,7 @@ impl InitialSparse {
     fn start_inner(resource: This, copy: HostTexture, origin: Option<ReplacementOrigin>,
         requested: Option<u32>) -> Option<Self> {
         if INITIAL_DISABLED.load(Acquire) || !crate::tiles::wanted()
-            || !crate::residency::allow_staging_growth(false) { return None; }
+            || !crate::tiles::private_candidate_room() { return None; }
         let host = crate::host::host_made()?;
         let tiled = copy.tiled.as_ref();
         let ordinary = tiled.is_none();
@@ -218,7 +253,12 @@ impl InitialSparse {
         let upload_bytes = mip_upload.as_ref().map_or(staging.bytes, |plan| plan.bytes);
         let bytes = native_bytes.checked_add(upload_bytes)?;
         if staging.read as u64 > INITIAL_LIMIT { return None; }
-        if !charge_bytes(&INITIAL_BYTES, bytes, INITIAL_LIMIT) { return None; }
+        // Charge the whole private destination and immutable source
+        // against current local budget headroom, including other pending
+        // candidates. Conservative double counting is preferable to
+        // spending the ordinary renderer's reserve.
+        let limit = INITIAL_LIMIT.min(crate::tiles::private_candidate_limit());
+        if !charge_bytes(&INITIAL_BYTES, bytes, limit) { return None; }
         let charge = InitialCharge(bytes);
         let (source, digest, raw_digest) = staging.capture_replacement(all, ordinary, |read, digest, raw_digest| {
             let (buffer, data) = host.upload_buffer(upload_bytes)?;
@@ -246,8 +286,41 @@ impl InitialSparse {
                 Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default()
             }).ok().map(|queue| Queue(Mutex::new(queue)))
         }).as_ref()?.0.lock().unwrap_or_else(|e| e.into_inner());
-        if INITIAL_DISABLED.load(Acquire) { return None; }
-        let command = ClosedTransferList::record(&host.device, D3D12_COMMAND_LIST_TYPE_DIRECT, |list| {
+        if INITIAL_DISABLED.load(Acquire) || !crate::tiles::private_candidate_room() { return None; }
+        let record_copy = |list: &ID3D12GraphicsCommandList| {
+            if let Some(plan) = &mip_upload {
+                plan.record(list, &copy.texture, &source);
+            } else {
+                staging.record_full(list, &copy.texture, &source, 0);
+            }
+        };
+        // A separate opt-in only for unpublished sparse destinations.
+        // If allocation/recording fails before any send, keep the existing
+        // private DIRECT path. All private queue submissions are serialized
+        // by the mapping queue lock above, including its dedicated COPY queue.
+        let private_transfer = if !ordinary && private_copy_requested() {
+            (|| {
+                static COPY: OnceLock<Option<Queue>> = OnceLock::new();
+                let copy_queue = COPY.get_or_init(|| unsafe {
+                    host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default()
+                    }).ok().map(|queue| Queue(Mutex::new(queue)))
+                }).as_ref()?.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let alias = ClosedTransferList::record(&host.device, D3D12_COMMAND_LIST_TYPE_DIRECT, |list| {
+                    unsafe { list.ResourceBarrier(&[crate::host::aliasing_barrier(&copy)]) };
+                }).ok()?;
+                // COPY queues promote COMMON to COPY_DEST implicitly and
+                // decay to COMMON upon execution completion.
+                let transfer = ClosedTransferList::record(&host.device, D3D12_COMMAND_LIST_TYPE_COPY,
+                    record_copy).ok()?;
+                let mapped = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()? };
+                Some((transfer, PrivateCopyHandoff { queue: copy_queue, alias, mapped }))
+            })()
+        } else { None };
+        let (command, handoff) = if let Some((command, handoff)) = private_transfer {
+            (command, Some(handoff))
+        } else {
+            (ClosedTransferList::record(&host.device, D3D12_COMMAND_LIST_TYPE_DIRECT, |list| {
             // SAFETY: the unpublished destination starts in COMMON,
             // and the map on this queue precedes this alias barrier.
             unsafe {
@@ -255,14 +328,11 @@ impl InitialSparse {
                 list.ResourceBarrier(&[crate::host::transition(&copy.texture,
                     D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
-            if let Some(plan) = &mip_upload {
-                plan.record(list, &copy.texture, &source);
-            } else {
-                staging.record_full(list, &copy.texture, &source, 0);
-            }
+            record_copy(list);
             unsafe { list.ResourceBarrier(&[crate::host::transition(&copy.texture,
                 D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]) };
-        }).ok()?;
+            }).ok()?, None)
+        };
         let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()? };
         use crate::tiles::RequiredMapping;
         if let Some(tiled) = tiled { match tiled.map_required_checked_on(&queue, &host.device, &copy.texture, coverage, 0,
@@ -280,12 +350,28 @@ impl InitialSparse {
         // fails, because ExecuteCommandLists does not return a result.
         let mut flight = InitialFlight { copy, staging, coverage, mip_upload, upload_bytes,
             digest, raw_digest, origin, resource: resource as usize, _charge: charge,
-            _source: source, _command: command, _queue: queue.clone(), fence,
+            _source: source, _command: command, _queue: queue.clone(), handoff, fence,
             signalled: false, began: std::time::Instant::now() };
-        unsafe {
-            queue.ExecuteCommandLists(&[Some(flight._command.list.clone())]);
-            flight.signalled = queue.Signal(&flight.fence, 1).is_ok();
-        }
+        flight.signalled = if let Some(handoff) = &flight.handoff {
+            // A failed wait/signal is uncertain ownership. Never execute
+            // a DIRECT retry on the same destination after this sequence
+            // starts. Drop moves the whole flight to quarantine.
+            send_private_copy(|step| unsafe {
+                match step {
+                    PrivateCopyStep::Alias => queue.ExecuteCommandLists(&[Some(handoff.alias.list.clone())]),
+                    PrivateCopyStep::SignalMapping => queue.Signal(&handoff.mapped, 1)?,
+                    PrivateCopyStep::WaitMapping => handoff.queue.Wait(&handoff.mapped, 1)?,
+                    PrivateCopyStep::Copy => handoff.queue.ExecuteCommandLists(&[Some(flight._command.list.clone())]),
+                    PrivateCopyStep::SignalComplete => handoff.queue.Signal(&flight.fence, 1)?,
+                }
+                Ok::<(), windows::core::Error>(())
+            }).is_ok()
+        } else {
+            unsafe {
+                queue.ExecuteCommandLists(&[Some(flight._command.list.clone())]);
+                queue.Signal(&flight.fence, 1).is_ok()
+            }
+        };
         if !flight.signalled { INITIAL_DISABLED.store(true, Release); }
         Some(Self { flight: Some(flight) })
     }
@@ -380,6 +466,173 @@ fn collect_initial_quarantine() {
         take_completed(&mut pending, |flight| (unsafe { flight.fence.GetCompletedValue() }, 1))
     };
     drop(complete);
+    let restored = {
+        let mut pending = RESTORE_QUARANTINE.lock().unwrap_or_else(|e| e.into_inner());
+        take_completed(&mut pending, |flight| (unsafe { flight.fence.GetCompletedValue() }, 1))
+    };
+    drop(restored);
+}
+
+/// Same-native expansion is intentionally more conservative than first
+/// residency. We reinitialize all retained and newly mapped groups after
+/// activation, rather than assuming untouched data inherits across an
+/// alias barrier. No second native texture or old-group tile lease.
+struct RestoreFlight {
+    copy: Arc<HostTexture>,
+    permit: crate::tiles::RestorePermit,
+    plan: super::PrivateMipUpload,
+    digest: super::Digest,
+    resource: usize,
+    _charge: InitialCharge,
+    _source: ID3D12Resource,
+    _command: ClosedTransferList,
+    _queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    signalled: bool,
+    began: std::time::Instant,
+}
+
+// SAFETY: exact immutable source, destination, queue and mapping exclusion
+// all move together; D3D12 interfaces are free-threaded.
+unsafe impl Send for RestoreFlight {}
+static RESTORE_QUARANTINE: Mutex<Vec<RestoreFlight>> = Mutex::new(Vec::new());
+
+pub(crate) struct InPlaceRestore {
+    flight: Option<RestoreFlight>,
+}
+
+fn restore_state(state: u32) -> Option<D3D12_RESOURCE_STATES> {
+    // Only the states established by the qualified read-only SRV path.
+    matches!(state, 0 | 0x40 | 0x80 | 0xc0)
+        .then_some(D3D12_RESOURCE_STATES(state as i32))
+}
+
+impl InPlaceRestore {
+    pub(crate) fn matches_copy(&self, copy: &Arc<HostTexture>) -> bool {
+        self.flight.as_ref().is_some_and(|flight| Arc::ptr_eq(&flight.copy, copy))
+    }
+
+    /// Caller acquired the permit under the exact Resource identity lock
+    /// after excluding every previous native user. New sparse consumers
+    /// must acquire a range pin; ordinary consumers use the other copy.
+    pub(crate) fn start(resource: This, copy: Arc<HostTexture>,
+        mut permit: crate::tiles::RestorePermit) -> Option<Self> {
+        if INITIAL_DISABLED.load(Acquire) || !crate::tiles::private_candidate_room()
+            || copy.ahead.load(Acquire) != DONE || copy.base != 0 || copy.pooled
+            || copy.flags() & 7 != 0 || copy.host_written.load(Acquire)
+            || !permit.belongs_to(copy.tiled.as_ref()?) { return None; }
+        let state = restore_state(copy.state.load(Acquire))?;
+        let host = crate::host::host_made()?;
+        let staging = copy.sparse_source.as_ref()?;
+        let all = copy.tiled.as_ref()?.every_level();
+        if staging.serial != copy.serial || !staging.initial_source_current(resource)
+            || staging.read as u64 > INITIAL_LIMIT { return None; }
+        let plan = staging.private_mip_upload(permit.coverage())?;
+        let bytes = permit.extra_bytes().checked_add(plan.bytes)?;
+        if !charge_bytes(&INITIAL_BYTES, bytes,
+            INITIAL_LIMIT.min(crate::tiles::private_candidate_limit())) { return None; }
+        let charge = InitialCharge(bytes);
+        let (source, digest) = staging.capture_initial(all, |read, digest| {
+            let (buffer, data) = host.upload_buffer(plan.bytes)?;
+            if data.is_null() { return None; }
+            let dest = unsafe { std::slice::from_raw_parts_mut(data, usize::try_from(plan.bytes).ok()?) };
+            plan.detile(&staging.layout, read, dest)?;
+            Some((buffer, digest))
+        })?;
+        struct Queue(Mutex<ID3D12CommandQueue>);
+        unsafe impl Send for Queue {}
+        unsafe impl Sync for Queue {}
+        static QUEUE: OnceLock<Option<Queue>> = OnceLock::new();
+        let queue = QUEUE.get_or_init(|| unsafe {
+            host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default()
+            }).ok().map(|queue| Queue(Mutex::new(queue)))
+        }).as_ref()?.0.lock().unwrap_or_else(|e| e.into_inner());
+        // Restore the same tracked state before signalling. No other
+        // command list may acquire a sparse pin until completion.
+        let command = ClosedTransferList::record(&host.device, D3D12_COMMAND_LIST_TYPE_DIRECT, |list| {
+            unsafe {
+                list.ResourceBarrier(&[crate::host::aliasing_barrier(&copy)]);
+                list.ResourceBarrier(&[crate::host::transition(&copy.texture,
+                    state, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            }
+            plan.record(list, &copy.texture, &source);
+            unsafe { list.ResourceBarrier(&[crate::host::transition(&copy.texture,
+                D3D12_RESOURCE_STATE_COPY_DEST, state)]) };
+        }).ok()?;
+        let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()? };
+        if INITIAL_DISABLED.load(Acquire) || !crate::tiles::private_candidate_room()
+            || copy.host_written.load(Acquire) || !staging.initial_source_current(resource) {
+            return None;
+        }
+        use crate::tiles::RequiredMapping;
+        match permit.map(&queue, &host.device, &copy.texture) {
+            RequiredMapping::Ready { mapped, changed: true } if mapped == permit.coverage() => {}
+            RequiredMapping::Refused => return None,
+            _ => {
+                INITIAL_DISABLED.store(true, Release);
+                return None;
+            }
+        }
+        let mut flight = RestoreFlight { copy, permit, plan, digest, resource: resource as usize,
+            _charge: charge, _source: source, _command: command, _queue: queue.clone(), fence,
+            signalled: false, began: std::time::Instant::now() };
+        unsafe {
+            queue.ExecuteCommandLists(&[Some(flight._command.list.clone())]);
+            flight.signalled = queue.Signal(&flight.fence, 1).is_ok();
+        }
+        if !flight.signalled { INITIAL_DISABLED.store(true, Release); }
+        Some(Self { flight: Some(flight) })
+    }
+
+    pub(crate) fn status(&self) -> InitialStatus {
+        let Some(flight) = &self.flight else { return InitialStatus::Failed; };
+        initial_status(flight.signalled, unsafe { flight.fence.GetCompletedValue() },
+            flight.began.elapsed().as_secs() >= 2)
+    }
+
+    pub(crate) fn expired(&self) -> bool {
+        self.flight.as_ref().is_none_or(|flight| flight.began.elapsed().as_secs() >= 2)
+    }
+
+    pub(crate) fn finish(mut self, resource: This) -> Option<u32> {
+        if self.status() != InitialStatus::Complete { return None; }
+        let flight = self.flight.take()?;
+        if resource as usize != flight.resource || flight.copy.host_written.load(Acquire) {
+            return None;
+        }
+        let staging = flight.copy.sparse_source.as_ref()?;
+        let all = flight.copy.tiled.as_ref()?.every_level();
+        if !staging.initial_source_current(resource)
+            || staging.capture_initial(all, |_, digest| Some(digest)) != Some(flight.digest)
+            || !staging.initial_source_current(resource)
+            || !flight.permit.finish(flight.digest, &flight.fence, 1) {
+            return None;
+        }
+        COMPLETED_UPLOAD_BYTES.fetch_add(flight.plan.bytes, Relaxed);
+        flight.plan.traffic().publish(&COMPLETED_UPLOAD_PAYLOAD);
+        Some(flight.permit.coverage())
+    }
+}
+
+impl Drop for InPlaceRestore {
+    fn drop(&mut self) {
+        if let Some(flight) = self.flight.take() {
+            if fence_state(unsafe { flight.fence.GetCompletedValue() }, 1) != FenceState::Complete {
+                RESTORE_QUARANTINE.lock().unwrap_or_else(|e| e.into_inner()).push(flight);
+            }
+        }
+    }
+}
+
+#[test]
+fn cpu_b83_restore_rejects_unproved_native_states() {
+    for state in [0, 0x40, 0x80, 0xc0] {
+        assert_eq!(restore_state(state).unwrap().0, state as i32);
+    }
+    for state in [4, 8, 0x400, 0x800, 0xc4, u32::MAX] {
+        assert!(restore_state(state).is_none());
+    }
 }
 
 #[test]
@@ -397,6 +650,24 @@ fn cpu_sparse_initial_publication_requires_completed_exact_current_source() {
     assert!(!initial_source_eligible(a, None, true, false));
     assert!(!initial_source_eligible(a, Some(a), false, false));
     assert!(!initial_source_eligible(a, Some(a), true, true));
+}
+
+#[test]
+fn cpu_b82_private_copy_never_sends_after_a_failed_predecessor() {
+    use PrivateCopyStep::*;
+    let steps = [Alias, SignalMapping, WaitMapping, Copy, SignalComplete];
+    for failed in 0..steps.len() {
+        let mut seen = Vec::new();
+        let result = send_private_copy(|step| {
+            seen.push(step);
+            if step == steps[failed] { Err(step) } else { Ok(()) }
+        });
+        assert_eq!(result, Err(steps[failed]));
+        assert_eq!(seen, steps[..=failed]);
+    }
+    let mut seen = Vec::new();
+    assert_eq!(send_private_copy(|step| { seen.push(step); Ok::<(), ()>(()) }), Ok(()));
+    assert_eq!(seen, steps);
 }
 
 #[test]

@@ -136,10 +136,28 @@ struct List {
     /// at them before it runs `host`.
     #[cfg(windows)]
     gate: Vec<ValueWait>,
+    /// Closed sparse/private recording retained by the guest list until
+    /// Reset or final Release. Each detached occurrence owns a separate
+    /// Arc to the same immutable command/descriptor/upload recording.
+    #[cfg(windows)]
+    retained: Option<RetainedRecording>,
+    /// A failed allocation while cutting a memory wait moved it ahead of
+    /// already-recorded commands (legacy approximation). Do not silently
+    /// reuse that approximation for an exact private recording.
+    #[cfg(windows)]
+    degraded_cut: bool,
     /// With `VICTORY_THIN=1`, of a list the title has: what it wrote down
     /// ([`thin`]; then there is no `host`).
     #[cfg(windows)]
     thin: thin::Front,
+}
+
+impl Drop for List {
+    fn drop(&mut self) {
+        let address = self as *const Self as usize;
+        VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner())
+            .retain(|&(list, _)| list != address);
+    }
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -242,6 +260,11 @@ pub(crate) fn tables_done(lists: &[This]) {
         }
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
+        // Retained draw state is owned by the recording, not the empty
+        // guest placeholder. Never return its table slots at a fence.
+        if list.retained.is_some() {
+            continue;
+        }
         if list.earlier.is_empty() {
             let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
             if !state.retains_native_tables() {
@@ -257,6 +280,12 @@ pub(crate) fn tables_done(lists: &[This]) {
 #[cfg(windows)]
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     let list = host_list_held(this)?;
+    // A later synchronous Execute may name an already-detached recording.
+    // It is closed and potentially still queued elsewhere: do not flush
+    // recording-time work or count a diagnostic lookup as a new call.
+    if unsafe { (*this.cast::<List>()).retained.is_some() } {
+        return Some(list);
+    }
     list.title_call();
     Some(list)
 }
@@ -271,7 +300,16 @@ fn host_list_held<'a>(this: This) -> Option<&'a crate::host::HostList> {
         return None;
     }
     // SAFETY: the title passes one of our lists.
-    unsafe { (*this.cast::<List>()).host.as_ref() }
+    let list = unsafe { &*this.cast::<List>() };
+    if let Some(retained) = &list.retained {
+        // The synchronous uncut queue path can follow an earlier held
+        // submission. It must execute the retained recording, not the
+        // empty host list reserved for Reset.
+        if retained.group.hosts.len() == 1 {
+            return retained.group.hosts.first();
+        }
+    }
+    list.host.as_ref()
 }
 
 /// The host side of a submitted list, taken from it: a queue that waits
@@ -312,9 +350,40 @@ struct CutRecording<H, U, S> {
 type HostCut = CutRecording<crate::host::HostList, Vec<Upload>, crate::draw::State>;
 
 #[cfg(windows)]
+struct RetainedRecording {
+    group: std::sync::Arc<HostCut>,
+    waits: Vec<Vec<ValueWait>>,
+}
+
+#[cfg(windows)]
+impl RetainedRecording {
+    fn new(hosts: Vec<crate::host::HostList>, uploads: Vec<Upload>,
+        state: crate::draw::State, waits: Vec<Vec<ValueWait>>) -> Self {
+        assert_eq!(hosts.len(), waits.len());
+        // Even ordinary siblings of a sparse cut recording can be
+        // submitted more than once. Use the established per-occurrence
+        // host path for every piece, not only the sparse piece.
+        for host in &hosts {
+            host.retain_detached_replay();
+        }
+        Self { group: CutRecording::new(hosts, uploads, state), waits }
+    }
+
+    fn pieces(&self) -> Vec<(Vec<ValueWait>, Detached)> {
+        self.waits.iter().cloned().enumerate().map(|(piece, waits)| {
+            (waits, Detached::cut(self.group.clone(), piece))
+        }).collect()
+    }
+
+    fn cut(&self) -> bool {
+        self.waits.len() > 1 || self.waits.iter().any(|waits| !waits.is_empty())
+    }
+}
+
+#[cfg(windows)]
 impl<H, U, S> CutRecording<H, U, S> {
     fn new(hosts: Vec<H>, uploads: U, state: S) -> std::sync::Arc<Self> {
-        assert!(hosts.len() > 1);
+        assert!(!hosts.is_empty());
         let ran = (0..hosts.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
         std::sync::Arc::new(Self { hosts, uploads, state, ran })
     }
@@ -400,6 +469,86 @@ mod cut_owner42_tests {
         assert!(CutRecording::finish(group, 2, true).is_none());
         let done = CutRecording::finish(first, 0, true).unwrap();
         assert_eq!(done.hosts, [10, 20, 30]);
+    }
+
+    #[test]
+    fn cpu_b82_detached_replay_preserves_exact_ordinary_owner_until_reset_and_last_flight() {
+        // A retained guest owner keeps the same immutable recording across
+        // separate Execute calls, including an occurrence held behind a wait.
+        // Its descriptor state owns the ordinary fallback independently of
+        // the sparse generation, just like the real HostList fallback pair.
+        let ordinary = Arc::new(123);
+        let weak = Arc::downgrade(&ordinary);
+        let guest = CutRecording::new(vec![10], vec![20], ordinary.clone());
+        let first = guest.clone();
+        let pending = guest.clone();
+        assert!(Arc::ptr_eq(&first, &pending));
+        assert!(CutRecording::finish(first, 0, true).is_none());
+        assert_eq!(guest.hosts, [10]);
+        assert_eq!(guest.uploads, [20]);
+        assert!(Arc::ptr_eq(&guest.state, &ordinary));
+        let repeated = guest.clone();
+        // Guest Reset can occur while both occurrences are queued.
+        drop(guest);
+        drop(ordinary);
+        assert_eq!(weak.strong_count(), 1);
+        assert!(CutRecording::finish(pending, 0, true).is_none());
+        assert_eq!(weak.strong_count(), 1);
+        let landed = CutRecording::finish(repeated, 0, true).unwrap();
+        assert_eq!(landed.hosts, [10]);
+        drop(landed);
+        assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn cpu_b82_cut_replay_keeps_all_siblings_until_every_occurrence_lands() {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let guest = CutRecording::new(
+            vec![Held(dropped.clone(), 1), Held(dropped.clone(), 2)],
+            Held(dropped.clone(), 4), Held(dropped.clone(), 8));
+        let first_head = guest.clone();
+        let first_tail = guest.clone();
+        let second_head = guest.clone();
+        let second_tail = guest.clone();
+        assert!(CutRecording::finish(first_head, 0, true).is_none());
+        assert!(CutRecording::finish(first_tail, 1, true).is_none());
+        drop(guest);
+        assert!(CutRecording::finish(second_head, 0, true).is_none());
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        let landed = CutRecording::finish(second_tail, 1, true).unwrap();
+        drop(landed);
+        assert_eq!(dropped.load(Ordering::Relaxed), 15);
+    }
+
+    #[test]
+    fn cpu_b82_retained_cut_occurrences_reapply_wait_boundaries_in_order() {
+        let mut parts = vec![(Vec::<u32>::new(), Vec::new(), Vec::new())];
+        // The first and second executions of the same two-piece recording
+        // are separated by the actual second-piece wait on each occurrence.
+        // An intervening uncut command must not be lost or moved ahead.
+        super::append_retained_pieces(&mut parts, vec![(vec![], 10), (vec![7], 20)]);
+        super::append_retained_pieces(&mut parts, vec![(vec![], 30)]);
+        super::append_retained_pieces(&mut parts, vec![(vec![], 10), (vec![7], 20)]);
+        assert_eq!(parts, [
+            (vec![], vec![10], vec![0]),
+            (vec![7], vec![20, 30, 10], vec![0, 1, 2]),
+            (vec![7], vec![20], vec![0]),
+        ]);
+        // A wait before the first piece is also reapplied, even when the
+        // preceding submission's final piece has the same wait.
+        super::append_retained_pieces(&mut parts, vec![(vec![7], 40)]);
+        assert_eq!(parts.last(), Some(&(vec![7], vec![40], vec![0])));
+    }
+
+    #[test]
+    fn cpu_b82_private_detach_refuses_lost_recording_or_wait_without_changing_baseline() {
+        use super::private_detach_problem;
+        assert!(private_detach_problem(true, false, true, true, true).is_none());
+        assert!(private_detach_problem(true, false, false, false, true).is_none());
+        assert!(private_detach_problem(true, false, false, true, true).is_some());
+        assert!(private_detach_problem(true, true, true, true, true).is_some());
+        assert!(private_detach_problem(true, false, true, false, false).is_some());
+        assert!(private_detach_problem(false, true, false, true, false).is_none());
     }
 }
 
@@ -572,13 +721,14 @@ fn cut(this: This, wait: ValueWait) {
         return;
     }
     let Some(fresh) = fresh_list() else {
-        if crate::queue::strict_wait_evidence() {
+        if crate::queue::strict_wait_evidence() || has_private_recording(list) {
             crate::host::fail(format_args!("cannot split a recording at its actual memory wait"));
         }
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!("no host list for the part after a wait: the wait moves to the part's start"));
+        list.degraded_cut = true;
         list.gate.push(wait);
         return;
     };
@@ -610,7 +760,8 @@ pub(crate) fn cut_list(this: This) -> bool {
     // SAFETY: one of our lists, closed and submitted: nothing records
     // into it.
     let list = unsafe { &*this.cast::<List>() };
-    !list.earlier.is_empty() || !list.gate.is_empty()
+    list.retained.as_ref().is_some_and(RetainedRecording::cut)
+        || !list.earlier.is_empty() || !list.gate.is_empty()
 }
 
 /// What a queue is given for submitted lists that were cut at their waits:
@@ -618,6 +769,26 @@ pub(crate) fn cut_list(this: This) -> bool {
 /// the order those run in.
 #[cfg(windows)]
 pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
+
+#[cfg(windows)]
+fn has_private_recording(list: &List) -> bool {
+    list.retained.is_some()
+        || list.host.as_ref().is_some_and(|host| host.needs_serial_execution())
+        || list.earlier.iter().any(|part| part.host.needs_serial_execution())
+}
+
+/// A private recording cannot be silently discarded if making its next
+/// recording placeholder fails, nor can an approximated memory wait be
+/// presented as an exact cut. Preserve legacy behavior for ordinary lists.
+#[cfg(windows)]
+fn private_detach_problem(private: bool, degraded_cut: bool, cut_path: bool,
+    has_cut: bool, placeholder: bool) -> Option<&'static str> {
+    if !private { return None; }
+    if degraded_cut { return Some("private recording has an unrecordable memory wait cut"); }
+    if has_cut && !cut_path { return Some("cut private recording must execute through its retained waits"); }
+    if !placeholder { return Some("cannot allocate a reset placeholder for a required private recording"); }
+    None
+}
 
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
 /// and leaves each list a new, closed host list for its next reset, as
@@ -651,15 +822,25 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        // Retained recordings can cross wait boundaries and Execute calls.
+        // Unlike ordinary detached lists, every naming has a live owner.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        if let Some(retained) = &list.retained {
+            append_retained_pieces(&mut parts, retained.pieces());
             continue;
-        };
+        }
+        let private = has_private_recording(list);
+        let fresh = fresh_list();
+        if let Some(problem) = private_detach_problem(private, list.degraded_cut, true,
+            !list.earlier.is_empty() || !list.gate.is_empty(), fresh.is_some()) {
+            crate::host::fail(format_args!("{problem}"));
+        }
+        let Some(fresh) = fresh else { continue; };
         // A new host list is open; the title's next call on its list is a
         // reset, which finds it so (or wants it closed).
         fresh.leave_open();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -669,6 +850,16 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+        if host.needs_serial_execution() || earlier.iter().any(|part| part.host.needs_serial_execution()) {
+            let (mut waits, mut hosts): (Vec<_>, Vec<_>) =
+                earlier.into_iter().map(|part| (part.waits, part.host)).unzip();
+            waits.push(gate);
+            hosts.push(host);
+            let retained = RetainedRecording::new(hosts, uploads, state, waits);
+            append_retained_pieces(&mut parts, retained.pieces());
+            list.retained = Some(retained);
+            continue;
+        }
         let single = earlier.is_empty() && gate.is_empty();
         let pieces: Vec<(Vec<ValueWait>, Detached)> =
             if cut_recording_owners() && !earlier.is_empty() {
@@ -706,6 +897,21 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     parts
 }
 
+#[cfg(windows)]
+fn append_retained_pieces<W, D>(
+    parts: &mut Vec<(Vec<W>, Vec<D>, Vec<usize>)>,
+    pieces: Vec<(Vec<W>, D)>,
+) {
+    for (waits, detached) in pieces {
+        if !waits.is_empty() {
+            parts.push((waits, Vec::new(), Vec::new()));
+        }
+        let (_, taken, order) = parts.last_mut().expect("initial queue part");
+        order.push(taken.len());
+        taken.push(detached);
+    }
+}
+
 /// Takes the host sides of submitted lists (each once, however often the
 /// submission names it) and leaves each list a new, closed host list for
 /// its next reset: what was taken, and which of them run in what order.
@@ -721,32 +927,51 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        // A previous detached Execute may still be queued. Reuse its
+        // immutable owner without touching the fresh recording placeholder.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        if let Some(retained) = &list.retained {
+            if retained.cut() {
+                crate::host::fail(format_args!("cut private recording must execute through its retained waits"));
+            }
+            order.push(taken.len());
+            taken.push((this, Detached::cut(retained.group.clone(), 0)));
             continue;
-        };
+        }
+        let private = has_private_recording(list);
+        let fresh = fresh_list();
+        if let Some(problem) = private_detach_problem(private, list.degraded_cut, false,
+            !list.earlier.is_empty() || !list.gate.is_empty(), fresh.is_some()) {
+            crate::host::fail(format_args!("{problem}"));
+        }
+        let Some(fresh) = fresh else { continue; };
         // A new host list is open; the title's next call on its list is a
         // reset, which finds it so (or wants it closed).
         fresh.leave_open();
-        let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
-        let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+        let (host, uploads, state) = {
+            let Some(host) = list.host.replace(fresh) else {
                 continue;
             };
             // (Submitted again without a reset: it runs closed, empty.)
             host.close_if_left_open();
             let uploads =
-                std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
+                std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
             let state =
-                std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
+                std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
             (host, uploads, state)
         };
         order.push(taken.len());
-        taken.push((
-            this,
-            Detached::single(host, uploads, state),
-        ));
+        let detached = if host.needs_serial_execution() {
+            let retained = RetainedRecording::new(vec![host], uploads, state, vec![Vec::new()]);
+            let detached = Detached::cut(retained.group.clone(), 0);
+            list.retained = Some(retained);
+            detached
+        } else {
+            Detached::single(host, uploads, state)
+        };
+        taken.push((this, detached));
     }
     (taken.into_iter().map(|(_, d)| d).collect(), order)
 }
@@ -881,6 +1106,10 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         #[cfg(windows)]
         gate: Vec::new(),
         #[cfg(windows)]
+        retained: None,
+        #[cfg(windows)]
+        degraded_cut: false,
+        #[cfg(windows)]
         thin: Default::default(),
     });
     #[cfg(not(windows))]
@@ -954,6 +1183,10 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        // Existing queued/flight owners still own their original group.
+        // Reset only releases the guest list's reference.
+        drop(list.retained.take());
+        list.degraded_cut = false;
         list.earlier.clear();
         list.gate.clear();
     }
@@ -3018,6 +3251,7 @@ static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex
 /// shortcut: a wait holds its whole list (and submission) back, not only
 /// the commands after it.
 pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
+    let retained = replay_wait_owners(lists);
     let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
     let mut unmet = Vec::new();
     waits.retain(|&(list, wait)| {
@@ -3027,7 +3261,7 @@ pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
         if !wait.met() {
             unmet.push(wait);
         }
-        false
+        retained.contains(&list)
     });
     unmet
 }
@@ -3036,18 +3270,39 @@ pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
 /// met or not, at the list's first place in the submission.
 #[cfg(windows)]
 pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
+    let retained = replay_wait_owners(lists);
     let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
     let mut by = vec![Vec::new(); lists.len()];
     waits.retain(|&(list, wait)| {
         match lists.iter().position(|&l| l as usize == list) {
             Some(i) => {
                 by[i].push(wait);
-                false
+                retained.contains(&list)
             }
             None => true,
         }
     });
     by
+}
+
+/// Whole-list wait modes historically consume the wait registry at Execute.
+/// Private replay must reevaluate its recorded waits on every Execute,
+/// until Reset or final Release, without changing ordinary-list behavior.
+fn replay_wait_owners(lists: &[This]) -> Vec<usize> {
+    #[cfg(windows)]
+    {
+        lists.iter().copied().filter(|&this| {
+            if this.is_null() { return false; }
+            // SAFETY: the caller supplies live, closed guest lists.
+            let list = unsafe { &*this.cast::<List>() };
+            list.retained.is_some() || list.host.as_ref().is_some_and(|host| host.needs_serial_execution())
+        }).map(|this| this as usize).collect()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = lists;
+        Vec::new()
+    }
 }
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {

@@ -502,6 +502,59 @@ fn within_texture_cap(limit: Option<u64>, committed: u64, reserved: u64, count: 
     })
 }
 
+/// Speculative duplicates must not consume the ordinary texture floor
+/// or the reserve for render targets, buffers and other required work.
+/// Unlike resource::room(), an unknown DXGI budget is not admission.
+fn private_budget_headroom(memory: Option<[u64; 4]>, line: u64, reserve: u64,
+    charged: u64, cap: Option<u64>, pressure: bool) -> u64 {
+    let Some([budget, used, ..]) = memory else { return 0; };
+    if pressure || budget == 0 { return 0; }
+    line.min(budget).saturating_sub(used).saturating_sub(reserve)
+        .min(cap.map_or(u64::MAX, |limit| limit.saturating_sub(charged)))
+}
+
+pub(crate) fn private_candidate_limit() -> u64 {
+    if !sparse_policy_enabled() || active_pressure()
+        || !crate::residency::allow_staging_growth(false) { return 0; }
+    let memory = crate::host::host_made().and_then(|host| host.video_memory());
+    let (line, reserve) = memory.map_or((0, 0), |[budget, ..]| {
+        (crate::resource::room_line(budget), crate::shadow::card_room_kept()
+            .saturating_add(crate::resource::targets_room_kept(budget)))
+    });
+    private_budget_headroom(memory, line, reserve,
+        crate::resource::KINDS[1].load(Ordering::Relaxed).saturating_add(given_total()),
+        crate::resource::texture_budget_limit(), active_pressure())
+}
+
+pub(crate) fn private_candidate_room() -> bool {
+    private_candidate_limit() >= TILE
+}
+
+#[test]
+fn cpu_b82_private_candidates_preserve_required_budget_at_all_card_sizes() {
+    const GIB: u64 = 1 << 30;
+    for size in [8, 12, 16, 24] {
+        let budget = size * GIB;
+        let line = crate::resource::room_line(budget);
+        let reserve = 2 * GIB;
+        let used = line - reserve - TILE;
+        assert_eq!(private_budget_headroom(Some([budget, used, 0, 0]), line, reserve,
+            0, None, false), TILE);
+        assert_eq!(private_budget_headroom(Some([budget, used + TILE, 0, 0]), line, reserve,
+            0, None, false), 0);
+        assert_eq!(private_budget_headroom(Some([budget, used, 0, 0]), line, reserve,
+            0, None, true), 0);
+        assert_eq!(private_budget_headroom(Some([budget, used, 0, 0]), line, reserve,
+            GIB, Some(GIB), false), 0);
+        assert_eq!(private_budget_headroom(Some([budget, used, 0, 0]), line, reserve,
+            GIB - TILE, Some(GIB), false), TILE);
+    }
+    assert_eq!(private_budget_headroom(None, 8 * GIB, 0, 0, None, false), 0);
+    assert_eq!(private_budget_headroom(Some([0, 0, 0, 0]), 8 * GIB, 0, 0, None, false), 0);
+    assert_eq!(private_budget_headroom(Some([8 * GIB, u64::MAX, 0, 0]), 8 * GIB,
+        GIB, 0, None, false), 0);
+}
+
 fn cap_allows<B>(pool: &TilePool<B>, count: u32, required: bool) -> bool {
     if required || !virtual_streaming() { return true; }
     let Some(limit) = crate::resource::texture_budget_limit() else { return true; };
@@ -782,6 +835,29 @@ fn private_mip_plan(standard: &[u32], packed: u32, levels: u32, layers: u32,
     (mask != 0 && bytes != 0).then_some((mask, bytes))
 }
 
+// Reinitialize the entire mapped union on the same native identity.
+// Charge only newly mapped tiles, not the already retained backing.
+fn restore_mip_plan(standard: &[u32], packed: u32, levels: u32, layers: u32,
+    before: u32, requested: u32) -> Option<(u32, u64)> {
+    let (old_mask, old_bytes) = private_mip_plan(standard, packed, levels, layers, before)?;
+    if old_mask != before || requested == 0 || requested & !before == 0 { return None; }
+    let (mask, bytes) = private_mip_plan(standard, packed, levels, layers, before | requested)?;
+    let extra = bytes.checked_sub(old_bytes)?;
+    (extra != 0).then_some((mask, extra))
+}
+
+#[test]
+fn cpu_b83_restore_only_charges_new_groups_and_preserves_packed_tail() {
+    let standard = [12, 4, 1];
+    assert_eq!(restore_mip_plan(&standard, 2, 6, 4, 0b111000, 1 << 1),
+        Some((0b111010, 16 * TILE)));
+    assert_eq!(restore_mip_plan(&standard, 2, 6, 4, 0b111010, 1),
+        Some((0b111011, 48 * TILE)));
+    assert_eq!(restore_mip_plan(&standard, 2, 6, 4, 0b111010, 1 << 1), None);
+    assert_eq!(restore_mip_plan(&standard, 2, 6, 4, 0b010010, 1), None);
+    assert_eq!(restore_mip_plan(&standard, 2, 6, 4, 0b111000, 1 << 6), None);
+}
+
 #[test]
 fn cpu_b81_private_mip_plan_keeps_packed_siblings_and_all_slices() {
     let standard = [12, 4, 1];
@@ -940,6 +1016,7 @@ struct Given {
     gpu_written: bool,
     pins: MipPins,
     refreshing: u32,
+    restoring: bool,
     reservation: MappingSlot,
 }
 
@@ -1145,6 +1222,79 @@ impl Drop for RefreshPermit {
     fn drop(&mut self) {
         let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
         given.refreshing = given.refreshing.checked_sub(1).expect("reserved refresh count");
+    }
+}
+
+/// Exclusive same-native restore, acquired while the Resource's made
+/// identity is locked and every prior native/recorded use is retired.
+/// New descriptor pins and pressure mappings are refused until Drop.
+pub(crate) struct RestorePermit {
+    owner: Arc<Tiled>,
+    before: u32,
+    coverage: u32,
+    extra_bytes: u64,
+    mapped: bool,
+}
+
+impl RestorePermit {
+    pub(crate) fn coverage(&self) -> u32 { self.coverage }
+    pub(crate) fn extra_bytes(&self) -> u64 { self.extra_bytes }
+    pub(crate) fn belongs_to(&self, owner: &Arc<Tiled>) -> bool {
+        Arc::ptr_eq(&self.owner, owner)
+    }
+
+    pub(crate) fn map(&mut self, queue: &ID3D12CommandQueue, device: &ID3D12Device,
+        texture: &ID3D12Resource) -> RequiredMapping {
+        let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
+        if self.mapped || !given.restoring || given.refreshing != 1 || given.pins.mask() != 0
+            || given.gpu_written || given.failed || given.reservation.active.is_some()
+            || !self.owner.matches_native(texture)
+            || self.owner.sampleable_locked(&given) != self.before {
+            return RequiredMapping::Refused;
+        }
+        let result = self.owner.map_required_locked(&mut given, queue, device, texture,
+            self.coverage, 0, true);
+        if matches!(result, RequiredMapping::Ready { mapped, changed: true } if mapped == self.coverage) {
+            self.mapped = true;
+            // The old proof cannot authorize any read after the alias
+            // activation. All mapped groups will be initialized anew.
+            given.snapshot = None;
+            given.initialized = MipInitialization::default();
+        }
+        result
+    }
+
+    pub(crate) fn finish(&self, digest: crate::texture::Digest,
+        fence: &ID3D12Fence, after: u64) -> bool {
+        let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
+        let all = self.owner.every_level();
+        if !self.mapped || !given.restoring || given.refreshing != 1 || given.failed || given.gpu_written
+            || given.reservation.active.is_some() || given.pins.mask() != 0
+            || given.snapshot.is_some() || given.initialized.ordered() != 0
+            || self.owner.held.load(Ordering::Relaxed) != all
+            || self.owner.card.load(Ordering::Relaxed) != 0
+            || self.owner.claimed.load(Ordering::Relaxed) != 0
+            || !self.owner.native_attached.load(Ordering::Acquire)
+            || all & !self.owner.without_locked(&given, all) != self.coverage
+            || !mapping_landed(unsafe { fence.GetCompletedValue() }, after) {
+            return false;
+        }
+        given.upload_fence = Some(fence.clone());
+        given.initial_after = Some(after);
+        given.initialized.note(self.coverage, after);
+        given.snapshot = Some(ResidentSnapshot { held: self.coverage, source_held: all,
+            mapped: self.coverage, digest, after, reusable: self.coverage == all });
+        self.owner.update_required_shown(self.coverage, self.coverage);
+        true
+    }
+}
+
+impl Drop for RestorePermit {
+    fn drop(&mut self) {
+        let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(given.restoring, "restore owner");
+        given.restoring = false;
+        given.refreshing = given.refreshing.checked_sub(1).expect("restore permit");
     }
 }
 
@@ -1483,6 +1633,7 @@ impl Tiled {
                 gpu_written: false,
                 pins: MipPins::default(),
                 refreshing: 0,
+                restoring: false,
                 reservation: MappingSlot::default(),
             }),
             standard,
@@ -1545,7 +1696,7 @@ impl Tiled {
     ) -> (bool, bool) {
         let held = held & self.every_level();
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        if given.reservation.active.is_some() { return (false, true); }
+        if given.restoring || given.reservation.active.is_some() { return (false, true); }
         self.held.store(held, Ordering::Relaxed);
         let card = self.card.load(Ordering::Relaxed);
         let named = held | card;
@@ -1566,6 +1717,7 @@ impl Tiled {
     pub(crate) fn uploaded_checked_on(&self, queue: &ID3D12CommandQueue, device: &ID3D12Device,
         texture: &ID3D12Resource, held: u32, room: bool) -> RequiredMapping {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        if given.restoring { return RequiredMapping::Refused; }
         let card = self.card.load(Ordering::Relaxed);
         let named = held | card;
         match self.map_required_locked(&mut given, queue, device, texture, named, card, room) {
@@ -1590,6 +1742,7 @@ impl Tiled {
     pub(crate) fn map_required_checked_on(&self, queue: &ID3D12CommandQueue, device: &ID3D12Device,
         texture: &ID3D12Resource, requested: u32, required: u32, room: bool) -> RequiredMapping {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        if given.restoring { return RequiredMapping::Refused; }
         self.map_required_locked(&mut given, queue, device, texture, requested, required, room)
     }
 
@@ -1619,7 +1772,7 @@ impl Tiled {
         let Some(host) = host() else { return Err(self.unavailable_mapping()); };
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         if given.failed { return Err(RequiredMapping::Uncertain); }
-        if given.reservation.active.is_some() || !self.matches_native(texture) {
+        if given.restoring || given.reservation.active.is_some() || !self.matches_native(texture) {
             return Err(RequiredMapping::Refused);
         }
         if let Some(held) = upload_held {
@@ -1670,6 +1823,7 @@ impl Tiled {
     pub(crate) fn card_wrote_checked(&self, texture: &ID3D12Resource, levels: u32) -> RequiredMapping {
         let Some(host) = host() else { return self.unavailable_mapping(); };
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        if given.restoring { return RequiredMapping::Refused; }
         match self.map_required_locked(&mut given, host.queue(), &host.device, texture, levels, levels, true) {
             RequiredMapping::Ready { mapped, changed } => {
                 let card = self.card.fetch_or(levels, Ordering::Relaxed) | levels;
@@ -1836,7 +1990,7 @@ impl Tiled {
     ) -> bool {
         let levels = levels & self.every_level();
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        if given.reservation.active.is_some() { return false; }
+        if given.restoring || given.reservation.active.is_some() { return false; }
         let prev = self.card.load(Ordering::Relaxed);
         let changed = self.give_locked(
             &mut given,
@@ -1996,7 +2150,7 @@ impl Tiled {
     /// signal, and do not make it a title-source snapshot.
     pub(crate) fn note_written_initialized(&self, mask: u32, fence: &ID3D12Fence, after: u64) -> bool {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        if given.failed || mask == 0 || mask & !self.every_level() != 0
+        if given.failed || given.restoring || mask == 0 || mask & !self.every_level() != 0
             || self.without_locked(&given, mask) != 0 || after == 0 || after == u64::MAX
         { return false; }
         if !given.adopt_upload_fence(fence) { return false; }
@@ -2011,7 +2165,7 @@ impl Tiled {
     /// coverage, even if their numeric value happens to be higher.
     pub(crate) fn note_initialized(&self, mask: u32, held: u32, digest: crate::texture::Digest, fence: &ID3D12Fence, after: u64) -> bool {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        if given.failed || mask == 0 || mask & !self.every_level() != 0
+        if given.failed || given.restoring || mask == 0 || mask & !self.every_level() != 0
             || self.without_locked(&given, mask) != 0 || after == 0 || after == u64::MAX
         {
             return false;
@@ -2077,6 +2231,7 @@ impl Tiled {
     /// live resource may be added without invalidating this evidence.
     pub(crate) fn completed_sampleable_mask(&self) -> u32 {
         let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        if given.restoring { return 0; }
         self.sampleable_locked(&given)
     }
 
@@ -2117,12 +2272,33 @@ impl Tiled {
 
     pub(crate) fn begin_refresh(self: &Arc<Self>, held: u32) -> Option<RefreshPermit> {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        if held & !self.every_level() != 0 ||
+        if given.restoring || held & !self.every_level() != 0 ||
             !given.reservation.permits_refresh(held) ||
             !refresh_allowed(held, given.pins.mask(), given.failed, given.gpu_written)
         { return None; }
         given.refreshing = given.refreshing.checked_add(1)?;
         Some(RefreshPermit { owner: self.clone(), held })
+    }
+
+    pub(crate) fn begin_restore(self: &Arc<Self>, requested: u32) -> Option<RestorePermit> {
+        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        if given.refreshing != 0 || given.reservation.active.is_some()
+            || !refresh_allowed(requested, given.pins.mask(), given.failed, given.gpu_written)
+            || !self.native_attached.load(Ordering::Acquire)
+            || self.held.load(Ordering::Relaxed) != self.every_level()
+            || self.card.load(Ordering::Relaxed) != 0 || self.claimed.load(Ordering::Relaxed) != 0 {
+            return None;
+        }
+        let before = self.sampleable_locked(&given);
+        if given.snapshot?.source_held != self.every_level()
+            || before != self.every_level() & !self.without_locked(&given, self.every_level()) {
+            return None;
+        }
+        let (coverage, extra_bytes) = restore_mip_plan(&self.standard, self.packed,
+            self.levels, self.layers, before, requested)?;
+        given.refreshing = 1;
+        given.restoring = true;
+        Some(RestorePermit { owner: self.clone(), before, coverage, extra_bytes, mapped: false })
     }
 
     /// At the renderer's existing idle sweep boundary only. The caller
@@ -2285,7 +2461,7 @@ impl Tiled {
         may: u32,
         required: u32,
     ) -> bool {
-        if given.failed || given.reservation.active.is_some() { return false; }
+        if given.failed || given.restoring || given.reservation.active.is_some() { return false; }
         let has = |level: u32| level < 32 && named & (1 << level) != 0;
         let now = |level: u32| level < 32 && named & may & (1 << level) != 0;
         let first_packed = self.standard.len() as u32;
@@ -3426,10 +3602,34 @@ void look() {
             standard: vec![1], standard_widths: vec![1], packed: 0, levels: 1, layers: 1, full: TILE,
             given: Mutex::new(Given { levels: vec![false], packed: false, leases: Vec::new(), failed: false,
                 initialized: MipInitialization::default(), upload_fence: None, initial_after: None, snapshot: None, gpu_written: false,
-                pins: MipPins::default(), refreshing: 0, reservation: MappingSlot::default() }),
+                pins: MipPins::default(), refreshing: 0, restoring: false, reservation: MappingSlot::default() }),
             shown: AtomicU32::new(u32::MAX), held: AtomicU32::new(0),
             card: AtomicU32::new(0), claimed: AtomicU32::new(0),
         }
+    }
+
+    #[test]
+    fn cpu_b83_restore_exclusion_releases_only_its_own_claim() {
+        let owner = Arc::new(ownership_fixture());
+        // This synthetic owner has no native proof, so the production
+        // entry point must not create a restoration flight.
+        assert!(owner.begin_restore(1).is_none());
+        // Exercise exclusion/drop without manufacturing a GPU fence.
+        {
+            let mut given = owner.given.lock().unwrap();
+            given.restoring = true;
+            given.refreshing = 1;
+        }
+        let permit = RestorePermit { owner: owner.clone(), before: 1, coverage: 3,
+            extra_bytes: TILE, mapped: false };
+        assert!(owner.begin_refresh(1).is_none());
+        assert!(owner.begin_restore(1).is_none());
+        assert!(owner.pin_sampleable(1).is_none());
+        assert_eq!(owner.completed_sampleable_mask(), 0);
+        drop(permit);
+        assert!(!owner.given.lock().unwrap().restoring);
+        assert_eq!(owner.given.lock().unwrap().refreshing, 0);
+        assert!(owner.begin_refresh(1).is_some());
     }
 
     #[test]
@@ -4294,6 +4494,7 @@ void look() {
                 gpu_written: false,
                 pins: MipPins::default(),
                 refreshing: 0,
+                restoring: false,
                 reservation: MappingSlot::default(),
             }),
             shown: AtomicU32::new(u32::MAX),

@@ -763,7 +763,7 @@ fn invalidate_host_written_state(flag: &std::sync::atomic::AtomicBool, generatio
     flag.store(false, std::sync::atomic::Ordering::Release);
 }
 
-struct PendingHostWrite {
+pub(crate) struct PendingHostWrite {
     info: HostWrittenInfo,
     token: u64,
     generation: u64,
@@ -771,7 +771,7 @@ struct PendingHostWrite {
     list_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     list_generation: u64,
     copy: Arc<crate::resource::HostTexture>,
-    _pin: crate::resource::TextureIdentityPin,
+    pin: Arc<crate::resource::TextureIdentityPin>,
     prepared: bool,
     committed: bool,
 }
@@ -783,7 +783,20 @@ impl PendingHostWrite {
         expected_generation: u64,
         list_epoch: crate::host::TextureWriteEpoch,
     ) -> Option<Self> {
-        let pin = crate::resource::pin_texture_identity(info.resource as This, &copy)?;
+        let pin = Arc::new(crate::resource::pin_texture_identity(info.resource as This, &copy)?);
+        Self::new_pinned(info, copy, expected_generation, list_epoch, pin)
+    }
+
+    fn new_pinned(
+        info: HostWrittenInfo,
+        copy: Arc<crate::resource::HostTexture>,
+        expected_generation: u64,
+        list_epoch: crate::host::TextureWriteEpoch,
+        pin: Arc<crate::resource::TextureIdentityPin>,
+    ) -> Option<Self> {
+        if pin.resource() as usize != info.resource {
+            return None;
+        }
         if copy.host_written_generation.load(std::sync::atomic::Ordering::Acquire) != expected_generation {
             return None;
         }
@@ -818,7 +831,7 @@ impl PendingHostWrite {
             list_epoch: list_epoch.epoch,
             list_generation: list_epoch.generation,
             copy,
-            _pin: pin,
+            pin,
             prepared: false,
             committed: false,
         };
@@ -865,7 +878,7 @@ impl PendingHostWrite {
         self.prepared = true;
     }
 
-    fn commit(&mut self, submission: u64) {
+    pub(crate) fn commit(&mut self, submission: u64) {
         use std::sync::atomic::Ordering::Acquire;
         if submission == 0 || !self.prepared
             || self.copy.host_written_generation.load(Acquire) != self.generation
@@ -912,6 +925,65 @@ impl PendingHostWrite {
         }
         self.copy.host_written.store(true, std::sync::atomic::Ordering::Release);
         self.committed = true;
+    }
+}
+
+/// Consume the original recording-time token only on the first execution.
+/// A later execution may allocate a fresh token, but never for a write
+/// canceled by a subsequent recorded title-memory step. Keep the original
+/// epoch (not the host list's current epoch) for every occurrence.
+fn next_host_write_occurrence<T>(
+    first: &Mutex<Option<T>>,
+    recorded: &crate::host::TextureWriteEpoch,
+    fresh: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    let initial = first.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if recorded.epoch.load(std::sync::atomic::Ordering::Acquire) != recorded.generation {
+        return None;
+    }
+    match initial {
+        Some(initial) => Some(initial),
+        None => fresh(),
+    }
+}
+
+/// The immutable write recipe belongs to the closed recording. Each
+/// submission receives its own prepared token and baseline; abandoning
+/// that submission cannot cancel another occurrence or the last committed
+/// output. Pin the exact guest wrapper and native copy through Reset.
+pub(crate) struct RecordedHostWrite {
+    info: HostWrittenInfo,
+    copy: Arc<crate::resource::HostTexture>,
+    pin: Arc<crate::resource::TextureIdentityPin>,
+    recorded: crate::host::TextureWriteEpoch,
+    first: Mutex<Option<PendingHostWrite>>,
+}
+
+impl RecordedHostWrite {
+    fn new(first: PendingHostWrite) -> Self {
+        Self {
+            info: first.info,
+            copy: first.copy.clone(),
+            pin: first.pin.clone(),
+            recorded: crate::host::TextureWriteEpoch {
+                epoch: first.list_epoch.clone(),
+                generation: first.list_generation,
+            },
+            first: Mutex::new(Some(first)),
+        }
+    }
+
+    pub(crate) fn prepare_occurrence(&self) -> Option<PendingHostWrite> {
+        let mut pending = next_host_write_occurrence(&self.first, &self.recorded, || {
+            // The title may have overwritten the backing memory between
+            // executions. Use the newly observed invalidation generation,
+            // but never adopt a different guest wrapper or native copy.
+            let generation = self.copy.host_written_generation.load(std::sync::atomic::Ordering::Acquire);
+            PendingHostWrite::new_pinned(self.info, self.copy.clone(), generation,
+                self.recorded.clone(), self.pin.clone())
+        })?;
+        pending.prepare();
+        pending.prepared.then_some(pending)
     }
 }
 
@@ -1107,14 +1179,7 @@ pub(crate) fn host_written_on_list(
     let Some(pending) = PendingHostWrite::new(info, copy.clone(), identity_generation, list_epoch.clone()) else {
         return;
     };
-    let pending = Arc::new(Mutex::new(pending));
-    let prepare = pending.clone();
-    list.defer_before_submit(move || {
-        prepare.lock().unwrap_or_else(|e| e.into_inner()).prepare();
-    });
-    list.defer_after_texture_write(list_epoch, move |submission| {
-        pending.lock().unwrap_or_else(|e| e.into_inner()).commit(submission);
-    });
+    list.record_host_write(RecordedHostWrite::new(pending));
 }
 
 /// Whether this exact current native serial has a host write from a list
@@ -5112,6 +5177,59 @@ mod ahead_staging_reuse_tests {
         assert_ne!(map[&c].submission, 0);
         assert!(!super::commit_pending_host_write(&mut map, b, 5));
         assert!(!super::commit_pending_host_write(&mut map, c, 4));
+    }
+
+    #[test]
+    fn cpu_b82_native_write_occurrence_reuses_exact_epoch_and_refreshes_token() {
+        use super::{next_host_write_occurrence, HostWrittenRecord};
+        use crate::host::TextureWriteEpoch;
+        let info = HostWrittenInfo {
+            at: 0xf000_0000_0000_0000, bytes: 0x2000,
+            width: 64, height: 64, layers_levels: 0x10001, format: 28,
+            resource: 0x1234,
+        };
+        let recorded = TextureWriteEpoch { epoch: Arc::new(AtomicU64::new(3)), generation: 3 };
+        let current = AtomicU64::new(9);
+        let token = AtomicU64::new(41);
+        let make = || HostWrittenRecord {
+            info, token: token.fetch_add(1, AcqRel), generation: current.load(Acquire),
+            baseline: 7, submission: 0, list_epoch: recorded.epoch.clone(),
+            list_generation: recorded.generation, copy: Weak::new(),
+        };
+        let first = super::Mutex::new(Some(make()));
+        let original = next_host_write_occurrence(&first, &recorded,
+            || panic!("first occurrence must use recording token")).unwrap();
+        assert_eq!(original.token, 41);
+        let mut map = std::collections::BTreeMap::new();
+        let key = (info.at, original.token);
+        map.insert(key, original);
+        assert!(super::commit_pending_host_write(&mut map, key, 10));
+        // Source invalidation removed the old proof. Replaying the same
+        // closed write must prepare against the new native generation.
+        map.remove(&key);
+        current.fetch_add(1, AcqRel);
+        let replay = next_host_write_occurrence(&first, &recorded, || Some(make())).unwrap();
+        let replay_key = (info.at, replay.token);
+        assert_eq!(replay.token, 42);
+        assert_eq!(replay.generation, 10);
+        assert!(Arc::ptr_eq(&replay.list_epoch, &recorded.epoch));
+        assert_eq!(replay.info, info);
+        assert!(!pending_host_write_matches(Some(&replay), 41, 9, &recorded.epoch, 3, 10));
+        assert!(pending_host_write_matches(Some(&replay), 42, 10, &recorded.epoch, 3, 10));
+        map.insert(replay_key, replay);
+        assert!(super::commit_pending_host_write(&mut map, replay_key, 11));
+        // Identity refusal leaves the last submitted proof untouched.
+        assert!(next_host_write_occurrence(&first, &recorded, || None).is_none());
+        assert_eq!(map[&replay_key].submission, 11);
+        // A later recorded title write invalidates the original epoch:
+        // neither its original token nor any replay may revive it.
+        recorded.epoch.fetch_add(1, AcqRel);
+        assert!(next_host_write_occurrence(&first, &recorded,
+            || panic!("invalidated recording must not create a new token")).is_none());
+        let stale_first = super::Mutex::new(Some(make()));
+        assert!(next_host_write_occurrence(&stale_first, &recorded,
+            || panic!("invalidated first occurrence must not prepare")).is_none());
+        assert!(stale_first.lock().unwrap().is_none());
     }
 
     #[test]
