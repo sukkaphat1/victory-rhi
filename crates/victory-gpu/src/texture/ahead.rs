@@ -88,6 +88,9 @@ impl Drop for InitialCharge {
 struct InitialFlight {
     copy: HostTexture,
     staging: Arc<Staging>,
+    coverage: u32,
+    mip_upload: Option<super::PrivateMipUpload>,
+    upload_bytes: u64,
     digest: super::Digest,
     raw_digest: Option<super::Digest>,
     origin: Option<ReplacementOrigin>,
@@ -164,7 +167,14 @@ impl InitialSparse {
     /// allocation and command recording happens before any GPU mutation.
     /// The prefetch caller never waits for its fence.
     pub(crate) fn start(resource: This, copy: HostTexture) -> Option<Self> {
-        Self::start_inner(resource, copy, None)
+        Self::start_inner(resource, copy, None, None)
+    }
+
+    /// Initialize only complete demanded groups in an unpublished native
+    /// generation. An ordinary fallback remains independent of this work.
+    pub(crate) fn start_masked(resource: This, copy: HostTexture, requested: u32) -> Option<Self> {
+        copy.tiled.as_ref()?;
+        Self::start_inner(resource, copy, None, Some(requested))
     }
 
     /// Only for a privately allocated replacement, under the caller's
@@ -177,10 +187,11 @@ impl InitialSparse {
         if copy.serial == origin.serial || copy.texture.as_raw() as usize == origin.native
             || !replacement_shape(&unsafe { old.texture.GetDesc() }, &unsafe { copy.texture.GetDesc() })
         { return None; }
-        Self::start_inner(resource, copy, Some(origin))
+        Self::start_inner(resource, copy, Some(origin), None)
     }
 
-    fn start_inner(resource: This, copy: HostTexture, origin: Option<ReplacementOrigin>) -> Option<Self> {
+    fn start_inner(resource: This, copy: HostTexture, origin: Option<ReplacementOrigin>,
+        requested: Option<u32>) -> Option<Self> {
         if INITIAL_DISABLED.load(Acquire) || !crate::tiles::wanted()
             || !crate::residency::allow_staging_growth(false) { return None; }
         let host = crate::host::host_made()?;
@@ -198,19 +209,31 @@ impl InitialSparse {
             || tiled.is_some_and(|tiled| tiled.every_level() != all || tiled.layers() != native_layers)
             || !super::reserved_transfer_shape(staging.layout.slices, native_layers,
                 staging.mips, staging.footprints.len()) { return None; }
-        let bytes = tiled.map_or_else(|| copy.ahead_bytes(), |t| t.full).checked_add(staging.bytes)?;
+        let (coverage, native_bytes, mip_upload) = if let Some(tiled) = tiled {
+            let (coverage, native_bytes) = tiled.private_coverage(requested.unwrap_or(all))?;
+            (coverage, native_bytes, Some(staging.private_mip_upload(coverage)?))
+        } else {
+            (all, copy.ahead_bytes(), None)
+        };
+        let upload_bytes = mip_upload.as_ref().map_or(staging.bytes, |plan| plan.bytes);
+        let bytes = native_bytes.checked_add(upload_bytes)?;
         if staging.read as u64 > INITIAL_LIMIT { return None; }
         if !charge_bytes(&INITIAL_BYTES, bytes, INITIAL_LIMIT) { return None; }
         let charge = InitialCharge(bytes);
         let (source, digest, raw_digest) = staging.capture_replacement(all, ordinary, |read, digest, raw_digest| {
-            let (buffer, data) = host.upload_buffer(staging.bytes)?;
+            let (buffer, data) = host.upload_buffer(upload_bytes)?;
             if data.is_null() { return None; }
             // SAFETY: the dedicated upload allocation covers the whole
             // validated footprint, and no GPU command has been issued.
-            let dest = unsafe { std::slice::from_raw_parts_mut(data, usize::try_from(staging.bytes).ok()?) };
-            let initialized = super::detile_reserved(&staging.layout, read, all,
-                &staging.footprints, &staging.rows, dest)?;
-            (initialized == all).then_some((buffer, digest, raw_digest))
+            let dest = unsafe { std::slice::from_raw_parts_mut(data, usize::try_from(upload_bytes).ok()?) };
+            if let Some(plan) = &mip_upload {
+                plan.detile(&staging.layout, read, dest)?;
+            } else {
+                let initialized = super::detile_reserved(&staging.layout, read, all,
+                    &staging.footprints, &staging.rows, dest)?;
+                if initialized != all { return None; }
+            }
+            Some((buffer, digest, raw_digest))
         })?;
         struct Queue(Mutex<ID3D12CommandQueue>);
         // SAFETY: the queue is free-threaded; lock serializes entire
@@ -232,15 +255,19 @@ impl InitialSparse {
                 list.ResourceBarrier(&[crate::host::transition(&copy.texture,
                     D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
-            staging.record_full(list, &copy.texture, &source, 0);
+            if let Some(plan) = &mip_upload {
+                plan.record(list, &copy.texture, &source);
+            } else {
+                staging.record_full(list, &copy.texture, &source, 0);
+            }
             unsafe { list.ResourceBarrier(&[crate::host::transition(&copy.texture,
                 D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]) };
         }).ok()?;
         let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()? };
         use crate::tiles::RequiredMapping;
-        if let Some(tiled) = tiled { match tiled.map_required_checked_on(&queue, &host.device, &copy.texture, all, 0,
+        if let Some(tiled) = tiled { match tiled.map_required_checked_on(&queue, &host.device, &copy.texture, coverage, 0,
             crate::resource::room(host.video_memory())) {
-            RequiredMapping::Ready { mapped, .. } if mapped == all => {}
+            RequiredMapping::Ready { mapped, .. } if mapped == coverage => {}
             RequiredMapping::Refused => return None,
             _ => {
                 // The mapping flight itself owns the native resource
@@ -251,7 +278,8 @@ impl InitialSparse {
         }}
         // All owners exist before execution; retain them even if Signal
         // fails, because ExecuteCommandLists does not return a result.
-        let mut flight = InitialFlight { copy, staging, digest, raw_digest, origin, resource: resource as usize, _charge: charge,
+        let mut flight = InitialFlight { copy, staging, coverage, mip_upload, upload_bytes,
+            digest, raw_digest, origin, resource: resource as usize, _charge: charge,
             _source: source, _command: command, _queue: queue.clone(), fence,
             signalled: false, began: std::time::Instant::now() };
         unsafe {
@@ -309,7 +337,7 @@ impl InitialSparse {
             return None;
         }
         if let Some(tiled) = &flight.copy.tiled {
-            if !tiled.accept_initial_snapshot(all, flight.digest, &flight.fence, 1) { return None; }
+            if !tiled.accept_private_snapshot(flight.coverage, flight.digest, &flight.fence, 1) { return None; }
             // The sparse generation is a completed immutable snapshot too.
             // Dynamic SRV consumers revalidate its source digest at submit;
             // never refresh this native identity in place while descriptor
@@ -324,8 +352,12 @@ impl InitialSparse {
             flight.copy.ahead.store(DONE, Release);
         }
         flight.copy.aliasing_done.store(true, Release);
-        COMPLETED_UPLOAD_BYTES.fetch_add(flight.staging.bytes, Relaxed);
-        flight.staging.full_upload_traffic().publish(&COMPLETED_UPLOAD_PAYLOAD);
+        COMPLETED_UPLOAD_BYTES.fetch_add(flight.upload_bytes, Relaxed);
+        if let Some(plan) = &flight.mip_upload {
+            plan.traffic().publish(&COMPLETED_UPLOAD_PAYLOAD);
+        } else {
+            flight.staging.full_upload_traffic().publish(&COMPLETED_UPLOAD_PAYLOAD);
+        }
         Some(flight.copy)
     }
 }

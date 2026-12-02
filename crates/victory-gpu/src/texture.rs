@@ -2157,6 +2157,20 @@ impl PreludeUpload {
             return PreludeRefresh::Upload(false);
         }
         let first_upload = if self.strict {
+            // A previously submitted native whole-texture write remains
+            // authoritative until title-memory invalidation. A replayed
+            // ordinary fallback must not overwrite it with older guest
+            // bytes. Limit this shortcut to an exact live identity and
+            // no earlier planned mutation in this submission batch.
+            if !snapshots.planned.contains_key(&self.copy.serial)
+                && self._identity.as_ref().is_some_and(|identity| {
+                    let resource = identity.resource();
+                    crate::resource::is_current_copy(resource, &self.copy)
+                        && host_wrote_exact(resource as usize, &self.copy)
+                }) {
+                ahead::recovery_recorded(list, &self.copy);
+                return PreludeRefresh::Reuse;
+            }
             let submitted = *self.copy.holds.lock().unwrap_or_else(|e| e.into_inner());
             let prior = snapshots.prior(self.copy.serial, submitted);
             let decision = self.staging.refresh_ahead_for_list(prior);
@@ -2260,6 +2274,18 @@ impl Staging {
         }
     }
 
+    /// A compact upload allocation for a private, single-plane 2D mip
+    /// candidate. The original staging geometry remains immutable for
+    /// full-source digest checks; only selected subresources get bytes.
+    fn private_mip_upload(&self, mask: u32) -> Option<PrivateMipUpload> {
+        if self.first != 0 || self.level0 != 0 || !self.on_demand
+            || reserved_subresource_count(&self.layout)? != self.footprints.len() {
+            return None;
+        }
+        PrivateMipUpload::new(self.mips, self.layout.slices, mask,
+            &self.footprints, &self.rows, &self.row_bytes)
+    }
+
     /// A new sparse native identity may be initialized only from a
     /// complete, currently owned chain. Partial source coverage remains
     /// on the ordinary path; it is not evidence for arbitrary consumers.
@@ -2309,6 +2335,90 @@ impl Staging {
         memory == self.memory && crate::resource::texture_layout(&desc)
             .is_some_and(|layout| layout.planes.len() == 1 && layout.planes[0].layout == self.layout)
             && !crate::resource::has_alias_target(resource)
+    }
+}
+
+struct PrivateMipUpload {
+    entries: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)>,
+    bytes: u64,
+}
+
+impl PrivateMipUpload {
+    fn new(mips: u32, slices: u32, mask: u32,
+        footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT], rows: &[u32], row_bytes: &[u64],
+    ) -> Option<Self> {
+        if !(1..=16).contains(&mips) || !(1..=64).contains(&slices)
+            || mask == 0 || mask & !mip_mask(mips as usize)? != 0
+            || footprints.len() != mips.checked_mul(slices)? as usize
+            || rows.len() != footprints.len() || row_bytes.len() != footprints.len() {
+            return None;
+        }
+        let mut entries = Vec::new();
+        let mut bytes = 0u64;
+        for (i, ((footprint, &rows), &row_bytes)) in footprints.iter().zip(rows).zip(row_bytes).enumerate() {
+            if mask & (1 << (i as u32 % mips)) == 0 { continue; }
+            let pitch = u64::from(footprint.Footprint.RowPitch);
+            if footprint.Footprint.Depth != 1 || rows == 0 || row_bytes == 0
+                || pitch < row_bytes || pitch % 256 != 0 { return None; }
+            let offset = bytes.checked_add(511)? & !511;
+            bytes = offset.checked_add(pitch.checked_mul(u64::from(rows))?)?;
+            entries.push((i as u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: offset, ..*footprint
+            }, rows, row_bytes));
+        }
+        (bytes != 0 && bytes <= isize::MAX as u64).then_some(Self { entries, bytes })
+    }
+
+    fn detile(&self, layout: &victory_formats::texture::Layout, source: &[u8],
+        dest: &mut [u8]) -> Option<()> {
+        if source.len() as u64 != layout.size || dest.len() as u64 != self.bytes
+            || !layout.addressable() { return None; }
+        dest.fill(0);
+        for &(subresource, footprint, rows, row_bytes) in &self.entries {
+            let mips = u32::try_from(layout.mips.len()).ok()?;
+            let mip = subresource.checked_rem(mips)?;
+            let slice = subresource.checked_div(mips)?;
+            let shape = layout.mips.get(mip as usize)?;
+            if slice >= layout.slices || shape.height != rows || shape.depth != 1
+                || u64::from(shape.width).checked_mul(u64::from(layout.desc.element_bytes))? != row_bytes {
+                return None;
+            }
+            let pitch = footprint.Footprint.RowPitch as usize;
+            let len = pitch.checked_mul(rows as usize)?;
+            let start = usize::try_from(footprint.Offset).ok()?;
+            layout.detile(source, mip, slice, dest.get_mut(start..start.checked_add(len)?)?,
+                pitch, len).ok()?;
+        }
+        Some(())
+    }
+
+    fn record(&self, list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource, buffer: &ID3D12Resource) {
+        for &(subresource, footprint, _, _) in &self.entries {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: unsafe { std::mem::transmute_copy(texture) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: unsafe { std::mem::transmute_copy(buffer) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+            };
+            // SAFETY: caller owns the compact initialized source and the
+            // private native texture, and maps every selected group first.
+            unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
+    }
+
+    fn traffic(&self) -> UploadTraffic {
+        let mut traffic = UploadTraffic::default();
+        for &(_, footprint, rows, row_bytes) in &self.entries {
+            let f = footprint.Footprint;
+            traffic.add_copy(copy_payload(f, rows, row_bytes, UploadBox {
+                left: 0, top: 0, front: 0, right: f.Width, bottom: f.Height, back: 1,
+            }));
+        }
+        traffic
     }
 }
 
@@ -4544,6 +4654,36 @@ mod ahead_staging_reuse_tests {
             total = offset + pitch * (mip.height as usize - 1) + row;
         }
         (layout, source, footprints, rows, total)
+    }
+
+    #[test]
+    fn cpu_b81_compact_mip_upload_preserves_exact_bc_array_subresources() {
+        for element_bytes in [8, 16] {
+            let (layout, source, footprints, rows, total) = reserved_array_fixture(4, 4, element_bytes);
+            let row_bytes: Vec<_> = layout.mips.iter().cycle().take(footprints.len())
+                .map(|mip| u64::from(mip.width) * u64::from(element_bytes)).collect();
+            let mask = (1 << 1) | (1 << 8) | (1 << 9);
+            let plan = super::PrivateMipUpload::new(10, 4, mask, &footprints, &rows, &row_bytes).unwrap();
+            assert_eq!(plan.entries.len(), 12);
+            assert!(plan.bytes < total as u64);
+            let mut compact = vec![0x77; plan.bytes as usize];
+            plan.detile(&layout, &source, &mut compact).unwrap();
+            let mut expected_bytes = 0;
+            for &(sub, footprint, nrows, row) in &plan.entries {
+                assert_ne!(mask & (1 << (sub % 10)), 0);
+                assert_eq!(footprint.Offset % 512, 0);
+                expected_bytes += row * u64::from(nrows);
+                for y in 0..nrows as usize {
+                    let at = footprint.Offset as usize + y * footprint.Footprint.RowPitch as usize;
+                    assert!(compact[at..at + row as usize].iter().all(|&b| b == sub as u8 + 1));
+                }
+            }
+            assert_eq!(plan.traffic().bytes, expected_bytes);
+            assert_eq!(plan.traffic().unmeasured, 0);
+            assert!(super::PrivateMipUpload::new(10, 4, mask, &footprints[..39], &rows[..39], &row_bytes[..39]).is_none());
+            assert!(super::PrivateMipUpload::new(10, 4, 1 << 10, &footprints, &rows, &row_bytes).is_none());
+            assert!(plan.detile(&layout, &source[..source.len() - 1], &mut compact).is_none());
+        }
     }
 
     #[test]

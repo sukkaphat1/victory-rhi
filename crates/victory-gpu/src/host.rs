@@ -2768,6 +2768,10 @@ struct Deferred {
     /// detached flight retirement, not merely until queue submission.
     descriptor_pins: std::collections::HashMap<usize, Arc<dyn Send + Sync>>,
     sparse_descriptor_pins: std::collections::HashMap<usize, Arc<crate::descriptor::host::TextureDescriptorPin>>,
+    /// Each sparse draw also records the exact ordinary generation's state
+    /// at that draw. Submission may rewrite its descriptor but cannot add
+    /// barriers inside the already-closed main list.
+    sparse_fallback_states: std::collections::HashMap<u64, SparseFallbackState>,
     /// Closed main-list barriers cannot be rewritten during submission.
     texture_state_changes: std::collections::HashSet<usize>,
     /// Sealed private spans owned only by this unsubmitted recording. They
@@ -2840,6 +2844,13 @@ struct PrivateSpanToken {
     first: u32,
     count: u32,
     version: u64,
+}
+
+#[derive(Clone)]
+struct SparseFallbackState {
+    resource: usize,
+    copy: Arc<crate::resource::HostTexture>,
+    _identity: Arc<crate::resource::TextureIdentityPin>,
 }
 
 impl Deferred {
@@ -3379,6 +3390,60 @@ mod relay_tests {
     }
 
     #[test]
+    fn cpu_b80_host_serial_occurrences_land_before_rewriting_same_recording() {
+        // Both direct and detached execution use this decision and
+        // occurrence runner. The second use of list 7 must see the write
+        // from list 8, and must not mutate the first consumer's table
+        // before that consumer has landed.
+        assert!(!super::serial_recording_execution(false, [false, false]));
+        assert!(super::serial_recording_execution(false, [true, false, true]));
+        assert!(super::serial_recording_execution(true, [false, false]));
+        let mut source = 17;
+        let mut table = 17;
+        let mut landed = 0;
+        let mut events = Vec::new();
+        let receipt = super::serial_occurrences([7, 8, 7], |list| {
+            let fence = landed + 1;
+            events.push((list, "prepare", fence, source));
+            if list == 7 && table != source {
+                assert_eq!(landed, 2);
+                table = source;
+            }
+            if list == 7 {
+                assert_eq!(table, source);
+            } else {
+                source = 21;
+            }
+            // The production callback waits for the real fence and CPU
+            // copy-back before returning its own landing receipt.
+            landed = fence;
+            events.push((list, "land", fence, source));
+            fence
+        });
+        assert_eq!(receipt, Some(3));
+        assert_eq!(events, [
+            (7, "prepare", 1, 17), (7, "land", 1, 17),
+            (8, "prepare", 2, 17), (8, "land", 2, 21),
+            (7, "prepare", 3, 21), (7, "land", 3, 21),
+        ]);
+        // A missing last receipt must never be replaced by an earlier one.
+        assert_eq!(super::serial_occurrences([1, 2], |n|
+            (n == 1).then_some(n)).flatten(), None);
+    }
+
+    #[test]
+    fn cpu_b80_host_sparse_binding_requires_recordable_ordinary_state() {
+        const SRV: u32 = 0xc0;
+        const COPY_DEST: u32 = 0x400;
+        assert!(super::sparse_fallback_binding_compatible(None, false, false));
+        assert!(super::sparse_fallback_binding_compatible(Some((SRV, SRV)), false, false));
+        assert!(!super::sparse_fallback_binding_compatible(Some((COPY_DEST, COPY_DEST)), false, false));
+        assert!(!super::sparse_fallback_binding_compatible(Some((SRV, COPY_DEST)), true, false));
+        assert!(!super::sparse_fallback_binding_compatible(Some((SRV, SRV)), true, false));
+        assert!(!super::sparse_fallback_binding_compatible(Some((SRV, SRV)), false, true));
+    }
+
+    #[test]
     fn cpu_b80_host_discovers_all_spans_and_rejects_missing_pins() {
         use std::collections::HashSet;
         let expected = HashSet::from([101, 102]);
@@ -3398,6 +3463,8 @@ mod relay_tests {
             |_| Some(vec![101]), |pin| *pin).is_none());
         assert!(super::collect_span_rewrites(&[1, 2], &expected,
             |span| (span == 1).then_some(vec![101, 102]), |pin| *pin).is_none());
+        assert!(super::collect_span_rewrites(&[1], &expected,
+            |_| Some(vec![101, 102, 103]), |pin| *pin).is_none());
     }
 
     #[test]
@@ -6461,13 +6528,14 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        if crate::resource::native_title_used() {
+        if serial_recording_execution(crate::resource::native_title_used(),
+            runs.iter().map(|run| run.needs_serial_execution())) {
             // Each recording's CPU preparation must follow the preceding
             // recording's confirmed GPU completion. In particular, repeated
             // list identities cannot share mutable upload snapshots.
-            for run in runs {
-                let _ = self.submit(&[*run], &[], false);
-            }
+            let _ = serial_occurrences(runs.iter().copied(), |run| {
+                let _ = self.submit(&[run], &[], false);
+            });
             return;
         }
         let _ = self.submit(runs, &[], false);
@@ -6503,14 +6571,16 @@ impl Host {
             crate::list::recycle(lists, &order);
             return None;
         }
-        if crate::resource::native_title_used() {
+        if serial_recording_execution(crate::resource::native_title_used(),
+            order.iter().map(|&i| lists[i].host().needs_serial_execution())) {
             // Do not detach/recycle between repeated uses of one recording.
             // Synchronous submission settles older flights and confirms this
             // list's fence before preparing the next list's CPU reads.
-            let mut receipt = None;
-            for &i in &order {
-                let _ = self.submit_with_landing(&[lists[i].host()], &[], false, Some(&mut receipt));
-            }
+            let receipt = serial_occurrences(order.iter().map(|&i| lists[i].host()), |run| {
+                let mut receipt = None;
+                let _ = self.submit_with_landing(&[run], &[], false, Some(&mut receipt));
+                receipt
+            }).flatten();
             crate::list::recycle(lists, &order);
             return receipt;
         }
@@ -7366,6 +7436,11 @@ impl Host {
             for &(at, what, bytes) in &list.deferred().writes {
                 what.write(at as *mut u8, bytes);
             }
+            // Fresh preludes are occurrence-owned. The synchronous fence
+            // has completed, so a reusable main recording need not retain
+            // an additional allocator/list pair for every execution.
+            let preludes = std::mem::take(&mut list.deferred().reserved_preludes);
+            drop(preludes);
         }
         self.log_messages();
         submitting(0, 0);
@@ -7692,6 +7767,30 @@ fn after_texture_refresh<T>(refresh: impl FnOnce(), finish: impl FnOnce() -> T) 
 /// The same closed descriptor table cannot be rewritten for the second of
 /// two occurrences before the first has executed. Ordinary-only recordings
 /// (including those already rewritten by an earlier submission) are reusable.
+fn serial_recording_execution(native: bool, private: impl IntoIterator<Item = bool>) -> bool {
+    native || private.into_iter().any(|private| private)
+}
+
+/// A submission callback must return after its GPU fence and CPU landing;
+/// retain the entire owner collection at the caller until every occurrence
+/// has run, including repeated identities and the final receipt.
+fn serial_occurrences<T, R>(runs: impl IntoIterator<Item = T>, mut submit_and_land: impl FnMut(T) -> R) -> Option<R> {
+    let mut receipt = None;
+    for run in runs {
+        receipt = Some(submit_and_land(run));
+    }
+    receipt
+}
+
+/// The first sparse binding must not occur after a conflicting ordinary
+/// use. Subsequent ordinary state changes are safe: the ordinary read
+/// state was recorded at the precise sparse draw position beforehand.
+fn sparse_fallback_binding_compatible(state: Option<(u32, u32)>, changed: bool, written: bool) -> bool {
+    const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+    !changed && !written && state.is_none_or(|(first, last)|
+        first == SHADER_RESOURCE && last == SHADER_RESOURCE)
+}
+
 fn private_span_group(runs: impl IntoIterator<Item = (usize, bool, bool)>) -> Option<bool> {
     let mut sparse = std::collections::HashSet::new();
     let mut private = false;
@@ -7732,7 +7831,7 @@ fn collect_span_rewrites<S: Copy, T>(
         found.extend(slots.iter().map(&key));
         released.push((span, slots));
     }
-    expected.is_subset(&found).then_some(released)
+    (expected == &found).then_some(released)
 }
 
 /// Different SRVs can name the same ordinary allocation. Prepare its full
@@ -8011,7 +8110,10 @@ impl HostList {
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        // Texture identity owners may perform final guest Release. Never
+        // run their destructors while holding the recording's mutex.
+        let deferred = std::mem::take(&mut *self.deferred());
+        drop(deferred);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -9166,9 +9268,71 @@ impl HostList {
         deferred.sparse_descriptor_pins.entry(key).or_insert(pin);
     }
 
+    /// Before binding an exact sparse SRV, retain its exact ordinary
+    /// fallback and register the ordinary shader-read state at this point
+    /// in the open list. A refusal tells the caller to rebuild the slot
+    /// as ordinary before recording the required draw.
+    pub(crate) fn prepare_sparse_fallback_state(
+        &self,
+        pin: &crate::descriptor::host::TextureDescriptorPin,
+    ) -> bool {
+        const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+        if !pin.sparse() {
+            return false;
+        }
+        let resource = pin.resource();
+        let Some(copy) = crate::resource::existing_ordinary_copy(resource) else { return false; };
+        if copy.tiled.is_some() || copy.base != 0 || copy.pooled || !copy.ahead_committed
+            || copy.flags() & 0xf != 0
+            || !crate::texture::ahead::snapshot_owned(copy.ahead.load(Ordering::Acquire))
+            || copy.host_written.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let Some(identity) = crate::resource::pin_texture_identity(resource, &copy).map(Arc::new)
+            else { return false; };
+        let key = Arc::as_ptr(&copy) as usize;
+        let state = self.states.lock().unwrap_or_else(|e| e.into_inner())
+            .get(&key).map(|(first, last, _)| (*first, *last));
+        {
+            let deferred = self.deferred();
+            if !sparse_fallback_binding_compatible(state,
+                deferred.texture_state_changes.contains(&key),
+                deferred.snapshot_writes.contains_key(&copy.serial)
+                    || deferred.texture_written.contains_key(&copy.serial))
+                || deferred.sparse_fallback_states.get(&pin.serial()).is_some_and(|prior|
+                    prior.resource != resource as usize || !Arc::ptr_eq(&prior.copy, &copy))
+            {
+                return false;
+            }
+        }
+        // Only an initial or already-shader-read state is admitted above;
+        // nevertheless use the normal open-list transition path.
+        crate::list::ensure_state_copy(self, copy.clone(), SHADER_RESOURCE);
+        self.deferred().sparse_fallback_states.entry(pin.serial()).or_insert(SparseFallbackState {
+            resource: resource as usize, copy, _identity: identity,
+        });
+        true
+    }
+
+    /// A private descriptor that never became a bound table must not retain
+    /// a fallback pair. Earlier bound spans may still own this serial, so
+    /// only discard when no registered sparse pin names it.
+    pub(crate) fn discard_unbound_sparse_fallback(&self, serial: u64) {
+        let retired = {
+            let mut deferred = self.deferred();
+            if deferred.sparse_descriptor_pins.values().any(|pin| pin.serial() == serial) {
+                None
+            } else {
+                deferred.sparse_fallback_states.remove(&serial)
+            }
+        };
+        drop(retired);
+    }
+
     fn release_sparse_descriptor_pins(&self, serial: u64) -> bool {
         const SHADER_RESOURCE: u32 = 0x40 | 0x80;
-        let state_keys = {
+        let (state_keys, retired_sparse, retired_descriptor) = {
             let mut deferred = self.deferred();
             let keys: Vec<usize> = deferred.sparse_descriptor_pins.iter()
                 .filter_map(|(&key, pin)| (pin.serial() == serial).then_some(key))
@@ -9186,16 +9350,21 @@ impl HostList {
                     return false;
                 }
             }
+            let mut retired_sparse = Vec::new();
+            let mut retired_descriptor = Vec::new();
             for key in keys {
-                deferred.sparse_descriptor_pins.remove(&key);
-                deferred.descriptor_pins.remove(&key);
+                retired_sparse.extend(deferred.sparse_descriptor_pins.remove(&key));
+                retired_descriptor.extend(deferred.descriptor_pins.remove(&key));
             }
-            state_keys
+            (state_keys, retired_sparse, retired_descriptor)
         };
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         for key in state_keys {
             states.remove(&key);
         }
+        drop(states);
+        drop(retired_sparse);
+        drop(retired_descriptor);
         true
     }
 
@@ -9216,6 +9385,11 @@ impl HostList {
 
     fn prelude_refused(&self) -> bool {
         self.deferred().prelude_refused
+    }
+
+    fn needs_serial_execution(&self) -> bool {
+        let deferred = self.deferred();
+        !deferred.private_spans.is_empty() || !deferred.sparse_descriptor_pins.is_empty()
     }
 
     pub(crate) fn defer_reserved_write(&self, intent: crate::texture::ReservedWriteIntent) {
@@ -9409,17 +9583,25 @@ impl HostList {
     /// submission's steps left pending). Ported from
     /// Belobug/VIctory-Belobug-AMD 5d6bd84.
     fn fallback_sparse_prelude(&self, serial: u64) -> bool {
-        const SHADER_RESOURCE: u32 = 0x40 | 0x80;
         // Drop this list's duplicate pin bookkeeping before rewriting the
         // private spans. Each span then returns its matching Arc pins so the
         // guest Resource identity remains alive until every ordinary SRV has
         // been rebuilt. The ordinary generation is independently retained.
-        let (spans, expected) = {
+        let (spans, expected, pair) = {
             let deferred = self.deferred();
             let expected: std::collections::HashSet<usize> = deferred.sparse_descriptor_pins.iter()
                 .filter_map(|(&key, pin)| (pin.serial() == serial).then_some(key)).collect();
-            (deferred.private_spans.clone(), expected)
+            let Some(pair) = deferred.sparse_fallback_states.get(&serial).cloned()
+                else { return false; };
+            (deferred.private_spans.clone(), expected, pair)
         };
+        if !crate::resource::is_current_copy(pair.resource as crate::object::This, &pair.copy)
+            || !self.states.lock().unwrap_or_else(|e| e.into_inner())
+                .get(&(Arc::as_ptr(&pair.copy) as usize))
+                .is_some_and(|(_, _, copy)| Arc::ptr_eq(copy, &pair.copy))
+        {
+            return false;
+        }
         // First release every matching slot in every private span. Rebuilding
         // one span at a time would leave the same sparse generation pinned by
         // a later span while the first asks for its ordinary fallback.
@@ -9462,14 +9644,10 @@ impl HostList {
             |(resource, first, copy, identity)| (resource as usize, first, copy.serial, copy, identity)
         )) else { return false; };
         for (_, (resource, first, copy, identity)) in by_serial {
-            // The closed main list may already name this ordinary allocation.
-            // Only a shader-read-only state history is compatible with a
-            // descriptor change whose exact draw positions are unavailable.
-            let key = Arc::as_ptr(&copy) as usize;
-            if self.deferred().texture_state_changes.contains(&key)
-                || self.states.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
-                    .is_some_and(|(first, last, _)| *first != SHADER_RESOURCE || *last != SHADER_RESOURCE)
-            {
+            // Exact identity, not merely a same-shaped native allocation.
+            // The main list already records this generation's SRV state
+            // at every sparse draw position, including later transitions.
+            if resource != pair.resource || !Arc::ptr_eq(&copy, &pair.copy) {
                 return false;
             }
             // The main list is already closed. Only the required-prelude
@@ -9482,11 +9660,9 @@ impl HostList {
             if !crate::texture::upload_from_copy_required(self, resource as crate::object::This, first, copy.clone(), identity) {
                 return false;
             }
-            // The ordinary generation was not part of the original recording
-            // state map. Register it now so the private prelude performs the
-            // COPY_DEST -> shader-read transition before the rewritten SRV is
-            // consumed by the already-closed main list.
-            self.transition_copy(copy, SHADER_RESOURCE);
+            // No main-list state mutation is legal after close. The
+            // prelude restores the first recorded state; subsequent
+            // recorded barriers perform the rest.
         }
         true
     }
@@ -9506,11 +9682,24 @@ impl HostList {
         // source bytes immediately before queue submission; a write between
         // command recording and submission must rewrite the private table to
         // its ready ordinary generation, or refuse the main list.
-        let stale_sparse: std::collections::HashSet<u64> = self.deferred()
-            .sparse_descriptor_pins.values()
-            .filter(|pin| !pin.source_current())
-            .map(|pin| pin.serial())
-            .collect();
+        let sparse = {
+            let deferred = self.deferred();
+            deferred.sparse_descriptor_pins.values().map(|pin| {
+                let pair = deferred.sparse_fallback_states.get(&pin.serial()).cloned();
+                let ordinary_conflict = pair.as_ref().is_some_and(|pair|
+                    deferred.snapshot_writes.contains_key(&pair.copy.serial)
+                        || deferred.texture_written.contains_key(&pair.copy.serial)
+                        || deferred.texture_state_changes.contains(&(Arc::as_ptr(&pair.copy) as usize)));
+                (pin.clone(), pair, ordinary_conflict)
+            }).collect::<Vec<_>>()
+        };
+        let stale_sparse: std::collections::HashSet<u64> = sparse.into_iter()
+            .filter(|(pin, pair, ordinary_conflict)| *ordinary_conflict || !pin.source_current()
+                || pair.as_ref().is_none_or(|pair|
+                    !crate::resource::is_current_copy(pair.resource as crate::object::This, &pair.copy)
+                        || pair.copy.host_written.load(Ordering::Acquire)
+                        || pair.copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_none()))
+            .map(|(pin, _, _)| pin.serial()).collect();
         for serial in stale_sparse {
             if self.fallback_sparse_prelude(serial) {
                 fallbacked.insert(serial);
@@ -9567,8 +9756,9 @@ impl HostList {
         // Retire its superseded sparse intents only after the cursor has
         // finished, preserving the ordinary replacement and identity pin.
         if !fallbacked.is_empty() {
-            self.deferred().prelude_uploads.retain(|upload|
-                !upload.is_reserved() || !fallbacked.contains(&upload.copy.serial));
+            let retired: Vec<_> = self.deferred().prelude_uploads.extract_if(.., |upload|
+                upload.is_reserved() && fallbacked.contains(&upload.copy.serial)).collect();
+            drop(retired);
         }
         ready
     }

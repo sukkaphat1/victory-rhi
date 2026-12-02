@@ -51,7 +51,9 @@ pub(crate) fn output_written(list: &HostList, resource: This, native: &ID3D12Res
     use windows::core::Interface;
     // An external recorder must not attribute a write to a newly allocated
     // replacement at the same guest address.
-    if let Some(copy) = crate::resource::existing_copy(resource)
+    // External recorders use the ordinary generation even when a
+    // read-only sparse snapshot coexists for private shader tables.
+    if let Some(copy) = crate::resource::existing_ordinary_copy(resource)
         && copy.texture.as_raw() == native.as_raw()
     {
         if crate::resource::texture_subresources(resource) == Some(1) {

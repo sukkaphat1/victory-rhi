@@ -762,6 +762,42 @@ fn required_groups(standard: &[u32], packed: u32, levels: u32, mapped: u32,
     Some(groups)
 }
 
+/// A private candidate maps only demanded whole groups, plus the coarsest
+/// group. Include every slice and every packed sibling in the byte charge.
+fn private_mip_plan(standard: &[u32], packed: u32, levels: u32, layers: u32,
+    requested: u32) -> Option<(u32, u64)> {
+    if !(1..=16).contains(&levels) || !(1..=64).contains(&layers)
+        || requested == 0 || requested & !((1u32 << levels) - 1) != 0 {
+        return None;
+    }
+    let demand = requested | (1u32 << (levels - 1));
+    let groups = required_groups(standard, packed, levels, 0, demand, 0, true)?;
+    let mut mask = 0;
+    let mut bytes = 0u64;
+    for group in groups {
+        mask |= group.mask;
+        bytes = bytes.checked_add(u64::from(group.tiles)
+            .checked_mul(u64::from(layers))?.checked_mul(TILE)?)?;
+    }
+    (mask != 0 && bytes != 0).then_some((mask, bytes))
+}
+
+#[test]
+fn cpu_b81_private_mip_plan_keeps_packed_siblings_and_all_slices() {
+    let standard = [12, 4, 1];
+    // Last three levels share one two-tile group per slice.
+    assert_eq!(private_mip_plan(&standard, 2, 6, 4, 1 << 1),
+        Some((0b111010, 24 * TILE)));
+    assert_eq!(private_mip_plan(&standard, 2, 6, 4, 1 << 3),
+        Some((0b111000, 8 * TILE)));
+    assert_eq!(private_mip_plan(&standard, 2, 6, 4, 0b111111),
+        Some((0b111111, 76 * TILE)));
+    assert_eq!(private_mip_plan(&standard, 2, 6, 4, 0), None);
+    assert_eq!(private_mip_plan(&standard, 2, 6, 4, 1 << 6), None);
+    assert_eq!(private_mip_plan(&standard, 0, 6, 4, 1), None);
+    assert_eq!(private_mip_plan(&standard, 2, 6, 0, 1), None);
+}
+
 /// A single transaction may cover many mip groups and array slices. A
 /// group allocator owns its own rollback on failure; this outer layer
 /// returns *all* successfully reserved earlier groups as well.
@@ -1925,25 +1961,33 @@ impl Tiled {
     /// finished its final COMMON transition before its signal.
     pub(crate) fn accept_initial_snapshot(&self, held: u32, digest: crate::texture::Digest,
         fence: &ID3D12Fence, after: u64) -> bool {
+        held == self.every_level() && self.accept_private_snapshot(held, digest, fence, after)
+    }
+
+    /// The digest covers the complete source, but only the mapped and
+    /// copied groups qualify as readable native contents.
+    pub(crate) fn accept_private_snapshot(&self, held: u32, digest: crate::texture::Digest,
+        fence: &ID3D12Fence, after: u64) -> bool {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         let all = self.every_level();
-        if !self.native_attached.load(Ordering::Acquire) || held == 0 || held != all
+        if !self.native_attached.load(Ordering::Acquire)
+            || self.private_coverage(held).map(|(mask, _)| mask) != Some(held)
             || given.failed || given.upload_fence.is_some() || given.initial_after.is_some()
             || given.snapshot.is_some() || given.initialized.ordered() != 0
             || given.gpu_written || given.refreshing != 0 || given.reservation.active.is_some()
             || given.pins.mask() != 0 || self.card.load(Ordering::Relaxed) != 0
             || self.claimed.load(Ordering::Relaxed) != 0 || self.held.load(Ordering::Relaxed) != 0
-            || self.without_locked(&given, all) != 0
+            || all & !self.without_locked(&given, all) != held
             || !mapping_landed(unsafe { fence.GetCompletedValue() }, after)
         {
             return false;
         }
         given.upload_fence = Some(fence.clone());
         given.initial_after = Some(after);
-        given.initialized.note(all, after);
-        given.snapshot = Some(ResidentSnapshot { held, source_held: held, mapped: all, digest, after, reusable: true });
-        self.held.store(held, Ordering::Relaxed);
-        self.update_required_shown(held, all);
+        given.initialized.note(held, after);
+        given.snapshot = Some(ResidentSnapshot { held, source_held: all, mapped: held, digest, after, reusable: held == all });
+        self.held.store(all, Ordering::Relaxed);
+        self.update_required_shown(held, held);
         true
     }
 
@@ -2379,6 +2423,10 @@ impl Tiled {
     }
 
     pub(crate) fn layers(&self) -> u32 { self.layers }
+
+    pub(crate) fn private_coverage(&self, requested: u32) -> Option<(u32, u64)> {
+        private_mip_plan(&self.standard, self.packed, self.levels, self.layers, requested)
+    }
 
     /// The bytes of the tiles it has now.
     pub(crate) fn given_bytes(&self) -> u64 {

@@ -4158,7 +4158,7 @@ impl State {
         // lookup as well, so a native-buffer range cannot enter this path.
         let Some(old) = crate::resource::texture_at_made(address, &desc) else { return };
         let Some(resource) = crate::resource::texture_at(address, &desc).filter(|&r| r == old) else { return };
-        let Some(copy) = crate::resource::existing_copy(resource) else { return };
+        let Some(copy) = crate::resource::existing_ordinary_copy(resource) else { return };
         if copy.base != 0 || !copy.ahead_committed || copy.pooled || copy.tiled.is_some()
             || copy.ahead.load(Ordering::Acquire) != crate::texture::ahead::NONE
             || copy.state.load(Ordering::Acquire) != 0 || copy.flags() & 7 != 0
@@ -5558,6 +5558,7 @@ impl State {
             // used-resource list names (descriptor arrays).
             let mut complete = true;
             let mut made_serials = vec![None; n as usize];
+            let mut pending_sparse = Vec::new();
             for k in 0..n {
                 let index = first + k;
                 let words = records[k as usize];
@@ -5709,41 +5710,60 @@ impl State {
                     }
                     Some(view) => {
                         let sparse_slot = sparse_table && group.sparse_read_slots.binary_search(&k).is_ok();
-                        let reserved = crate::descriptor::host::reserved_view_refused(&view);
-                        if reserved && !sparse_slot {
+                        let requested_kind = used.map(|u| u.kind).or_else(|| {
+                            selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
+                        });
+                        // Construction alone is not proof that the sparse
+                        // descriptor can be recorded. A stale source, lost
+                        // pin or incompatible ordinary fallback state must
+                        // rebuild this still-private slot as ordinary.
+                        let prepared = private_descriptor_with_fallback(
+                            sparse_slot && requested_kind == Some(ResourceType::Srv)
+                                && crate::descriptor::host::sparse_view_candidate(&view),
+                            |sparse| {
+                                let serial = if sparse {
+                                    host.make_sparse_at(index, &view)
+                                } else {
+                                    // A failed sparse preflight has no
+                                    // recorded consumer; release its slot
+                                    // owner before constructing ordinary.
+                                    host.clear_unbound_sparse_at(index);
+                                    host.make_at(index, &view)
+                                }.ok()?;
+                                let kind = requested_kind.or_else(|| crate::descriptor::host::requires_texture_snapshot(&view).then_some(ResourceType::Srv));
+                                let pin = host.texture_pin(index, &view);
+                                let texture_pin = pin.is_some();
+                                if pin.as_ref().is_some_and(|pin| pin.sparse()) != sparse {
+                                    return None;
+                                }
+                                if sparse {
+                                    let pin = pin?;
+                                    if !prepare_sparse_bound_view(list, kind, &view, &pin, serial) {
+                                        return None;
+                                    }
+                                    Some((serial, texture_pin, Some(pin), kind))
+                                } else {
+                                    read_bound_view(list, kind, &view, pin, serial)
+                                        .then_some((serial, texture_pin, None, kind))
+                                }
+                            },
+                        );
+                        let Some((descriptor_serial, texture_pin, sparse_pin, mut kind)) = prepared else {
                             complete = false;
-                            reserved_refused = true;
-                            break;
-                        }
-                        let made_descriptor = if sparse_slot && crate::descriptor::host::sparse_view_candidate(&view) {
-                            host.make_sparse_at(index, &view).or_else(|_| host.make_at(index, &view))
-                        } else {
-                            host.make_at(index, &view)
-                        };
-                        let Ok(descriptor_serial) = made_descriptor else {
-                            complete = false;
                             break;
                         };
+                        let sparse = sparse_pin.is_some();
+                        pending_sparse.extend(sparse_pin);
                         made_serials[k as usize] = descriptor_serial;
                         let requires_preparation = crate::descriptor::host::strict_ahead_view(&view);
                         let recovering = crate::descriptor::host::deferred_ahead_view(&view);
                         strict |= requires_preparation;
-                        let mut kind = used.map(|u| u.kind).or_else(|| {
-                            selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
-                        }).or_else(|| crate::descriptor::host::requires_texture_snapshot(&view).then_some(ResourceType::Srv));
-                        let pin = host.texture_pin(index, &view);
-                        let sparse_pin = pin.as_ref().is_some_and(|pin| pin.sparse());
-                        let texture_pin = pin.is_some();
-                        if !read_bound_view(list, kind, &view, pin, descriptor_serial) {
-                            complete = false;
-                            break;
-                        }
-                        if crate::descriptor::host::reserved_view_refused(&view) && !sparse_pin {
+                        if crate::descriptor::host::reserved_view_refused(&view) && !sparse {
                             complete = false;
                             reserved_refused = true;
                             break;
                         }
-                        if !sparse_pin && !recovery_ready(list, &view, descriptor_serial) {
+                        if !sparse && !recovery_ready(list, &view, descriptor_serial) {
                             if requires_preparation {
                                 complete = false;
                                 break;
@@ -5785,7 +5805,7 @@ impl State {
                 match host.seal_private_span(first, n) {
                     Some(version) => {
                         self.dynamic[allocation].4 = Some(version);
-                        if sparse_table {
+                        if !pending_sparse.is_empty() {
                             list.keep_private_span(
                                 std::ptr::from_ref(heap) as usize,
                                 host.id(),
@@ -5793,12 +5813,28 @@ impl State {
                                 n,
                                 version,
                             );
+                            for pin in pending_sparse.drain(..) {
+                                crate::list::ensure_state_copy(list, pin.copy(), SHADER_RESOURCE);
+                                list.first_use(pin.resource() as usize);
+                                list.keep_sparse_descriptor_pin(pin);
+                            }
                         }
                         Some(version)
                     },
                     None => { complete = false; None }
                 }
             } else { None };
+            // An unsealed table may never be used as a sparse descriptor
+            // span, even when every individual slot was constructed.
+            if sparse_table && (!complete || version.is_none()) {
+                complete = false;
+                for k in 0..n {
+                    host.clear_unbound_sparse_at(first + k);
+                }
+                for pin in pending_sparse.drain(..) {
+                    list.discard_unbound_sparse_fallback(pin.serial());
+                }
+            }
             if strict || reserved_refused || !complete || sparse_table {
                 self.fresh_tables.remove(&key);
             } else if !native_snapshot && !sparse_table {
@@ -6770,6 +6806,31 @@ fn recovery_ready(list: &HostList, view: &View, descriptor_serial: Option<u64>) 
 /// Consume a descriptor's actual native owner. A new host copy at the
 /// same guest address must never supply the upload/transition for an old
 /// descriptor. Required fallback and ahead inputs refuse missing proof.
+fn private_descriptor_with_fallback<T>(
+    sparse: bool,
+    mut attempt: impl FnMut(bool) -> Option<T>,
+) -> Option<T> {
+    if sparse && let Some(prepared) = attempt(true) {
+        return Some(prepared);
+    }
+    attempt(false)
+}
+
+/// The table still owns this pin locally. Preflight only; record sparse
+/// state and transfer the pin to the list after the entire span is sealed.
+fn prepare_sparse_bound_view(
+    list: &HostList, kind: Option<ResourceType>, view: &View,
+    pin: &crate::descriptor::host::TextureDescriptorPin,
+    serial: Option<u64>,
+) -> bool {
+    pin.sparse()
+        && kind == Some(ResourceType::Srv)
+        && Some(pin.serial()) == serial
+        && pin.copy().flags() & 0x7 == 0
+        && pin.current(view)
+        && list.prepare_sparse_fallback_state(pin)
+}
+
 fn read_bound_view(
     list: &HostList, kind: Option<ResourceType>, view: &View,
     pin: Option<std::sync::Arc<crate::descriptor::host::TextureDescriptorPin>>,
@@ -6782,12 +6843,20 @@ fn read_bound_view(
         {
             return false;
         }
+        // No actual texture owner was bound. Preserve the historical
+        // ordinary null slot only when no required snapshot exists; never
+        // dereference a stale texture pointer to create a different owner.
+        if views::required_texture_view(view) {
+            return true;
+        }
         if let Some(kind) = kind { readable(list, kind, view); }
         // Creation during readable() must not turn a null/old descriptor
         // into evidence that the actual newly made texture was bound.
         return kind.is_none() || views::descriptor_serial(view).is_none();
     };
-    if Some(pin.serial()) != serial || !pin.current(view) {
+    // Sparse ownership is only transferred by the fresh private-table
+    // seal path. Cached, shared and ordinary paths cannot publish one.
+    if pin.sparse() || Some(pin.serial()) != serial || !pin.current(view) {
         return false;
     }
     let copy = pin.copy();
@@ -6795,28 +6864,9 @@ fn read_bound_view(
     // lookup in this binding operation, including alias checks, host writes
     // and strict recovery readiness. `current()`'s validation lease ends
     // when that check returns.
-    let _identity = if pin.sparse() {
-        crate::resource::pin_texture_identity_live(pin.resource())
-    } else {
-        crate::resource::pin_texture_identity(pin.resource(), &copy)
-    };
+    let _identity = crate::resource::pin_texture_identity(pin.resource(), &copy);
     if _identity.is_none() {
         return false;
-    }
-    // Sparse SRVs already own initialized coverage for the exact view.
-    // Do not route them through ordinary alias, twin or staging paths:
-    // those operate on the whole texture and can select another generation.
-    if pin.sparse() {
-        if kind != Some(ResourceType::Srv) || copy.flags() & 0x7 != 0 {
-            return false;
-        }
-        crate::list::ensure_state_copy(list, copy, SHADER_RESOURCE);
-        if !pin.current(view) {
-            return false;
-        }
-        list.first_use(pin.resource() as usize);
-        list.keep_sparse_descriptor_pin(pin);
-        return true;
     }
     if let Some(kind) = kind {
         readable_with_copy(list, kind, view, Some(copy.clone()));
@@ -6848,6 +6898,24 @@ fn read_bound_view(
 
 fn full_fallback_prepared(base: u32, tiled: bool, uploaded: bool, recorded_write: bool, submitted_write: bool) -> bool {
     base == 0 && !tiled && (uploaded || recorded_write || submitted_write)
+}
+
+#[test]
+fn cpu_private_descriptor_sparse_preflight_refusal_recreates_ordinary_slot() {
+    let mut slot = None;
+    let mut attempts = Vec::new();
+    let prepared = private_descriptor_with_fallback(true, |sparse| {
+        attempts.push(sparse);
+        slot = Some(sparse);
+        // Sparse descriptor exists, but its pre-recording proof failed.
+        (!sparse).then_some("ordinary serial")
+    });
+    assert_eq!(attempts, [true, false]);
+    assert_eq!(slot, Some(false));
+    assert_eq!(prepared, Some("ordinary serial"));
+    assert_eq!(private_descriptor_with_fallback(true, |sparse| sparse.then_some(7)), Some(7));
+    assert_eq!(private_descriptor_with_fallback(false, |sparse| (!sparse).then_some(8)), Some(8));
+    assert_eq!(private_descriptor_with_fallback::<u64>(true, |_| None), None);
 }
 
 #[test]
@@ -6892,7 +6960,8 @@ fn readable_with_copy(
         }
     }
     match (view, kind) {
-        (View::Shader(resource, _), ResourceType::Srv) => {
+        (View::Shader(resource, _), ResourceType::Srv)
+            if crate::descriptor::host::required_texture_view(view) => {
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
