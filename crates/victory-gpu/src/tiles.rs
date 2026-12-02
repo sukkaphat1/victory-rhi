@@ -1384,12 +1384,24 @@ pub(crate) struct RestorePermit {
     prior_digest: crate::texture::Digest,
     prior_levels: Option<Box<[crate::texture::Digest; 16]>>,
     mapped: bool,
+    // Only the serialized, settled private submission may refresh
+    // already-resident bytes while recorded descriptor leases survive.
+    // A background restore always requires zero pins.
+    submission: bool,
+}
+
+fn restore_pins_allowed(submission: bool, before: u32, coverage: u32, pinned: u32) -> bool {
+    pinned == 0 || (submission && before == coverage && pinned & !before == 0)
 }
 
 impl RestorePermit {
     pub(crate) fn coverage(&self) -> u32 { self.coverage }
     pub(crate) fn extra_bytes(&self) -> u64 { self.extra_bytes }
     pub(crate) fn changes_mapping(&self) -> bool { self.before != self.coverage }
+    pub(crate) fn submission_refresh(&self) -> bool { self.submission }
+    fn pins_allowed(&self, pinned: u32) -> bool {
+        restore_pins_allowed(self.submission, self.before, self.coverage, pinned)
+    }
     pub(crate) fn needs_copy(&self, digest: crate::texture::Digest) -> bool {
         self.changes_mapping() || digest != self.prior_digest
     }
@@ -1417,7 +1429,7 @@ impl RestorePermit {
             return false;
         }
         let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
-        if !given.restoring || given.refreshing != 1 || given.pins.mask() != 0
+        if !given.restoring || given.refreshing != 1 || !self.pins_allowed(given.pins.mask())
             || given.gpu_written || given.failed || given.reservation.active.is_some()
             || self.owner.sampleable_locked(&given) != self.before
             || !given.snapshot.is_some_and(|proof| proof.digest == self.prior_digest) {
@@ -1434,7 +1446,7 @@ impl RestorePermit {
     pub(crate) fn map(&mut self, queue: &ID3D12CommandQueue, device: &ID3D12Device,
         texture: &ID3D12Resource) -> RequiredMapping {
         let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
-        if self.mapped || !given.restoring || given.refreshing != 1 || given.pins.mask() != 0
+        if self.mapped || !given.restoring || given.refreshing != 1 || !self.pins_allowed(given.pins.mask())
             || given.gpu_written || given.failed || given.reservation.active.is_some()
             || !self.owner.matches_native(texture)
             || self.owner.sampleable_locked(&given) != self.before {
@@ -1463,7 +1475,7 @@ impl RestorePermit {
         let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
         let all = self.owner.every_level();
         if !self.mapped || !given.restoring || given.refreshing != 1 || given.failed || given.gpu_written
-            || given.reservation.active.is_some() || given.pins.mask() != 0
+            || given.reservation.active.is_some() || !self.pins_allowed(given.pins.mask())
             || given.snapshot.is_some() || given.initialized.ordered() != 0
             || self.owner.held.load(Ordering::Relaxed) != all
             || self.owner.card.load(Ordering::Relaxed) != 0
@@ -2533,7 +2545,40 @@ impl Tiled {
             self.levels, self.layers, before, requested)?;
         given.refreshing = 1;
         given.restoring = true;
-        Some(RestorePermit { owner: self.clone(), before, coverage, extra_bytes, prior_digest, prior_levels, mapped: false })
+        Some(RestorePermit { owner: self.clone(), before, coverage, extra_bytes, prior_digest, prior_levels,
+            mapped: false, submission: false })
+    }
+
+    /// A private read-only recording is about to execute after every
+    /// older ordinary submission has landed, under the submission lock.
+    /// Other sealed recordings may retain pins but cannot execute until
+    /// they independently revalidate their source at their own occurrence.
+    /// Never change mappings while these pins exist. The permit blocks
+    /// new publications, eviction and independent restore until completion.
+    pub(crate) fn begin_submission_refresh(self: &Arc<Self>, requested: u32,
+        _proof: &crate::host::SettledPrivateSubmission<'_>) -> Option<RestorePermit> {
+        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        if requested == 0 || requested & !self.every_level() != 0
+            || given.refreshing != 0 || given.reservation.active.is_some()
+            || given.failed || given.gpu_written || !self.native_attached.load(Ordering::Acquire)
+            || self.held.load(Ordering::Relaxed) != self.every_level()
+            || self.card.load(Ordering::Relaxed) != 0 || self.claimed.load(Ordering::Relaxed) != 0
+            || !native_mapping_idle(self.native) { return None; }
+        let before = self.sampleable_locked(&given);
+        let proof = given.snapshot?;
+        let pinned = given.pins.mask();
+        if proof.source_held != self.every_level()
+            || before != self.every_level() & !self.without_locked(&given, self.every_level())
+            || requested & !before != 0 || requested & !pinned != 0
+            || !restore_pins_allowed(true, before, before, pinned) { return None; }
+        let (coverage, extra_bytes) = refresh_or_restore_plan(&self.standard, self.packed,
+            self.levels, self.layers, before, requested)?;
+        if coverage != before || extra_bytes != 0 { return None; }
+        let prior_levels = given.private_levels.clone();
+        given.refreshing = 1;
+        given.restoring = true;
+        Some(RestorePermit { owner: self.clone(), before, coverage, extra_bytes,
+            prior_digest: proof.digest, prior_levels, mapped: false, submission: true })
     }
 
     /// At the renderer's existing idle sweep boundary only. The caller
@@ -3859,7 +3904,7 @@ void look() {
             given.refreshing = 1;
         }
         let permit = RestorePermit { owner: owner.clone(), before: 1, coverage: 3,
-            extra_bytes: TILE, prior_digest: crate::texture::digest(b"prior"), prior_levels: None, mapped: false };
+            extra_bytes: TILE, prior_digest: crate::texture::digest(b"prior"), prior_levels: None, mapped: false, submission: false };
         assert!(owner.begin_refresh(1).is_none());
         assert!(owner.begin_restore(1).is_none());
         assert!(owner.pin_sampleable(1).is_none());
@@ -3880,7 +3925,7 @@ void look() {
         }
         let prior_digest = crate::texture::digest(b"prior");
         let mut permit = RestorePermit { owner: owner.clone(), before: 1, coverage: 1,
-            extra_bytes: 0, prior_digest, prior_levels: None, mapped: false };
+            extra_bytes: 0, prior_digest, prior_levels: None, mapped: false, submission: false };
         assert!(!permit.changes_mapping());
         assert!(!permit.needs_copy(prior_digest));
         assert!(permit.needs_copy(crate::texture::digest(b"changed")));
@@ -3900,7 +3945,7 @@ void look() {
         let old = crate::texture::digest(b"old");
         let new = crate::texture::digest(b"new");
         let mut permit = RestorePermit { owner: owner.clone(), before: 0b1110, coverage: 0b1110,
-            extra_bytes: 0, prior_digest: old, prior_levels: Some(Box::new([old;16])), mapped: false };
+            extra_bytes: 0, prior_digest: old, prior_levels: Some(Box::new([old;16])), mapped: false, submission: false };
         let mut levels = [old;16];
         levels[0] = new;
         assert_eq!(permit.copy_mask(new, Some(&levels)), 0);
@@ -3911,6 +3956,32 @@ void look() {
         permit.coverage = 0b1111;
         assert_eq!(permit.copy_mask(new, Some(&levels)), 0b1111);
         assert_eq!(permit.copy_mask(old, Some(&levels)), 0b1111);
+    }
+
+    #[test]
+    fn cpu_b89_only_settled_submission_can_refresh_pinned_resident_groups() {
+        assert!(restore_pins_allowed(false, 0b1110, 0b1110, 0));
+        assert!(!restore_pins_allowed(false, 0b1110, 0b1110, 0b0100));
+        assert!(restore_pins_allowed(true, 0b1110, 0b1110, 0b0110));
+        assert!(!restore_pins_allowed(true, 0b1110, 0b1110, 0b0001));
+        assert!(!restore_pins_allowed(true, 0b1110, 0b1111, 0b0100));
+        let owner = Arc::new(ownership_fixture());
+        let mut given = owner.given.lock().unwrap();
+        given.restoring = true;
+        given.refreshing = 1;
+        assert!(given.pins.acquire(0b0010, 0b1110));
+        drop(given);
+        let permit = RestorePermit { owner: owner.clone(), before: 0b1110, coverage: 0b1110,
+            extra_bytes: 0, prior_digest: crate::texture::digest(b"old"), prior_levels: None,
+            mapped: false, submission: true };
+        assert!(permit.pins_allowed(0b0010));
+        assert!(owner.pin_sampleable(0b0100).is_none());
+        assert!(owner.begin_restore(0b0001).is_none());
+        drop(permit);
+        let mut given = owner.given.lock().unwrap();
+        assert_eq!(given.pins.mask(), 0b0010);
+        assert!(!given.restoring);
+        given.pins.release(0b0010);
     }
 
     #[test]

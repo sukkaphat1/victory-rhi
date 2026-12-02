@@ -697,6 +697,25 @@ pub(crate) struct InPlaceRestore {
     flight: Option<RestoreFlight>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SubmissionRefresh {
+    Ready,
+    Refused,
+    /// A private copy was issued but its exact completion is unproved.
+    /// The caller must not continue the ordinary submission.
+    Uncertain,
+}
+
+fn restore_charge_limit(submission: bool) -> u64 {
+    if submission {
+        // No extra native tiles: only bounded CPU-visible upload staging
+        // for a required resident read. Preserve the host commit reserve.
+        if crate::residency::allow_staging_growth(false) { INITIAL_LIMIT } else { 0 }
+    } else {
+        INITIAL_LIMIT.min(crate::tiles::private_candidate_limit())
+    }
+}
+
 fn restore_state(state: u32) -> Option<D3D12_RESOURCE_STATES> {
     // Only the states established by the qualified read-only SRV path.
     matches!(state, 0 | 0x40 | 0x80 | 0xc0)
@@ -713,7 +732,11 @@ impl InPlaceRestore {
     /// must acquire a range pin; ordinary consumers use the other copy.
     pub(crate) fn start(resource: This, copy: Arc<HostTexture>,
         mut permit: crate::tiles::RestorePermit) -> Option<Self> {
-        if INITIAL_DISABLED.load(Acquire) || !crate::tiles::private_candidate_room()
+        let submission = permit.submission_refresh();
+        if INITIAL_DISABLED.load(Acquire)
+            || (!submission && !crate::tiles::private_candidate_room())
+            || (submission && (permit.changes_mapping() || permit.extra_bytes() != 0
+                || !crate::resource::single_native_refresh_owner(resource, &copy)))
             || copy.ahead.load(Acquire) != DONE || copy.base != 0 || copy.pooled
             || copy.flags() & 7 != 0 || copy.host_written.load(Acquire)
             || !permit.belongs_to(copy.tiled.as_ref()?) { return None; }
@@ -734,8 +757,7 @@ impl InPlaceRestore {
             }
             let plan = staging.private_mip_upload(copied)?;
             let bytes = permit.extra_bytes().checked_add(plan.bytes)?;
-            if !charge_bytes(&INITIAL_BYTES, bytes,
-                INITIAL_LIMIT.min(crate::tiles::private_candidate_limit())) { return None; }
+            if !charge_bytes(&INITIAL_BYTES, bytes, restore_charge_limit(submission)) { return None; }
             let charge = InitialCharge(bytes);
             let (buffer, data) = host.upload_buffer(plan.bytes)?;
             if data.is_null() { return None; }
@@ -778,7 +800,9 @@ impl InPlaceRestore {
                 D3D12_RESOURCE_STATE_COPY_DEST, state)]) };
         }).ok()?;
         let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()? };
-        if INITIAL_DISABLED.load(Acquire) || !crate::tiles::private_candidate_room()
+        if INITIAL_DISABLED.load(Acquire)
+            || (!submission && !crate::tiles::private_candidate_room())
+            || (submission && !crate::resource::single_native_refresh_owner(resource, &copy))
             || copy.host_written.load(Acquire) || !staging.initial_source_current(resource) {
             return None;
         }
@@ -801,6 +825,37 @@ impl InPlaceRestore {
         }
         if !flight.signalled { INITIAL_DISABLED.store(true, Release); }
         Some(Self { flight: Some(flight) })
+    }
+
+    /// Refresh a stale private read on the very same native allocation.
+    /// A settled, serialized submission is the only caller allowed to
+    /// keep its recorded range pins. No remapping is performed here.
+    pub(crate) fn refresh_submission(resource: This, copy: Arc<HostTexture>,
+        requested: u32, proof: &crate::host::SettledPrivateSubmission<'_>) -> SubmissionRefresh {
+        use SubmissionRefresh::*;
+        if !crate::resource::single_native_refresh_owner(resource, &copy) { return Refused; }
+        let Some(tiled) = copy.tiled.as_ref() else { return Refused; };
+        let Some(permit) = tiled.begin_submission_refresh(requested, proof) else { return Refused; };
+        if let Some(flight) = Self::start(resource, copy.clone(), permit) {
+            // Only this exact private queue fence can establish safety.
+            // Timeout/failure retains all flight owners in quarantine.
+            loop {
+                match flight.status() {
+                    InitialStatus::Complete => break,
+                    InitialStatus::Failed => return Uncertain,
+                    InitialStatus::Pending => std::thread::sleep(std::time::Duration::from_millis(1)),
+                }
+            }
+            // Full source may have changed in an unrequested mip. The
+            // completed physical proof and fresh range check below are
+            // authoritative, never the mere fact that a copy was sent.
+            let _ = flight.finish(resource);
+        }
+        if crate::resource::single_native_source_current(resource, &copy, requested) {
+            Ready
+        } else {
+            Refused
+        }
     }
 
     pub(crate) fn status(&self) -> InitialStatus {

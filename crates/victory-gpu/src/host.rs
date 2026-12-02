@@ -7232,7 +7232,17 @@ impl Host {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
-            let mut uploads = list.prelude_uploads(&mut batch, &mut snapshots);
+            // A private occurrence runs alone and only after older work
+            // has landed. The fence counter and logical submission number
+            // are distinct (timed submissions can issue multiple signals).
+            // Keep the submission lock borrowed throughout refresh.
+            let settled_private = if private_spans && runs.len() == 1 && !late
+                && !crate::resource::native_title_used() && !two_queues::on()
+                && settled_private_predecessor(*submitted, unsafe { self.fence.GetCompletedValue() },
+                    this_submission - 1, FINISHED.load(Ordering::Acquire)) {
+                Some(SettledPrivateSubmission { _locked_fence: &*submitted })
+            } else { None };
+            let mut uploads = list.prelude_uploads(&mut batch, &mut snapshots, settled_private.as_ref());
             if list.prelude_refused() {
                 fail(format_args!(
                     "required sparse texture refresh failed and its ordinary descriptor fallback could not be prepared"
@@ -7894,6 +7904,26 @@ fn serial_occurrences<T, R>(runs: impl IntoIterator<Item = T>, mut submit_and_la
 }
 
 const FALLBACK_SRV: u32 = 0x40 | 0x80;
+
+/// Created only while the host submission mutex is held and the actual
+/// predecessor fence and logical landing are confirmed. The borrow cannot
+/// outlive that lock. Only one private read-only occurrence may use it.
+pub(crate) struct SettledPrivateSubmission<'a> {
+    _locked_fence: &'a u64,
+}
+
+fn settled_private_predecessor(fence: u64, completed: u64, preceding: u64, landed: u64) -> bool {
+    completed != u64::MAX && completed >= fence && landed >= preceding
+}
+
+#[test]
+fn cpu_b89_private_refresh_requires_fence_and_landing() {
+    assert!(settled_private_predecessor(9, 9, 7, 7));
+    assert!(!settled_private_predecessor(9, 8, 7, 7));
+    assert!(!settled_private_predecessor(9, 9, 7, 6));
+    assert!(!settled_private_predecessor(9, u64::MAX, 7, 7));
+    assert!(settled_private_predecessor(0, 0, 0, 0));
+}
 
 /// The first sparse binding must not occur after a conflicting ordinary
 /// use. A logical SRV read can remain deferred until a real command first
@@ -9442,7 +9472,7 @@ impl HostList {
             return false;
         }
         // The qualified one-native path must not allocate or retain an
-        // ordinary owner while its exact source and whole-chain lease
+        // ordinary owner while its exact source and requested range lease
         // remain valid. The sealed slot itself owns the guest identity.
         if pin.single_native() {
             let copy = pin.copy();
@@ -9953,7 +9983,41 @@ impl HostList {
         true
     }
 
-    fn prelude_uploads(&self, batch: &mut Batch, snapshots: &mut crate::texture::SnapshotPlan) -> Vec<(crate::texture::PreludeUpload, bool)> {
+    fn refresh_private_serial(&self, serial: u64, proof: &SettledPrivateSubmission<'_>)
+        -> crate::texture::ahead::SubmissionRefresh {
+        use crate::texture::ahead::{InPlaceRestore, SubmissionRefresh::*};
+        if !self.can_release_sparse_descriptor_pins(serial) { return Refused; }
+        let pins = {
+            let deferred = self.deferred();
+            if deferred.sparse_fallback_states.contains_key(&serial)
+                || deferred.prelude_uploads.iter().any(|upload| upload.copy.serial == serial) {
+                return Refused;
+            }
+            deferred.sparse_descriptor_pins.values().filter(|pin| pin.serial() == serial)
+                .cloned().collect::<Vec<_>>()
+        };
+        let Some(first) = pins.first() else { return Refused; };
+        let copy = first.copy();
+        let resource = first.resource();
+        let mut requested = 0;
+        for pin in &pins {
+            if !pin.single_native() || pin.resource() != resource || !Arc::ptr_eq(&pin.copy(), &copy)
+                || pin.range_mask() == 0 {
+                return Refused;
+            }
+            requested |= pin.range_mask();
+        }
+        // Only the same exact, exclusively private read-only owner may be
+        // refreshed. All views of it in this occurrence contribute demand.
+        match InPlaceRestore::refresh_submission(resource, copy, requested, proof) {
+            Ready if pins.iter().all(|pin| pin.source_current()) => Ready,
+            Ready | Refused => Refused,
+            Uncertain => Uncertain,
+        }
+    }
+
+    fn prelude_uploads(&self, batch: &mut Batch, snapshots: &mut crate::texture::SnapshotPlan,
+        settled_private: Option<&SettledPrivateSubmission<'_>>) -> Vec<(crate::texture::PreludeUpload, bool)> {
         let mut ready = Vec::new();
         let mut fallbacked = std::collections::HashSet::new();
         let mut checkpoints = std::collections::HashMap::new();
@@ -9989,6 +10053,22 @@ impl HostList {
                         || pair.copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_none()) })
             .map(|(pin, _, _)| pin.serial()).collect();
         let mut failed = stale_sparse;
+        if let Some(proof) = settled_private {
+            use crate::texture::ahead::SubmissionRefresh::*;
+            let candidates: Vec<_> = failed.iter().copied().collect();
+            for serial in candidates {
+                match self.refresh_private_serial(serial, proof) {
+                    Ready => { failed.remove(&serial); }
+                    Refused => {}
+                    Uncertain => {
+                        // A possibly issued private queue flight is not
+                        // ordinary fallback evidence. Stop this submission.
+                        self.deferred().prelude_refused = true;
+                        return ready;
+                    }
+                }
+            }
+        }
         // A refused sparse refresh can enqueue ordinary fallback uploads.
         // Prepare newly appended intents in this occurrence, keeping the
         // original recording alive for subsequent executions.
