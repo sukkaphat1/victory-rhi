@@ -460,6 +460,47 @@ fn mapping_landed(seen: u64, wanted: u64) -> bool {
     seen != u64::MAX && wanted != 0 && wanted != u64::MAX && seen >= wanted
 }
 
+// Queue order only covers operations submitted to that very queue.
+// A different queue must observe physical completion of every earlier
+// mapping of this exact native resource before issuing another one.
+fn mapping_predecessors_ready(native: usize, queue: Option<usize>,
+    pending: impl IntoIterator<Item = (usize, usize, u64, u64, bool)>) -> bool {
+    pending.into_iter().all(|(texture, owner, seen, after, failed)|
+        texture != native || (!failed && seen != u64::MAX
+            && (queue == Some(owner) || mapping_landed(seen, after))))
+}
+
+fn mapping_predecessors_locked(queues: &[MappingQueue], native: usize, queue: Option<usize>) -> bool {
+    // Query a fence only when this resource has an outstanding operation
+    // on that queue; unrelated flights must not impose an extra driver call.
+    mapping_predecessors_ready(native, queue, queues.iter().filter_map(|owner| {
+        let after = owner.flights.iter().filter(|flight|
+            flight._texture.as_raw() as usize == native).map(|flight| flight.after).max()?;
+        let seen = unsafe { owner.fence.GetCompletedValue() };
+        let address = owner.queue.as_raw() as usize;
+        Some((native, address, seen, after, owner.failed))
+    }))
+}
+
+fn native_mapping_idle(native: usize) -> bool {
+    let queues = MAPPING_QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+    mapping_predecessors_locked(&queues, native, None)
+}
+
+#[test]
+fn cpu_b88_cross_queue_mapping_requires_exact_native_predecessor_completion() {
+    let pending = [(7, 1, 3, 4, false), (8, 2, 0, 9, false)];
+    assert!(mapping_predecessors_ready(7, Some(1), pending));
+    assert!(!mapping_predecessors_ready(7, Some(2), pending));
+    assert!(!mapping_predecessors_ready(7, None, pending));
+    assert!(mapping_predecessors_ready(9, None, pending));
+    assert!(mapping_predecessors_ready(7, Some(2), [(7, 1, 4, 4, false)]));
+    assert!(mapping_predecessors_ready(7, None, [(7, 1, 4, 4, false)]));
+    assert!(!mapping_predecessors_ready(7, Some(1), [(7, 1, 4, 4, true)]));
+    assert!(!mapping_predecessors_ready(7, Some(2), [(7, 1, u64::MAX, 4, false)]));
+    assert!(!mapping_predecessors_ready(7, Some(1), [(7, 1, u64::MAX, 4, false)]));
+}
+
 fn queue_mapping(
     device: &ID3D12Device,
     queue: &ID3D12CommandQueue,
@@ -468,6 +509,9 @@ fn queue_mapping(
     record: impl FnOnce(),
 ) -> MappingResult {
     let mut queues = MAPPING_QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+    if !mapping_predecessors_locked(&queues, texture.as_raw() as usize, Some(queue.as_raw() as usize)) {
+        return MappingResult::NotSubmitted;
+    }
     let index = match queues.iter().position(|owner| owner.queue.as_raw() == queue.as_raw()) {
         Some(index) => index,
         None => {
@@ -2474,7 +2518,8 @@ impl Tiled {
             || !refresh_allowed(requested, given.pins.mask(), given.failed, given.gpu_written)
             || !self.native_attached.load(Ordering::Acquire)
             || self.held.load(Ordering::Relaxed) != self.every_level()
-            || self.card.load(Ordering::Relaxed) != 0 || self.claimed.load(Ordering::Relaxed) != 0 {
+            || self.card.load(Ordering::Relaxed) != 0 || self.claimed.load(Ordering::Relaxed) != 0
+            || !native_mapping_idle(self.native) {
             return None;
         }
         let before = self.sampleable_locked(&given);

@@ -112,6 +112,9 @@ pub(crate) struct TextureDescriptorPin {
     _identity: Option<crate::resource::TextureIdentityPin>,
     desc: Option<[u32; 10]>,
     range: Option<crate::tiles::SampleablePin>,
+    // The visible SRV range is distinct from the whole-chain private lease.
+    requested: u32,
+    single_native: bool,
 }
 
 impl TextureDescriptorPin {
@@ -121,9 +124,11 @@ impl TextureDescriptorPin {
 
     pub(crate) fn sparse(&self) -> bool { self.range.is_some() }
 
+    pub(crate) fn single_native(&self) -> bool { self.single_native }
+
     pub(crate) fn resource(&self) -> crate::object::This { self.resource as crate::object::This }
 
-    pub(crate) fn range_mask(&self) -> u32 { self.range.as_ref().map_or(0, |range| range.mask()) }
+    pub(crate) fn range_mask(&self) -> u32 { self.requested }
 
     /// Describe the very same SRV on the exact paired full ordinary
     /// allocation. This is geometry/format proof, not content readiness:
@@ -153,8 +158,11 @@ impl TextureDescriptorPin {
     /// A SampleablePin protects physical tile reuse, not title-memory writes
     /// that occur after this descriptor was recorded.
     pub(crate) fn source_current(&self) -> bool {
-        self.sparse()
-            && crate::resource::sparse_source_current(self.resource(), &self.copy, self.range_mask())
+        self.sparse() && if self.single_native {
+            crate::resource::single_native_source_current(self.resource(), &self.copy, self.range_mask())
+        } else {
+            crate::resource::sparse_source_current(self.resource(), &self.copy, self.range_mask())
+        }
     }
 
     pub(crate) fn current(&self, view: &View) -> bool {
@@ -171,7 +179,7 @@ impl TextureDescriptorPin {
             && match (&self.copy.tiled, &self.range) {
                 (None, None) => true,
                 (Some(tiled), Some(range)) => range.belongs_to(tiled)
-                    && range.mask() != 0
+                    && private_srv_lease(self.requested, range.mask(), tiled.every_level(), self.single_native)
                     && tiled.completed_sampleable_mask() & range.mask() == range.mask()
                     && self.source_current(),
                 _ => false,
@@ -4376,7 +4384,7 @@ impl HostHeap {
             let view = View::Shader(old.resource, old.desc);
             let pin = std::sync::Arc::new(TextureDescriptorPin {
                 copy: ordinary.clone(), resource: old.resource, _identity: None,
-                desc: old.desc, range: None,
+                desc: old.desc, range: None, requested: 0, single_native: false,
             });
             // The paired guest lease belongs to the owning recording's
             // required prelude. Previous occurrences have landed before
@@ -4412,7 +4420,8 @@ impl HostHeap {
         {
             return Err(());
         }
-        let Some((kept, serial, pin)) = make_sparse_capture_for(view, self.at(index)) else {
+        let Some((kept, serial, pin)) = make_single_native_capture_for(view, self.at(index))
+            .or_else(|| make_sparse_capture_for(view, self.at(index))) else {
             return Err(());
         };
         let resource = Some(kept);
@@ -6135,6 +6144,62 @@ fn make_sparse_capture_for(
     make_twinned_capture_for(view, at, None, None, false, true, &mut None)
 }
 
+/// Only the private-table entry point may obtain a sole native owner.
+/// Acquire the full guest chain first, then derive the exact visible SRV
+/// from that pinned native geometry, without acquiring an ordinary owner.
+fn make_single_native_capture_for(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<(Kept, Option<u64>, Option<std::sync::Arc<TextureDescriptorPin>>)> {
+    let View::Shader(resource, desc) = view else { return None; };
+    if !shader_view_is_texture(*desc) { return None; }
+    let resource = *resource as crate::object::This;
+    let identity = crate::resource::pin_texture_identity_live(resource)?;
+    let all = crate::resource::single_native_mip_mask(resource)?;
+    let (copy, range) = crate::resource::single_native_read_copy(resource, all)?;
+    let tiled = copy.tiled.as_ref()?;
+    let own = unsafe { copy.texture.GetDesc() };
+    let mut native_desc = desc.as_ref().map(srv_desc);
+    if !fits(&copy.texture, native_desc.as_mut().map(|d| &mut d.Format), false) {
+        return None;
+    }
+    let requested = sparse_srv_range(&own, native_desc.as_ref())?;
+    if all != tiled.every_level() || !range.belongs_to(tiled)
+        || !private_srv_lease(requested, range.mask(), all, true) {
+        return None;
+    }
+    let pin = std::sync::Arc::new(TextureDescriptorPin {
+        copy: copy.clone(), resource: resource as usize, _identity: Some(identity),
+        desc: *desc, range: Some(range), requested, single_native: true,
+    });
+    if !pin.current(view) { return None; }
+    let device = &host()?.device;
+    unsafe { device.CreateShaderResourceView(&copy.texture,
+        native_desc.as_ref().map(std::ptr::from_ref), at); }
+    Some((Some(copy.texture.clone()), Some(copy.serial), Some(pin)))
+}
+
+fn private_srv_lease(requested: u32, held: u32, all: u32, single_native: bool) -> bool {
+    requested != 0 && requested & !all == 0 && if single_native {
+        held == all
+    } else {
+        held == requested
+    }
+}
+
+#[test]
+fn cpu_b88_private_srv_visible_range_is_distinct_from_whole_chain_lease() {
+    let all = 0b111111;
+    let requested = 0b001100;
+    assert!(private_srv_lease(requested, all, all, true));
+    assert!(!private_srv_lease(requested, requested, all, true));
+    assert!(!private_srv_lease(requested, all & !1, all, true));
+    assert!(!private_srv_lease(0b1000000, all, all, true));
+    assert!(!private_srv_lease(0, all, all, true));
+    assert!(private_srv_lease(requested, requested, all, false));
+    assert!(!private_srv_lease(requested, all, all, false));
+}
+
 fn make_twinned_capture_for(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -6506,6 +6571,7 @@ pub(crate) fn sparse_view_candidate(view: &View) -> bool {
         && ahead_view_resource(view).is_some_and(|resource| {
             let (ordinary, sparse) = crate::resource::descriptor_generations(resource);
             sparse.is_some() || ordinary.is_some_and(|(_, base)| base == 0)
+                || crate::resource::single_native_mip_mask(resource).is_some()
         })
 }
 
@@ -6779,10 +6845,11 @@ fn make_twinned_record(
                     from_base(desc, copy.base);
                 }
                 let identity = range.as_ref().and_then(|_| identity.take());
+                let requested = range.as_ref().map_or(0, |range| range.mask());
                 let pin = std::sync::Arc::new(TextureDescriptorPin { copy: copy.clone(), resource: resource as usize, _identity: identity, desc: match view {
                     View::Shader(_, desc) => *desc,
                     _ => unreachable!("texture view resolved above"),
-                }, range });
+                }, range, requested, single_native: false });
                 if !pin.current(view) {
                     return None;
                 }

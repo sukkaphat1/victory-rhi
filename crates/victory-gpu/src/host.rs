@@ -9441,6 +9441,25 @@ impl HostList {
         if !pin.sparse() {
             return false;
         }
+        // The qualified one-native path must not allocate or retain an
+        // ordinary owner while its exact source and whole-chain lease
+        // remain valid. The sealed slot itself owns the guest identity.
+        if pin.single_native() {
+            let copy = pin.copy();
+            let key = Arc::as_ptr(&copy) as usize;
+            let state = self.states.lock().unwrap_or_else(|e| e.into_inner())
+                .get(&key).map(|(first, last, _)| (*first, *last));
+            let compatible = {
+                let deferred = self.deferred();
+                !deferred.sparse_fallback_states.contains_key(&pin.serial())
+                    && sparse_fallback_binding_compatible(state,
+                        deferred.texture_state_changes.contains(&key),
+                        deferred.snapshot_writes.contains_key(&pin.serial())
+                            || deferred.texture_written.contains_key(&pin.serial())
+                            || deferred.reserved_writes.contains_key(&pin.serial()))
+            };
+            return compatible && pin.source_current();
+        }
         let resource = pin.resource();
         let Some(copy) = crate::resource::existing_ordinary_copy(resource) else { return false; };
         if copy.tiled.is_some() || copy.base != 0 || copy.pooled || !copy.ahead_committed
@@ -9486,9 +9505,22 @@ impl HostList {
     /// entry point. Ordinary-only lists retain their original first-use
     /// behavior; the hard-closed sparse gate avoids a new hot-path lock.
     fn has_logical_fallback_read(&self, copy: &Arc<crate::resource::HostTexture>) -> bool {
-        crate::descriptor::host::reserved_view_admission()
-            && self.deferred().sparse_fallback_states.values()
-                .any(|pair| Arc::ptr_eq(&pair.copy, copy))
+        if !crate::descriptor::host::reserved_view_admission() || copy.tiled.is_some() {
+            return false;
+        }
+        let private = {
+            let deferred = self.deferred();
+            if deferred.sparse_fallback_states.values().any(|pair| Arc::ptr_eq(&pair.copy, copy)) {
+                return true;
+            }
+            deferred.sparse_descriptor_pins.values().filter(|pin| pin.single_native())
+                .cloned().collect::<Vec<_>>()
+        };
+        // A later real ordinary command can materialize the fallback.
+        // Preserve the earlier logical SRV initial state in that
+        // command's barrier, without retaining the fallback beforehand.
+        // The cloned pins keep each guest registered across the lookup.
+        private.iter().any(|pin| crate::resource::is_current_copy(pin.resource(), copy))
     }
 
     /// A closed list either has an actual initial SRV state (possibly
@@ -9821,13 +9853,36 @@ impl HostList {
         // Discover every exact slot, check geometry and ordinary state,
         // and arrange the required ordinary upload BEFORE touching any
         // immutable descriptor. The paired native copy is already owned;
-        // generic admission/reconstruction is unnecessary here.
-        let (spans, expected, pair) = {
+        // a sole private generation must explicitly materialize its exact
+        // ordinary recovery candidate before any of these checks can pass.
+        let (spans, expected, pair, pins) = {
             let deferred = self.deferred();
             let expected: std::collections::HashSet<usize> = deferred.sparse_descriptor_pins.iter()
                 .filter_map(|(&key, pin)| (pin.serial() == serial).then_some(key)).collect();
-            let pair = deferred.sparse_fallback_states.get(&serial).cloned()?;
-            (deferred.private_spans.clone(), expected, pair)
+            let pins = deferred.sparse_descriptor_pins.values()
+                .filter(|pin| pin.serial() == serial).cloned().collect::<Vec<_>>();
+            let pair = deferred.sparse_fallback_states.get(&serial).cloned();
+            (deferred.private_spans.clone(), expected, pair, pins)
+        };
+        if !self.can_release_sparse_descriptor_pins(serial) { return None; }
+        let first = pins.first()?;
+        let sparse = first.copy();
+        if pins.iter().any(|pin| pin.resource() != first.resource()
+            || pin.single_native() != first.single_native() || !Arc::ptr_eq(&pin.copy(), &sparse)) {
+            return None;
+        }
+        let pair = match pair {
+            Some(pair) if !first.single_native() => pair,
+            None if first.single_native() => {
+                let resource = first.resource();
+                // Exact private generation only; this may allocate a
+                // committed ordinary owner but cannot retire the private
+                // owner while any sealed consumer still holds it.
+                let copy = crate::resource::materialize_single_native_ordinary(resource, &sparse)?;
+                let identity = Arc::new(crate::resource::pin_texture_identity(resource, &copy)?);
+                SparseFallbackState { resource: resource as usize, copy, _identity: identity }
+            }
+            _ => return None,
         };
         let read_state = self.ordinary_fallback_read_state(&pair)?;
         if !crate::resource::is_current_copy(pair.resource as crate::object::This, &pair.copy)
@@ -9928,10 +9983,10 @@ impl HostList {
         };
         let stale_sparse: std::collections::HashSet<u64> = sparse.into_iter()
             .filter(|(pin, pair, ordinary_conflict)| *ordinary_conflict || !pin.source_current()
-                || pair.as_ref().is_none_or(|pair|
+                || if pin.single_native() { pair.is_some() } else { pair.as_ref().is_none_or(|pair|
                     !crate::resource::is_current_copy(pair.resource as crate::object::This, &pair.copy)
                         || pair.copy.host_written.load(Ordering::Acquire)
-                        || pair.copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_none()))
+                        || pair.copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_none()) })
             .map(|(pin, _, _)| pin.serial()).collect();
         let mut failed = stale_sparse;
         // A refused sparse refresh can enqueue ordinary fallback uploads.

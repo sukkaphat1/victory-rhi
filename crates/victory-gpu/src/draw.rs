@@ -2237,8 +2237,39 @@ impl State {
         heap.host().map_or(!crate::tiles::sparse_policy_enabled(), |host| host.ordinary_static_ready(heap))
     }
 
+    /// Only a draw with a complete runtime table routing proof can avoid
+    /// materializing the ordinary shared heap. Every shader-visible table
+    /// must receive a fresh private span; unknown roots and native title
+    /// descriptor snapshots retain the ordinary heap path.
+    fn private_srv_draw(&self, p: &HostPipeline, compute: bool) -> bool {
+        if !crate::tiles::sparse_policy_enabled()
+            || crate::resource::native_title_used()
+            || !sparse_draw_complete(p.stages.iter().map(|stage| &stage.translated().sparse_read))
+            || !p.stages.iter().any(|stage| !stage.translated().tables.groups.is_empty()) {
+            return false;
+        }
+        p.stages.iter().all(|stage| {
+            let t = stage.translated();
+            stage.root_cbvs.is_empty() && stage.root_srvs.is_empty() && stage.root_uavs.is_empty()
+                && (t.tables.groups.is_empty() || stage.user_data.is_some())
+                && t.host.user_data.iter().all(|u| match u.root {
+                    RootType::Table => t.tables.groups.iter().any(|group| group.slot == u.slot),
+                    RootType::Other(_) => false,
+                    _ => true,
+                })
+                && t.tables.groups.iter().all(|group| {
+                    group.sparse_read_safe
+                        && t.host.user_data.iter().any(|u| u.root == RootType::Table && u.slot == group.slot)
+                        && matches!(self.roots_ref(compute).get(usize::from(group.slot)),
+                            Some(Root::Table(table)) if self.heap_of(*table).is_some_and(|heap|
+                                !heap.samplers() && (*table - heap.start) % 32 == 0 && heap.host().is_some()))
+                })
+        })
+    }
+
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
-        if !self.ordinary_heap_ready() { return false; }
+        let private_draw = self.private_srv_draw(p, compute);
+        if !private_draw && !self.ordinary_heap_ready() { return false; }
         list.begin_native_binding();
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
@@ -2250,7 +2281,9 @@ impl State {
             tracing::warn!("native-dependent bake texture selection needs command-position GPU discovery");
             return false;
         }
-        self.early_textures(list, p, compute);
+        // Speculative ordinary publication is unnecessary for an
+        // exclusively private SRV draw.
+        if !private_draw { self.early_textures(list, p, compute); }
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
@@ -2268,7 +2301,7 @@ impl State {
         let host_heaps = self.heaps.map(|h| {
             if h == 0 { None } else { crate::descriptor::heap(h as This).host() }
         });
-        if !self.ordinary_heap_ready() { return false; }
+        if !private_draw && !self.ordinary_heap_ready() { return false; }
         let identities = host_heaps.map(|h| h.map_or(0, |h| h.id()));
         if !self.host_heaps_set || self.host_heaps != identities {
             let mut view_heap: Option<ID3D12DescriptorHeap> = None;
@@ -2347,7 +2380,7 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables(list, &t.tables, compute, sparse_draw_safe);
+            let made = self.tables(list, &t.tables, compute, sparse_draw_safe, private_draw);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -2557,7 +2590,7 @@ impl State {
                 }
             }
         }
-        if !self.ordinary_heap_ready() { return false; }
+        if !private_draw && !self.ordinary_heap_ready() { return false; }
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
         list.twins_written();
@@ -5298,12 +5331,13 @@ impl State {
         plan: &TablePlan,
         compute: bool,
         sparse_draw_safe: bool,
+        private_draw: bool,
     ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
-            let needs_snapshot = group.has_cbv
+            let needs_snapshot = private_draw || group.has_cbv
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
@@ -5354,16 +5388,20 @@ impl State {
                 continue;
             }
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                if private_draw { made.push((slot, u32::MAX)); return made; }
                 continue;
             };
             let entries = &group.entries;
             let Some(heap) = self.heap_of(table) else {
+                if private_draw { made.push((slot, u32::MAX)); return made; }
                 continue;
             };
             if heap.samplers() || (table - heap.start) % 32 != 0 {
+                if private_draw { made.push((slot, u32::MAX)); return made; }
                 continue;
             }
             let Some(host) = heap.host() else {
+                if private_draw { made.push((slot, u32::MAX)); return made; }
                 continue;
             };
             let mut selected: Vec<u32> = group
@@ -5422,6 +5460,10 @@ impl State {
                 && crate::descriptor::host::reserved_view_admission()
                 && native_views.is_none()
                 && !native_snapshot;
+            if private_draw && !sparse_table {
+                made.push((slot, u32::MAX));
+                return made;
+            }
             let (key, mut strict, mut reserved_refused, records, current_serials) = {
                 let mut h = RecordHash::default();
                 let mut strict = false;
@@ -5819,7 +5861,7 @@ impl State {
                         // place as the texture pass would have made it,
                         // for a shader that picks it by index all the same.
                         if let Some(title) = title_first
-                            && texture_pin
+                            && texture_pin && !sparse
                         {
                             host.texture_slot_tabled(title + k, kind.is_some() && !recovering);
                             if kind.is_some() {
