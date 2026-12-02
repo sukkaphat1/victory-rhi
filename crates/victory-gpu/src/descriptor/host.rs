@@ -112,6 +112,9 @@ pub(crate) struct TextureDescriptorPin {
     _identity: Option<crate::resource::TextureIdentityPin>,
     desc: Option<[u32; 10]>,
     range: Option<crate::tiles::SampleablePin>,
+    // A sealed private recording may demand missing mips, but this
+    // reservation is NOT evidence that the native resource is sampleable.
+    pending: Option<crate::tiles::DemandPin>,
     // The exact visible SRV range, independently checked against its lease.
     requested: u32,
     single_native: bool,
@@ -122,7 +125,9 @@ impl TextureDescriptorPin {
 
     pub(crate) fn copy(&self) -> std::sync::Arc<crate::resource::HostTexture> { self.copy.clone() }
 
-    pub(crate) fn sparse(&self) -> bool { self.range.is_some() }
+    pub(crate) fn sparse(&self) -> bool { self.range.is_some() || self.pending.is_some() }
+
+    pub(crate) fn pending(&self) -> bool { self.pending.is_some() }
 
     pub(crate) fn single_native(&self) -> bool { self.single_native }
 
@@ -158,6 +163,7 @@ impl TextureDescriptorPin {
     /// A SampleablePin protects physical tile reuse, not title-memory writes
     /// that occur after this descriptor was recorded.
     pub(crate) fn source_current(&self) -> bool {
+        if self.pending() && !self.pending_owner_current() { return false; }
         self.sparse() && if self.single_native {
             crate::resource::single_native_source_current(self.resource(), &self.copy, self.range_mask())
         } else {
@@ -165,7 +171,27 @@ impl TextureDescriptorPin {
         }
     }
 
+    fn pending_owner_current(&self) -> bool {
+        self.single_native && self.range.is_none() && self._identity.is_some()
+            && self.pending.as_ref().zip(self.copy.tiled.as_ref()).is_some_and(|(range, tiled)|
+                range.belongs_to(tiled) && private_srv_lease(self.requested, range.mask(), tiled.every_level()))
+            && crate::resource::single_native_refresh_owner(self.resource(), &self.copy)
+    }
+
+    /// Only the fresh private-table seal path may use this weaker proof.
+    /// A pending owner is deliberately never returned by generic current().
+    pub(crate) fn private_recording_eligible(&self) -> bool {
+        if self.pending() { self.pending_owner_current() } else { self.source_current() }
+    }
+
+    pub(crate) fn private_recording_current(&self, view: &View) -> bool {
+        if !self.pending() { return self.current(view); }
+        matches!(view, View::Shader(resource, desc) if *resource == self.resource && *desc == self.desc)
+            && self.pending_owner_current()
+    }
+
     pub(crate) fn current(&self, view: &View) -> bool {
+        if self.pending() { return false; }
         let desc = match view {
             View::Shader(_, desc) => *desc,
             View::Placed(false, resource, desc) if resource[0] != 1 => desc[..10].try_into().ok(),
@@ -199,6 +225,13 @@ struct SlotOwner {
 pub(crate) struct OrdinarySpanSlot {
     index: u32,
     pub(crate) old: std::sync::Arc<TextureDescriptorPin>,
+    desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
+}
+
+pub(crate) struct PendingSpanSlot {
+    index: u32,
+    pub(crate) old: std::sync::Arc<TextureDescriptorPin>,
+    pub(crate) new: std::sync::Arc<TextureDescriptorPin>,
     desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
 }
 
@@ -4356,6 +4389,88 @@ impl HostHeap {
         Ok(slots)
     }
 
+    /// Inspect the sealed private span without treating a demand lease as
+    /// a sampleable descriptor. The submitter compares the exact set of
+    /// pending owners against its recording before issuing any commands.
+    pub(crate) fn pending_pins_in_span(&self, first: u32, count: u32, version: u64)
+        -> Option<Vec<std::sync::Arc<TextureDescriptorPin>>> {
+        use windows::core::Interface;
+        if !self.private_span_current(first, count, version) { return None; }
+        let mut pending = Vec::new();
+        for index in first..first.checked_add(count)? {
+            let owner = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pin) = owner.texture.as_ref().filter(|pin| pin.pending()) {
+                if !owner.resource.as_ref().is_some_and(|native| native.as_raw() == pin.copy.texture.as_raw()) {
+                    return None;
+                }
+                pending.push(pin.clone());
+            }
+        }
+        Some(pending)
+    }
+
+    /// Acquire all replacement sampleable leases before any null
+    /// placeholder becomes a real SRV. The old demand remains held.
+    pub(crate) fn plan_pending_in_span(&self, first: u32, count: u32, version: u64)
+        -> Option<Vec<PendingSpanSlot>> {
+        use windows::core::Interface;
+        if !self.private_span_current(first, count, version) { return None; }
+        let mut slots = Vec::new();
+        for index in first..first.checked_add(count)? {
+            let old = {
+                let owner = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(pin) = owner.texture.as_ref().filter(|pin| pin.pending()) else { continue; };
+                if !owner.resource.as_ref().is_some_and(|native| native.as_raw() == pin.copy.texture.as_raw()) {
+                    return None;
+                }
+                pin.clone()
+            };
+            if !old.source_current() { return None; }
+            let copy = old.copy();
+            let tiled = copy.tiled.as_ref()?;
+            let range = tiled.pin_sampleable(old.requested)?;
+            let identity = crate::resource::pin_texture_identity_live(old.resource())?;
+            let mut desc = old.desc.as_ref().map(srv_desc);
+            let shape = crate::resource::single_native_view_shape(old.resource())?;
+            let own = unsafe { copy.texture.GetDesc() };
+            if !fits(&copy.texture, desc.as_mut().map(|d| &mut d.Format), false)
+                || !fallback_srv_geometry(&shape, &own, desc.as_ref(), old.requested)
+                || !range.belongs_to(tiled)
+                || !private_srv_lease(old.requested, range.mask(), tiled.every_level()) { return None; }
+            let new = std::sync::Arc::new(TextureDescriptorPin {
+                copy, resource: old.resource, _identity: Some(identity), desc: old.desc,
+                range: Some(range), pending: None, requested: old.requested, single_native: true,
+            });
+            if !new.source_current() { return None; }
+            slots.push(PendingSpanSlot { index, old, new, desc });
+        }
+        Some(slots)
+    }
+
+    pub(crate) fn promote_pending_in_span(&self, first: u32, count: u32, version: u64,
+        slots: &[PendingSpanSlot]) -> bool {
+        let Some(end) = first.checked_add(count) else { return false; };
+        if !self.private_span_current(first, count, version) { return false; }
+        let Some(host) = host() else { return false; };
+        if slots.iter().any(|slot| slot.index < first || slot.index >= end
+            || !self.kept.get(slot.index as usize).is_some_and(|owner|
+                owner.lock().unwrap_or_else(|e| e.into_inner()).texture.as_ref()
+                    .is_some_and(|pin| std::sync::Arc::ptr_eq(pin, &slot.old)))
+            || !slot.new.source_current()) { return false; }
+        for slot in slots {
+            let mut owner = self.kept[slot.index as usize].lock().unwrap_or_else(|e| e.into_inner());
+            // The exact private span is exclusively owned by this
+            // settled recording; no prior occurrence is in flight.
+            unsafe { host.device.CreateShaderResourceView(&slot.new.copy.texture,
+                slot.desc.as_ref().map(std::ptr::from_ref), self.at(slot.index)); }
+            self.put(slot.index);
+            self.twin_made(slot.index, false);
+            self.write_stride(slot.index, view_stride_word(&View::Shader(slot.new.resource, slot.new.desc)));
+            owner.texture = Some(slot.new.clone());
+        }
+        true
+    }
+
     pub(crate) fn rewrite_ordinary_in_span(
         &self,
         first: u32,
@@ -4384,7 +4499,7 @@ impl HostHeap {
             let view = View::Shader(old.resource, old.desc);
             let pin = std::sync::Arc::new(TextureDescriptorPin {
                 copy: ordinary.clone(), resource: old.resource, _identity: None,
-                desc: old.desc, range: None, requested: 0, single_native: false,
+                desc: old.desc, range: None, pending: None, requested: 0, single_native: false,
             });
             // The paired guest lease belongs to the owning recording's
             // required prelude. Previous occurrences have landed before
@@ -4670,6 +4785,14 @@ impl HostHeap {
     pub(crate) fn texture_pin(&self, index: u32, view: &View) -> Option<std::sync::Arc<TextureDescriptorPin>> {
         let pin = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).texture.clone()?;
         pin.current(view).then_some(pin)
+    }
+
+    /// A pending descriptor can only transfer into a fresh private span.
+    /// It cannot be reused by ordinary, cached or shared table consumers.
+    pub(crate) fn private_sparse_texture_pin(&self, index: u32, view: &View) -> Option<std::sync::Arc<TextureDescriptorPin>> {
+        if index < self.count || !self.writable_slot(index) { return None; }
+        let pin = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).texture.clone()?;
+        (pin.sparse() && pin.private_recording_current(view)).then_some(pin)
     }
 
     /// Reuse only when the copied descriptor still names the current
@@ -6161,25 +6284,51 @@ fn make_single_native_capture_for(
     let all = sparse_srv_range(&shape, None)?;
     let mut native_desc = desc.as_ref().map(srv_desc);
     let requested = sparse_srv_range(&shape, native_desc.as_ref())?;
-    let (copy, range) = crate::resource::single_native_read_copy(resource, requested)?;
+    let (copy, range, pending) = if let Some((copy, range)) =
+        crate::resource::single_native_read_copy(resource, requested) {
+        (copy, Some(range), None)
+    } else {
+        let (copy, demand) = crate::resource::single_native_pending_copy(resource, requested)?;
+        (copy, None, Some(demand))
+    };
     let tiled = copy.tiled.as_ref()?;
     let own = unsafe { copy.texture.GetDesc() };
     if !fits(&copy.texture, native_desc.as_mut().map(|d| &mut d.Format), false) {
         return None;
     }
-    if all != tiled.every_level() || !range.belongs_to(tiled)
+    let exact_lease = match (&range, &pending) {
+        (Some(range), None) => range.belongs_to(tiled) && private_srv_lease(requested, range.mask(), all),
+        (None, Some(demand)) => demand.belongs_to(tiled) && private_srv_lease(requested, demand.mask(), all),
+        _ => false,
+    };
+    if all != tiled.every_level() || !exact_lease
         || !fallback_srv_geometry(&shape, &own, native_desc.as_ref(), requested)
-        || !private_srv_lease(requested, range.mask(), all) {
+    {
         return None;
     }
     let pin = std::sync::Arc::new(TextureDescriptorPin {
         copy: copy.clone(), resource: resource as usize, _identity: Some(identity),
-        desc: *desc, range: Some(range), requested, single_native: true,
+        desc: *desc, range, pending, requested, single_native: true,
     });
-    if !pin.current(view) { return None; }
+    if !pin.private_recording_current(view) { return None; }
     let device = &host()?.device;
-    unsafe { device.CreateShaderResourceView(&copy.texture,
-        native_desc.as_ref().map(std::ptr::from_ref), at); }
+    if pin.pending() {
+        // Keep native identity only as metadata. A pending view must
+        // never become a real SRV until settled submission promotes it.
+        if let Some(words) = desc {
+            null_like(words, at);
+        } else if own.DepthOrArraySize > 1 {
+            // A default view of an array is a Texture2DArray, not 2D.
+            let mut words = [0u32; 10];
+            words[1] = D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 as u32;
+            null_like(&words, at);
+        } else {
+            null_view(at);
+        }
+    } else {
+        unsafe { device.CreateShaderResourceView(&copy.texture,
+            native_desc.as_ref().map(std::ptr::from_ref), at); }
+    }
     Some((Some(copy.texture.clone()), Some(copy.serial), Some(pin)))
 }
 
@@ -6848,7 +6997,7 @@ fn make_twinned_record(
                 let pin = std::sync::Arc::new(TextureDescriptorPin { copy: copy.clone(), resource: resource as usize, _identity: identity, desc: match view {
                     View::Shader(_, desc) => *desc,
                     _ => unreachable!("texture view resolved above"),
-                }, range, requested, single_native: false });
+                }, range, pending: None, requested, single_native: false });
                 if !pin.current(view) {
                     return None;
                 }

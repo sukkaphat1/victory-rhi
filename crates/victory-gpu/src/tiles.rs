@@ -1163,6 +1163,7 @@ struct Given {
     private_levels: Option<Box<[crate::texture::Digest; 16]>>,
     gpu_written: bool,
     pins: MipPins,
+    pending_pins: MipPins,
     refreshing: u32,
     restoring: bool,
     reservation: MappingSlot,
@@ -1276,7 +1277,7 @@ impl MappingReservation {
             return RequiredMapping::Refused;
         }
         if let Some(held) = stamp.upload_held {
-            if !refresh_allowed(held, given.pins.mask(), given.failed, given.gpu_written)
+            if !refresh_allowed(held, given.pins.mask() | given.pending_pins.mask(), given.failed, given.gpu_written)
                 || held | owner.card.load(Ordering::Relaxed) != stamp.requested
             {
                 return RequiredMapping::Refused;
@@ -1352,6 +1353,26 @@ impl Drop for SampleablePin {
     }
 }
 
+/// A sealed private slot's demand, NOT evidence of initialized native
+/// data. The slot remains a null placeholder until the exact submission
+/// restores and validates its range. It protects already mapped siblings
+/// and excludes any non-submission refresh until the reservation retires.
+pub(crate) struct DemandPin {
+    owner: Arc<Tiled>,
+    mask: u32,
+}
+
+impl DemandPin {
+    pub(crate) fn mask(&self) -> u32 { self.mask }
+    pub(crate) fn belongs_to(&self, owner: &Arc<Tiled>) -> bool { Arc::ptr_eq(&self.owner, owner) }
+}
+
+impl Drop for DemandPin {
+    fn drop(&mut self) {
+        self.owner.given.lock().unwrap_or_else(|e| e.into_inner()).pending_pins.release(self.mask);
+    }
+}
+
 /// A captured full-mip source is allowed to overwrite the reserved native
 /// identity only if all already-published mip pins have source coverage.
 /// New publications are excluded during assembly and queue submission.
@@ -1385,13 +1406,18 @@ pub(crate) struct RestorePermit {
     prior_levels: Option<Box<[crate::texture::Digest; 16]>>,
     mapped: bool,
     // Only the serialized, settled private submission may refresh
-    // already-resident bytes while recorded descriptor leases survive.
+    // or expand mapped coverage while recorded descriptor leases survive.
     // A background restore always requires zero pins.
     submission: bool,
+    required: bool,
 }
 
 fn restore_pins_allowed(submission: bool, before: u32, coverage: u32, pinned: u32) -> bool {
-    pinned == 0 || (submission && before == coverage && pinned & !before == 0)
+    if submission {
+        before & !coverage == 0 && pinned & !before == 0
+    } else {
+        pinned == 0
+    }
 }
 
 impl RestorePermit {
@@ -1399,8 +1425,10 @@ impl RestorePermit {
     pub(crate) fn extra_bytes(&self) -> u64 { self.extra_bytes }
     pub(crate) fn changes_mapping(&self) -> bool { self.before != self.coverage }
     pub(crate) fn submission_refresh(&self) -> bool { self.submission }
-    fn pins_allowed(&self, pinned: u32) -> bool {
+    pub(crate) fn required_restore(&self) -> bool { self.required }
+    fn pins_allowed(&self, pinned: u32, pending: u32) -> bool {
         restore_pins_allowed(self.submission, self.before, self.coverage, pinned)
+            && (self.submission || pending == 0)
     }
     pub(crate) fn needs_copy(&self, digest: crate::texture::Digest) -> bool {
         self.changes_mapping() || digest != self.prior_digest
@@ -1429,7 +1457,7 @@ impl RestorePermit {
             return false;
         }
         let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
-        if !given.restoring || given.refreshing != 1 || !self.pins_allowed(given.pins.mask())
+        if !given.restoring || given.refreshing != 1 || !self.pins_allowed(given.pins.mask(), given.pending_pins.mask())
             || given.gpu_written || given.failed || given.reservation.active.is_some()
             || self.owner.sampleable_locked(&given) != self.before
             || !given.snapshot.is_some_and(|proof| proof.digest == self.prior_digest) {
@@ -1446,7 +1474,7 @@ impl RestorePermit {
     pub(crate) fn map(&mut self, queue: &ID3D12CommandQueue, device: &ID3D12Device,
         texture: &ID3D12Resource) -> RequiredMapping {
         let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
-        if self.mapped || !given.restoring || given.refreshing != 1 || !self.pins_allowed(given.pins.mask())
+        if self.mapped || !given.restoring || given.refreshing != 1 || !self.pins_allowed(given.pins.mask(), given.pending_pins.mask())
             || given.gpu_written || given.failed || given.reservation.active.is_some()
             || !self.owner.matches_native(texture)
             || self.owner.sampleable_locked(&given) != self.before {
@@ -1475,7 +1503,7 @@ impl RestorePermit {
         let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
         let all = self.owner.every_level();
         if !self.mapped || !given.restoring || given.refreshing != 1 || given.failed || given.gpu_written
-            || given.reservation.active.is_some() || !self.pins_allowed(given.pins.mask())
+            || given.reservation.active.is_some() || !self.pins_allowed(given.pins.mask(), given.pending_pins.mask())
             || given.snapshot.is_some() || given.initialized.ordered() != 0
             || self.owner.held.load(Ordering::Relaxed) != all
             || self.owner.card.load(Ordering::Relaxed) != 0
@@ -1842,6 +1870,7 @@ impl Tiled {
                 private_levels: None,
                 gpu_written: false,
                 pins: MipPins::default(),
+                pending_pins: MipPins::default(),
                 refreshing: 0,
                 restoring: false,
                 reservation: MappingSlot::default(),
@@ -1906,7 +1935,7 @@ impl Tiled {
     ) -> (bool, bool) {
         let held = held & self.every_level();
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        if given.restoring || given.reservation.active.is_some() { return (false, true); }
+        if given.restoring || given.reservation.active.is_some() || given.pending_pins.mask() != 0 { return (false, true); }
         self.held.store(held, Ordering::Relaxed);
         let card = self.card.load(Ordering::Relaxed);
         let named = held | card;
@@ -1927,7 +1956,7 @@ impl Tiled {
     pub(crate) fn uploaded_checked_on(&self, queue: &ID3D12CommandQueue, device: &ID3D12Device,
         texture: &ID3D12Resource, held: u32, room: bool) -> RequiredMapping {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        if given.restoring { return RequiredMapping::Refused; }
+        if given.restoring || given.pending_pins.mask() != 0 { return RequiredMapping::Refused; }
         let card = self.card.load(Ordering::Relaxed);
         let named = held | card;
         match self.map_required_locked(&mut given, queue, device, texture, named, card, room) {
@@ -1952,7 +1981,7 @@ impl Tiled {
     pub(crate) fn map_required_checked_on(&self, queue: &ID3D12CommandQueue, device: &ID3D12Device,
         texture: &ID3D12Resource, requested: u32, required: u32, room: bool) -> RequiredMapping {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        if given.restoring { return RequiredMapping::Refused; }
+        if given.restoring || given.pending_pins.mask() != 0 { return RequiredMapping::Refused; }
         self.map_required_locked(&mut given, queue, device, texture, requested, required, room)
     }
 
@@ -1982,7 +2011,7 @@ impl Tiled {
         let Some(host) = host() else { return Err(self.unavailable_mapping()); };
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         if given.failed { return Err(RequiredMapping::Uncertain); }
-        if given.restoring || given.reservation.active.is_some() || !self.matches_native(texture) {
+        if given.restoring || given.reservation.active.is_some() || given.pending_pins.mask() != 0 || !self.matches_native(texture) {
             return Err(RequiredMapping::Refused);
         }
         if let Some(held) = upload_held {
@@ -2033,7 +2062,7 @@ impl Tiled {
     pub(crate) fn card_wrote_checked(&self, texture: &ID3D12Resource, levels: u32) -> RequiredMapping {
         let Some(host) = host() else { return self.unavailable_mapping(); };
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        if given.restoring { return RequiredMapping::Refused; }
+        if given.restoring || given.pending_pins.mask() != 0 { return RequiredMapping::Refused; }
         match self.map_required_locked(&mut given, host.queue(), &host.device, texture, levels, levels, true) {
             RequiredMapping::Ready { mapped, changed } => {
                 let card = self.card.fetch_or(levels, Ordering::Relaxed) | levels;
@@ -2201,7 +2230,7 @@ impl Tiled {
     ) -> bool {
         let levels = levels & self.every_level();
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        if given.restoring || given.reservation.active.is_some() { return false; }
+        if given.restoring || given.reservation.active.is_some() || given.pending_pins.mask() != 0 { return false; }
         let prev = self.card.load(Ordering::Relaxed);
         let changed = self.give_locked(
             &mut given,
@@ -2346,7 +2375,7 @@ impl Tiled {
             || given.failed || given.upload_fence.is_some() || given.initial_after.is_some()
             || given.snapshot.is_some() || given.initialized.ordered() != 0
             || given.gpu_written || given.refreshing != 0 || given.reservation.active.is_some()
-            || given.pins.mask() != 0 || self.card.load(Ordering::Relaxed) != 0
+            || given.pins.mask() != 0 || given.pending_pins.mask() != 0 || self.card.load(Ordering::Relaxed) != 0
             || self.claimed.load(Ordering::Relaxed) != 0 || self.held.load(Ordering::Relaxed) != 0
             || all & !self.without_locked(&given, all) != held
             || !mapping_landed(unsafe { fence.GetCompletedValue() }, after)
@@ -2514,20 +2543,49 @@ impl Tiled {
         Some(SampleablePin { owner: self.clone(), mask: requested })
     }
 
+    /// Only a proven sole-native private descriptor may retain this
+    /// demand. A physical snapshot must exist, but its coverage need not
+    /// include the requested range. No sampleable count is incremented.
+    pub(crate) fn pin_pending(self: &Arc<Self>, requested: u32) -> Option<DemandPin> {
+        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let all = self.every_level();
+        if given.failed || given.gpu_written || given.refreshing != 0
+            || given.reservation.active.is_some() || !self.native_attached.load(Ordering::Acquire)
+            || self.held.load(Ordering::Relaxed) != all
+            || self.card.load(Ordering::Relaxed) != 0 || self.claimed.load(Ordering::Relaxed) != 0
+            || !given.snapshot.is_some_and(|proof| proof.source_held == all)
+            || self.sampleable_locked(&given) == 0
+            || !given.pending_pins.acquire(requested, all) { return None; }
+        Some(DemandPin { owner: self.clone(), mask: requested })
+    }
+
+    /// A failed mapping cannot be mistaken for a temporary admission miss.
+    pub(crate) fn restore_uncertain(&self) -> bool {
+        self.given.lock().unwrap_or_else(|e| e.into_inner()).failed
+    }
+
     pub(crate) fn begin_refresh(self: &Arc<Self>, held: u32) -> Option<RefreshPermit> {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         if given.restoring || held & !self.every_level() != 0 ||
             !given.reservation.permits_refresh(held) ||
-            !refresh_allowed(held, given.pins.mask(), given.failed, given.gpu_written)
+            !refresh_allowed(held, given.pins.mask() | given.pending_pins.mask(), given.failed, given.gpu_written)
         { return None; }
         given.refreshing = given.refreshing.checked_add(1)?;
         Some(RefreshPermit { owner: self.clone(), held })
     }
 
     pub(crate) fn begin_restore(self: &Arc<Self>, requested: u32) -> Option<RestorePermit> {
+        self.begin_quiescent_restore(requested, false)
+    }
+
+    pub(crate) fn begin_required_restore(self: &Arc<Self>, requested: u32) -> Option<RestorePermit> {
+        self.begin_quiescent_restore(requested, true)
+    }
+
+    fn begin_quiescent_restore(self: &Arc<Self>, requested: u32, required: bool) -> Option<RestorePermit> {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         if given.refreshing != 0 || given.reservation.active.is_some()
-            || !refresh_allowed(requested, given.pins.mask(), given.failed, given.gpu_written)
+            || !refresh_allowed(requested, given.pins.mask() | given.pending_pins.mask(), given.failed, given.gpu_written)
             || !self.native_attached.load(Ordering::Acquire)
             || self.held.load(Ordering::Relaxed) != self.every_level()
             || self.card.load(Ordering::Relaxed) != 0 || self.claimed.load(Ordering::Relaxed) != 0
@@ -2546,15 +2604,16 @@ impl Tiled {
         given.refreshing = 1;
         given.restoring = true;
         Some(RestorePermit { owner: self.clone(), before, coverage, extra_bytes, prior_digest, prior_levels,
-            mapped: false, submission: false })
+            mapped: false, submission: false, required })
     }
 
     /// A private read-only recording is about to execute after every
     /// older ordinary submission has landed, under the submission lock.
     /// Other sealed recordings may retain pins but cannot execute until
     /// they independently revalidate their source at their own occurrence.
-    /// Never change mappings while these pins exist. The permit blocks
-    /// new publications, eviction and independent restore until completion.
+    /// Keep all existing mapped groups while adding demanded groups.
+    /// Reinitialize the union after alias activation. No recording can
+    /// execute until its own sealed demand is independently validated.
     pub(crate) fn begin_submission_refresh(self: &Arc<Self>, requested: u32,
         _proof: &crate::host::SettledPrivateSubmission<'_>) -> Option<RestorePermit> {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
@@ -2567,18 +2626,19 @@ impl Tiled {
         let before = self.sampleable_locked(&given);
         let proof = given.snapshot?;
         let pinned = given.pins.mask();
+        let pending = given.pending_pins.mask();
         if proof.source_held != self.every_level()
             || before != self.every_level() & !self.without_locked(&given, self.every_level())
-            || requested & !before != 0 || requested & !pinned != 0
-            || !restore_pins_allowed(true, before, before, pinned) { return None; }
+            || requested & !(pinned | pending) != 0
+            || requested & !before & !pending != 0 { return None; }
         let (coverage, extra_bytes) = refresh_or_restore_plan(&self.standard, self.packed,
             self.levels, self.layers, before, requested)?;
-        if coverage != before || extra_bytes != 0 { return None; }
+        if !restore_pins_allowed(true, before, coverage, pinned) { return None; }
         let prior_levels = given.private_levels.clone();
         given.refreshing = 1;
         given.restoring = true;
         Some(RestorePermit { owner: self.clone(), before, coverage, extra_bytes,
-            prior_digest: proof.digest, prior_levels, mapped: false, submission: true })
+            prior_digest: proof.digest, prior_levels, mapped: false, submission: true, required: true })
     }
 
     /// At the renderer's existing idle sweep boundary only. The caller
@@ -2592,7 +2652,7 @@ impl Tiled {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         if given.failed || given.refreshing != 0 || given.reservation.active.is_some() { return 0; }
         let needed = self.held.load(Ordering::Relaxed) | self.card.load(Ordering::Relaxed)
-            | self.claimed.load(Ordering::Relaxed) | given.pins.mask();
+            | self.claimed.load(Ordering::Relaxed) | given.pins.mask() | given.pending_pins.mask();
         let mapped = self.every_level() & !self.without_locked(&given, self.every_level());
         let groups = idle_unused_groups(self.levels, self.standard.len() as u32, mapped, needed);
         match self.retire_groups_locked(&mut given, host.queue(), &host.device, texture, &groups, false) {
@@ -2628,7 +2688,7 @@ impl Tiled {
         let initialized = given.initialized.completed(finished);
         let mapped = self.every_level() & !self.without_locked(&given, self.every_level());
         let sampleable = snapshot.sampleable(mapped, initialized, finished, given.gpu_written);
-        let protected = self.card.load(Ordering::Relaxed) | self.claimed.load(Ordering::Relaxed) | given.pins.mask();
+        let protected = self.card.load(Ordering::Relaxed) | self.claimed.load(Ordering::Relaxed) | given.pins.mask() | given.pending_pins.mask();
         let groups = active_groups(&self.standard, self.packed, self.levels, self.layers,
             mapped, sampleable, initialized, recoverable, protected, max_bytes);
         let result = self.retire_groups_locked(&mut given, host.queue(), &host.device, texture, &groups, true);
@@ -2743,7 +2803,7 @@ impl Tiled {
         may: u32,
         required: u32,
     ) -> bool {
-        if given.failed || given.restoring || given.reservation.active.is_some() { return false; }
+        if given.failed || given.restoring || given.reservation.active.is_some() || given.pending_pins.mask() != 0 { return false; }
         let has = |level: u32| level < 32 && named & (1 << level) != 0;
         let now = |level: u32| level < 32 && named & may & (1 << level) != 0;
         let first_packed = self.standard.len() as u32;
@@ -3885,7 +3945,7 @@ void look() {
             standard: vec![1], standard_widths: vec![1], packed: 0, levels: 1, layers: 1, full: TILE,
             given: Mutex::new(Given { levels: vec![false], packed: false, leases: Vec::new(), failed: false,
                 initialized: MipInitialization::default(), upload_fence: None, initial_after: None, snapshot: None, private_levels: None, gpu_written: false,
-                pins: MipPins::default(), refreshing: 0, restoring: false, reservation: MappingSlot::default() }),
+                pins: MipPins::default(), pending_pins: MipPins::default(), refreshing: 0, restoring: false, reservation: MappingSlot::default() }),
             shown: AtomicU32::new(u32::MAX), held: AtomicU32::new(0),
             card: AtomicU32::new(0), claimed: AtomicU32::new(0),
         }
@@ -3904,7 +3964,7 @@ void look() {
             given.refreshing = 1;
         }
         let permit = RestorePermit { owner: owner.clone(), before: 1, coverage: 3,
-            extra_bytes: TILE, prior_digest: crate::texture::digest(b"prior"), prior_levels: None, mapped: false, submission: false };
+            extra_bytes: TILE, prior_digest: crate::texture::digest(b"prior"), prior_levels: None, mapped: false, submission: false, required: false };
         assert!(owner.begin_refresh(1).is_none());
         assert!(owner.begin_restore(1).is_none());
         assert!(owner.pin_sampleable(1).is_none());
@@ -3925,7 +3985,7 @@ void look() {
         }
         let prior_digest = crate::texture::digest(b"prior");
         let mut permit = RestorePermit { owner: owner.clone(), before: 1, coverage: 1,
-            extra_bytes: 0, prior_digest, prior_levels: None, mapped: false, submission: false };
+            extra_bytes: 0, prior_digest, prior_levels: None, mapped: false, submission: false, required: false };
         assert!(!permit.changes_mapping());
         assert!(!permit.needs_copy(prior_digest));
         assert!(permit.needs_copy(crate::texture::digest(b"changed")));
@@ -3945,7 +4005,7 @@ void look() {
         let old = crate::texture::digest(b"old");
         let new = crate::texture::digest(b"new");
         let mut permit = RestorePermit { owner: owner.clone(), before: 0b1110, coverage: 0b1110,
-            extra_bytes: 0, prior_digest: old, prior_levels: Some(Box::new([old;16])), mapped: false, submission: false };
+            extra_bytes: 0, prior_digest: old, prior_levels: Some(Box::new([old;16])), mapped: false, submission: false, required: false };
         let mut levels = [old;16];
         levels[0] = new;
         assert_eq!(permit.copy_mask(new, Some(&levels)), 0);
@@ -3964,7 +4024,8 @@ void look() {
         assert!(!restore_pins_allowed(false, 0b1110, 0b1110, 0b0100));
         assert!(restore_pins_allowed(true, 0b1110, 0b1110, 0b0110));
         assert!(!restore_pins_allowed(true, 0b1110, 0b1110, 0b0001));
-        assert!(!restore_pins_allowed(true, 0b1110, 0b1111, 0b0100));
+        assert!(restore_pins_allowed(true, 0b1110, 0b1111, 0b0100));
+        assert!(!restore_pins_allowed(true, 0b1110, 0b1010, 0b0100));
         let owner = Arc::new(ownership_fixture());
         let mut given = owner.given.lock().unwrap();
         given.restoring = true;
@@ -3973,8 +4034,8 @@ void look() {
         drop(given);
         let permit = RestorePermit { owner: owner.clone(), before: 0b1110, coverage: 0b1110,
             extra_bytes: 0, prior_digest: crate::texture::digest(b"old"), prior_levels: None,
-            mapped: false, submission: true };
-        assert!(permit.pins_allowed(0b0010));
+            mapped: false, submission: true, required: true };
+        assert!(permit.pins_allowed(0b0010, 0b0001));
         assert!(owner.pin_sampleable(0b0100).is_none());
         assert!(owner.begin_restore(0b0001).is_none());
         drop(permit);
@@ -3982,6 +4043,39 @@ void look() {
         assert_eq!(given.pins.mask(), 0b0010);
         assert!(!given.restoring);
         given.pins.release(0b0010);
+    }
+
+    #[test]
+    fn cpu_b90_pending_demand_does_not_fabricate_sampleable_coverage() {
+        let owner = Arc::new(ownership_fixture());
+        assert!(owner.pin_pending(1).is_none());
+        {
+            let mut given = owner.given.lock().unwrap();
+            assert!(given.pending_pins.acquire(1, 3));
+            assert_eq!(given.pins.mask(), 0);
+            assert_eq!(given.pending_pins.mask(), 1);
+        }
+        let pending = DemandPin { owner: owner.clone(), mask: 1 };
+        assert_eq!(pending.mask(), 1);
+        assert!(pending.belongs_to(&owner));
+        assert_eq!(owner.completed_sampleable_mask(), 0);
+        assert!(owner.pin_sampleable(1).is_none());
+        assert!(owner.begin_refresh(1).is_none());
+        assert!(owner.begin_required_restore(1).is_none());
+        drop(pending);
+        assert_eq!(owner.given.lock().unwrap().pending_pins.mask(), 0);
+        assert!(owner.begin_refresh(1).is_some());
+    }
+
+    #[test]
+    fn cpu_b90_settled_expansion_preserves_every_previous_mapped_group() {
+        assert!(restore_pins_allowed(true, 0b111000, 0b111010, 0b100000));
+        assert!(!restore_pins_allowed(false, 0b111000, 0b111010, 0b100000));
+        assert!(!restore_pins_allowed(true, 0b111000, 0b110010, 0b100000));
+        assert!(!restore_pins_allowed(true, 0b111000, 0b110010, 0));
+        assert!(!restore_pins_allowed(true, 0b111000, 0b111010, 0b000010));
+        assert_eq!(refresh_or_restore_plan(&[12, 4, 1], 2, 6, 4, 0b111000, 2),
+            Some((0b111010, 16*TILE)));
     }
 
     #[test]
@@ -4846,6 +4940,7 @@ void look() {
                 private_levels: None,
                 gpu_written: false,
                 pins: MipPins::default(),
+                pending_pins: MipPins::default(),
                 refreshing: 0,
                 restoring: false,
                 reservation: MappingSlot::default(),

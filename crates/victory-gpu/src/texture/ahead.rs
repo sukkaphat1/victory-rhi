@@ -80,9 +80,10 @@ const INITIAL_LIMIT: u64 = 64 << 20;
 static INITIAL_BYTES: AtomicU64 = AtomicU64::new(0);
 static INITIAL_DISABLED: AtomicBool = AtomicBool::new(false);
 
-struct InitialCharge(u64);
+static REQUIRED_RESTORE_BYTES: AtomicU64 = AtomicU64::new(0);
+struct InitialCharge(u64, &'static AtomicU64);
 impl Drop for InitialCharge {
-    fn drop(&mut self) { INITIAL_BYTES.fetch_sub(self.0, AcqRel); }
+    fn drop(&mut self) { self.1.fetch_sub(self.0, AcqRel); }
 }
 
 struct InitialFlight {
@@ -410,7 +411,7 @@ impl InitialSparse {
         // spending the ordinary renderer's reserve.
         let limit = INITIAL_LIMIT.min(crate::tiles::private_candidate_limit());
         if !charge_bytes(&INITIAL_BYTES, bytes, limit) { return None; }
-        let charge = InitialCharge(bytes);
+        let charge = InitialCharge(bytes, &INITIAL_BYTES);
         let (source, digest, levels, raw_digest) = staging.capture_replacement(all, ordinary, |read, digest, raw_digest| {
             let (buffer, data) = host.upload_buffer(upload_bytes)?;
             if data.is_null() { return None; }
@@ -706,14 +707,33 @@ pub(crate) enum SubmissionRefresh {
     Uncertain,
 }
 
-fn restore_charge_limit(submission: bool) -> u64 {
-    if submission {
-        // No extra native tiles: only bounded CPU-visible upload staging
-        // for a required resident read. Preserve the host commit reserve.
+fn restore_charge_limit(required: bool) -> u64 {
+    if required {
+        // Required restoration does not compete for the speculative
+        // flight charge. Its separate bounded charge includes new tiles
+        // and staging; native pool cap/growth checks still apply.
+        // Preserve the host commit reserve.
         if crate::residency::allow_staging_growth(false) { INITIAL_LIMIT } else { 0 }
     } else {
         INITIAL_LIMIT.min(crate::tiles::private_candidate_limit())
     }
+}
+
+#[test]
+fn cpu_b90_required_restore_charge_is_independent_and_exactly_released() {
+    static OPTIONAL: AtomicU64 = AtomicU64::new(0);
+    static REQUIRED: AtomicU64 = AtomicU64::new(0);
+    assert!(charge_bytes(&OPTIONAL, INITIAL_LIMIT, INITIAL_LIMIT));
+    let optional = InitialCharge(INITIAL_LIMIT, &OPTIONAL);
+    assert!(!charge_bytes(&OPTIONAL, 1, INITIAL_LIMIT));
+    assert!(charge_bytes(&REQUIRED, INITIAL_LIMIT, INITIAL_LIMIT));
+    let required = InitialCharge(INITIAL_LIMIT, &REQUIRED);
+    assert!(!charge_bytes(&REQUIRED, 1, INITIAL_LIMIT));
+    drop(required);
+    assert_eq!(REQUIRED.load(Acquire), 0);
+    assert_eq!(OPTIONAL.load(Acquire), INITIAL_LIMIT);
+    drop(optional);
+    assert_eq!(OPTIONAL.load(Acquire), 0);
 }
 
 fn restore_state(state: u32) -> Option<D3D12_RESOURCE_STATES> {
@@ -731,12 +751,18 @@ impl InPlaceRestore {
     /// after excluding every previous native user. New sparse consumers
     /// must acquire a range pin; ordinary consumers use the other copy.
     pub(crate) fn start(resource: This, copy: Arc<HostTexture>,
-        mut permit: crate::tiles::RestorePermit) -> Option<Self> {
+        permit: crate::tiles::RestorePermit) -> Option<Self> {
+        Self::start_inner(resource, copy, permit, &mut false)
+    }
+
+    fn start_inner(resource: This, copy: Arc<HostTexture>,
+        mut permit: crate::tiles::RestorePermit, uncertain: &mut bool) -> Option<Self> {
         let submission = permit.submission_refresh();
+        let required = permit.required_restore();
         if INITIAL_DISABLED.load(Acquire)
-            || (!submission && !crate::tiles::private_candidate_room())
-            || (submission && (permit.changes_mapping() || permit.extra_bytes() != 0
-                || !crate::resource::single_native_refresh_owner(resource, &copy)))
+            || (!required && !crate::tiles::private_candidate_room())
+            || (required && !crate::resource::single_native_refresh_owner(resource, &copy))
+            || (submission && !required)
             || copy.ahead.load(Acquire) != DONE || copy.base != 0 || copy.pooled
             || copy.flags() & 7 != 0 || copy.host_written.load(Acquire)
             || !permit.belongs_to(copy.tiled.as_ref()?) { return None; }
@@ -757,8 +783,9 @@ impl InPlaceRestore {
             }
             let plan = staging.private_mip_upload(copied)?;
             let bytes = permit.extra_bytes().checked_add(plan.bytes)?;
-            if !charge_bytes(&INITIAL_BYTES, bytes, restore_charge_limit(submission)) { return None; }
-            let charge = InitialCharge(bytes);
+            let ledger = if required { &REQUIRED_RESTORE_BYTES } else { &INITIAL_BYTES };
+            if !charge_bytes(ledger, bytes, restore_charge_limit(required)) { return None; }
+            let charge = InitialCharge(bytes, ledger);
             let (buffer, data) = host.upload_buffer(plan.bytes)?;
             if data.is_null() { return None; }
             let dest = unsafe { std::slice::from_raw_parts_mut(data, usize::try_from(plan.bytes).ok()?) };
@@ -801,8 +828,8 @@ impl InPlaceRestore {
         }).ok()?;
         let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()? };
         if INITIAL_DISABLED.load(Acquire)
-            || (!submission && !crate::tiles::private_candidate_room())
-            || (submission && !crate::resource::single_native_refresh_owner(resource, &copy))
+            || (!required && !crate::tiles::private_candidate_room())
+            || (required && !crate::resource::single_native_refresh_owner(resource, &copy))
             || copy.host_written.load(Acquire) || !staging.initial_source_current(resource) {
             return None;
         }
@@ -813,6 +840,7 @@ impl InPlaceRestore {
             RequiredMapping::Refused => return None,
             _ => {
                 INITIAL_DISABLED.store(true, Release);
+                *uncertain = true;
                 return None;
             }
         }
@@ -827,16 +855,27 @@ impl InPlaceRestore {
         Some(Self { flight: Some(flight) })
     }
 
-    /// Refresh a stale private read on the very same native allocation.
+    /// Refresh or expand a private read on the same native allocation.
     /// A settled, serialized submission is the only caller allowed to
-    /// keep its recorded range pins. No remapping is performed here.
+    /// keep its recorded range pins. All prior mapped groups survive.
     pub(crate) fn refresh_submission(resource: This, copy: Arc<HostTexture>,
         requested: u32, proof: &crate::host::SettledPrivateSubmission<'_>) -> SubmissionRefresh {
         use SubmissionRefresh::*;
         if !crate::resource::single_native_refresh_owner(resource, &copy) { return Refused; }
         let Some(tiled) = copy.tiled.as_ref() else { return Refused; };
+        if tiled.restore_uncertain() { return Uncertain; }
         let Some(permit) = tiled.begin_submission_refresh(requested, proof) else { return Refused; };
-        if let Some(flight) = Self::start(resource, copy.clone(), permit) {
+        Self::restore_required(resource, copy, requested, permit)
+    }
+
+    /// The caller holds either an exclusive quiescent permit or the
+    /// settled occurrence's permit. No resource lock may span the wait.
+    pub(crate) fn restore_required(resource: This, copy: Arc<HostTexture>,
+        requested: u32, permit: crate::tiles::RestorePermit) -> SubmissionRefresh {
+        use SubmissionRefresh::*;
+        if !permit.required_restore() { return Refused; }
+        let mut uncertain = false;
+        if let Some(flight) = Self::start_inner(resource, copy.clone(), permit, &mut uncertain) {
             // Only this exact private queue fence can establish safety.
             // Timeout/failure retains all flight owners in quarantine.
             loop {
@@ -850,6 +889,9 @@ impl InPlaceRestore {
             // completed physical proof and fresh range check below are
             // authoritative, never the mere fact that a copy was sent.
             let _ = flight.finish(resource);
+        }
+        if uncertain || copy.tiled.as_ref().is_some_and(|tiled| tiled.restore_uncertain()) {
+            return Uncertain;
         }
         if crate::resource::single_native_source_current(resource, &copy, requested) {
             Ready

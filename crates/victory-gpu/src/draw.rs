@@ -5815,7 +5815,11 @@ impl State {
                                     host.make_at(index, &view)
                                 }.ok()?;
                                 let kind = requested_kind.or_else(|| crate::descriptor::host::requires_texture_snapshot(&view).then_some(ResourceType::Srv));
-                                let pin = host.texture_pin(index, &view);
+                                let pin = if sparse {
+                                    host.private_sparse_texture_pin(index, &view)
+                                } else {
+                                    host.texture_pin(index, &view)
+                                };
                                 let texture_pin = pin.is_some();
                                 if pin.as_ref().is_some_and(|pin| pin.sparse()) != sparse {
                                     return None;
@@ -6925,7 +6929,7 @@ fn prepare_sparse_bound_view(
         && kind == Some(ResourceType::Srv)
         && Some(pin.serial()) == serial
         && pin.copy().flags() & 0x7 == 0
-        && pin.current(view)
+        && pin.private_recording_current(view)
         && list.prepare_sparse_fallback_state(pin)
 }
 

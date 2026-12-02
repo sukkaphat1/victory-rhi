@@ -7326,6 +7326,14 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        // Pending private SRVs were not sampleable at recording. Check
+        // the exact sealed owners and current initialized ranges once more
+        // after deferred fills, ordinary preparation and heap sync, before
+        // any main command list is issued. Never silently sample a hole.
+        if crate::descriptor::host::reserved_view_admission()
+            && runs.iter().any(|run| !run.pending_private_ready()) {
+            fail(format_args!("sealed pending texture demand is not ready at submission"));
+        }
         split.part(15);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
@@ -9488,7 +9496,7 @@ impl HostList {
                             || deferred.texture_written.contains_key(&pin.serial())
                             || deferred.reserved_writes.contains_key(&pin.serial()))
             };
-            return compatible && pin.source_current();
+            return compatible && pin.private_recording_eligible();
         }
         let resource = pin.resource();
         let Some(copy) = crate::resource::existing_ordinary_copy(resource) else { return false; };
@@ -10016,6 +10024,91 @@ impl HostList {
         }
     }
 
+    /// All pending null slots are promoted only after exact completion
+    /// and source proof. Preflight every span and acquire every replacement
+    /// sampleable lease before touching any slot. On failure, do not issue
+    /// this list (even if some exact slots were already rewritten).
+    fn promote_pending_private(&self, _proof: &SettledPrivateSubmission<'_>) -> bool {
+        let (spans, expected) = {
+            let deferred = self.deferred();
+            let keys: std::collections::HashSet<_> = deferred.sparse_descriptor_pins.iter()
+                .filter_map(|(&key, pin)| pin.pending().then_some(key)).collect();
+            (deferred.private_spans.clone(), keys)
+        };
+        if expected.is_empty() { return true; }
+        let Some(planned) = collect_span_rewrites(&spans, &expected, |span| {
+            crate::descriptor::with_heap(span.heap, |heap| {
+                let host = heap.host()?;
+                if host.id() != span.heap_id { return None; }
+                host.plan_pending_in_span(span.first, span.count, span.version)
+            })?
+        }, |slot| Arc::as_ptr(&slot.old) as usize) else { return false; };
+        let mut seen = std::collections::HashSet::new();
+        if planned.iter().flat_map(|(_, slots)| slots).any(|slot|
+            !seen.insert(Arc::as_ptr(&slot.old) as usize)
+            || !self.can_release_sparse_descriptor_pins(slot.old.serial())
+            || !slot.new.source_current()) { return false; }
+        {
+            let deferred = self.deferred();
+            if planned.iter().flat_map(|(_, slots)| slots).any(|slot| {
+                let key = Arc::as_ptr(&slot.old) as usize;
+                !deferred.sparse_descriptor_pins.get(&key).is_some_and(|pin| Arc::ptr_eq(pin, &slot.old))
+                    || !deferred.descriptor_pins.contains_key(&key)
+            }) { return false; }
+        }
+        // Every old pin remains alive through all descriptor writes.
+        for (span, slots) in &planned {
+            if slots.is_empty() { continue; }
+            if !matches!(crate::descriptor::with_heap(span.heap, |heap| {
+                heap.host().is_some_and(|host| host.id() == span.heap_id
+                    && host.promote_pending_in_span(span.first, span.count, span.version, slots))
+            }), Some(true)) { return false; }
+        }
+        // State entries name the same native Arc; only the descriptor
+        // lease changes. Retire demand pins after publishing exact sampleable
+        // owners into BOTH recording and slot metadata.
+        let mut deferred = self.deferred();
+        if planned.iter().flat_map(|(_, slots)| slots).any(|slot| {
+            let key = Arc::as_ptr(&slot.old) as usize;
+            !deferred.sparse_descriptor_pins.get(&key).is_some_and(|pin| Arc::ptr_eq(pin, &slot.old))
+                || !deferred.descriptor_pins.contains_key(&key)
+        }) { return false; }
+        for (_, slots) in &planned {
+            for slot in slots {
+                let old = Arc::as_ptr(&slot.old) as usize;
+                let new = Arc::as_ptr(&slot.new) as usize;
+                deferred.descriptor_pins.remove(&old);
+                deferred.sparse_descriptor_pins.remove(&old);
+                deferred.descriptor_pins.insert(new, slot.new.clone());
+                deferred.sparse_descriptor_pins.insert(new, slot.new.clone());
+            }
+        }
+        drop(deferred);
+        true
+    }
+
+    fn pending_private_ready(&self) -> bool {
+        let (spans, expected) = {
+            let deferred = self.deferred();
+            let pins = deferred.sparse_descriptor_pins.values()
+                .filter(|pin| pin.single_native()).cloned().collect::<Vec<_>>();
+            (deferred.private_spans.clone(), pins)
+        };
+        // No private table may execute a pending slot which lacks its
+        // exact recorded demand owner (including after a fallback rewrite).
+        if expected.iter().any(|pin| pin.pending()) { return false; }
+        for span in spans {
+            let Some(Some(pins)) = crate::descriptor::with_heap(span.heap, |heap| {
+                let host = heap.host()?;
+                if host.id() != span.heap_id { return None; }
+                host.pending_pins_in_span(span.first, span.count, span.version)
+            }) else { return false; };
+            if !pins.is_empty() { return false; }
+        }
+        expected.iter().all(|pin| self.can_release_sparse_descriptor_pins(pin.serial())
+            && pin.source_current())
+    }
+
     fn prelude_uploads(&self, batch: &mut Batch, snapshots: &mut crate::texture::SnapshotPlan,
         settled_private: Option<&SettledPrivateSubmission<'_>>) -> Vec<(crate::texture::PreludeUpload, bool)> {
         let mut ready = Vec::new();
@@ -10047,6 +10140,7 @@ impl HostList {
         };
         let stale_sparse: std::collections::HashSet<u64> = sparse.into_iter()
             .filter(|(pin, pair, ordinary_conflict)| *ordinary_conflict || !pin.source_current()
+                || pin.pending()
                 || if pin.single_native() { pair.is_some() } else { pair.as_ref().is_none_or(|pair|
                     !crate::resource::is_current_copy(pair.resource as crate::object::This, &pair.copy)
                         || pair.copy.host_written.load(Ordering::Acquire)
@@ -10154,6 +10248,10 @@ impl HostList {
             let retired: Vec<_> = self.deferred().prelude_uploads.extract_if(.., |upload|
                 upload.is_reserved() && fallbacked.contains(&upload.copy.serial)).collect();
             drop(retired);
+        }
+        let pending = self.deferred().sparse_descriptor_pins.values().any(|pin| pin.pending());
+        if pending && !settled_private.is_some_and(|proof| self.promote_pending_private(proof)) {
+            self.deferred().prelude_refused = true;
         }
         ready
     }

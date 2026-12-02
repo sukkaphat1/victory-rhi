@@ -1508,6 +1508,7 @@ pub(crate) fn upload_from_copy_required(
         reserved_refresh: None,
         reserved_mapping: None,
         strict: true,
+        required_fallback: true,
         strict_source: None,
         reserved_transfer: None,
         _identity: Some(identity),
@@ -1592,7 +1593,7 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
         // Refresh at submission, after all preceding title-memory writes.
         // The prelude records this upload before the list executes and notes
         // exactly the bytes it copied, even when wide texture refresh is on.
-        list.defer_prelude_upload(PreludeUpload { staging: staging.clone(), copy: copy.clone(), reserved: None, reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, reserved_mapping: None, strict: true, strict_source: None, reserved_transfer: None, _identity: Some(identity) });
+        list.defer_prelude_upload(PreludeUpload { staging: staging.clone(), copy: copy.clone(), reserved: None, reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, reserved_mapping: None, strict: true, required_fallback: false, strict_source: None, reserved_transfer: None, _identity: Some(identity) });
         list.note_texture_prepared(copy.serial, 0);
         list.first_use(resource as usize);
         UPLOAD_STAGED.set(true);
@@ -1622,7 +1623,7 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
             reserved: Some(Arc::new(ReservedRecording {
                 resource: resource as usize, _pin: pin, on_demand, bake: BAKING.get(),
             })),
-            reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, reserved_mapping: None, strict: false, strict_source: None, reserved_transfer: None, _identity: None,
+            reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, reserved_mapping: None, strict: false, required_fallback: false, strict_source: None, reserved_transfer: None, _identity: None,
         });
         list.note_texture_prepared(copy.serial, 0);
         list.first_use(resource as usize);
@@ -1678,7 +1679,7 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
             };
             staging.expected.store(there, Relaxed);
         }
-        list.defer_prelude_upload(PreludeUpload { staging, copy, reserved: None, reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, reserved_mapping: None, strict: false, strict_source: None, reserved_transfer: None, _identity: deferred_identity });
+        list.defer_prelude_upload(PreludeUpload { staging, copy, reserved: None, reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, reserved_mapping: None, strict: false, required_fallback: false, strict_source: None, reserved_transfer: None, _identity: deferred_identity });
         return;
     }
     // The host texture has the staging buffer's contents: only the check
@@ -1879,6 +1880,9 @@ pub(crate) struct PreludeUpload {
     /// A worker/recovery handoff is re-read at submission, and any changed
     /// upload has its own fence-retained immutable source.
     strict: bool,
+    // Only sealed sparse-to-ordinary recovery requires this additional
+    // replay proof. Normal ahead uploads also retain an identity pin.
+    required_fallback: bool,
     strict_source: Option<(ID3D12Resource, u64)>,
     reserved_transfer: Option<Arc<ahead::ReservedTransfer>>,
     /// Keeps the guest resource and its backing alive through strict
@@ -2037,17 +2041,56 @@ fn cpu_reserved_transfer_array_shape_requires_every_slice_and_mip() {
     assert!(!reserved_transfer_shape(u32::MAX, u32::MAX, 2, 0));
 }
 
+fn fallback_replay_allowed(required: bool, validate: impl FnOnce() -> bool) -> bool {
+    !required || validate()
+}
+
+#[test]
+fn cpu_b90_required_fallback_replay_revalidates_exact_owner_and_backing() {
+    use std::cell::Cell;
+    // Ordinary strict uploads are not subject to fallback-only validation.
+    assert!(fallback_replay_allowed(false, || panic!("ordinary replay must not run fallback checks")));
+    let exact_owner = Cell::new(true);
+    let backing_current = Cell::new(true);
+    let validate = || exact_owner.get() && backing_current.get();
+    assert!(fallback_replay_allowed(true, validate));
+    // A matching old digest cannot justify reusing a replaced owner.
+    exact_owner.set(false);
+    assert!(!fallback_replay_allowed(true, validate));
+    exact_owner.set(true);
+    backing_current.set(false);
+    assert!(!fallback_replay_allowed(true, validate));
+    backing_current.set(true);
+    assert!(fallback_replay_allowed(true, validate));
+    // Source capture can race a backing change; the second validation
+    // must reject it rather than inherit the first validation.
+    backing_current.set(false);
+    assert!(!fallback_replay_allowed(true, validate));
+}
+
 impl PreludeUpload {
     /// A preparation flag alone may describe a main-list upload or a
     /// GPU write. A sealed-list fallback needs a replayable strict source
     /// intent for this exact full ordinary destination.
     pub(crate) fn required_ordinary_for(&self, copy: &Arc<crate::resource::HostTexture>) -> bool {
-        self.strict && self.reserved.is_none()
+        self.required_fallback && self.strict && self.reserved.is_none()
             && self._identity.is_some()
             && self.staging.strict_snapshot
             && self.staging.first == 0
             && self.staging.serial == copy.serial
             && Arc::ptr_eq(&self.copy, copy)
+    }
+
+    fn fallback_replay_current(&self) -> bool {
+        fallback_replay_allowed(self.required_fallback, || {
+            let Some(identity) = self._identity.as_ref() else { return false; };
+            let resource = identity.resource();
+            self.required_ordinary_for(&self.copy)
+                && crate::resource::is_current_copy(resource, &self.copy)
+                && self.staging.initial_source_current(resource)
+                && ahead_snapshot_covers(resource, &self.copy, &self.staging, 0)
+                && crate::resource::is_current_copy(resource, &self.copy)
+        })
     }
 
     /// The staging buffer, for the submission's check (`Step::Texture`).
@@ -2254,6 +2297,9 @@ impl PreludeUpload {
             return PreludeRefresh::Upload(false);
         }
         let first_upload = if self.strict {
+            // Replays must not use a retained native owner with a stale
+            // guest backing, even when a digest or native write matches.
+            if !self.fallback_replay_current() { return PreludeRefresh::Refused; }
             // A previously submitted native whole-texture write remains
             // authoritative until title-memory invalidation. A replayed
             // ordinary fallback must not overwrite it with older guest
@@ -2265,12 +2311,14 @@ impl PreludeUpload {
                     crate::resource::is_current_copy(resource, &self.copy)
                         && host_wrote_exact(resource as usize, &self.copy)
                 }) {
+                if !self.fallback_replay_current() { return PreludeRefresh::Refused; }
                 ahead::recovery_recorded(list, &self.copy);
                 return PreludeRefresh::Reuse;
             }
             let submitted = *self.copy.holds.lock().unwrap_or_else(|e| e.into_inner());
             let prior = snapshots.prior(self.copy.serial, submitted);
             let decision = self.staging.refresh_ahead_for_list(prior);
+            if !self.fallback_replay_current() { return PreludeRefresh::Refused; }
             match decision {
                 SnapshotDecision::Reuse(_) => {
                     // Full source coverage and a matching native proof from
@@ -2288,6 +2336,7 @@ impl PreludeUpload {
                     // distinct. Only this submission thread detiles strict
                     // staging; the list keeps the frozen range to its fence.
                     unsafe { std::ptr::copy_nonoverlapping(self.staging.data, data, self.staging.bytes as usize) };
+                    if !self.fallback_replay_current() { return PreludeRefresh::Refused; }
                     self.strict_source = Some((buffer, base));
                     snapshots.copied(self.copy.serial, held);
                     let copy = self.copy.clone();

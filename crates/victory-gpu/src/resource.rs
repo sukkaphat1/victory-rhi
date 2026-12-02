@@ -2013,6 +2013,9 @@ pub(crate) struct HostTexture {
     /// A late required ordinary consumer has requested recovery. Keep
     /// the private generation through failed allocation/source attempts.
     single_native_fallback_requested: std::sync::atomic::AtomicBool,
+    /// An issued same-native restore did not establish its completion.
+    /// Do not reinterpret a quarantined flight as a recoverable miss.
+    single_native_restore_uncertain: std::sync::atomic::AtomicBool,
     /// A newly recreated ordinary generation must finish its required
     /// recovery before a raw reader receives an untracked native borrow.
     single_native_recovery: bool,
@@ -3149,6 +3152,7 @@ fn single_native_owner_ready(copy: &HostTexture) -> bool {
     SINGLE_NATIVE_ADMISSION && copy.single_native_private
         && copy.sparse_fallback_serial.is_none() && copy.tiled.is_some()
         && copy.sparse_source.is_some() && !copy.raw_exposed.load(Acquire)
+        && !copy.single_native_restore_uncertain.load(Acquire)
         && copy.base == 0 && !copy.pooled && copy.flags() & 0xf == 0
         && !copy.host_written.load(Acquire)
         && copy.ahead.load(Acquire) == crate::texture::ahead::DONE
@@ -3668,6 +3672,14 @@ fn sparse_worker(receiver: std::sync::mpsc::Receiver<SparseWork>) {
             let coverage = if status == InitialStatus::Complete {
                 sparse_work_publish(&work, candidate)
             } else {
+                if candidate.single_native
+                    && let ResidencyFlight::Restore(flight) = &candidate.flight
+                    && let Some(copy) = existing_sparse_copy(work.identity.resource())
+                    && flight.matches_copy(&copy)
+                {
+                    copy.single_native_restore_uncertain.store(true,
+                        std::sync::atomic::Ordering::Release);
+                }
                 drop(candidate);
                 None
             };
@@ -4031,7 +4043,10 @@ pub(crate) fn single_native_read_copy(this: This, requested: u32)
     if !SINGLE_NATIVE_ADMISSION || this.is_null() || requested == 0
         || !crate::tiles::sparse_policy_enabled() { return None; }
     let _identity = pin_texture_identity_live(this)?;
+    let mut exact = None;
     if let Some(copy) = existing_sparse_copy(this) {
+        require_private_restore_certain(&copy);
+        if single_native_owner_ready(&copy) { exact = Some(copy.serial); }
         if copy.single_native_private
             && let Some(range) = copy.tiled.as_ref().and_then(|tiled| tiled.pin_sampleable(requested))
             && single_native_source_current(this, &copy, requested) {
@@ -4039,8 +4054,135 @@ pub(crate) fn single_native_read_copy(this: This, requested: u32)
             return Some((copy, range));
         }
     }
+    if let Some(serial) = exact {
+        // A mandatory miss must not start another speculative flight
+        // between the immediate attempt and the sealed pending-demand
+        // acquisition. The latter needs to reserve this exact owner.
+        return restore_single_native_required(this, serial, requested);
+    }
     prepare_single_native(this, requested);
     None
+}
+
+/// A queued or active restore of this exact sole generation may land
+/// while a mandatory recorder is trying to acquire it. Do not wait on
+/// unrelated work or retain an Arc that would prevent its exclusion.
+#[cfg(windows)]
+fn exact_single_native_pending(r: &Resource, serial: u64) -> bool {
+    serial != 0 && r.host.sparse_demand.try_lock().ok().is_some_and(|claim|
+        claim.as_ref().is_some_and(|demand| demand.single_native
+            && demand.generations == (SparseGenerations { current: serial, ordinary: 0 })))
+}
+
+#[cfg(windows)]
+fn require_private_restore_certain(copy: &HostTexture) {
+    if copy.single_native_private
+        && (copy.single_native_restore_uncertain.load(std::sync::atomic::Ordering::Acquire)
+            || copy.tiled.as_ref().is_some_and(|tiled| tiled.restore_uncertain()))
+    {
+        crate::host::fail(format_args!(
+            "sole-native restore has unproved completion (serial {})", copy.serial));
+    }
+}
+
+/// Try the exact quiescent owner before asking for an independent
+/// ordinary allocation. A range pin must not be held while taking the
+/// exclusive restore permit. A bounded wait for an existing flight is
+/// outside every resource/claim/descriptor ownership lock.
+#[cfg(windows)]
+fn restore_single_native_required(this: This, serial: u64, requested: u32)
+    -> Option<(std::sync::Arc<HostTexture>, crate::tiles::SampleablePin)> {
+    use crate::texture::ahead::{InPlaceRestore, SubmissionRefresh::*};
+    use std::sync::atomic::Ordering::Acquire;
+    let r = resource(this);
+    let began = std::time::Instant::now();
+    // A speculative flight may be queued behind other work. Do not spend
+    // the required restore's entire fence budget waiting for that queue.
+    const PENDING_WAIT: std::time::Duration = std::time::Duration::from_millis(8);
+    loop {
+        let current = {
+            let made = r.host.made.try_lock().ok()?;
+            let ordinary = r.host.ordinary.try_lock().ok()?;
+            let (copy, twin) = made.as_ref()?;
+            if ordinary.is_some() || twin.is_some() || copy.serial != serial { return None; }
+            copy.clone()
+        };
+        require_private_restore_certain(&current);
+        if !single_native_owner_ready(&current) || has_alias_target(this) { return None; }
+        let tiled = current.tiled.as_ref()?;
+        if let Some(range) = tiled.pin_sampleable(requested) {
+            if single_native_source_current(this, &current, requested) {
+                note_sparse_use(this, &current);
+                return Some((current, range));
+            }
+            // The source changed. Release the temporary sampling lease
+            // before testing whether exclusive recovery is possible.
+            drop(range);
+        }
+        let permit = {
+            let made = r.host.made.try_lock().ok()?;
+            let ordinary = r.host.ordinary.try_lock().ok()?;
+            if ordinary.is_some() || !made.as_ref().is_some_and(|(copy, twin)|
+                twin.is_none() && std::sync::Arc::ptr_eq(copy, &current))
+                || !single_native_owner_ready(&current) || has_alias_target(this)
+                || current.single_native_fallback_requested.load(Acquire) { return None; }
+            if sparse_replaceable(&current) {
+                tiled.begin_required_restore(requested)
+            } else { None }
+        };
+        if let Some(permit) = permit {
+            // No resource lock or temporary sampleable pin is held.
+            match InPlaceRestore::restore_required(this, current.clone(), requested, permit) {
+                Ready => {
+                    let range = tiled.pin_sampleable(requested)?;
+                    if !single_native_source_current(this, &current, requested) { return None; }
+                    note_sparse_use(this, &current);
+                    return Some((current, range));
+                }
+                Refused => {
+                    require_private_restore_certain(&current);
+                    return None;
+                }
+                Uncertain => crate::host::fail(format_args!(
+                    "required sole-native restore has unproved completion (serial {serial})")),
+            }
+        }
+        require_private_restore_certain(&current);
+        // Release the local native owner before a queued worker can
+        // acquire its own exclusive permit. Pending is not a successful
+        // recovery; a timeout returns to the mandatory fallback path.
+        drop(current);
+        if began.elapsed() >= PENDING_WAIT || !exact_single_native_pending(r, serial) { return None; }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// Distinct recording-only demand lease: permits retaining the exact
+/// sole private identity for a sealed pending SRV, not sampling it.
+/// The caller must retain a guest identity and require submission-time
+/// recovery/proof or refuse execution. Never use this in a generic path.
+#[cfg(windows)]
+pub(crate) fn single_native_pending_copy(this: This, requested: u32)
+    -> Option<(std::sync::Arc<HostTexture>, crate::tiles::DemandPin)> {
+    use std::sync::atomic::Ordering::Acquire;
+    if !SINGLE_NATIVE_ADMISSION || this.is_null() || requested == 0
+        || !crate::tiles::sparse_policy_enabled() { return None; }
+    let _identity = pin_texture_identity_live(this)?;
+    let copy = existing_sparse_copy(this)?;
+    require_private_restore_certain(&copy);
+    if copy.single_native_fallback_requested.load(Acquire)
+        || !single_native_refresh_owner(this, &copy) { return None; }
+    // The current restore implementation captures the full guest source.
+    // Refuse an already unavailable backing; this is not a byte/digest
+    // proof and the actual submission must still capture and validate it.
+    let (memory, desc) = texture_memory(this)?;
+    let bytes = usize::try_from(footprint(&desc)?.size).ok()?;
+    if bytes == 0 || !crate::texture::committed(memory, bytes) { return None; }
+    let range = copy.tiled.as_ref()?.pin_pending(requested)?;
+    if copy.single_native_fallback_requested.load(Acquire)
+        || !single_native_refresh_owner(this, &copy) { return None; }
+    note_sparse_use(this, &copy);
+    Some((copy, range))
 }
 
 /// Revalidate the exact sole private owner at recording and submission.
@@ -5421,6 +5563,7 @@ impl HostTexture {
             sparse_fallback_serial: None,
             single_native_private: false,
             single_native_fallback_requested: std::sync::atomic::AtomicBool::new(false),
+            single_native_restore_uncertain: std::sync::atomic::AtomicBool::new(false),
             single_native_recovery: false,
             raw_exposed: std::sync::atomic::AtomicBool::new(false),
             sparse_source: None,
@@ -5459,6 +5602,7 @@ impl HostTexture {
             sparse_fallback_serial: None,
             single_native_private: false,
             single_native_fallback_requested: std::sync::atomic::AtomicBool::new(false),
+            single_native_restore_uncertain: std::sync::atomic::AtomicBool::new(false),
             single_native_recovery: false,
             raw_exposed: std::sync::atomic::AtomicBool::new(false),
             sparse_source: None,
@@ -7522,6 +7666,8 @@ mod tests {
         drop(work);
         assert!(!is_live_texture(a), "worker releases identity after clearing claim");
         assert!(offer(b, generations, 0b10), "queue capacity is reusable");
+        assert!(!exact_single_native_pending(resource(b), generations.current),
+            "paired flight is not a sole-native restore");
         let work = rx.try_recv().unwrap();
         drop(work); // cancellation/disconnect path
         assert!(resource(b).host.sparse_demand.lock().unwrap().is_none());
@@ -7536,7 +7682,19 @@ mod tests {
         let work = rx.try_recv().unwrap();
         assert!(work.demand().is_some_and(|demand| demand.single_native
             && demand.generations == first && demand.requested == 0b11));
+        assert!(!exact_single_native_pending(resource(b), 0),
+            "first allocation is not an existing native restore");
         drop(work);
+        let sole = SparseGenerations { current: 19, ordinary: 0 };
+        assert!(offer_sparse_work(try_pin_sparse_work(b).expect("live guest"),
+            SparseDemand { generations: sole, requested: 0b10, required: true, single_native: true },
+            || Some(tx.clone())));
+        assert!(exact_single_native_pending(resource(b), 19));
+        assert!(!exact_single_native_pending(resource(b), 20));
+        let work = rx.try_recv().unwrap();
+        assert!(exact_single_native_pending(resource(b), 19), "in-flight claim remains exact");
+        drop(work);
+        assert!(!exact_single_native_pending(resource(b), 19), "canceled flight clears claim");
         assert_eq!(resource_release(b), 0);
     }
 
