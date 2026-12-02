@@ -1114,6 +1114,9 @@ struct Given {
     // different ordinary fence. All subsequent fence identities are exact.
     initial_after: Option<u64>,
     snapshot: Option<ResidentSnapshot>,
+    // Per-source-mip proof from the exact private full capture. Only
+    // the immutable sparse path can establish this extra evidence.
+    private_levels: Option<Box<[crate::texture::Digest; 16]>>,
     gpu_written: bool,
     pins: MipPins,
     refreshing: u32,
@@ -1335,6 +1338,7 @@ pub(crate) struct RestorePermit {
     coverage: u32,
     extra_bytes: u64,
     prior_digest: crate::texture::Digest,
+    prior_levels: Option<Box<[crate::texture::Digest; 16]>>,
     mapped: bool,
 }
 
@@ -1344,6 +1348,40 @@ impl RestorePermit {
     pub(crate) fn changes_mapping(&self) -> bool { self.before != self.coverage }
     pub(crate) fn needs_copy(&self, digest: crate::texture::Digest) -> bool {
         self.changes_mapping() || digest != self.prior_digest
+    }
+
+    /// Remapping still reinitializes the entire union. With unchanged
+    /// mapping, completed and unchanged source groups can stay resident.
+    pub(crate) fn copy_mask(&self, digest: crate::texture::Digest,
+        levels: Option<&[crate::texture::Digest; 16]>) -> u32 {
+        if self.changes_mapping() { return self.coverage; }
+        if digest == self.prior_digest { return 0; }
+        let (Some(old), Some(new)) = (self.prior_levels.as_deref(), levels) else {
+            return self.coverage;
+        };
+        let changed = old.iter().zip(new).enumerate().fold(0u32, |mask, (mip, (a, b))|
+            if a != b { mask | (1 << mip) } else { mask });
+        changed & self.coverage
+    }
+
+    /// Only nonresident source groups changed. No native mutation or
+    /// fabricated fence is needed: publish the updated full-source
+    /// lineage against the exact still-completed resident proof.
+    pub(crate) fn finish_unchanged(&self, digest: crate::texture::Digest,
+        levels: Option<Box<[crate::texture::Digest; 16]>>) -> bool {
+        if self.mapped || self.changes_mapping() || self.copy_mask(digest, levels.as_deref()) != 0 {
+            return false;
+        }
+        let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
+        if !given.restoring || given.refreshing != 1 || given.pins.mask() != 0
+            || given.gpu_written || given.failed || given.reservation.active.is_some()
+            || self.owner.sampleable_locked(&given) != self.before
+            || !given.snapshot.is_some_and(|proof| proof.digest == self.prior_digest) {
+            return false;
+        }
+        given.snapshot.as_mut().expect("validated proof").digest = digest;
+        given.private_levels = levels;
+        true
     }
     pub(crate) fn belongs_to(&self, owner: &Arc<Tiled>) -> bool {
         Arc::ptr_eq(&self.owner, owner)
@@ -1369,12 +1407,14 @@ impl RestorePermit {
             // The old proof cannot authorize any read after the alias
             // activation. All mapped groups will be initialized anew.
             given.snapshot = None;
+            given.private_levels = None;
             given.initialized = MipInitialization::default();
         }
         result
     }
 
     pub(crate) fn finish(&self, digest: crate::texture::Digest,
+        levels: Option<Box<[crate::texture::Digest; 16]>>, copied: u32,
         fence: &ID3D12Fence, after: u64) -> bool {
         let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
         let all = self.owner.every_level();
@@ -1386,6 +1426,8 @@ impl RestorePermit {
             || self.owner.claimed.load(Ordering::Relaxed) != 0
             || !self.owner.native_attached.load(Ordering::Acquire)
             || all & !self.owner.without_locked(&given, all) != self.coverage
+            || copied == 0 || copied & !self.coverage != 0
+            || copied != self.copy_mask(digest, levels.as_deref())
             || !mapping_landed(unsafe { fence.GetCompletedValue() }, after) {
             return false;
         }
@@ -1394,6 +1436,7 @@ impl RestorePermit {
         given.initialized.note(self.coverage, after);
         given.snapshot = Some(ResidentSnapshot { held: self.coverage, source_held: all,
             mapped: self.coverage, digest, after, reusable: self.coverage == all });
+        given.private_levels = levels;
         self.owner.update_required_shown(self.coverage, self.coverage);
         true
     }
@@ -1740,6 +1783,7 @@ impl Tiled {
                 upload_fence: None,
                 initial_after: None,
                 snapshot: None,
+                private_levels: None,
                 gpu_written: false,
                 pins: MipPins::default(),
                 refreshing: 0,
@@ -2035,6 +2079,7 @@ impl Tiled {
             }
         }
         given.snapshot = None;
+        given.private_levels = None;
         if result == MappingResult::Uncertain {
             given.failed = true;
             RequiredMapping::Uncertain
@@ -2232,6 +2277,12 @@ impl Tiled {
     /// copied groups qualify as readable native contents.
     pub(crate) fn accept_private_snapshot(&self, held: u32, digest: crate::texture::Digest,
         fence: &ID3D12Fence, after: u64) -> bool {
+        self.accept_private_snapshot_levels(held, digest, None, fence, after)
+    }
+
+    pub(crate) fn accept_private_snapshot_levels(&self, held: u32, digest: crate::texture::Digest,
+        levels: Option<Box<[crate::texture::Digest; 16]>>,
+        fence: &ID3D12Fence, after: u64) -> bool {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         let all = self.every_level();
         if !self.native_attached.load(Ordering::Acquire)
@@ -2250,6 +2301,7 @@ impl Tiled {
         given.initial_after = Some(after);
         given.initialized.note(held, after);
         given.snapshot = Some(ResidentSnapshot { held, source_held: all, mapped: held, digest, after, reusable: held == all });
+        given.private_levels = levels;
         self.held.store(all, Ordering::Relaxed);
         self.update_required_shown(held, held);
         true
@@ -2266,6 +2318,7 @@ impl Tiled {
         if !given.adopt_upload_fence(fence) { return false; }
         given.gpu_written = true;
         given.snapshot = None;
+        given.private_levels = None;
         given.initialized.note(mask, after);
         true
     }
@@ -2285,6 +2338,7 @@ impl Tiled {
         let current = self.every_level() & !self.without_locked(&given, self.every_level());
         given.snapshot = (!given.gpu_written && held != 0 && held & !mask == 0
             && mask == current).then_some(ResidentSnapshot { held, source_held: held, mapped: mask, digest, after, reusable: true });
+        given.private_levels = None;
         // A newly read source level may already have initialized zero
         // storage in a packed group. Its new coverage still requires a
         // completion-qualified descriptor remake.
@@ -2328,12 +2382,15 @@ impl Tiled {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         given.gpu_written = true;
         given.snapshot = None;
+        given.private_levels = None;
     }
 
     /// A closed copy is about to be sent. Even if its mapping or signal
     /// fails, the old content digest is no longer safe to reuse.
     pub(crate) fn invalidate_snapshot(&self) {
-        self.given.lock().unwrap_or_else(|e| e.into_inner()).snapshot = None;
+        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        given.snapshot = None;
+        given.private_levels = None;
     }
 
     /// Completed, physically initialized mip coverage, not a statement
@@ -2358,6 +2415,27 @@ impl Tiled {
         let mapped = all & !self.without_locked(&given, all);
         proof.source_sampleable(all, digest, mapped, given.initialized.completed(finished),
             finished, given.gpu_written)
+    }
+
+    pub(crate) fn has_private_level_proof(&self) -> bool {
+        self.given.lock().unwrap_or_else(|e| e.into_inner()).private_levels.is_some()
+    }
+
+    /// Only completed native coverage and exact source blocks belonging
+    /// to this private snapshot may authorize a selected SRV range.
+    pub(crate) fn private_level_current(&self, requested: u32,
+        levels: &[crate::texture::Digest; 16]) -> bool {
+        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        if requested == 0 || requested & !self.every_level() != 0 || given.failed
+            || given.gpu_written || given.refreshing != 0 || given.reservation.active.is_some()
+            || !self.native_attached.load(Ordering::Acquire)
+            || !given.snapshot.is_some_and(|proof| proof.source_held == self.every_level())
+            || self.sampleable_locked(&given) & requested != requested {
+            return false;
+        }
+        given.private_levels.as_deref().is_some_and(|old|
+            old.iter().zip(levels).enumerate().all(|(mip, (a, b))|
+                requested & (1 << mip) == 0 || a == b))
     }
 
     fn sampleable_locked(&self, given: &Given) -> u32 {
@@ -2405,11 +2483,12 @@ impl Tiled {
             return None;
         }
         let prior_digest = given.snapshot?.digest;
+        let prior_levels = given.private_levels.clone();
         let (coverage, extra_bytes) = refresh_or_restore_plan(&self.standard, self.packed,
             self.levels, self.layers, before, requested)?;
         given.refreshing = 1;
         given.restoring = true;
-        Some(RestorePermit { owner: self.clone(), before, coverage, extra_bytes, prior_digest, mapped: false })
+        Some(RestorePermit { owner: self.clone(), before, coverage, extra_bytes, prior_digest, prior_levels, mapped: false })
     }
 
     /// At the renderer's existing idle sweep boundary only. The caller
@@ -2528,10 +2607,12 @@ impl Tiled {
         MIP_RETIRE_ISSUED_BYTES.fetch_add(bytes, Ordering::Relaxed);
         if result == MappingResult::Uncertain {
             given.snapshot = None;
+            given.private_levels = None;
             given.failed = true;
             return ActiveEviction::Uncertain;
         }
         given.snapshot = if preserve_source { given.snapshot.and_then(|proof| proof.retire(removed)) } else { None };
+        if given.snapshot.is_none() { given.private_levels = None; }
         let mapped = self.every_level() & !self.without_locked(given, self.every_level());
         self.update_required_shown(self.held.load(Ordering::Relaxed) | self.card.load(Ordering::Relaxed), mapped);
         ActiveEviction::Queued { mask: removed, bytes }
@@ -2654,6 +2735,7 @@ impl Tiled {
             }
             given.leases.extend(groups.into_iter().flatten().map(|(_, lease)| (subresource, lease)));
             given.snapshot = None;
+            given.private_levels = None;
             STATS[2].fetch_add(u64::from(tiles) * u64::from(self.layers) * TILE, Ordering::Relaxed);
             if result == MappingResult::Uncertain {
                 given.failed = true;
@@ -3712,7 +3794,7 @@ void look() {
             native: 0, native_attached: AtomicBool::new(false),
             standard: vec![1], standard_widths: vec![1], packed: 0, levels: 1, layers: 1, full: TILE,
             given: Mutex::new(Given { levels: vec![false], packed: false, leases: Vec::new(), failed: false,
-                initialized: MipInitialization::default(), upload_fence: None, initial_after: None, snapshot: None, gpu_written: false,
+                initialized: MipInitialization::default(), upload_fence: None, initial_after: None, snapshot: None, private_levels: None, gpu_written: false,
                 pins: MipPins::default(), refreshing: 0, restoring: false, reservation: MappingSlot::default() }),
             shown: AtomicU32::new(u32::MAX), held: AtomicU32::new(0),
             card: AtomicU32::new(0), claimed: AtomicU32::new(0),
@@ -3732,7 +3814,7 @@ void look() {
             given.refreshing = 1;
         }
         let permit = RestorePermit { owner: owner.clone(), before: 1, coverage: 3,
-            extra_bytes: TILE, prior_digest: crate::texture::digest(b"prior"), mapped: false };
+            extra_bytes: TILE, prior_digest: crate::texture::digest(b"prior"), prior_levels: None, mapped: false };
         assert!(owner.begin_refresh(1).is_none());
         assert!(owner.begin_restore(1).is_none());
         assert!(owner.pin_sampleable(1).is_none());
@@ -3753,13 +3835,37 @@ void look() {
         }
         let prior_digest = crate::texture::digest(b"prior");
         let mut permit = RestorePermit { owner: owner.clone(), before: 1, coverage: 1,
-            extra_bytes: 0, prior_digest, mapped: false };
+            extra_bytes: 0, prior_digest, prior_levels: None, mapped: false };
         assert!(!permit.changes_mapping());
         assert!(!permit.needs_copy(prior_digest));
         assert!(permit.needs_copy(crate::texture::digest(b"changed")));
         permit.coverage = 3;
         assert!(permit.changes_mapping());
         assert!(permit.needs_copy(prior_digest));
+    }
+
+    #[test]
+    fn cpu_b86_refresh_copies_only_changed_resident_mips_without_remapping() {
+        let owner = Arc::new(ownership_fixture());
+        {
+            let mut given = owner.given.lock().unwrap();
+            given.restoring = true;
+            given.refreshing = 1;
+        }
+        let old = crate::texture::digest(b"old");
+        let new = crate::texture::digest(b"new");
+        let mut permit = RestorePermit { owner: owner.clone(), before: 0b1110, coverage: 0b1110,
+            extra_bytes: 0, prior_digest: old, prior_levels: Some(Box::new([old;16])), mapped: false };
+        let mut levels = [old;16];
+        levels[0] = new;
+        assert_eq!(permit.copy_mask(new, Some(&levels)), 0);
+        levels[2] = new;
+        assert_eq!(permit.copy_mask(new, Some(&levels)), 0b0100);
+        assert_eq!(permit.copy_mask(new, None), 0b1110);
+        assert_eq!(permit.copy_mask(old, Some(&levels)), 0);
+        permit.coverage = 0b1111;
+        assert_eq!(permit.copy_mask(new, Some(&levels)), 0b1111);
+        assert_eq!(permit.copy_mask(old, Some(&levels)), 0b1111);
     }
 
     #[test]
@@ -4621,6 +4727,7 @@ void look() {
                 upload_fence: None,
                 initial_after: None,
                 snapshot: None,
+                private_levels: None,
                 gpu_written: false,
                 pins: MipPins::default(),
                 refreshing: 0,

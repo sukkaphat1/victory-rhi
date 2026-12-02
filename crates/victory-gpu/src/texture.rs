@@ -1793,7 +1793,39 @@ pub(crate) struct SnapshotPlan {
     reserved_sources: HashMap<u64, ReservedCoverage>,
 }
 
+/// A single native identity's state on entry to this occurrence. Rollback
+/// must restore both the ordinary proof entry (including explicit None)
+/// and the ordered sparse mapping predecessor, without touching another
+/// serial or forgetting an earlier recording in the batch.
+pub(crate) struct ReservedPlanCheckpoint {
+    serial: u64,
+    planned: Option<SnapshotProof>,
+    source: Option<ReservedCoverage>,
+}
+
 impl SnapshotPlan {
+    pub(crate) fn checkpoint_reserved(&self, serial: u64) -> ReservedPlanCheckpoint {
+        ReservedPlanCheckpoint {
+            serial,
+            planned: self.planned.get(&serial).copied(),
+            source: self.reserved_sources.get(&serial).copied(),
+        }
+    }
+
+    /// Only after every frozen occurrence of this serial since the
+    /// checkpoint has been dropped, BEFORE any mapping or queue send.
+    pub(crate) fn rollback_reserved(&mut self, checkpoint: ReservedPlanCheckpoint) {
+        let ReservedPlanCheckpoint { serial, planned, source } = checkpoint;
+        match planned {
+            Some(proof) => { self.planned.insert(serial, proof); },
+            None => { self.planned.remove(&serial); },
+        }
+        match source {
+            Some(coverage) => { self.reserved_sources.insert(serial, coverage); },
+            None => { self.reserved_sources.remove(&serial); },
+        }
+    }
+
     fn prior(&self, serial: u64, submitted: SnapshotProof) -> SnapshotProof {
         self.planned.get(&serial).copied().unwrap_or(submitted)
     }
@@ -5048,6 +5080,38 @@ mod ahead_staging_reuse_tests {
         assert!(!ahead_staging_cacheable(9, 9, 1, 0, true, false));
         assert!(!ahead_staging_cacheable(9, 9, 0, 0, false, false));
         assert!(!ahead_staging_cacheable(9, 9, 0, 0, true, true));
+    }
+
+    #[test]
+    fn cpu_b86_reserved_rollback_restores_exact_predecessor_not_other_serials() {
+        let mut plan = super::SnapshotPlan::default();
+        let old = super::ReservedCoverage { serial: 7, initialized: 0b111, held: 0b110, digest: super::digest(b"old") };
+        let changed = super::ReservedCoverage { digest: super::digest(b"changed"), ..old };
+        let new = super::ReservedCoverage { serial: 11, ..changed };
+        plan.reserved_copied(old);
+        let checkpoint = plan.checkpoint_reserved(7);
+        plan.reserved_copied(changed);
+        let untouched = (0b111, super::digest(b"ordinary"));
+        plan.copied(19, Some(untouched));
+        let new_checkpoint = plan.checkpoint_reserved(11);
+        plan.reserved_copied(new);
+        plan.rollback_reserved(checkpoint);
+        assert_eq!(plan.reserved_sources.get(&7), Some(&old));
+        assert_eq!(plan.planned.get(&7), Some(&None));
+        assert_eq!(plan.reserved_sources.get(&11), Some(&new));
+        assert_eq!(plan.prior(19, None), Some(untouched));
+        plan.rollback_reserved(new_checkpoint);
+        assert!(plan.reserved_may_reuse(11));
+        assert!(!plan.reserved_sources.contains_key(&11));
+        assert_eq!(plan.reserved_sources.get(&7), Some(&old));
+        // An explicit earlier write is not equivalent to an absent entry.
+        plan.written(23);
+        let earlier_write = plan.checkpoint_reserved(23);
+        plan.reserved_copied(super::ReservedCoverage { serial: 23, ..new });
+        plan.rollback_reserved(earlier_write);
+        assert!(!plan.reserved_may_reuse(23));
+        assert_eq!(plan.planned.get(&23), Some(&None));
+        assert!(!plan.reserved_sources.contains_key(&23));
     }
 
     #[test]

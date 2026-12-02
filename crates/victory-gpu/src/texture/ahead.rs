@@ -92,6 +92,7 @@ struct InitialFlight {
     mip_upload: Option<super::PrivateMipUpload>,
     upload_bytes: u64,
     digest: super::Digest,
+    levels: Option<Box<[super::Digest; 16]>>,
     raw_digest: Option<super::Digest>,
     origin: Option<ReplacementOrigin>,
     resource: usize,
@@ -137,6 +138,156 @@ fn private_copy_requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_VIRTUAL_TEXTURE_PRIVATE_COPY")
         .is_some_and(|value| value == "1"))
+}
+
+/// Hash the exact conservative canonical source blocks read by
+/// reserved_source_levels, across every array slice. A console packed
+/// tail is one source block; changing any of it marks every sibling.
+/// No claim is made from geometry or a partially captured chain.
+fn private_source_levels(layout: &victory_formats::texture::Layout, read: &[u8])
+    -> Option<Box<[super::Digest; 16]>> {
+    if read.len() as u64 != layout.size { return None; }
+    private_level_blocks(layout, super::mip_mask(layout.mips.len())?, [0, u64::MAX],
+        |start, end| Some(super::digest(read.get(start..end)?)))
+}
+
+/// Shared geometry for full snapshot proof and selected-range
+/// revalidation. A tail read covers the entire source packing block,
+/// even if the native view only needs one mip in it.
+fn private_level_blocks(layout: &victory_formats::texture::Layout,
+    requested: u32, [first, limit]: [u64; 2],
+    mut read: impl FnMut(usize, usize) -> Option<super::Digest>)
+    -> Option<Box<[super::Digest; 16]>> {
+    let count = layout.mips.len();
+    let tail = layout.first_tail_mip as usize;
+    if !(1..=16).contains(&count) || !(1..=64).contains(&layout.slices)
+        || tail > count || requested == 0 || requested & !super::mip_mask(count)? != 0
+        || first >= count as u64 || requested & ((1u32 << first) - 1) != 0
+        || layout.slice_size.checked_mul(u64::from(layout.slices))? != layout.size
+        || !layout.addressable() { return None; }
+    let mut levels = Box::new([super::digest(&[]); 16]);
+    for slice in 0..layout.slices {
+        let base = u64::from(slice).checked_mul(layout.slice_size)?;
+        let mut fold = |mip: usize, block: super::Digest| {
+            let mut pair = [0u8; 32];
+            pair[..16].copy_from_slice(&levels[mip].0.to_le_bytes());
+            pair[16..].copy_from_slice(&block.0.to_le_bytes());
+            levels[mip] = super::digest(&pair);
+        };
+        let mut block = |from: u64, end: u64| -> Option<super::Digest> {
+            if end <= from || end > layout.slice_size { return None; }
+            let start = usize::try_from(base.checked_add(from)?).ok()?;
+            let end = base.checked_add(end)?;
+            if end > limit || end > layout.size { return None; }
+            read(start, usize::try_from(end).ok()?)
+        };
+        for mip in 0..tail {
+            if requested & (1 << mip) == 0 { continue; }
+            let end = if mip == 0 { layout.slice_size } else { layout.mips[mip - 1].offset };
+            fold(mip, block(layout.mips[mip].offset, end)?);
+        }
+        let tail_mask = requested & !((1u32 << tail) - 1);
+        if tail < count && tail_mask != 0 {
+            let end = layout.alignment.min(layout.slice_size);
+            if tail != 0 && layout.mips[tail - 1].offset < end { return None; }
+            let digest = block(0, end)?;
+            for mip in tail..count {
+                if tail_mask & (1 << mip) != 0 { fold(mip, digest); }
+            }
+        }
+    }
+    Some(levels)
+}
+
+/// A qualified SRV can only access its exact pinned native mip range.
+/// Re-read that range rather than the entire logical texture. Missing
+/// per-level proof uses the legacy full-chain check; failed selected
+/// reads or mismatches never authorize use by themselves.
+pub(crate) fn private_range_current(resource: This, copy: &HostTexture, requested: u32) -> Option<bool> {
+    let tiled = copy.tiled.as_ref()?;
+    if !tiled.has_private_level_proof() { return None; }
+    let Some(staging) = &copy.sparse_source else { return Some(false); };
+    if staging.serial != copy.serial || !staging.on_demand || staging.buffer.is_some()
+        || !staging.initial_source_current(resource) || staging.read as u64 > INITIAL_LIMIT {
+        return Some(false);
+    }
+    let levels = {
+        let _mapped = crate::watch::title_memory_reading();
+        private_level_blocks(&staging.layout, requested, staging.judgement(), |start, end| {
+            let bytes = end.checked_sub(start)?;
+            let address = (staging.memory as usize).checked_add(start)?;
+            address.checked_add(bytes)?;
+            let address = address as *const u8;
+            if !super::committed(address, bytes) { return None; }
+            super::with_reserved_read(bytes, |out| {
+                crate::host::read_into(address, out).then(|| super::digest(out))
+            })
+        })
+    };
+    Some(levels.is_some_and(|levels| staging.initial_source_current(resource)
+        && tiled.private_level_current(requested, &levels)))
+}
+
+#[test]
+fn cpu_b86_private_level_proof_tracks_every_bc_array_slice_and_console_tail() {
+    use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    for element_bytes in [8, 16] {
+        let layout = Layout::new(&Desc { dimension: Dimension::Tex2d,
+            width: 512, height: 512, depth: 4, mips: 10,
+            element_bytes, block: 4, samples: 1, swizzle: Swizzle::SW_64KB_S }).unwrap();
+        let tail = layout.first_tail_mip as usize;
+        assert!(tail > 0 && tail < 10);
+        let mut bytes = vec![0u8; layout.size as usize];
+        let original = private_source_levels(&layout, &bytes).unwrap();
+        let index = (3 * layout.slice_size + layout.mips[0].offset) as usize;
+        bytes[index] = 0x5a;
+        let changed = private_source_levels(&layout, &bytes).unwrap();
+        for mip in 0..10 {
+            assert_eq!(original[mip] != changed[mip], mip == 0);
+        }
+        bytes[index] = 0;
+        bytes[(2 * layout.slice_size) as usize] = 0xc3;
+        let packed = private_source_levels(&layout, &bytes).unwrap();
+        for mip in 0..10 {
+            assert_eq!(original[mip] != packed[mip], mip >= tail);
+        }
+        assert!(private_source_levels(&layout, &bytes[..bytes.len()-1]).is_none());
+    }
+}
+
+#[test]
+fn cpu_b86_private_range_capture_ignores_unrequested_mips_and_requires_all_slices() {
+    use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    let layout = Layout::new(&Desc { dimension: Dimension::Tex2d,
+        width: 1024, height: 1024, depth: 4, mips: 11,
+        element_bytes: 16, block: 4, samples: 1, swizzle: Swizzle::SW_64KB_S }).unwrap();
+    let mut bytes = vec![0u8; layout.size as usize];
+    let full = private_source_levels(&layout, &bytes).unwrap();
+    let tail = layout.first_tail_mip as usize;
+    assert!(tail > 0 && tail < 11);
+    let requested = 1 << tail;
+    let mut reads = Vec::new();
+    let selected = private_level_blocks(&layout, requested, [tail as u64, u64::MAX], |start, end| {
+        reads.push((start, end));
+        Some(super::digest(&bytes[start..end]))
+    }).unwrap();
+    assert_eq!(selected[tail], full[tail]);
+    assert_eq!(reads.len(), layout.slices as usize);
+    assert!(reads.iter().map(|(start, end)| end-start).sum::<usize>() < bytes.len());
+    bytes[layout.mips[0].offset as usize] = 1;
+    let selected = private_level_blocks(&layout, requested, [0, u64::MAX],
+        |start, end| Some(super::digest(&bytes[start..end]))).unwrap();
+    assert_eq!(selected[tail], full[tail]);
+    bytes[(3 * layout.slice_size) as usize] = 2;
+    let selected = private_level_blocks(&layout, requested, [0, u64::MAX],
+        |start, end| Some(super::digest(&bytes[start..end]))).unwrap();
+    assert_ne!(selected[tail], full[tail]);
+    assert!(private_level_blocks(&layout, requested, [tail as u64 + 1, u64::MAX],
+        |_, _| unreachable!()).is_none());
+    assert!(private_level_blocks(&layout, requested, [0, layout.slice_size * 3],
+        |start, end| Some(super::digest(&bytes[start..end]))).is_none());
+    assert!(private_level_blocks(&layout, requested, [0, u64::MAX], |start, end|
+        (start < 3 * layout.slice_size as usize).then(|| super::digest(&bytes[start..end]))).is_none());
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -260,7 +411,7 @@ impl InitialSparse {
         let limit = INITIAL_LIMIT.min(crate::tiles::private_candidate_limit());
         if !charge_bytes(&INITIAL_BYTES, bytes, limit) { return None; }
         let charge = InitialCharge(bytes);
-        let (source, digest, raw_digest) = staging.capture_replacement(all, ordinary, |read, digest, raw_digest| {
+        let (source, digest, levels, raw_digest) = staging.capture_replacement(all, ordinary, |read, digest, raw_digest| {
             let (buffer, data) = host.upload_buffer(upload_bytes)?;
             if data.is_null() { return None; }
             // SAFETY: the dedicated upload allocation covers the whole
@@ -273,7 +424,8 @@ impl InitialSparse {
                     &staging.footprints, &staging.rows, dest)?;
                 if initialized != all { return None; }
             }
-            Some((buffer, digest, raw_digest))
+            let levels = (!ordinary).then(|| private_source_levels(&staging.layout, read)).flatten();
+            Some((buffer, digest, levels, raw_digest))
         })?;
         struct Queue(Mutex<ID3D12CommandQueue>);
         // SAFETY: the queue is free-threaded; lock serializes entire
@@ -349,7 +501,7 @@ impl InitialSparse {
         // All owners exist before execution; retain them even if Signal
         // fails, because ExecuteCommandLists does not return a result.
         let mut flight = InitialFlight { copy, staging, coverage, mip_upload, upload_bytes,
-            digest, raw_digest, origin, resource: resource as usize, _charge: charge,
+            digest, levels, raw_digest, origin, resource: resource as usize, _charge: charge,
             _source: source, _command: command, _queue: queue.clone(), handoff, fence,
             signalled: false, began: std::time::Instant::now() };
         flight.signalled = if let Some(handoff) = &flight.handoff {
@@ -423,7 +575,8 @@ impl InitialSparse {
             return None;
         }
         if let Some(tiled) = &flight.copy.tiled {
-            if !tiled.accept_private_snapshot(flight.coverage, flight.digest, &flight.fence, 1) { return None; }
+            if !tiled.accept_private_snapshot_levels(flight.coverage, flight.digest,
+                flight.levels.take(), &flight.fence, 1) { return None; }
             // The sparse generation is a completed immutable snapshot too.
             // Dynamic SRV consumers revalidate its source digest at submit;
             // never refresh this native identity in place while descriptor
@@ -482,6 +635,8 @@ struct RestoreFlight {
     permit: crate::tiles::RestorePermit,
     plan: super::PrivateMipUpload,
     digest: super::Digest,
+    levels: Option<Box<[super::Digest; 16]>>,
+    copied: u32,
     resource: usize,
     _charge: InitialCharge,
     _source: ID3D12Resource,
@@ -527,21 +682,37 @@ impl InPlaceRestore {
         let all = copy.tiled.as_ref()?.every_level();
         if staging.serial != copy.serial || !staging.initial_source_current(resource)
             || staging.read as u64 > INITIAL_LIMIT { return None; }
-        let plan = staging.private_mip_upload(permit.coverage())?;
-        let bytes = permit.extra_bytes().checked_add(plan.bytes)?;
-        if !charge_bytes(&INITIAL_BYTES, bytes,
-            INITIAL_LIMIT.min(crate::tiles::private_candidate_limit())) { return None; }
-        let charge = InitialCharge(bytes);
-        let (source, digest) = staging.capture_initial(all, |read, digest| {
-            // A complete fresh capture can establish that a refresh
-            // request became redundant before any command was issued.
-            if !permit.needs_copy(digest) { return None; }
+        let (source, digest, levels, copied, plan, charge) = staging.capture_initial(all, |read, digest| {
+            let levels = private_source_levels(&staging.layout, read);
+            let copied = permit.copy_mask(digest, levels.as_deref());
+            if copied == 0 {
+                // Source-only change (e.g. a nonresident finer mip) or
+                // redundant request. Preserve the completed native proof,
+                // but independently revalidate the exact backing below.
+                return Some((None, digest, levels, 0, None, None));
+            }
+            let plan = staging.private_mip_upload(copied)?;
+            let bytes = permit.extra_bytes().checked_add(plan.bytes)?;
+            if !charge_bytes(&INITIAL_BYTES, bytes,
+                INITIAL_LIMIT.min(crate::tiles::private_candidate_limit())) { return None; }
+            let charge = InitialCharge(bytes);
             let (buffer, data) = host.upload_buffer(plan.bytes)?;
             if data.is_null() { return None; }
             let dest = unsafe { std::slice::from_raw_parts_mut(data, usize::try_from(plan.bytes).ok()?) };
             plan.detile(&staging.layout, read, dest)?;
-            Some((buffer, digest))
+            Some((Some(buffer), digest, levels, copied, Some(plan), Some(charge)))
         })?;
+        if copied == 0 {
+            if !copy.host_written.load(Acquire) && staging.initial_source_current(resource)
+                && staging.capture_initial(all, |_, digest| Some(digest)) == Some(digest)
+                && staging.initial_source_current(resource) {
+                permit.finish_unchanged(digest, levels);
+            }
+            // No pending GPU operation. The following qualified read
+            // can use the newly validated proof immediately.
+            return None;
+        }
+        let (source, plan, charge) = (source?, plan?, charge?);
         struct Queue(Mutex<ID3D12CommandQueue>);
         unsafe impl Send for Queue {}
         unsafe impl Sync for Queue {}
@@ -580,7 +751,7 @@ impl InPlaceRestore {
                 return None;
             }
         }
-        let mut flight = RestoreFlight { copy, permit, plan, digest, resource: resource as usize,
+        let mut flight = RestoreFlight { copy, permit, plan, digest, levels, copied, resource: resource as usize,
             _charge: charge, _source: source, _command: command, _queue: queue.clone(), fence,
             signalled: false, began: std::time::Instant::now() };
         unsafe {
@@ -603,7 +774,7 @@ impl InPlaceRestore {
 
     pub(crate) fn finish(mut self, resource: This) -> Option<u32> {
         if self.status() != InitialStatus::Complete { return None; }
-        let flight = self.flight.take()?;
+        let mut flight = self.flight.take()?;
         if resource as usize != flight.resource || flight.copy.host_written.load(Acquire) {
             return None;
         }
@@ -612,7 +783,7 @@ impl InPlaceRestore {
         if !staging.initial_source_current(resource)
             || staging.capture_initial(all, |_, digest| Some(digest)) != Some(flight.digest)
             || !staging.initial_source_current(resource)
-            || !flight.permit.finish(flight.digest, &flight.fence, 1) {
+            || !flight.permit.finish(flight.digest, flight.levels.take(), flight.copied, &flight.fence, 1) {
             return None;
         }
         COMPLETED_UPLOAD_BYTES.fetch_add(flight.plan.bytes, Relaxed);

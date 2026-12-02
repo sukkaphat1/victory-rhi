@@ -2859,6 +2859,15 @@ struct SparseFallbackState {
     _identity: Arc<crate::resource::TextureIdentityPin>,
 }
 
+/// The full ordinary staging intent is installed, but private descriptors
+/// and their original sparse owners remain untouched until every upload
+/// in this occurrence has been validated/frozen.
+struct PreparedSparseFallback {
+    serial: u64,
+    pair: SparseFallbackState,
+    spans: Vec<(PrivateSpanToken, Vec<crate::descriptor::host::OrdinarySpanSlot>)>,
+}
+
 impl Deferred {
     /// A raw CPU consumer after an earlier native GPU access cannot be
     /// prepared before the entire command list. Retained owners are not
@@ -3504,6 +3513,32 @@ mod relay_tests {
                 else if !staged { vec![1, 2, 3, 4] }
                 else { vec![1, 2, 3, 4, 11, 13] });
         }
+    }
+
+    #[test]
+    fn cpu_b86_reserved_rollback_drops_only_unsent_failed_serial_owners() {
+        use std::sync::{Arc, Mutex};
+        struct Frozen {
+            serial: u64,
+            reserved: bool,
+            occurrence: u32,
+            drops: Arc<Mutex<Vec<u32>>>,
+        }
+        impl Drop for Frozen {
+            fn drop(&mut self) {
+                self.drops.lock().unwrap().push(self.occurrence);
+            }
+        }
+        let drops = Arc::new(Mutex::new(Vec::new()));
+        let make = |serial, reserved, occurrence| Frozen { serial, reserved, occurrence, drops: drops.clone() };
+        let mut ready = vec![make(5, true, 1), make(8, false, 2), make(5, true, 3), make(9, true, 4)];
+        assert!(super::rollback_reserved_occurrence(&mut ready, 5, |item| (item.serial, item.reserved)));
+        assert_eq!(*drops.lock().unwrap(), [1, 3]);
+        assert_eq!(ready.iter().map(|item| item.occurrence).collect::<Vec<_>>(), [2, 4]);
+        assert!(!super::rollback_reserved_occurrence(&mut ready, 8, |item| (item.serial, item.reserved)));
+        assert_eq!(*drops.lock().unwrap(), [1, 3]);
+        assert!(super::rollback_reserved_occurrence(&mut ready, 5, |item| (item.serial, item.reserved)));
+        assert_eq!(ready.len(), 2);
     }
 
     #[test]
@@ -7868,6 +7903,21 @@ fn apply_prepared_span_rewrites<S, T>(
         slots.is_empty() || rewrite(span, slots))
 }
 
+/// Cancel only this serial's unsent reserved occurrences. Dropping them
+/// returns their unissued mapping claims and refresh permits. An ordinary
+/// upload of the same serial would contradict the native identity proof.
+fn rollback_reserved_occurrence<T>(
+    ready: &mut Vec<T>,
+    serial: u64,
+    identity: impl Fn(&T) -> (u64, bool),
+) -> bool {
+    if ready.iter().any(|upload| identity(upload) == (serial, false)) {
+        return false;
+    }
+    ready.retain(|upload| identity(upload).0 != serial);
+    true
+}
+
 /// Preserve the actual send order, including the caller's existing cuts.
 /// Mapping for a later recording must not be enqueued ahead of an earlier
 /// recording. No extra queue fence or global drain is needed: the copy
@@ -9385,6 +9435,13 @@ impl HostList {
     fn can_release_sparse_descriptor_pins(&self, serial: u64) -> bool {
         const SHADER_RESOURCE: u32 = 0x40 | 0x80;
         let deferred = self.deferred();
+        // The table rewrite cannot redirect an actual native write or
+        // change the destination of a closed copy command.
+        if deferred.reserved_writes.contains_key(&serial)
+            || deferred.snapshot_writes.contains_key(&serial)
+            || deferred.texture_written.contains_key(&serial) {
+            return false;
+        }
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         deferred.sparse_descriptor_pins.values().filter(|pin| pin.serial() == serial).all(|pin| {
             let key = Arc::as_ptr(&pin.copy()) as usize;
@@ -9626,7 +9683,7 @@ impl HostList {
     /// host copy. Their staging buffers are refreshed first (those the
     /// submission's steps left pending). Ported from
     /// Belobug/VIctory-Belobug-AMD 5d6bd84.
-    fn fallback_sparse_prelude(&self, serial: u64) -> bool {
+    fn prepare_sparse_fallback(&self, serial: u64) -> Option<PreparedSparseFallback> {
         // Discover every exact slot, check geometry and ordinary state,
         // and arrange the required ordinary upload BEFORE touching any
         // immutable descriptor. The paired native copy is already owned;
@@ -9635,8 +9692,7 @@ impl HostList {
             let deferred = self.deferred();
             let expected: std::collections::HashSet<usize> = deferred.sparse_descriptor_pins.iter()
                 .filter_map(|(&key, pin)| (pin.serial() == serial).then_some(key)).collect();
-            let Some(pair) = deferred.sparse_fallback_states.get(&serial).cloned()
-                else { return false; };
+            let pair = deferred.sparse_fallback_states.get(&serial).cloned()?;
             (deferred.private_spans.clone(), expected, pair)
         };
         let ordinary_state_matches = self.states.lock().unwrap_or_else(|e| e.into_inner())
@@ -9646,7 +9702,7 @@ impl HostList {
             || !ordinary_state_matches
             || !self.can_release_sparse_descriptor_pins(serial)
         {
-            return false;
+            return None;
         }
         let planned = collect_span_rewrites(&spans, &expected, |span| {
             crate::descriptor::with_heap(span.heap, |heap| {
@@ -9657,14 +9713,23 @@ impl HostList {
                 host.plan_ordinary_in_span(span.first, span.count, span.version, serial,
                     pair.resource, &pair.copy)
             })?.ok()
-        }, |slot| Arc::as_ptr(&slot.old) as usize);
+        }, |slot| Arc::as_ptr(&slot.old) as usize)?;
         // No descriptor has changed if allocation/source staging fails.
         // A single full-chain upload serves every view of this exact
         // paired native identity (including repeated SRVs).
-        if !apply_prepared_span_rewrites(planned, || {
-            crate::texture::upload_from_copy_required(self,
-                pair.resource as crate::object::This, 0, pair.copy.clone(), pair._identity.clone())
-                && crate::resource::is_current_copy(pair.resource as crate::object::This, &pair.copy)
+        if !crate::texture::upload_from_copy_required(self,
+            pair.resource as crate::object::This, 0, pair.copy.clone(), pair._identity.clone())
+            || !crate::resource::is_current_copy(pair.resource as crate::object::This, &pair.copy) {
+            return None;
+        }
+        Some(PreparedSparseFallback { serial, pair, spans: planned })
+    }
+
+    fn commit_sparse_fallback(&self, prepared: PreparedSparseFallback) -> bool {
+        let PreparedSparseFallback { serial, pair, spans } = prepared;
+        if !apply_prepared_span_rewrites(Some(spans), || {
+            crate::resource::is_current_copy(pair.resource as crate::object::This, &pair.copy)
+                && self.can_release_sparse_descriptor_pins(serial)
         }, |span, slots| {
             let result = crate::descriptor::with_heap(span.heap, |heap| {
                 let Some(host) = heap.host() else { return Err(()); };
@@ -9694,6 +9759,8 @@ impl HostList {
     fn prelude_uploads(&self, batch: &mut Batch, snapshots: &mut crate::texture::SnapshotPlan) -> Vec<(crate::texture::PreludeUpload, bool)> {
         let mut ready = Vec::new();
         let mut fallbacked = std::collections::HashSet::new();
+        let mut checkpoints = std::collections::HashMap::new();
+        let mut replacements = Vec::new();
         // Deferred fills can still be pending after run_deferred. Digest
         // checks must see them, and never speculate ahead of a title write.
         if {
@@ -9724,17 +9791,7 @@ impl HostList {
                         || pair.copy.host_written.load(Ordering::Acquire)
                         || pair.copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_none()))
             .map(|(pin, _, _)| pin.serial()).collect();
-        for serial in stale_sparse {
-            if self.fallback_sparse_prelude(serial) {
-                fallbacked.insert(serial);
-            } else {
-                self.deferred().prelude_refused = true;
-                break;
-            }
-        }
-        if self.prelude_refused() {
-            return ready;
-        }
+        let mut failed = stale_sparse;
         // A refused sparse refresh can enqueue ordinary fallback uploads.
         // Prepare newly appended intents in this occurrence, keeping the
         // original recording alive for subsequent executions.
@@ -9744,7 +9801,7 @@ impl HostList {
                 let deferred = self.deferred();
                 recorded_since(&deferred.prelude_uploads, &mut cursor)
             };
-            if waiting.is_empty() {
+            if waiting.is_empty() && failed.is_empty() {
                 break;
             }
             if waiting.iter().any(|upload| upload.is_reserved()) {
@@ -9754,26 +9811,62 @@ impl HostList {
             for mut upload in waiting {
                 let serial = upload.copy.serial;
                 let reserved = upload.is_reserved();
-                if reserved && fallbacked.contains(&serial) {
+                if reserved && (fallbacked.contains(&serial) || failed.contains(&serial)) {
                     continue;
+                }
+                if reserved {
+                    checkpoints.entry(serial).or_insert_with(|| snapshots.checkpoint_reserved(serial));
                 }
                 match upload.finish_refresh(self, snapshots) {
                     crate::texture::PreludeRefresh::Upload(first) => ready.push((upload, first)),
                     crate::texture::PreludeRefresh::Reuse => {},
                     crate::texture::PreludeRefresh::Refused => {
                         drop(upload);
-                        // A successful frozen transfer has already changed
-                        // the batch snapshot plan. Never discard that proof
-                        // and proceed with a different consumer silently.
-                        if !reserved || ready.iter().any(|(prior, _)| prior.copy.serial == serial)
-                            || !self.fallback_sparse_prelude(serial)
-                        {
+                        if !reserved {
                             self.deferred().prelude_refused = true;
                             return ready;
                         }
-                        fallbacked.insert(serial);
+                        // Do not rewrite yet. Finish validating unrelated
+                        // intents, then roll back only this sparse serial.
+                        failed.insert(serial);
                     }
                 }
+            }
+            for serial in failed.drain() {
+                // No prelude has been built or sent for this occurrence.
+                // Drop all frozen mapping/refresh owners first, restoring
+                // the exact previous snapshot-plan entry. Other serials
+                // and earlier ordered recordings retain their proofs.
+                if !rollback_reserved_occurrence(&mut ready, serial, |upload| {
+                    (upload.0.copy.serial, upload.0.is_reserved())
+                }) {
+                    self.deferred().prelude_refused = true;
+                    return ready;
+                }
+                if let Some(checkpoint) = checkpoints.remove(&serial) {
+                    snapshots.rollback_reserved(checkpoint);
+                }
+                let Some(prepared) = self.prepare_sparse_fallback(serial) else {
+                    self.deferred().prelude_refused = true;
+                    return ready;
+                };
+                replacements.push(prepared);
+                fallbacked.insert(serial);
+            }
+        }
+        // Required ordinary intents appended by every fallback have now
+        // passed finish_refresh. No private descriptor has changed yet.
+        // Recheck all exact pairs before committing any rewrite.
+        if replacements.iter().any(|replacement|
+            !crate::resource::is_current_copy(replacement.pair.resource as crate::object::This, &replacement.pair.copy)
+                || !self.can_release_sparse_descriptor_pins(replacement.serial)) {
+            self.deferred().prelude_refused = true;
+            return ready;
+        }
+        for replacement in replacements {
+            if !self.commit_sparse_fallback(replacement) {
+                self.deferred().prelude_refused = true;
+                return ready;
             }
         }
         // A successful rewrite persists for the recording's lifetime.

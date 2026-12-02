@@ -2002,6 +2002,11 @@ pub(crate) struct HostTexture {
     /// levels have been given. Its `bytes` are 0: what it holds of the card
     /// is counted there.
     pub(crate) tiled: Option<std::sync::Arc<crate::tiles::Tiled>>,
+    /// Only the private sparse publication path sets this provenance.
+    /// Generic acquisition excludes this native resource; the private SRV
+    /// acquisition transfers a range lease before exposing it. The serial
+    /// names the exact independently available ordinary fallback.
+    sparse_fallback_serial: Option<u64>,
     /// CPU-only geometry and source ownership of the exact completed
     /// sparse upload. Never enters the ordinary per-resource staging cache.
     pub(crate) sparse_source: Option<std::sync::Arc<crate::texture::Staging>>,
@@ -3260,6 +3265,7 @@ fn sparse_work_publish(work: &SparseWork, candidate: PendingResidency) -> Option
         return None;
     }
     sparse.filled = fills(&r.desc);
+    sparse.sparse_fallback_serial = Some(fallback.0.serial);
     if sparse.filled {
         KINDS[0].fetch_add(1, Relaxed);
         KINDS[1].fetch_add(sparse.bytes, Relaxed);
@@ -3574,7 +3580,8 @@ pub(crate) fn ahead_candidate(this: This) -> Option<std::sync::Arc<HostTexture>>
 /// Ordinary fallback remains possible; the caller must still acquire
 /// exact range pins and validate the native identity before recording.
 #[cfg(windows)]
-pub(crate) fn sparse_read_copy(this: This, requested: u32) -> Option<std::sync::Arc<HostTexture>> {
+pub(crate) fn sparse_read_copy(this: This, requested: u32)
+    -> Option<(std::sync::Arc<HostTexture>, crate::tiles::SampleablePin)> {
     if this.is_null() || requested == 0 || !crate::tiles::sparse_policy_enabled() {
         return None;
     }
@@ -3582,9 +3589,15 @@ pub(crate) fn sparse_read_copy(this: This, requested: u32) -> Option<std::sync::
     // Drop the temporary current-generation Arc before trying to replace
     // a quiescent generation. A demand miss never waits for private work.
     if let Some(copy) = existing_sparse_copy(this) {
-        if sparse_source_current(this, &copy, requested) {
+        // An unpinned snapshot cannot authorize native sampling. Acquire
+        // the exact range under the same tile lock used by active eviction,
+        // then independently verify the source/current identity.
+        if copy.sparse_fallback_serial.is_some()
+            && let Some(range) = copy.tiled.as_ref().and_then(|tiled| tiled.pin_sampleable(requested))
+            && sparse_source_current(this, &copy, requested)
+        {
             note_sparse_use(this, &copy);
-            return Some(copy);
+            return Some((copy, range));
         }
     }
     prepare_sparse_range(this, requested, true);
@@ -3630,14 +3643,23 @@ pub(crate) fn sparse_source_current(this: This, expected: &std::sync::Arc<HostTe
     // Native ordinary writes may supersede guest bytes even when the
     // sparse generation itself was never writable.
     let Some(ordinary) = existing_ordinary_copy(this) else { return false; };
-    if ordinary.host_written.load(std::sync::atomic::Ordering::Acquire) {
+    if expected.sparse_fallback_serial != Some(ordinary.serial)
+        || !ordinary_fallback_ready(&ordinary) {
         return false;
     }
-    let recoverable = crate::texture::recoverable_sparse_mask(this, expected);
-    sparse_generation(Some(expected.clone()), requested,
-        |generation| generation.tiled.is_some(), |_| recoverable).is_some()
+    // Fresh per-request proof is authoritative when available. A failed
+    // proof must not be rescued by the legacy full-chain digest path.
+    let source_current = match crate::texture::ahead::private_range_current(this, expected, requested) {
+        Some(current) => current,
+        None => {
+            let recoverable = crate::texture::recoverable_sparse_mask(this, expected);
+            sparse_generation(Some(expected.clone()), requested,
+                |generation| generation.tiled.is_some(), |_| recoverable).is_some()
+        }
+    };
+    source_current
         && !expected.host_written.load(std::sync::atomic::Ordering::Acquire)
-        && !ordinary.host_written.load(std::sync::atomic::Ordering::Acquire)
+        && ordinary_fallback_ready(&ordinary)
         && is_current_copy(this, &ordinary)
         && !has_alias_target(this)
         && existing_sparse_copy(this).is_some_and(|current| std::sync::Arc::ptr_eq(&current, expected))
@@ -4508,12 +4530,8 @@ pub(crate) fn let_go_idle() {
     }
 }
 
-/// Called only while the ordinary DIRECT submission lock is held.
-/// Keep the guest allocation alive across the registry unlock, then
-/// revalidate exact native ownership under the resource identity lock.
-/// Until all consumers have immutable range ownership, restrict this to
-/// quiescent live textures: no external native/Arc references. This
-/// preserves the existing raw-borrow aging constraint.
+/// Whole-generation retirement still requires complete exclusion, unlike
+/// the range-only eviction path below.
 #[cfg(windows)]
 fn sparse_demotion_eligible(aged: bool, ordinary_ready: bool, arc_owners: usize,
     native_owners: u32, tile_owners: usize, bytes: u64, limit: u64) -> bool {
@@ -4596,11 +4614,57 @@ fn cpu_b82_pressure_demotion_preserves_exact_ordinary_owner_and_claim() {
         Some(claim.generations.current), claim.generations.ordinary, true));
 }
 
+/// Only generations published by the private SRV path have range-only
+/// native consumption. Never infer that guarantee from Arc counts.
+#[cfg(windows)]
+fn sparse_range_eviction_eligible(provenance: Option<u64>, ordinary: u64,
+    exact_pair: bool, ordinary_ready: bool, read_only: bool) -> bool {
+    ordinary != 0 && provenance == Some(ordinary) && exact_pair
+        && ordinary_ready && read_only
+}
+
+#[cfg(windows)]
+fn range_eviction_pair_ready(sparse: &Made, ordinary: &Made) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    let copy = &sparse.0;
+    sparse_range_eviction_eligible(copy.sparse_fallback_serial, ordinary.0.serial,
+        copy.tiled.is_some() && sparse.1.is_none() && ordinary.1.is_none()
+            && copy.serial != ordinary.0.serial,
+        ordinary_fallback_ready(&ordinary.0),
+        copy.base == 0 && !copy.pooled && copy.flags() & 0xf == 0
+            && !copy.host_written.load(Acquire)
+            && copy.ahead.load(Acquire) == crate::texture::ahead::DONE
+            && copy.sparse_source.is_some())
+}
+
+#[cfg(windows)]
+#[test]
+fn cpu_b85_live_sparse_eviction_requires_private_provenance_and_exact_pair() {
+    assert!(sparse_range_eviction_eligible(Some(9), 9, true, true, true));
+    assert!(!sparse_range_eviction_eligible(None, 9, true, true, true));
+    assert!(!sparse_range_eviction_eligible(Some(9), 10, true, true, true));
+    assert!(!sparse_range_eviction_eligible(Some(9), 9, false, true, true));
+    assert!(!sparse_range_eviction_eligible(Some(9), 9, true, false, true));
+    assert!(!sparse_range_eviction_eligible(Some(9), 9, true, true, false));
+    assert!(!sparse_range_eviction_eligible(Some(0), 0, true, true, true));
+}
+
+/// At the serialized ordinary DIRECT submission boundary only. Private
+/// sparse reads cannot acquire a sampling native identity without an exact
+/// SampleablePin. Generic copy/resource/static access is ordinary-only.
+/// The retained descriptor pins protect every mapped group a recording can
+/// sample, while state/barrier/retirement owners need not pin unused groups.
+/// Tiled::evict_active atomically excludes live pins, packed siblings,
+/// writes, restore/reservation work and unproved source groups, and retains
+/// retired leases through the exact mapping fence.
 #[cfg(windows)]
 pub(crate) fn evict_active_sparse() {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     if !crate::tiles::wanted() || !crate::tiles::active_pressure() { return; }
     const SCAN: usize = 128;
+    // The source proof may hash a full guest texture. Bound the number
+    // of candidate captures on each submitting thread as well as bytes.
+    const PROOFS: usize = 4;
     const LIMIT: u64 = 16 << 20;
     static FROM: AtomicUsize = AtomicUsize::new(0);
     // Demotion is optional pressure relief, not a budget credit. Throttle
@@ -4613,11 +4677,13 @@ pub(crate) fn evict_active_sparse() {
     for &at in all.range(from..).take(SCAN) {
         next = at.saturating_add(1);
         let r = unsafe { &*(at as *const Resource) };
-        if !fills(&r.desc) || !crate::host::long_ago(r.host.sparse_used.load(Relaxed), 1000, 4) { continue; }
+        if !fills(&r.desc) { continue; }
         let Ok(made) = r.host.made.try_lock() else { continue; };
-        if made.as_ref().is_some_and(|(copy, _)| copy.tiled.is_some())
+        if made.as_ref().is_some_and(|(copy, _)| copy.tiled.is_some()
+            && copy.sparse_fallback_serial.is_some())
             && unsafe { object::try_add_live_ref(at as This) } {
             candidates.push(TextureIdentityPin(at));
+            if candidates.len() == PROOFS { break; }
         }
     }
     if next == from || next == 0 || all.range(next..).next().is_none() { next = 0; }
@@ -4640,36 +4706,26 @@ pub(crate) fn evict_active_sparse() {
             crate::host::retire(retired);
             continue;
         }
-        let Ok(made) = r.host.made.try_lock() else { continue; };
-        let Some((copy, _)) = made.as_ref() else { continue; };
-        if copy.tiled.is_none() { continue; }
-        if !crate::host::long_ago(r.host.sparse_used.load(Relaxed), 1000, 4)
-            || std::sync::Arc::strong_count(copy) != 1
-            || crate::host::references(&copy.texture) != 1
-            // Already under made: host_wrote() would reacquire this
-            // same non-reentrant lock through existing_copy(). Refuse
-            // conservatively from the exact native owner's write flag.
-            || has_alias_target(this) || copy.host_written.load(std::sync::atomic::Ordering::Acquire) {
+        let Some((sparse, fallback)) = sparse_work_generations(r) else { continue; };
+        if !range_eviction_pair_ready(&sparse, &fallback)
+            || has_alias_target(this) {
             continue;
         }
         // Capture outside the identity lock: source validation may enter
         // descriptor/watch locks. Our clone and guest pin keep both owners
         // alive while no residency change is made.
-        let copy = copy.clone();
-        drop(made);
-        let recoverable = crate::texture::recoverable_sparse_mask(this, &copy);
+        let recoverable = crate::texture::recoverable_sparse_mask(this, &sparse.0);
         if recoverable == 0 { continue; }
         let Ok(made) = r.host.made.try_lock() else { continue; };
-        if !made.as_ref().is_some_and(|(current, _)| std::sync::Arc::ptr_eq(current, &copy))
-            || std::sync::Arc::strong_count(&copy) != 2
-            || crate::host::references(&copy.texture) != 1
-            || !crate::host::long_ago(r.host.sparse_used.load(Relaxed), 1000, 4)
+        let Ok(ordinary) = r.host.ordinary.try_lock() else { continue; };
+        if !made.as_ref().is_some_and(|(current, _)| std::sync::Arc::ptr_eq(current, &sparse.0))
+            || !ordinary.as_ref().is_some_and(|(current, _)| std::sync::Arc::ptr_eq(current, &fallback.0))
             || has_alias_target(this)
-            || copy.host_written.load(std::sync::atomic::Ordering::Acquire) {
+            || !range_eviction_pair_ready(&sparse, &fallback) {
             continue;
         }
-        let Some(tiled) = &copy.tiled else { continue; };
-        match tiled.evict_active(&copy.texture, recoverable, remaining) {
+        let Some(tiled) = &sparse.0.tiled else { continue; };
+        match tiled.evict_active(&sparse.0.texture, recoverable, remaining) {
             crate::tiles::ActiveEviction::Queued { bytes, .. } => {
                 remaining = remaining.saturating_sub(bytes);
                 // The sparse snapshot owns its own geometry and coverage;
@@ -4846,6 +4902,7 @@ impl HostTexture {
             bytes,
             filled: false,
             tiled: None,
+            sparse_fallback_serial: None,
             sparse_source: None,
             base: 0,
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
@@ -4879,6 +4936,7 @@ impl HostTexture {
             bytes: 0,
             filled: false,
             tiled: Some(tiled),
+            sparse_fallback_serial: None,
             sparse_source: None,
             base: 0,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
@@ -4977,14 +5035,10 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
 /// Reads only an already-published native identity without admitting it to
 /// another consumer or waiting for an ahead worker.
 #[cfg(windows)]
-/// Returns the active generation (sparse when one is published). Typed
-/// consumers should use existing_ordinary_copy or existing_sparse_copy.
+/// Generic lookup is ordinary-only. A native sparse read must acquire
+/// a range lease through sparse_read_copy instead.
 pub(crate) fn existing_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
-    if this.is_null() || resource(this).desc.dimension == BUFFER {
-        return None;
-    }
-    let made = resource(this).host.made.lock().unwrap_or_else(|e| e.into_inner());
-    made.as_ref().map(|(copy, _)| copy.clone())
+    existing_ordinary_copy(this)
 }
 
 /// The ordinary generation remains independently addressable while the
@@ -5007,7 +5061,7 @@ pub(crate) fn existing_ordinary_copy(this: This) -> Option<std::sync::Arc<HostTe
 /// The sparse generation is published only as `made`; ordinary fallback
 /// owners never satisfy a sparse descriptor lookup.
 #[cfg(windows)]
-pub(crate) fn existing_sparse_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
+fn existing_sparse_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() || resource(this).desc.dimension == BUFFER {
         return None;
     }

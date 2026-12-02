@@ -6704,7 +6704,7 @@ fn make_twinned_record(
             if sparse_read && static_slot {
                 return None;
             }
-            let copy = if sparse_read {
+            let (copy, range) = if sparse_read {
                 if ahead_serial.is_some() || static_slot || twinned(view) {
                     return None;
                 }
@@ -6714,13 +6714,16 @@ fn make_twinned_record(
                 let view_desc = desc.as_ref().map(srv_desc);
                 let requested = sparse_srv_range(&own, view_desc.as_ref())?;
                 drop(current);
-                crate::resource::sparse_read_copy(resource, requested)
+                // The Resource admission path acquires the exact range
+                // pin before handing the native allocation to us.
+                let (copy, range) = crate::resource::sparse_read_copy(resource, requested)?;
+                (Some(copy), Some(range))
             } else {
-                match ahead_serial {
+                (match ahead_serial {
                     Some((serial, worker)) => Some(crate::resource::publication_copy(resource, serial, worker)?),
                     None if static_slot => crate::resource::static_copy(resource),
                     None => crate::resource::host_copy(resource),
-                }
+                }, None)
             };
             if let Some(copy) = copy {
                 let texture = &copy.texture;
@@ -6752,15 +6755,20 @@ fn make_twinned_record(
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
-                let range = if let Some(tiled) = &copy.tiled {
-                    if !sparse_read { return None; }
-                    // SAFETY: the native resource remains owned by `copy`.
-                    let own = unsafe { texture.GetDesc() };
-                    let requested = sparse_srv_range(&own, desc.as_ref())?;
-                    Some(tiled.pin_sampleable(requested)?)
-                } else {
-                    if sparse_read { return None; }
-                    None
+                let range = match (&copy.tiled, range) {
+                    (Some(tiled), Some(range)) if sparse_read => {
+                        // Recheck the FINAL native shape/adjusted SRV.
+                        // A differently sized or shifted view must not
+                        // borrow another range's eviction protection.
+                        let own = unsafe { texture.GetDesc() };
+                        let requested = sparse_srv_range(&own, desc.as_ref())?;
+                        if requested != range.mask() || !range.belongs_to(tiled) {
+                            return None;
+                        }
+                        Some(range)
+                    }
+                    (None, None) if !sparse_read => None,
+                    _ => return None,
                 };
                 if crate::tiles::ordinary_full_fallback() && copy.base != 0 {
                     return None;
