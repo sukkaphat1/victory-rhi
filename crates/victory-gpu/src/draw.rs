@@ -650,6 +650,26 @@ impl TargetBindings {
     }
 }
 
+/// Unlike a native heap COM reference, this keeps the guest Heap wrapper,
+/// its private versions and its Rust SlotOwners alive. Acquire under the
+/// live heap registry so a concurrent final Release cannot be resurrected.
+struct PrivateHeapOwner(usize);
+
+impl PrivateHeapOwner {
+    fn pin(heap: usize) -> Option<Self> {
+        crate::descriptor::with_heap(heap, |_| {
+            // SAFETY: the registry protects the wrapper's storage.
+            unsafe { crate::object::try_add_live_ref(heap as This) }.then(|| Self(heap))
+        }).flatten()
+    }
+}
+
+impl Drop for PrivateHeapOwner {
+    fn drop(&mut self) {
+        crate::object::release_boxed::<crate::descriptor::Heap>(self.0 as This);
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -722,6 +742,10 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32, Option<u64>)>,
+    /// Sparse-private spans can be rewritten after the title's last heap
+    /// Release, and replayed until Reset. State owns these heap wrappers
+    /// through dynamic slot release, including all siblings of a cut.
+    private_heap_owners: std::collections::HashMap<usize, PrivateHeapOwner>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none, optional allocation identity) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -775,6 +799,7 @@ impl State {
         for (heap, id, first, n, version) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, id, first, n, version);
         }
+        self.private_heap_owners.clear();
         self.fresh_tables.clear();
         self.native_table_snapshots = false;
         self.recording = 0;
@@ -782,6 +807,23 @@ impl State {
         self.root_uav_slots.clear();
         self.tables_gone = true;
     }
+}
+
+#[test]
+fn cpu_b84_fallback_private_heap_owner_survives_title_release() {
+    // This constructs only the guest wrapper, no native GPU heap.
+    let title = crate::descriptor::test_visible_heap();
+    let at = title as usize;
+    let mut state = State::default();
+    let owner = PrivateHeapOwner::pin(at).expect("live shader heap");
+    state.private_heap_owners.insert(at, owner);
+    assert_eq!(crate::object::release_boxed::<crate::descriptor::Heap>(title), 1);
+    assert!(crate::descriptor::with_heap(at, |_| ()).is_some());
+    // The actual State drop releases dynamic reservations before its
+    // private heap wrapper owners. No final Release while slots are live.
+    drop(state);
+    assert!(crate::descriptor::with_heap(at, |_| ()).is_none());
+    assert!(PrivateHeapOwner::pin(at).is_none());
 }
 
 #[test]
@@ -5797,6 +5839,17 @@ impl State {
                     }
                 }
             }
+            // Pin the exact guest heap wrapper before sealing a sparse
+            // span. The native D3D12 heap alone does not own the slot
+            // metadata needed by late fallback. Failed tables do not
+            // retain an additional heap owner.
+            let heap_at = std::ptr::from_ref(heap) as usize;
+            let pending_heap = if complete && !pending_sparse.is_empty()
+                && !self.private_heap_owners.contains_key(&heap_at) {
+                let owner = PrivateHeapOwner::pin(heap_at);
+                complete &= owner.is_some();
+                owner
+            } else { None };
             // Submission-patched CBV descriptors are deliberately mutable;
             // never describe a span containing one as immutable.
             let version = if complete && !group.has_cbv && !records.iter().any(|&words|
@@ -5806,8 +5859,11 @@ impl State {
                     Some(version) => {
                         self.dynamic[allocation].4 = Some(version);
                         if !pending_sparse.is_empty() {
+                            if let Some(owner) = pending_heap {
+                                self.private_heap_owners.insert(heap_at, owner);
+                            }
                             list.keep_private_span(
-                                std::ptr::from_ref(heap) as usize,
+                                heap_at,
                                 host.id(),
                                 first,
                                 n,

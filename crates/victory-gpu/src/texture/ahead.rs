@@ -533,6 +533,9 @@ impl InPlaceRestore {
             INITIAL_LIMIT.min(crate::tiles::private_candidate_limit())) { return None; }
         let charge = InitialCharge(bytes);
         let (source, digest) = staging.capture_initial(all, |read, digest| {
+            // A complete fresh capture can establish that a refresh
+            // request became redundant before any command was issued.
+            if !permit.needs_copy(digest) { return None; }
             let (buffer, data) = host.upload_buffer(plan.bytes)?;
             if data.is_null() { return None; }
             let dest = unsafe { std::slice::from_raw_parts_mut(data, usize::try_from(plan.bytes).ok()?) };
@@ -552,7 +555,9 @@ impl InPlaceRestore {
         // command list may acquire a sparse pin until completion.
         let command = ClosedTransferList::record(&host.device, D3D12_COMMAND_LIST_TYPE_DIRECT, |list| {
             unsafe {
-                list.ResourceBarrier(&[crate::host::aliasing_barrier(&copy)]);
+                if permit.changes_mapping() {
+                    list.ResourceBarrier(&[crate::host::aliasing_barrier(&copy)]);
+                }
                 list.ResourceBarrier(&[crate::host::transition(&copy.texture,
                     state, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
@@ -567,7 +572,8 @@ impl InPlaceRestore {
         }
         use crate::tiles::RequiredMapping;
         match permit.map(&queue, &host.device, &copy.texture) {
-            RequiredMapping::Ready { mapped, changed: true } if mapped == permit.coverage() => {}
+            RequiredMapping::Ready { mapped, changed }
+                if mapped == permit.coverage() && changed == permit.changes_mapping() => {}
             RequiredMapping::Refused => return None,
             _ => {
                 INITIAL_DISABLED.store(true, Release);

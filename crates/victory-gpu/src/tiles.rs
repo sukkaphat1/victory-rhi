@@ -153,6 +153,10 @@ struct TilePool<B> {
     // Never reuse allocation identities, including across heap slot reuse.
     next_lease: u64,
     live: std::collections::BTreeMap<u64, TileLease>,
+    // Exact reservation ledger under POOL. Budget admission must not
+    // walk every texture's leases on every new tile request.
+    live_bytes: u64,
+    pending_bytes: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,33 +174,56 @@ struct PendingRuns {
 
 impl<B> TilePool<B> {
     const fn new() -> Self {
-        Self { heaps: Vec::new(), pending: Vec::new(), next_lease: 1, live: std::collections::BTreeMap::new() }
+        Self { heaps: Vec::new(), pending: Vec::new(), next_lease: 1,
+            live: std::collections::BTreeMap::new(), live_bytes: 0, pending_bytes: 0 }
     }
 
     fn space(&self, count: u32, partial: bool) -> Option<(usize, u32)> {
+        self.space_with_policy(count, partial, false)
+    }
+
+    fn space_with_policy(&self, count: u32, partial: bool, pack: bool) -> Option<(usize, u32)> {
+        let mut full: Option<(usize, u32)> = None;
         let mut best = None;
         for (index, heap) in self.heaps.iter().enumerate() {
             let free = heap.as_ref().map_or(0, Heap::free_tiles);
-            if free >= count { return Some((index, count)); }
+            if free >= count {
+                if !pack { return Some((index, count)); }
+                // Fill the most occupied heap that can satisfy the
+                // request. Preserve emptier heaps for large groups or
+                // eventual whole-heap retirement.
+                if full.is_none_or(|(_, prior)| free < prior) {
+                    full = Some((index, free));
+                }
+                if free == count { break; }
+                continue;
+            }
             if partial && free > best.map_or(0, |(_, n)| n) {
                 best = Some((index, free));
             }
         }
-        best
+        full.map(|(index, _)| (index, count)).or(best)
     }
 
     // Include pending fence returns and in-progress reservations. The
     // public mapped-byte counter does not include the latter until a
     // complete group is issued.
     fn reserved_bytes(&self) -> u64 {
-        self.live.values().flat_map(|lease| &lease.runs)
-            .chain(self.pending.iter().flat_map(|pending| &pending.runs))
-            .fold(0u64, |bytes, &(_, count)| bytes.saturating_add(u64::from(count) * TILE))
+        self.live_bytes.saturating_add(self.pending_bytes)
+    }
+
+    #[cfg(test)]
+    fn ledger_matches(&self) -> bool {
+        let bytes = |runs: &[(u32, u32)]| runs.iter()
+            .map(|&(_, count)| u64::from(count) * TILE).sum::<u64>();
+        self.live_bytes == self.live.values().map(|lease| bytes(&lease.runs)).sum::<u64>()
+            && self.pending_bytes == self.pending.iter().map(|pending| bytes(&pending.runs)).sum::<u64>()
     }
 
     fn take_runs(&mut self, index: usize, count: u32) -> Option<TileLease> {
         let h = self.heaps.get_mut(index)?.as_mut()?;
         if count == 0 || h.free_tiles() < count { return None; }
+        let live_bytes = self.live_bytes.checked_add(u64::from(count) * TILE)?;
         let id = self.next_lease;
         self.next_lease = id.checked_add(1)?;
         let mut runs = Vec::new();
@@ -211,6 +238,7 @@ impl<B> TilePool<B> {
         }
         let lease = TileLease { id, index, runs };
         self.live.insert(id, lease.clone());
+        self.live_bytes = live_bytes;
         Some(lease)
     }
 
@@ -219,6 +247,8 @@ impl<B> TilePool<B> {
             tracing::warn!(id = lease.id, "refusing stale or mismatched texture tile lease");
             return (0, 0);
         }
+        let bytes = lease.runs.iter().map(|r| u64::from(r.1) * TILE).sum::<u64>();
+        self.live_bytes = self.live_bytes.checked_sub(bytes).expect("live tile accounting");
         self.live.remove(&lease.id);
         self.return_runs(lease.index, lease.runs, after, finished)
     }
@@ -261,6 +291,8 @@ impl<B> TilePool<B> {
             return (0, 0);
         }
         if after > finished {
+            let bytes = runs.iter().map(|r| u64::from(r.1) * TILE).sum::<u64>();
+            self.pending_bytes = self.pending_bytes.checked_add(bytes).expect("pending tile accounting");
             self.pending.push(PendingRuns { index, runs, after });
             return (0, 0);
         }
@@ -278,6 +310,8 @@ impl<B> TilePool<B> {
                 continue;
             }
             let ready = self.pending.swap_remove(at);
+            let bytes = ready.runs.iter().map(|r| u64::from(r.1) * TILE).sum::<u64>();
+            self.pending_bytes = self.pending_bytes.checked_sub(bytes).expect("pending tile accounting");
             let (bytes, heaps) = self.return_runs(ready.index, ready.runs, ready.after, finished);
             reclaimed.0 += bytes;
             reclaimed.1 += heaps;
@@ -310,6 +344,49 @@ impl<B> TilePool<B> {
 }
 
 static POOL: Mutex<TilePool<ID3D12Heap>> = Mutex::new(TilePool::new());
+
+#[test]
+fn cpu_b84_packed_heap_selection_leaves_large_free_regions_available() {
+    let mut pool = TilePool::new();
+    for (heap, free) in [(1u8, 32u32), (2, 8), (3, 16)] {
+        pool.heaps.push(Some(Heap { heap, free: vec![(0, free)] }));
+    }
+    assert_eq!(pool.space_with_policy(6, true, false), Some((0, 6)));
+    assert_eq!(pool.space_with_policy(6, true, true), Some((1, 6)));
+    let lease = pool.take_runs(1, 6).unwrap();
+    assert_eq!(pool.space_with_policy(2, true, true), Some((1, 2)));
+    assert_eq!(pool.space_with_policy(12, true, true), Some((2, 12)));
+    assert_eq!(pool.space_with_policy(40, true, true), Some((0, 32)));
+    assert_eq!(pool.space_with_policy(40, false, true), None);
+    assert_eq!(pool.return_lease(lease, 0, 0).0, 6*TILE);
+    assert!(pool.ledger_matches());
+}
+
+#[test]
+fn cpu_b84_budget_ledger_tracks_live_pending_and_stale_returns() {
+    let mut pool = TilePool::new();
+    pool.heaps.push(Some(Heap { heap: 1u8, free: vec![(0, HEAP_TILES)] }));
+    let mut leases = Vec::new();
+    for size in [3, 5, 1, 7, 2, 4] {
+        leases.push(pool.take_runs(0, size).unwrap());
+        assert!(pool.ledger_matches());
+    }
+    assert_eq!(pool.reserved_bytes(), 22*TILE);
+    let first = leases.remove(0);
+    let second = leases.remove(0);
+    assert_eq!(pool.return_lease(first.clone(), 9, 0), (0, 0));
+    assert_eq!(pool.return_lease(first, 10, 0), (0, 0));
+    assert_eq!(pool.return_lease(second, 4, 0), (0, 0));
+    assert!(pool.ledger_matches());
+    assert_eq!(pool.reserved_bytes(), 22*TILE);
+    assert_eq!(pool.reclaim(3).0, 0);
+    assert_eq!(pool.reclaim(4).0, 5*TILE);
+    assert_eq!(pool.reserved_bytes(), 17*TILE);
+    assert_eq!(pool.reclaim(9).0, 3*TILE);
+    for lease in leases { assert_ne!(pool.return_lease(lease, 0, 0).0, 0); }
+    assert!(pool.ledger_matches());
+    assert_eq!(pool.reserved_bytes(), 0);
+}
 static TRIM_IDLE: AtomicBool = AtomicBool::new(false);
 // Active eviction is bounded per existing pressure tick, not per texture.
 // Mapping commands are issued only at the serialized renderer boundary.
@@ -624,7 +701,7 @@ fn take(device: &ID3D12Device, count: u32, required: bool, partial: bool) -> Opt
         GROWTH_REFUSED.fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    if let Some((index, count)) = held.space(count, partial) {
+    if let Some((index, count)) = held.space_with_policy(count, partial, virtual_streaming()) {
         let heap = held.heaps[index].as_ref()?.heap.clone();
         let lease = held.take_runs(index, count)?;
         return Some((heap, lease));
@@ -650,7 +727,7 @@ fn take(device: &ID3D12Device, count: u32, required: bool, partial: bool) -> Opt
         None
     };
     let current = HEAP_GROWTH.load(Ordering::Relaxed);
-    let found = held.space(count, partial);
+    let found = held.space_with_policy(count, partial, virtual_streaming());
     let pool = &mut held.heaps;
     let (index, count) = match found {
         Some(found) => found,
@@ -844,6 +921,30 @@ fn restore_mip_plan(standard: &[u32], packed: u32, levels: u32, layers: u32,
     let (mask, bytes) = private_mip_plan(standard, packed, levels, layers, before | requested)?;
     let extra = bytes.checked_sub(old_bytes)?;
     (extra != 0).then_some((mask, extra))
+}
+
+// A stale source can require a refresh without any missing physical
+// groups. Preserve the same native identity rather than allocating a
+// second sparse texture for content changes alone.
+fn refresh_or_restore_plan(standard: &[u32], packed: u32, levels: u32, layers: u32,
+    before: u32, requested: u32) -> Option<(u32, u64)> {
+    if requested != 0 && requested & !before == 0 {
+        let (mask, _) = private_mip_plan(standard, packed, levels, layers, before)?;
+        return (mask == before).then_some((mask, 0));
+    }
+    restore_mip_plan(standard, packed, levels, layers, before, requested)
+}
+
+#[test]
+fn cpu_b85_refresh_keeps_existing_groups_without_allocating_tiles() {
+    let standard = [12, 4, 1];
+    assert_eq!(refresh_or_restore_plan(&standard, 2, 6, 4, 0b111010, 2),
+        Some((0b111010, 0)));
+    assert_eq!(refresh_or_restore_plan(&standard, 2, 6, 4, 0b111010, 1),
+        Some((0b111011, 48*TILE)));
+    assert_eq!(refresh_or_restore_plan(&standard, 2, 6, 4, 0b010010, 2), None);
+    assert_eq!(refresh_or_restore_plan(&standard, 2, 6, 4, 0b111010, 0), None);
+    assert_eq!(refresh_or_restore_plan(&standard, 2, 6, 4, 0b111010, 1<<6), None);
 }
 
 #[test]
@@ -1233,12 +1334,17 @@ pub(crate) struct RestorePermit {
     before: u32,
     coverage: u32,
     extra_bytes: u64,
+    prior_digest: crate::texture::Digest,
     mapped: bool,
 }
 
 impl RestorePermit {
     pub(crate) fn coverage(&self) -> u32 { self.coverage }
     pub(crate) fn extra_bytes(&self) -> u64 { self.extra_bytes }
+    pub(crate) fn changes_mapping(&self) -> bool { self.before != self.coverage }
+    pub(crate) fn needs_copy(&self, digest: crate::texture::Digest) -> bool {
+        self.changes_mapping() || digest != self.prior_digest
+    }
     pub(crate) fn belongs_to(&self, owner: &Arc<Tiled>) -> bool {
         Arc::ptr_eq(&self.owner, owner)
     }
@@ -1252,9 +1358,13 @@ impl RestorePermit {
             || self.owner.sampleable_locked(&given) != self.before {
             return RequiredMapping::Refused;
         }
-        let result = self.owner.map_required_locked(&mut given, queue, device, texture,
-            self.coverage, 0, true);
-        if matches!(result, RequiredMapping::Ready { mapped, changed: true } if mapped == self.coverage) {
+        let result = if self.changes_mapping() {
+            self.owner.map_required_locked(&mut given, queue, device, texture,
+                self.coverage, 0, true)
+        } else {
+            RequiredMapping::Ready { mapped: self.before, changed: false }
+        };
+        if matches!(result, RequiredMapping::Ready { mapped, changed } if mapped == self.coverage && changed == self.changes_mapping()) {
             self.mapped = true;
             // The old proof cannot authorize any read after the alias
             // activation. All mapped groups will be initialized anew.
@@ -2294,11 +2404,12 @@ impl Tiled {
             || before != self.every_level() & !self.without_locked(&given, self.every_level()) {
             return None;
         }
-        let (coverage, extra_bytes) = restore_mip_plan(&self.standard, self.packed,
+        let prior_digest = given.snapshot?.digest;
+        let (coverage, extra_bytes) = refresh_or_restore_plan(&self.standard, self.packed,
             self.levels, self.layers, before, requested)?;
         given.refreshing = 1;
         given.restoring = true;
-        Some(RestorePermit { owner: self.clone(), before, coverage, extra_bytes, mapped: false })
+        Some(RestorePermit { owner: self.clone(), before, coverage, extra_bytes, prior_digest, mapped: false })
     }
 
     /// At the renderer's existing idle sweep boundary only. The caller
@@ -3621,7 +3732,7 @@ void look() {
             given.refreshing = 1;
         }
         let permit = RestorePermit { owner: owner.clone(), before: 1, coverage: 3,
-            extra_bytes: TILE, mapped: false };
+            extra_bytes: TILE, prior_digest: crate::texture::digest(b"prior"), mapped: false };
         assert!(owner.begin_refresh(1).is_none());
         assert!(owner.begin_restore(1).is_none());
         assert!(owner.pin_sampleable(1).is_none());
@@ -3630,6 +3741,25 @@ void look() {
         assert!(!owner.given.lock().unwrap().restoring);
         assert_eq!(owner.given.lock().unwrap().refreshing, 0);
         assert!(owner.begin_refresh(1).is_some());
+    }
+
+    #[test]
+    fn cpu_b85_refresh_skips_unchanged_source_but_restoration_still_copies() {
+        let owner = Arc::new(ownership_fixture());
+        {
+            let mut given = owner.given.lock().unwrap();
+            given.restoring = true;
+            given.refreshing = 1;
+        }
+        let prior_digest = crate::texture::digest(b"prior");
+        let mut permit = RestorePermit { owner: owner.clone(), before: 1, coverage: 1,
+            extra_bytes: 0, prior_digest, mapped: false };
+        assert!(!permit.changes_mapping());
+        assert!(!permit.needs_copy(prior_digest));
+        assert!(permit.needs_copy(crate::texture::digest(b"changed")));
+        permit.coverage = 3;
+        assert!(permit.changes_mapping());
+        assert!(permit.needs_copy(prior_digest));
     }
 
     #[test]

@@ -2074,12 +2074,17 @@ struct Hosted {
     /// One queued or running worker claim. The mask coalesces requests
     /// for the exact pair of generations, never across a replacement.
     sparse_demand: std::sync::Mutex<Option<SparseDemand>>,
+    /// Recent actual private SRV demand, not a guessed sweep request.
+    qualified_sparse: std::sync::Mutex<Option<(SparseDemand, u64)>>,
     /// The state and clear value the title created the texture with.
     state: u32,
     clear: Option<[u32; 5]>,
     /// When the host copy was last asked for (`crate::host::moment`),
     /// written under `made`'s lock.
     used: std::sync::atomic::AtomicU64,
+    /// Sparse use is independent of ordinary activity. A hot ordinary
+    /// consumer must not keep an unused duplicate sparse owner alive.
+    sparse_used: std::sync::atomic::AtomicU64,
     /// The host refused to make it: not tried again.
     refused: std::sync::atomic::AtomicBool,
     /// An exact memory-allocation failure of this texture, not a global
@@ -2145,6 +2150,7 @@ struct SparseGenerations {
 struct SparseDemand {
     generations: SparseGenerations,
     requested: u32,
+    required: bool,
 }
 
 #[cfg(windows)]
@@ -2154,6 +2160,7 @@ impl SparseDemand {
             return false;
         }
         self.requested |= other.requested;
+        self.required |= other.required;
         true
     }
 }
@@ -2166,26 +2173,27 @@ struct SparseWork {
     identity: TextureIdentityPin,
     generations: SparseGenerations,
     claimed: bool,
+    predictive: bool,
 }
 
 #[cfg(windows)]
 impl SparseWork {
-    fn demand(&self) -> Option<u32> {
+    fn demand(&self) -> Option<SparseDemand> {
         resource(self.identity.resource()).host.sparse_demand.lock()
             .unwrap_or_else(|e| e.into_inner()).as_ref()
             .filter(|demand| demand.generations == self.generations)
-            .map(|demand| demand.requested)
+            .copied()
     }
 
-    fn release_claim(&mut self) -> u32 {
-        if !self.claimed { return 0; }
+    fn release_claim(&mut self) -> Option<SparseDemand> {
+        if !self.claimed { return None; }
         self.claimed = false;
         let mut claim = resource(self.identity.resource()).host.sparse_demand.lock()
             .unwrap_or_else(|e| e.into_inner());
         if claim.as_ref().is_some_and(|demand| demand.generations == self.generations) {
-            claim.take().map_or(0, |demand| demand.requested)
+            claim.take()
         } else {
-            0
+            None
         }
     }
 }
@@ -2193,7 +2201,10 @@ impl SparseWork {
 #[cfg(windows)]
 impl Drop for SparseWork {
     fn drop(&mut self) {
-        self.release_claim();
+        let _ = self.release_claim();
+        if self.predictive {
+            PREDICTIVE_SPARSE_WORK.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
     }
 }
 
@@ -2930,6 +2941,10 @@ fn start_sparse_candidate(this: This, r: &Resource, ordinary: &Made,
     let (texture, _, _) = host_texture_as(&r.desc, 0, clear, true, false).ok()?;
     let host = crate::host::host_made()?;
     let tiled = crate::tiles::Tiled::make(&host.device, &texture, u32::from(r.desc.mip_levels))?;
+    let (coverage, mapped_bytes) = tiled.private_coverage(requested)?;
+    if !sparse_partial_benefit(coverage, tiled.every_level(), mapped_bytes, ordinary.0.bytes) {
+        return None;
+    }
     if !crate::tiles::private_candidate_room() { return None; }
     let flight = crate::texture::ahead::InitialSparse::start_masked(this, HostTexture::new_tiled(texture, 0, tiled), requested)?;
     Some(PendingResidency { replaces: Some(replaces), sparse: true,
@@ -2980,8 +2995,8 @@ fn cpu_b81_sparse_candidate_requires_both_generations_and_quiescence() {
 /// Only a bounded worker may construct/poll/finish a private generation.
 /// The recording thread only offers a demand and never waits for space.
 #[cfg(windows)]
-fn prepare_sparse_range(this: This, requested: u32) -> bool {
-    if !crate::tiles::sparse_policy_enabled() || requested == 0 {
+fn prepare_sparse_range(this: This, requested: u32, required: bool) -> bool {
+    if !crate::tiles::sparse_policy_enabled() || (required && requested == 0) {
         return false;
     }
     let Some(identity) = try_pin_sparse_work(this) else { return false; };
@@ -2990,11 +3005,45 @@ fn prepare_sparse_range(this: This, requested: u32) -> bool {
     if !(2..=16).contains(&levels) || requested >> levels != 0 { return false; }
     let Some((current, fallback)) = sparse_work_generations(r) else { return false; };
     let generations = SparseGenerations { current: current.0.serial, ordinary: fallback.0.serial };
+    let now = crate::host::coarse_ms();
+    let demand = if required {
+        let demand = SparseDemand { generations, requested, required: true };
+        if let Ok(mut observed) = r.host.qualified_sparse.try_lock() {
+            let mut recent = qualified_prediction(*observed, generations, now).unwrap_or(demand);
+            recent.merge(demand);
+            *observed = Some((recent, now));
+        }
+        demand
+    } else {
+        if !crate::host::long_ago(r.host.used.load(std::sync::atomic::Ordering::Relaxed), 500, 2) {
+            return false;
+        }
+        let observed = r.host.qualified_sparse.try_lock().ok();
+        let Some(mut demand) = observed.and_then(|observed| qualified_prediction(*observed, generations, now)) else {
+            return false;
+        };
+        demand.required = false;
+        demand
+    };
+    if demand.requested == (1u32 << levels) - 1 { return false; }
+    if !required && current.0.tiled.is_none() && !ordinary_duplicate_allowed(&current, &fallback) {
+        return false;
+    }
     drop(current);
     drop(fallback);
-    let demand = SparseDemand { generations, requested };
     offer_sparse_work(identity, demand, sparse_worker_sender)
 }
+
+#[cfg(windows)]
+fn qualified_prediction(observed: Option<(SparseDemand, u64)>, generations: SparseGenerations,
+    now: u64) -> Option<SparseDemand> {
+    let (demand, at) = observed?;
+    (demand.required && demand.generations == generations && demand.requested != 0
+        && now.checked_sub(at).is_some_and(|age| age <= 5000)).then_some(demand)
+}
+
+#[cfg(windows)]
+static PREDICTIVE_SPARSE_WORK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(windows)]
 fn offer_sparse_work(identity: TextureIdentityPin, demand: SparseDemand,
@@ -3007,8 +3056,15 @@ fn offer_sparse_work(identity: TextureIdentityPin, demand: SparseDemand,
         return active.merge(demand);
     }
     let Some(sender) = sender() else { return false; };
+    // Reserve most queue/flight capacity for actual draws.
+    let predictive = !demand.required;
+    if predictive && PREDICTIVE_SPARSE_WORK.fetch_update(
+        std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire,
+        |n| (n < 2).then_some(n + 1)).is_err() {
+        return false;
+    }
     *claim = Some(demand);
-    let work = SparseWork { identity, generations: demand.generations, claimed: true };
+    let work = SparseWork { identity, generations: demand.generations, claimed: true, predictive };
     match sender.try_send(work) {
         Ok(()) => true,
         Err(TrySendError::Full(mut work) | TrySendError::Disconnected(mut work)) => {
@@ -3053,20 +3109,83 @@ fn sparse_replaceable(copy: &std::sync::Arc<HostTexture>) -> bool {
 }
 
 #[cfg(windows)]
+fn ordinary_duplicate_eligible(same_owner: bool, arc_owners: usize, native_owners: u32) -> bool {
+    // When made is ordinary, it has two local snapshot clones; when
+    // made is sparse, the fallback has just one local clone.
+    arc_owners == (if same_owner { 3 } else { 2 }) && native_owners == 1
+}
+
+#[cfg(windows)]
+fn ordinary_duplicate_allowed(current: &Made, fallback: &Made) -> bool {
+    ordinary_duplicate_eligible(std::sync::Arc::ptr_eq(&current.0, &fallback.0),
+        std::sync::Arc::strong_count(&fallback.0), crate::host::references(&fallback.0.texture))
+}
+
+#[cfg(windows)]
+fn sparse_partial_benefit(coverage: u32, all: u32, mapped_bytes: u64, ordinary_bytes: u64) -> bool {
+    // Actual expanded native tile bytes, not mip count or an arbitrary
+    // percentage. A second allocation at least as large as the ordinary
+    // texture cannot benefit a future single-resident implementation.
+    coverage != 0 && coverage & !all == 0 && coverage != all
+        && ordinary_bytes != u64::MAX && mapped_bytes != 0 && mapped_bytes < ordinary_bytes
+}
+
+#[cfg(windows)]
+#[test]
+fn cpu_b84_duplicate_admission_requires_qualified_partial_exclusive_demand() {
+    let generations = SparseGenerations { current: 11, ordinary: 9 };
+    let mut demand = SparseDemand { generations, requested: 2, required: false };
+    assert!(qualified_prediction(Some((demand, 100)), generations, 100).is_none());
+    assert!(demand.merge(SparseDemand { generations, requested: 4, required: true }));
+    assert!(demand.required);
+    assert_eq!(demand.requested, 6);
+    assert_eq!(qualified_prediction(Some((demand, 100)), generations, 5100), Some(demand));
+    assert!(qualified_prediction(Some((demand, 100)), generations, 5101).is_none());
+    assert!(qualified_prediction(Some((demand, 100)), generations, 99).is_none());
+    assert!(qualified_prediction(Some((demand, 100)), SparseGenerations {
+        current: 12, ordinary: 9 }, 100).is_none());
+    assert!(qualified_prediction(Some((demand, 100)), SparseGenerations {
+        current: 11, ordinary: 10 }, 100).is_none());
+    assert!(ordinary_duplicate_eligible(true, 3, 1));
+    assert!(!ordinary_duplicate_eligible(true, 4, 1));
+    assert!(ordinary_duplicate_eligible(false, 2, 1));
+    assert!(!ordinary_duplicate_eligible(false, 3, 1));
+    assert!(!ordinary_duplicate_eligible(false, 2, 2));
+    assert!(sparse_partial_benefit(0b110, 0b111, 65536, 131072));
+    assert!(!sparse_partial_benefit(0b111, 0b111, 65536, 131072));
+    assert!(!sparse_partial_benefit(0b110, 0b111, 131072, 131072));
+    assert!(!sparse_partial_benefit(0b110, 0b111, 196608, 131072));
+    assert!(!sparse_partial_benefit(0b110, 0b111, 65536, u64::MAX));
+}
+
+#[cfg(windows)]
 fn sparse_work_start(work: &SparseWork) -> Option<PendingResidency> {
     if !crate::tiles::private_candidate_room() { return None; }
     let this = work.identity.resource();
     let r = resource(this);
-    let requested = work.demand()?;
+    let request = work.demand()?;
+    let requested = request.requested;
     let (current, fallback) = sparse_work_generations(r)?;
     if !sparse_work_matches(work, &current, &fallback)
         || (current.0.tiled.is_some() && sparse_source_current(this, &current.0, requested))
         || !sparse_replaceable(&current.0) {
         return None;
     }
+    if !request.required {
+        let observed = *r.host.qualified_sparse.try_lock().ok()?;
+        if !crate::host::long_ago(r.host.used.load(std::sync::atomic::Ordering::Relaxed), 500, 2)
+            || !qualified_prediction(observed, work.generations, crate::host::coarse_ms())
+                .is_some_and(|demand| demand.requested & requested == requested) {
+            return None;
+        }
+    }
     let retained = current.0.tiled.as_ref().map_or(0, |tiled| tiled.completed_sampleable_mask());
     let demand = sparse_replacement_demand(requested, retained, false);
     if let Some(tiled) = &current.0.tiled {
+        let (coverage, bytes) = tiled.private_coverage(demand)?;
+        if !sparse_partial_benefit(coverage, tiled.every_level(), bytes, fallback.0.bytes) {
+            return None;
+        }
         // The exact made owner and this local Arc must be the only
         // HostTexture owners; an outstanding descriptor or mapping
         // flight prevents mutation. Claim the tile exclusion before
@@ -3090,6 +3209,10 @@ fn sparse_work_start(work: &SparseWork) -> Option<PendingResidency> {
             });
         }
     }
+    // A new native allocation is avoidable while ordinary consumers
+    // already hold the committed copy. Same-native restore may still
+    // reuse the existing sparse owner without another allocation.
+    if !ordinary_duplicate_allowed(&current, &fallback) { return None; }
     start_sparse_candidate(this, r, &fallback, current.0.serial, demand)
 }
 
@@ -3112,11 +3235,13 @@ fn sparse_work_publish(work: &SparseWork, candidate: PendingResidency) -> Option
             // Even if the budget has fallen since submission, publish the
             // exact initialized coverage so normal retirement can reclaim it.
             let coverage = flight.finish(this)?;
+            r.host.sparse_used.store(crate::host::moment(), Relaxed);
             return (coverage & requested == requested).then_some(coverage);
         }
         ResidencyFlight::Replacement(flight) => flight,
     };
-    if !sparse_replaceable(&current.0) || !crate::tiles::private_candidate_room() {
+    if !sparse_replaceable(&current.0) || !ordinary_duplicate_allowed(&current, &fallback)
+        || !crate::tiles::private_candidate_room() {
         return None;
     }
     // Exact source digest capture and native fence proof outside locks.
@@ -3127,6 +3252,7 @@ fn sparse_work_publish(work: &SparseWork, candidate: PendingResidency) -> Option
     let mut ordinary = r.host.ordinary.try_lock().ok()?;
     if !made.as_ref().is_some_and(|(copy, _)| std::sync::Arc::ptr_eq(copy, &current.0))
         || !sparse_replaceable(&current.0)
+        || !ordinary_duplicate_allowed(&current, &fallback)
         || (current.0.tiled.is_some() && !ordinary.as_ref().is_some_and(|(copy, _)|
             std::sync::Arc::ptr_eq(copy, &fallback.0)))
         || has_alias_target(this)
@@ -3146,6 +3272,7 @@ fn sparse_work_publish(work: &SparseWork, candidate: PendingResidency) -> Option
         ordinary.replace(retired)
     };
     r.host.used.store(crate::host::moment(), Relaxed);
+    r.host.sparse_used.store(crate::host::moment(), Relaxed);
     drop(ordinary);
     drop(made);
     if let Some(old) = replaced {
@@ -3208,10 +3335,11 @@ fn sparse_worker(receiver: std::sync::mpsc::Receiver<SparseWork>) {
             };
             let requested = work.release_claim();
             if let Some(coverage) = coverage
-                && requested & !coverage != 0 {
+                && let Some(requested) = requested
+                && requested.required && requested.requested & !coverage != 0 {
                 // Demand coalesced during the flight. Reoffer the full
                 // union against the new exact pair, subject to queue cap.
-                prepare_sparse_range(work.identity.resource(), requested);
+                prepare_sparse_range(work.identity.resource(), requested.requested, true);
             }
         }
         if active.len() == SPARSE_FLIGHT_LIMIT {
@@ -3253,7 +3381,7 @@ fn hosted_candidate_mode(this: This, make: bool, access: TextureAccess) -> Optio
                 if let Some(fallback) = ordinary_generation(made.clone(), ordinary.clone(),
                     |generation| generation.0.tiled.is_some())
                 {
-                    r.host.used.store(crate::host::moment(), Relaxed);
+                    if make { r.host.used.store(crate::host::moment(), Relaxed); }
                     return Some(fallback);
                 }
                 if !make {
@@ -3264,6 +3392,9 @@ fn hosted_candidate_mode(this: This, make: bool, access: TextureAccess) -> Optio
                 return Some(fallback);
             }
             return None;
+        }
+        if access.ordinary() && make {
+            r.host.used.store(crate::host::moment(), Relaxed);
         }
         return access.ordinary().then(|| made.clone()).flatten();
     }
@@ -3409,6 +3540,9 @@ fn hosted_mode(this: This, make: bool, access: TextureAccess) -> Option<Made> {
             continue;
         }
         if admitted {
+            if make {
+                r.host.used.store(crate::host::moment(), std::sync::atomic::Ordering::Relaxed);
+            }
             return Some(candidate);
         }
         // ABANDONED can only be reached from PENDING. An ordinary
@@ -3453,7 +3587,7 @@ pub(crate) fn sparse_read_copy(this: This, requested: u32) -> Option<std::sync::
             return Some(copy);
         }
     }
-    prepare_sparse_range(this, requested);
+    prepare_sparse_range(this, requested, true);
     // This draw takes the ordinary path. A later request sees a published
     // generation only after the worker has completed and validated it.
     // Do not repeat the full source check on the recording thread.
@@ -3465,7 +3599,9 @@ fn note_sparse_use(this: This, copy: &std::sync::Arc<HostTexture>) {
     let r = resource(this);
     let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     if made.as_ref().is_some_and(|(current, _)| std::sync::Arc::ptr_eq(current, copy)) {
-        r.host.used.store(crate::host::moment(), std::sync::atomic::Ordering::Relaxed);
+        let now = crate::host::moment();
+        r.host.used.store(now, std::sync::atomic::Ordering::Relaxed);
+        r.host.sparse_used.store(now, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -3518,9 +3654,9 @@ pub(crate) fn sparse_prefetch_pending(this: This) -> bool {
     if !at_title_address(this) { return false; }
     let mips = u32::from(resource(this).desc.mip_levels);
     if !(2..=16).contains(&mips) { return false; }
-    // A prediction alone does not establish a shader's full demand.
-    // Prepare only the coarse group; required reads ask for exact masks.
-    prepare_sparse_range(this, 1 << (mips - 1))
+    // Only recent qualified draw evidence for these exact generations
+    // can supply speculative demand. Do not guess a coarse group.
+    prepare_sparse_range(this, 0, false)
 }
 
 /// Pins the guest Resource while an ahead job owns a staging snapshot. The
@@ -4412,7 +4548,7 @@ fn try_sparse_pressure_demotion(this: This, r: &Resource, limit: u64) -> Option<
         }
         let bytes = tiled.given_bytes();
         sparse_demotion_eligible(
-            crate::host::long_ago(r.host.used.load(Relaxed), 2000, 8),
+            crate::host::long_ago(r.host.sparse_used.load(Relaxed), 2000, 8),
             ordinary_fallback_ready(fallback), std::sync::Arc::strong_count(sparse),
             crate::host::references(&sparse.texture), std::sync::Arc::strong_count(tiled),
             bytes, limit).then_some(bytes)
@@ -4446,6 +4582,7 @@ fn cpu_b82_pressure_demotion_preserves_exact_ordinary_owner_and_claim() {
     let claim = SparseDemand {
         generations: SparseGenerations { current: 11, ordinary: 9 },
         requested: 2,
+        required: true,
     };
     assert!(promote_ordinary(&mut made, &mut ordinary, |_, _| None::<u64>).is_none());
     assert_eq!(made.as_ref().unwrap().0, 11);
@@ -4476,7 +4613,7 @@ pub(crate) fn evict_active_sparse() {
     for &at in all.range(from..).take(SCAN) {
         next = at.saturating_add(1);
         let r = unsafe { &*(at as *const Resource) };
-        if !fills(&r.desc) || !crate::host::long_ago(r.host.used.load(Relaxed), 1000, 4) { continue; }
+        if !fills(&r.desc) || !crate::host::long_ago(r.host.sparse_used.load(Relaxed), 1000, 4) { continue; }
         let Ok(made) = r.host.made.try_lock() else { continue; };
         if made.as_ref().is_some_and(|(copy, _)| copy.tiled.is_some())
             && unsafe { object::try_add_live_ref(at as This) } {
@@ -4506,7 +4643,7 @@ pub(crate) fn evict_active_sparse() {
         let Ok(made) = r.host.made.try_lock() else { continue; };
         let Some((copy, _)) = made.as_ref() else { continue; };
         if copy.tiled.is_none() { continue; }
-        if !crate::host::long_ago(r.host.used.load(Relaxed), 1000, 4)
+        if !crate::host::long_ago(r.host.sparse_used.load(Relaxed), 1000, 4)
             || std::sync::Arc::strong_count(copy) != 1
             || crate::host::references(&copy.texture) != 1
             // Already under made: host_wrote() would reacquire this
@@ -4526,7 +4663,7 @@ pub(crate) fn evict_active_sparse() {
         if !made.as_ref().is_some_and(|(current, _)| std::sync::Arc::ptr_eq(current, &copy))
             || std::sync::Arc::strong_count(&copy) != 2
             || crate::host::references(&copy.texture) != 1
-            || !crate::host::long_ago(r.host.used.load(Relaxed), 1000, 4)
+            || !crate::host::long_ago(r.host.sparse_used.load(Relaxed), 1000, 4)
             || has_alias_target(this)
             || copy.host_written.load(std::sync::atomic::Ordering::Acquire) {
             continue;
@@ -5299,11 +5436,13 @@ fn hand_out_resource(
             made: std::sync::Mutex::new(None),
             ordinary: std::sync::Mutex::new(None),
             sparse_demand: std::sync::Mutex::new(None),
+            qualified_sparse: std::sync::Mutex::new(None),
             state,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
             used: std::sync::atomic::AtomicU64::new(0),
+            sparse_used: std::sync::atomic::AtomicU64::new(0),
             refused: std::sync::atomic::AtomicBool::new(false),
             retry_at: std::sync::atomic::AtomicU64::new(0),
             gone: std::sync::atomic::AtomicBool::new(false),
@@ -6784,7 +6923,7 @@ mod tests {
         let generations = SparseGenerations { current: 11, ordinary: 9 };
         let offer = |guest, generations, requested| offer_sparse_work(
             try_pin_sparse_work(guest).expect("live guest"),
-            SparseDemand { generations, requested }, || Some(tx.clone()));
+            SparseDemand { generations, requested, required: true }, || Some(tx.clone()));
         assert!(offer(a, generations, 0b01));
         assert!(offer(a, generations, 0b10), "same identity merges while queue is full");
         assert!(!offer(a, SparseGenerations { current: 12, ordinary: 9 }, 0b10));
@@ -6793,9 +6932,9 @@ mod tests {
         assert!(resource(b).host.sparse_demand.lock().unwrap().is_none(), "refusal rolls back claim");
         assert_eq!(resource_release(a), 1, "queued job owns the last guest reference");
         let mut work = rx.try_recv().unwrap();
-        assert_eq!(work.demand(), Some(0b11));
+        assert_eq!(work.demand().map(|demand| demand.requested), Some(0b11));
         assert!(offer(a, generations, 0b01), "in-flight demand also merges");
-        assert_eq!(work.release_claim(), 0b11);
+        assert_eq!(work.release_claim().map(|demand| demand.requested), Some(0b11));
         drop(work);
         assert!(!is_live_texture(a), "worker releases identity after clearing claim");
         assert!(offer(b, generations, 0b10), "queue capacity is reusable");

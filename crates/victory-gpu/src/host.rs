@@ -3474,18 +3474,36 @@ mod relay_tests {
     }
 
     #[test]
-    fn cpu_b80_host_deduplicates_exact_ordinary_serial_and_source() {
-        let copies = super::dedup_fallback_uploads([
-            (100, 2, 9, "copy9", "pin9"),
-            (100, 0, 9, "same-copy9", "other-pin9"),
-            (200, 0, 10, "copy10", "pin10"),
-        ]).unwrap();
-        assert_eq!(copies.len(), 2);
-        assert_eq!(copies[&9], (100, 0, "copy9", "pin9"));
-        assert_eq!(copies[&10], (200, 0, "copy10", "pin10"));
-        assert!(super::dedup_fallback_uploads([
-            (100, 0, 9, (), ()), (101, 0, 9, (), ()),
-        ]).is_none());
+    fn cpu_b84_fallback_preflights_all_slots_and_upload_before_rewriting() {
+        use std::cell::RefCell;
+        use std::collections::HashSet;
+        let events = RefCell::new(Vec::new());
+        let expected = HashSet::from([101, 102]);
+        for (complete, staged) in [(false, true), (true, false), (true, true)] {
+            events.borrow_mut().clear();
+            let plans = super::collect_span_rewrites(&[1, 2, 3], &expected, |span| {
+                events.borrow_mut().push(span);
+                Some(match span {
+                    1 => vec![101],
+                    2 => vec![],
+                    3 if complete => vec![102, 101],
+                    3 => vec![101],
+                    _ => unreachable!(),
+                })
+            }, |pin| *pin);
+            let ok = super::apply_prepared_span_rewrites(plans, || {
+                events.borrow_mut().push(4);
+                staged
+            }, |span, slots| {
+                assert!(!slots.is_empty());
+                events.borrow_mut().push(10 + span);
+                true
+            });
+            assert_eq!(ok, complete && staged);
+            assert_eq!(*events.borrow(), if !complete { vec![1, 2, 3] }
+                else if !staged { vec![1, 2, 3, 4] }
+                else { vec![1, 2, 3, 4, 11, 13] });
+        }
     }
 
     #[test]
@@ -7822,43 +7840,32 @@ fn recorded_since<T: Clone>(recorded: &[T], cursor: &mut usize) -> Vec<T> {
 fn collect_span_rewrites<S: Copy, T>(
     spans: &[S],
     expected: &std::collections::HashSet<usize>,
-    mut release: impl FnMut(S) -> Option<Vec<T>>,
+    mut inspect: impl FnMut(S) -> Option<Vec<T>>,
     key: impl Fn(&T) -> usize,
 ) -> Option<Vec<(S, Vec<T>)>> {
     if spans.is_empty() || expected.is_empty() {
         return None;
     }
-    let mut released = Vec::with_capacity(spans.len());
+    let mut planned = Vec::with_capacity(spans.len());
     let mut found = std::collections::HashSet::new();
     for &span in spans {
-        let slots = release(span)?;
+        let slots = inspect(span)?;
         found.extend(slots.iter().map(&key));
-        released.push((span, slots));
+        planned.push((span, slots));
     }
-    (expected == &found).then_some(released)
+    (expected == &found).then_some(planned)
 }
 
-/// Different SRVs can name the same ordinary allocation. Prepare its full
-/// chain once, but never merge two different title sources by native serial.
-fn dedup_fallback_uploads<T, I>(
-    copies: impl IntoIterator<Item = (usize, u32, u64, T, I)>,
-) -> Option<std::collections::BTreeMap<u64, (usize, u32, T, I)>> {
-    let mut by_serial = std::collections::BTreeMap::new();
-    for (resource, first, serial, copy, identity) in copies {
-        match by_serial.entry(serial) {
-            std::collections::btree_map::Entry::Vacant(v) => {
-                v.insert((resource, first, copy, identity));
-            }
-            std::collections::btree_map::Entry::Occupied(mut o) => {
-                let prior = o.get_mut();
-                if prior.0 != resource {
-                    return None;
-                }
-                prior.1 = prior.1.min(first);
-            }
-        }
-    }
-    Some(by_serial)
+/// Discovery must succeed for every span, and required ordinary staging
+/// must be acquired once, before any slot of the private recording changes.
+fn apply_prepared_span_rewrites<S, T>(
+    plans: Option<Vec<(S, Vec<T>)>>,
+    prepare: impl FnOnce() -> bool,
+    mut rewrite: impl FnMut(S, Vec<T>) -> bool,
+) -> bool {
+    let Some(plans) = plans else { return false; };
+    prepare() && plans.into_iter().all(|(span, slots)|
+        slots.is_empty() || rewrite(span, slots))
 }
 
 /// Preserve the actual send order, including the caller's existing cuts.
@@ -9290,6 +9297,7 @@ impl HostList {
             || copy.flags() & 0xf != 0
             || !crate::texture::ahead::snapshot_owned(copy.ahead.load(Ordering::Acquire))
             || copy.host_written.load(Ordering::Acquire)
+            || !pin.ordinary_fallback_compatible(&copy)
         {
             return false;
         }
@@ -9370,6 +9378,20 @@ impl HostList {
         drop(retired_sparse);
         drop(retired_descriptor);
         true
+    }
+
+    /// Read-only preflight for the state retirement which follows a
+    /// private-table rewrite. A main-list barrier cannot be removed.
+    fn can_release_sparse_descriptor_pins(&self, serial: u64) -> bool {
+        const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+        let deferred = self.deferred();
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        deferred.sparse_descriptor_pins.values().filter(|pin| pin.serial() == serial).all(|pin| {
+            let key = Arc::as_ptr(&pin.copy()) as usize;
+            !deferred.texture_state_changes.contains(&key)
+                && states.get(&key).is_some_and(|(first, last, copy)|
+                    *first == SHADER_RESOURCE && *last == SHADER_RESOURCE && copy.serial == serial)
+        })
     }
 
     pub(crate) fn keep_private_span(
@@ -9605,10 +9627,10 @@ impl HostList {
     /// submission's steps left pending). Ported from
     /// Belobug/VIctory-Belobug-AMD 5d6bd84.
     fn fallback_sparse_prelude(&self, serial: u64) -> bool {
-        // Drop this list's duplicate pin bookkeeping before rewriting the
-        // private spans. Each span then returns its matching Arc pins so the
-        // guest Resource identity remains alive until every ordinary SRV has
-        // been rebuilt. The ordinary generation is independently retained.
+        // Discover every exact slot, check geometry and ordinary state,
+        // and arrange the required ordinary upload BEFORE touching any
+        // immutable descriptor. The paired native copy is already owned;
+        // generic admission/reconstruction is unnecessary here.
         let (spans, expected, pair) = {
             let deferred = self.deferred();
             let expected: std::collections::HashSet<usize> = deferred.sparse_descriptor_pins.iter()
@@ -9617,75 +9639,55 @@ impl HostList {
                 else { return false; };
             (deferred.private_spans.clone(), expected, pair)
         };
-        if !crate::resource::is_current_copy(pair.resource as crate::object::This, &pair.copy)
-            || !self.states.lock().unwrap_or_else(|e| e.into_inner())
+        let ordinary_state_matches = self.states.lock().unwrap_or_else(|e| e.into_inner())
                 .get(&(Arc::as_ptr(&pair.copy) as usize))
-                .is_some_and(|(_, _, copy)| Arc::ptr_eq(copy, &pair.copy))
+                .is_some_and(|(_, _, copy)| Arc::ptr_eq(copy, &pair.copy));
+        if !crate::resource::is_current_copy(pair.resource as crate::object::This, &pair.copy)
+            || !ordinary_state_matches
+            || !self.can_release_sparse_descriptor_pins(serial)
         {
             return false;
         }
-        // First release every matching slot in every private span. Rebuilding
-        // one span at a time would leave the same sparse generation pinned by
-        // a later span while the first asks for its ordinary fallback.
-        let Some(released) = collect_span_rewrites(&spans, &expected, |span| {
+        let planned = collect_span_rewrites(&spans, &expected, |span| {
             crate::descriptor::with_heap(span.heap, |heap| {
                 let Some(host) = heap.host() else { return Err(()); };
                 if host.id() != span.heap_id {
                     return Err(());
                 }
-                host.release_sparse_serial_in_span(span.first, span.count, span.version, serial)
+                host.plan_ordinary_in_span(span.first, span.count, span.version, serial,
+                    pair.resource, &pair.copy)
             })?.ok()
-        }, |(_, pin)| Arc::as_ptr(pin) as usize) else { return false; };
-        if !self.release_sparse_descriptor_pins(serial) {
-            return false;
-        }
-        let mut copies = Vec::new();
-        for (span, slots) in released {
-            if slots.is_empty() {
-                continue;
-            }
-            let count = slots.len();
+        }, |slot| Arc::as_ptr(&slot.old) as usize);
+        // No descriptor has changed if allocation/source staging fails.
+        // A single full-chain upload serves every view of this exact
+        // paired native identity (including repeated SRVs).
+        if !apply_prepared_span_rewrites(planned, || {
+            crate::texture::upload_from_copy_required(self,
+                pair.resource as crate::object::This, 0, pair.copy.clone(), pair._identity.clone())
+                && crate::resource::is_current_copy(pair.resource as crate::object::This, &pair.copy)
+        }, |span, slots| {
             let result = crate::descriptor::with_heap(span.heap, |heap| {
                 let Some(host) = heap.host() else { return Err(()); };
                 if host.id() != span.heap_id {
                     return Err(());
                 }
-                host.make_ordinary_in_span(span.first, span.count, span.version, slots)
+                host.rewrite_ordinary_in_span(span.first, span.count, span.version, slots, &pair.copy)
             });
-            let Some(result) = result else { return false; };
-            let Ok(mut span_copies) = result else { return false; };
-            if span_copies.len() != count {
-                return false;
-            }
-            copies.append(&mut span_copies);
-        }
-        if copies.is_empty() {
+            matches!(result, Some(Ok(())))
+        }) {
             return false;
         }
-        let Some(by_serial) = dedup_fallback_uploads(copies.into_iter().map(
-            |(resource, first, copy, identity)| (resource as usize, first, copy.serial, copy, identity)
-        )) else { return false; };
-        for (_, (resource, first, copy, identity)) in by_serial {
-            // Exact identity, not merely a same-shaped native allocation.
-            // The main list already records this generation's SRV state
-            // at every sparse draw position, including later transitions.
-            if resource != pair.resource || !Arc::ptr_eq(&copy, &pair.copy) {
-                return false;
-            }
-            // The main list is already closed. Only the required-prelude
-            // path is valid here, and it reports success only after a full
-            // ordinary upload has actually been queued or was prepared by
-            // this same list.
-            // Keep the replacement identity through reset even if the
-            // required uploader finds an already-recorded preparation.
-            self.keep_descriptor_pin(identity.clone());
-            if !crate::texture::upload_from_copy_required(self, resource as crate::object::This, first, copy.clone(), identity) {
-                return false;
-            }
-            // No main-list state mutation is legal after close. The
-            // prelude restores the first recorded state; subsequent
-            // recorded barriers perform the rest.
+        if !self.release_sparse_descriptor_pins(serial) {
+            return false;
         }
+        // The sparse table is now ordinary forever, including on replay.
+        // States, the required prelude and the ordinary slot retain its
+        // exact allocation. Remove the no-longer-needed sparse pair.
+        // Keep the guest lease even if a previous strict prelude supplied
+        // the exact ordinary preparation.
+        self.keep_descriptor_pin(pair._identity.clone());
+        let retired = self.deferred().sparse_fallback_states.remove(&serial);
+        drop(retired);
         true
     }
 

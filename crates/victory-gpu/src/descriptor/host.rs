@@ -125,6 +125,30 @@ impl TextureDescriptorPin {
 
     pub(crate) fn range_mask(&self) -> u32 { self.range.as_ref().map_or(0, |range| range.mask()) }
 
+    /// Describe the very same SRV on the exact paired full ordinary
+    /// allocation. This is geometry/format proof, not content readiness:
+    /// a stale sparse source is precisely why this path is needed.
+    fn ordinary_fallback_desc(&self, ordinary: &crate::resource::HostTexture)
+        -> Option<Option<D3D12_SHADER_RESOURCE_VIEW_DESC>>
+    {
+        if !self.sparse() || self._identity.is_none() || ordinary.tiled.is_some() || ordinary.base != 0 {
+            return None;
+        }
+        // SAFETY: both exact native owners are retained by the recording.
+        let sparse = unsafe { self.copy.texture.GetDesc() };
+        let full = unsafe { ordinary.texture.GetDesc() };
+        let mut desc = self.desc.as_ref().map(srv_desc);
+        if !fallback_srv_geometry(&sparse, &full, desc.as_ref(), self.range_mask())
+            || !fits(&ordinary.texture, desc.as_mut().map(|d| &mut d.Format), false) {
+            return None;
+        }
+        Some(desc)
+    }
+
+    pub(crate) fn ordinary_fallback_compatible(&self, ordinary: &crate::resource::HostTexture) -> bool {
+        self.ordinary_fallback_desc(ordinary).is_some()
+    }
+
     /// Recheck the source snapshot independently of the tile mapping lease.
     /// A SampleablePin protects physical tile reuse, not title-memory writes
     /// that occur after this descriptor was recorded.
@@ -159,6 +183,15 @@ impl TextureDescriptorPin {
 struct SlotOwner {
     resource: Option<ID3D12Resource>,
     texture: Option<std::sync::Arc<TextureDescriptorPin>>,
+}
+
+/// Read-only replacement plan for one slot of an exclusively retained
+/// private span. Holding the original pin makes identity comparison exact
+/// even if the source is no longer sampleable.
+pub(crate) struct OrdinarySpanSlot {
+    index: u32,
+    pub(crate) old: std::sync::Arc<TextureDescriptorPin>,
+    desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
 }
 
 /// A private descriptor span acquires an immutable version only after
@@ -4262,38 +4295,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) -> Result<Option<u64>, ()> {
-        self.make_at_inner(index, view, None)
-    }
-
-    /// Rebuilds a descriptor in the current recording's sealed private span.
-    /// Sparse fallback uses this only before the owning command list is sent;
-    /// the span token prevents mutation of another list's cached/in-flight
-    /// descriptor contents.
-    fn make_at_sealed(
-        &self,
-        index: u32,
-        view: &View,
-        first: u32,
-        count: u32,
-        version: u64,
-    ) -> Result<Option<u64>, ()> {
-        self.make_at_inner(index, view, Some((first, count, version)))
-    }
-
-    fn make_at_inner(
-        &self,
-        index: u32,
-        view: &View,
-        sealed: Option<(u32, u32, u64)>,
-    ) -> Result<Option<u64>, ()> {
-        let writable = if let Some((first, count, version)) = sealed {
-            first <= index
-                && first.checked_add(count).is_some_and(|end| index < end)
-                && self.private_span_current(first, count, version)
-        } else {
-            self.writable_slot(index)
-        };
-        if !writable || !ordinary_view_available(view) { return Err(()); }
+        if !self.writable_slot(index) || !ordinary_view_available(view) { return Err(()); }
         let made = make_twinned_capture(view, self.at(index), self.twin(index));
         if reserved_view_refused(view) { return Err(()); }
         let (kept, serial, pin) = match made {
@@ -4310,72 +4312,91 @@ impl HostHeap {
         Ok(serial)
     }
 
-    /// Replaces every sparse SRV in one unsubmitted private span that pins the
-    /// exact failed generation. Existing command lists keep their own spans
-    /// and owners; only this list's sealed span is rewritten.
-    pub(crate) fn release_sparse_serial_in_span(
+    /// Inspect and validate every replacement before touching any slot.
+    /// The already-paired ordinary generation is sufficient; do not invoke
+    /// generic host_copy admission or drop sparse ownership to request it.
+    pub(crate) fn plan_ordinary_in_span(
         &self,
         first: u32,
         count: u32,
         version: u64,
         serial: u64,
-    ) -> Result<Vec<(u32, std::sync::Arc<TextureDescriptorPin>)>, ()> {
+        resource: usize,
+        ordinary: &crate::resource::HostTexture,
+    ) -> Result<Vec<OrdinarySpanSlot>, ()> {
         if !self.private_span_current(first, count, version) {
             return Err(());
         }
         let end = first.checked_add(count).ok_or(())?;
         let mut slots = Vec::new();
         for index in first..end {
-            let mut owner = self.kept.get(index as usize).ok_or(())?
+            let owner = self.kept.get(index as usize).ok_or(())?
                 .lock().unwrap_or_else(|e| e.into_inner());
             if !owner.texture.as_ref().is_some_and(|pin| pin.sparse() && pin.serial() == serial) {
                 continue;
             }
             let pin = owner.texture.as_ref().expect("matching sparse pin").clone();
-            // Release every matching slot in every private span before any
-            // ordinary replacement is requested. Otherwise a second slot
-            // for this same texture keeps the generation self-pinned.
-            *owner = SlotOwner::default();
-            slots.push((index, pin));
+            use windows::core::Interface;
+            if pin.resource != resource
+                || !owner.resource.as_ref().is_some_and(|native| native.as_raw() == pin.copy.texture.as_raw()) {
+                return Err(());
+            }
+            drop(owner);
+            let desc = pin.ordinary_fallback_desc(ordinary).ok_or(())?;
+            slots.push(OrdinarySpanSlot { index, old: pin, desc });
         }
         Ok(slots)
     }
 
-    pub(crate) fn make_ordinary_in_span(
+    pub(crate) fn rewrite_ordinary_in_span(
         &self,
         first: u32,
         count: u32,
         version: u64,
-        slots: Vec<(u32, std::sync::Arc<TextureDescriptorPin>)>,
-    ) -> Result<Vec<(
-        crate::object::This,
-        u32,
-        std::sync::Arc<crate::resource::HostTexture>,
-        std::sync::Arc<crate::resource::TextureIdentityPin>,
-    )>, ()> {
+        slots: Vec<OrdinarySpanSlot>,
+        ordinary: &std::sync::Arc<crate::resource::HostTexture>,
+    ) -> Result<(), ()> {
         if !self.private_span_current(first, count, version) {
             return Err(());
         }
-        let mut copies = Vec::new();
-        for (index, pin) in slots {
-            let resource = pin.resource();
-            let view = View::Shader(resource as usize, pin.desc);
-            self.make_at_sealed(index, &view, first, count, version)?;
-            let replacement = self.kept.get(index as usize).ok_or(())?
-                .lock().unwrap_or_else(|e| e.into_inner()).texture.clone().ok_or(())?;
-            if replacement.sparse() {
+        let end = first.checked_add(count).ok_or(())?;
+        let device = &host().ok_or(())?.device;
+        // All slots were inspected while this recording owned their
+        // immutable reservation. Recheck exact slot ownership before
+        // changing any descriptor in this span.
+        for slot in &slots {
+            if slot.index < first || slot.index >= end
+                || !self.kept.get(slot.index as usize).ok_or(())?
+                    .lock().unwrap_or_else(|e| e.into_inner()).texture.as_ref()
+                    .is_some_and(|pin| std::sync::Arc::ptr_eq(pin, &slot.old)) {
                 return Err(());
             }
-            let copy = replacement.copy();
-            // The old sparse pin is still held by `pin` here. Acquire a new
-            // ordinary-generation lease before returning the raw Resource to
-            // the submission prelude.
-            let identity = std::sync::Arc::new(
-                crate::resource::pin_texture_identity(resource, &copy).ok_or(())?,
-            );
-            copies.push((resource, 0, copy, identity));
         }
-        Ok(copies)
+        for OrdinarySpanSlot { index, old, desc } in slots {
+            let view = View::Shader(old.resource, old.desc);
+            let pin = std::sync::Arc::new(TextureDescriptorPin {
+                copy: ordinary.clone(), resource: old.resource, _identity: None,
+                desc: old.desc, range: None,
+            });
+            // The paired guest lease belongs to the owning recording's
+            // required prelude. Previous occurrences have landed before
+            // this rewrite; no other recording can use this private slot.
+            let retired = {
+                let mut owner = self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: exact full native resource and a validated SRV in
+                // this recording's sealed dynamic span.
+                unsafe { device.CreateShaderResourceView(&ordinary.texture,
+                    desc.as_ref().map(std::ptr::from_ref), self.at(index)); }
+                self.put(index);
+                self.twin_made(index, false);
+                self.write_stride(index, view_stride_word(&view));
+                std::mem::replace(&mut *owner, SlotOwner {
+                    resource: Some(ordinary.texture.clone()), texture: Some(pin),
+                })
+            };
+            drop(retired);
+        }
+        Ok(())
     }
 
     /// Makes a dynamic SRV slot from a sparse texture only when the shader
@@ -6252,6 +6273,21 @@ fn sparse_srv_range(own: &D3D12_RESOURCE_DESC, desc: Option<&D3D12_SHADER_RESOUR
     Some(mask << first)
 }
 
+/// Reserved layout/alignment differ by construction. Dimensions, native
+/// format and the exact view range must not differ when substituting the
+/// ordinary SRV for a sparse one.
+fn fallback_srv_geometry(sparse: &D3D12_RESOURCE_DESC, full: &D3D12_RESOURCE_DESC,
+    desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>, mask: u32) -> bool {
+    sparse.Dimension == full.Dimension
+        && sparse.Width == full.Width && sparse.Height == full.Height
+        && sparse.DepthOrArraySize == full.DepthOrArraySize
+        && sparse.MipLevels == full.MipLevels && sparse.Format == full.Format
+        && sparse.SampleDesc.Count == full.SampleDesc.Count
+        && sparse.SampleDesc.Quality == full.SampleDesc.Quality
+        && mask != 0 && sparse_srv_range(sparse, desc) == Some(mask)
+        && sparse_srv_range(full, desc) == Some(mask)
+}
+
 /// The supplied mask must describe fully initialized mip levels of the
 /// exact native resource, after the relevant queue completion. Mapping
 /// ownership, a packed-tail allocation, or first_shown alone is not proof.
@@ -6327,6 +6363,34 @@ mod sparse_descriptor20_tests {
         assert_eq!(sparse_srv_range(&own, Some(&view(3, u32::MAX, 0.0, 0))), Some(0b111000));
         assert_eq!(sparse_srv_range(&texture(32), None), Some(u32::MAX));
         assert_eq!(sparse_srv_range(&texture(32), Some(&view(31, 1, 0.0, 0))), Some(1 << 31));
+    }
+
+    #[test]
+    fn cpu_b84_fallback_preserves_exact_native_geometry_and_view_range() {
+        let mut sparse = texture(6);
+        sparse.Width = 256;
+        sparse.Height = 128;
+        sparse.Format = DXGI_FORMAT(28);
+        sparse.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+        let mut full = sparse;
+        full.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        let requested = view(2, 2, 0.0, 0);
+        assert!(fallback_srv_geometry(&sparse, &full, Some(&requested), 0b001100));
+        assert!(fallback_srv_geometry(&sparse, &full, None, 0b111111));
+        assert!(!fallback_srv_geometry(&sparse, &full, Some(&requested), 0b111111));
+        assert!(!fallback_srv_geometry(&sparse, &full, None, 0));
+        let mut changed = full;
+        changed.Width /= 2;
+        assert!(!fallback_srv_geometry(&sparse, &changed, Some(&requested), 0b001100));
+        changed = full;
+        changed.Format = DXGI_FORMAT(29);
+        assert!(!fallback_srv_geometry(&sparse, &changed, Some(&requested), 0b001100));
+        changed = full;
+        changed.MipLevels -= 1;
+        assert!(!fallback_srv_geometry(&sparse, &changed, Some(&requested), 0b001100));
+        changed = full;
+        changed.DepthOrArraySize = 2;
+        assert!(!fallback_srv_geometry(&sparse, &changed, Some(&requested), 0b001100));
     }
 
     #[test]
