@@ -787,8 +787,7 @@ impl PendingHostWrite {
         if copy.host_written_generation.load(std::sync::atomic::Ordering::Acquire) != expected_generation {
             return None;
         }
-        if !crate::resource::existing_copy(info.resource as This)
-            .is_some_and(|current| Arc::ptr_eq(&current, &copy))
+        if !crate::resource::existing_copy_for(info.resource as This, &copy).is_some()
             || host_written_info(info.resource as This) != Some(info)
         {
             return None;
@@ -842,8 +841,7 @@ impl PendingHostWrite {
             invalidate_host_written_range(start, end - start);
             return;
         };
-        if !crate::resource::existing_copy(self.info.resource as This)
-            .is_some_and(|current| Arc::ptr_eq(&current, &self.copy))
+        if !crate::resource::existing_copy_for(self.info.resource as This, &self.copy).is_some()
             || host_written_info(self.info.resource as This) != Some(self.info)
         {
             invalidate_host_written_range(start, end - start);
@@ -887,8 +885,7 @@ impl PendingHostWrite {
             invalidate_host_written_range(start, end - start);
             return;
         }
-        if !crate::resource::existing_copy(self.info.resource as This)
-            .is_some_and(|current| Arc::ptr_eq(&current, &self.copy))
+        if !crate::resource::existing_copy_for(self.info.resource as This, &self.copy).is_some()
             || host_written_info(self.info.resource as This) != Some(self.info)
         {
             invalidate_host_written_range(start, end - start);
@@ -1151,7 +1148,7 @@ pub(crate) fn host_wrote_exact(resource: usize, expected: &Arc<crate::resource::
 }
 
 pub(crate) fn host_write_visibility(resource: usize) -> HostWriteVisibility {
-    let Some(copy) = crate::resource::existing_copy(resource as This) else { return HostWriteVisibility::Missing };
+    let Some(copy) = crate::resource::existing_ordinary_copy(resource as This) else { return HostWriteVisibility::Missing };
     host_write_visibility_exact(resource, &copy)
 }
 
@@ -1392,10 +1389,96 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     upload_from_copy(list, resource, first, copy);
 }
 
+/// Queues a required ordinary-generation upload on this submission's
+/// prelude, regardless of `VICTORY_PRELUDE_UPLOADS`. Used only after a sparse
+/// descriptor was rewritten in an unsubmitted private span: the main list is
+/// already closed, so the generic direct-to-main-list path is not valid.
+pub(crate) fn upload_from_copy_required(
+    list: &HostList,
+    resource: This,
+    first: u32,
+    copy: Arc<crate::resource::HostTexture>,
+    identity: Arc<crate::resource::TextureIdentityPin>,
+) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if first != 0 {
+        return false;
+    }
+    let state = copy.ahead.load(std::sync::atomic::Ordering::Acquire);
+    if copy.tiled.is_some()
+        || copy.base != 0
+        || copy.pooled
+        || !copy.ahead_committed
+        || !ahead::snapshot_owned(state)
+        || !ahead::ordinary_upload_allowed(&copy.ahead)
+        || !crate::resource::existing_copy_for(resource, &copy).is_some()
+        || crate::resource::has_alias_target(resource)
+    {
+        return false;
+    }
+    if list.has_required_ordinary_prelude(&copy) {
+        return true;
+    }
+    let Some(staging) = staging(resource, &copy, 0)
+        .filter(|staging| staging.strict_snapshot && ahead_snapshot_covers(resource, &copy, staging, 0))
+    else {
+        crate::residency::note_staging_deferred();
+        return false;
+    };
+    staging.once.store(false, Relaxed);
+    staging.used.store(crate::host::moment(), Relaxed);
+    if no_wait() && fill_unlocked() {
+        let there = match PICKING.get() {
+            Some(there) if there != u64::MAX => there,
+            _ => mapped_bytes(staging.memory, staging.read),
+        };
+        staging.expected.store(there, Relaxed);
+    }
+    list.defer_prelude_upload(PreludeUpload {
+        staging: staging.clone(),
+        copy: copy.clone(),
+        reserved: None,
+        reserved_coverage: None,
+        reserved_mapped: None,
+        reserved_refresh: None,
+        reserved_mapping: None,
+        strict: true,
+        strict_source: None,
+        reserved_transfer: None,
+        _identity: Some(identity),
+    });
+    list.note_texture_prepared(copy.serial, 0);
+    list.first_use(resource as usize);
+    UPLOAD_STAGED.set(true);
+    true
+}
+
 pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy: Arc<crate::resource::HostTexture>) {
+    if copy.tiled.is_some() && copy.sparse_source.is_some() {
+        // Published immutable sparse snapshots are read only through
+        // range-pinned SRVs. Generic uploads must not mark their entire
+        // mip chain prepared, or overwrite it for a different consumer.
+        crate::residency::note_staging_deferred();
+        return;
+    }
+    // Ordinary prelude uploads also refresh title-backed staging at submit.
+    // Acquire the Resource lease before inspecting or mapping its backing;
+    // the sparse-fallback path has its own required lease handoff below.
+    let deferred_identity = if prelude_uploads() && !BAKING.get()
+        && !ahead::snapshot_owned(copy.ahead.load(std::sync::atomic::Ordering::Acquire))
+        && crate::resource::OnDemand::from_copy(&copy).is_none()
+    {
+        let Some(pin) = crate::resource::pin_texture_identity(resource, &copy) else {
+            crate::residency::note_staging_deferred();
+            return;
+        };
+        Some(Arc::new(pin))
+    } else {
+        None
+    };
     let first = if crate::resource::held_only() { first } else { 0 };
     if !ahead::ordinary_upload_allowed(&copy.ahead)
-        || !crate::resource::existing_copy(resource).is_some_and(|current| Arc::ptr_eq(&current, &copy))
+        || !crate::resource::existing_copy_for(resource, &copy).is_some()
     {
         crate::residency::note_staging_deferred();
         return;
@@ -1421,6 +1504,10 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
     // Provenance belongs to the native identity, not a cache entry or its
     // first ordinary consumer. Always take a full immutable snapshot.
     if ahead::snapshot_owned(copy.ahead.load(std::sync::atomic::Ordering::Acquire)) {
+        let Some(identity) = crate::resource::pin_texture_identity(resource, &copy).map(Arc::new) else {
+            crate::residency::note_staging_deferred();
+            return;
+        };
         let Some(staging) = staging(resource, &copy, 0)
             .filter(|s| s.strict_snapshot && ahead_snapshot_covers(resource, &copy, s, first))
         else {
@@ -1440,7 +1527,7 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
         // Refresh at submission, after all preceding title-memory writes.
         // The prelude records this upload before the list executes and notes
         // exactly the bytes it copied, even when wide texture refresh is on.
-        list.defer_prelude_upload(PreludeUpload { staging: staging.clone(), copy: copy.clone(), reserved: None, reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, reserved_mapping: None, strict: true, strict_source: None, reserved_transfer: None });
+        list.defer_prelude_upload(PreludeUpload { staging: staging.clone(), copy: copy.clone(), reserved: None, reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, reserved_mapping: None, strict: true, strict_source: None, reserved_transfer: None, _identity: Some(identity) });
         list.note_texture_prepared(copy.serial, 0);
         list.first_use(resource as usize);
         UPLOAD_STAGED.set(true);
@@ -1470,7 +1557,7 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
             reserved: Some(Arc::new(ReservedRecording {
                 resource: resource as usize, _pin: pin, on_demand, bake: BAKING.get(),
             })),
-            reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, reserved_mapping: None, strict: false, strict_source: None, reserved_transfer: None,
+            reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, reserved_mapping: None, strict: false, strict_source: None, reserved_transfer: None, _identity: None,
         });
         list.note_texture_prepared(copy.serial, 0);
         list.first_use(resource as usize);
@@ -1526,7 +1613,7 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
             };
             staging.expected.store(there, Relaxed);
         }
-        list.defer_prelude_upload(PreludeUpload { staging, copy, reserved: None, reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, reserved_mapping: None, strict: false, strict_source: None, reserved_transfer: None });
+        list.defer_prelude_upload(PreludeUpload { staging, copy, reserved: None, reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, reserved_mapping: None, strict: false, strict_source: None, reserved_transfer: None, _identity: deferred_identity });
         return;
     }
     // The host texture has the staging buffer's contents: only the check
@@ -1697,6 +1784,18 @@ pub(crate) struct PreludeUpload {
     strict: bool,
     strict_source: Option<(ID3D12Resource, u64)>,
     reserved_transfer: Option<Arc<ahead::ReservedTransfer>>,
+    /// Keeps the guest resource and its backing alive through strict
+    /// submission-time source refresh for an ordinary sparse fallback.
+    _identity: Option<Arc<crate::resource::TextureIdentityPin>>,
+}
+
+/// Result of preparing a deferred texture upload. Reuse is a valid no-op;
+/// Refused means the recorded consumer needs an ordinary descriptor fallback
+/// before its command list may be submitted.
+pub(crate) enum PreludeRefresh {
+    Reuse,
+    Upload(bool),
+    Refused,
 }
 
 /// The source wrapper, heap backing and native destination stay alive until
@@ -1842,6 +1941,18 @@ fn cpu_reserved_transfer_array_shape_requires_every_slice_and_mip() {
 }
 
 impl PreludeUpload {
+    /// A preparation flag alone may describe a main-list upload or a
+    /// GPU write. A sealed-list fallback needs a replayable strict source
+    /// intent for this exact full ordinary destination.
+    pub(crate) fn required_ordinary_for(&self, copy: &Arc<crate::resource::HostTexture>) -> bool {
+        self.strict && self.reserved.is_none()
+            && self._identity.is_some()
+            && self.staging.strict_snapshot
+            && self.staging.first == 0
+            && self.staging.serial == copy.serial
+            && Arc::ptr_eq(&self.copy, copy)
+    }
+
     /// The staging buffer, for the submission's check (`Step::Texture`).
     pub(crate) fn staging(&self) -> Arc<Staging> {
         self.staging.clone()
@@ -1855,7 +1966,7 @@ impl PreludeUpload {
     /// direct prelude. The caller establishes COMMON and unique use in
     /// its submission order before invoking this method.
     pub(crate) fn prepare_reserved_transfer(&mut self, list: &HostList) -> bool {
-        if !ahead::RESERVED_COPY_QUEUE || !crate::descriptor::host::RESERVED_VIEW_ADMISSION
+    if !ahead::RESERVED_COPY_QUEUE || !crate::descriptor::host::reserved_view_admission()
             || self.reserved_transfer.is_some() || self.reserved_mapping.is_none()
         {
             return false;
@@ -1985,7 +2096,7 @@ impl PreludeUpload {
 
     fn reserved_current(&self, recording: &ReservedRecording) -> bool {
         let resource = recording.resource as This;
-        crate::resource::existing_copy(resource).is_some_and(|current| Arc::ptr_eq(&current, &self.copy))
+        crate::resource::existing_copy_for(resource, &self.copy).is_some()
             && crate::resource::texture_memory(resource).is_some_and(|(memory, _)| memory == self.staging.memory)
             && self.staging.reserved_shape(&self.copy, &recording.on_demand)
     }
@@ -2018,7 +2129,7 @@ impl PreludeUpload {
     /// list's prelude records the copy into the host texture, with what the
     /// list's own upload noted when it was recorded (a host copy grown, the
     /// levels on demand given memory, what the host copy holds).
-    pub(crate) fn finish_refresh(&mut self, list: &HostList, snapshots: &mut SnapshotPlan) -> Option<bool> {
+    pub(crate) fn finish_refresh(&mut self, list: &HostList, snapshots: &mut SnapshotPlan) -> PreludeRefresh {
         use std::sync::atomic::Ordering::Relaxed;
         if self.is_reserved() {
             // A sparse snapshot has its own mapping and exact native
@@ -2033,17 +2144,17 @@ impl PreludeUpload {
                 Some(false) => {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::TexSkipped, 1);
-                    return None;
+                    return PreludeRefresh::Reuse;
                 }
                 None => {
                     crate::residency::note_staging_deferred();
                     crate::descriptor::host::levels_waiting(self.staging.memory as u64);
-                    return None;
+                    return PreludeRefresh::Refused;
                 }
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexUploads, 1);
-            return Some(false);
+            return PreludeRefresh::Upload(false);
         }
         let first_upload = if self.strict {
             let submitted = *self.copy.holds.lock().unwrap_or_else(|e| e.into_inner());
@@ -2056,7 +2167,7 @@ impl PreludeUpload {
                     ahead::recovery_recorded(list, &self.copy);
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::TexSkipped, 1);
-                    return None;
+                    return PreludeRefresh::Reuse;
                 }
                 SnapshotDecision::Copy(held) => {
                     let host = host().unwrap_or_else(|| crate::host::fail(format_args!("no host for texture recovery")));
@@ -2081,7 +2192,7 @@ impl PreludeUpload {
         } else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
-            return None;
+            return PreludeRefresh::Reuse;
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexUploads, 1);
@@ -2097,7 +2208,7 @@ impl PreludeUpload {
         if !self.strict {
             self.staging.note_held();
         }
-        Some(first_upload)
+        PreludeRefresh::Upload(first_upload)
     }
 
     /// Records the copy of the staging buffer into the host texture on
@@ -3817,9 +3928,16 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 pub(crate) fn recoverable_sparse_mask(resource: This, copy: &crate::resource::HostTexture) -> u32 {
     let Some(tiled) = &copy.tiled else { return 0; };
     let all = tiled.every_level();
-    let Some(staging) = staging(resource, copy, 0) else { return 0; };
-    if staging.serial != copy.serial || !staging.on_demand { return 0; }
-    staging.capture_initial(all, |_, hash| tiled.unchanged(all, hash).then_some(all)).unwrap_or(0)
+    // Publication changes ahead to DONE, which deliberately prohibits
+    // ordinary staging construction for an on-demand resource. Reuse the
+    // immutable geometry from the completed private flight instead. This
+    // also prevents the sparse check displacing the ordinary cache entry.
+    let Some(staging) = &copy.sparse_source else { return 0; };
+    if staging.serial != copy.serial || !staging.on_demand
+        || staging.buffer.is_some() || !staging.initial_source_current(resource) { return 0; }
+    staging.capture_initial(all, |_, hash| {
+        staging.initial_source_current(resource).then(|| tiled.source_sampleable_mask(hash))
+    }).unwrap_or(0)
 }
 
 /// Build staging without putting it in the ordinary upload cache. A

@@ -103,6 +103,13 @@ struct Made {
 /// staging entry. A sparse range also needs a lease in its tile owner.
 pub(crate) struct TextureDescriptorPin {
     copy: std::sync::Arc<crate::resource::HostTexture>,
+    /// Guest resource identity needed to rebuild this private descriptor as
+    /// an ordinary SRV if its sparse refresh cannot be prepared.
+    resource: usize,
+    /// Sparse source validation may run after the title releases its own
+    /// reference. This lease is acquired under the texture registry lock and
+    /// keeps the guest Resource registered until the descriptor owner retires.
+    _identity: Option<crate::resource::TextureIdentityPin>,
     desc: Option<[u32; 10]>,
     range: Option<crate::tiles::SampleablePin>,
 }
@@ -112,19 +119,37 @@ impl TextureDescriptorPin {
 
     pub(crate) fn copy(&self) -> std::sync::Arc<crate::resource::HostTexture> { self.copy.clone() }
 
+    pub(crate) fn sparse(&self) -> bool { self.range.is_some() }
+
+    pub(crate) fn resource(&self) -> crate::object::This { self.resource as crate::object::This }
+
+    pub(crate) fn range_mask(&self) -> u32 { self.range.as_ref().map_or(0, |range| range.mask()) }
+
+    /// Recheck the source snapshot independently of the tile mapping lease.
+    /// A SampleablePin protects physical tile reuse, not title-memory writes
+    /// that occur after this descriptor was recorded.
+    pub(crate) fn source_current(&self) -> bool {
+        self.sparse()
+            && crate::resource::sparse_source_current(self.resource(), &self.copy, self.range_mask())
+    }
+
     pub(crate) fn current(&self, view: &View) -> bool {
         let desc = match view {
             View::Shader(_, desc) => *desc,
             View::Placed(false, resource, desc) if resource[0] != 1 => desc[..10].try_into().ok(),
             _ => return false,
         };
-        desc == self.desc && ahead_view_resource(view).and_then(crate::resource::existing_copy)
-            .is_some_and(|copy| std::sync::Arc::ptr_eq(&copy, &self.copy))
+        let Some(resource) = ahead_view_resource(view) else { return false; };
+        if resource as usize != self.resource { return false; }
+        if self.sparse() && self._identity.is_none() { return false; }
+        desc == self.desc
+            && crate::resource::descriptor_copy_current(resource, &self.copy)
             && match (&self.copy.tiled, &self.range) {
                 (None, None) => true,
                 (Some(tiled), Some(range)) => range.belongs_to(tiled)
                     && range.mask() != 0
-                    && tiled.completed_sampleable_mask() & range.mask() == range.mask(),
+                    && tiled.completed_sampleable_mask() & range.mask() == range.mask()
+                    && self.source_current(),
                 _ => false,
             }
     }
@@ -2003,7 +2028,7 @@ pub(crate) static SERVED: [std::sync::atomic::AtomicU64; 6] = [const { std::sync
 pub(crate) fn is_texture_view(view: &View) -> bool {
     match view {
         View::Placed(false, resource, _) => resource[0] != 1,
-        View::Shader(r, _) => crate::resource::buffer_bytes(*r as crate::object::This).is_none(),
+        View::Shader(r, _) => crate::resource::is_live_texture(*r as crate::object::This),
         _ => false,
     }
 }
@@ -3278,7 +3303,7 @@ impl HostHeap {
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
-            if let Some((kept, serial, pin)) = make_twinned_capture_for(&view, self.at(slot), None, None, true) {
+                if let Some((kept, serial, pin)) = make_twinned_capture_for(&view, self.at(slot), None, None, true, false) {
                 self.put(slot);
                 self.keep_texture(slot, kept, pin);
                 self.made.set_serial(slot, serial.unwrap_or(0));
@@ -3572,7 +3597,7 @@ impl HostHeap {
                 return false;
             }
             let stale = self.note_buffer(index, Some(&view), true);
-            if let Some((kept, made_serial, pin)) = make_twinned_capture_for(&view, self.at(index), None, serial.map(|s| (s, false)), true) {
+                if let Some((kept, made_serial, pin)) = make_twinned_capture_for(&view, self.at(index), None, serial.map(|s| (s, false)), true, false) {
                 self.put(index);
                 self.quick_is(index, 0);
                 self.clear_twin(index);
@@ -3667,7 +3692,7 @@ impl HostHeap {
                     continue;
                 }
             }
-            if let Some((kept, serial, pin)) = make_twinned_capture_for(&view, self.at(f.index), None, f.ahead_serial, true) {
+                if let Some((kept, serial, pin)) = make_twinned_capture_for(&view, self.at(f.index), None, f.ahead_serial, true, false) {
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
                 self.put(f.index);
@@ -4234,7 +4259,38 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) -> Result<Option<u64>, ()> {
-        if !self.writable_slot(index) || !ordinary_view_available(view) { return Err(()); }
+        self.make_at_inner(index, view, None)
+    }
+
+    /// Rebuilds a descriptor in the current recording's sealed private span.
+    /// Sparse fallback uses this only before the owning command list is sent;
+    /// the span token prevents mutation of another list's cached/in-flight
+    /// descriptor contents.
+    fn make_at_sealed(
+        &self,
+        index: u32,
+        view: &View,
+        first: u32,
+        count: u32,
+        version: u64,
+    ) -> Result<Option<u64>, ()> {
+        self.make_at_inner(index, view, Some((first, count, version)))
+    }
+
+    fn make_at_inner(
+        &self,
+        index: u32,
+        view: &View,
+        sealed: Option<(u32, u32, u64)>,
+    ) -> Result<Option<u64>, ()> {
+        let writable = if let Some((first, count, version)) = sealed {
+            first <= index
+                && first.checked_add(count).is_some_and(|end| index < end)
+                && self.private_span_current(first, count, version)
+        } else {
+            self.writable_slot(index)
+        };
+        if !writable || !ordinary_view_available(view) { return Err(()); }
         let made = make_twinned_capture(view, self.at(index), self.twin(index));
         if reserved_view_refused(view) { return Err(()); }
         let (kept, serial, pin) = match made {
@@ -4248,6 +4304,98 @@ impl HostHeap {
         self.twin_made(index, kept.is_some() && twinned(view));
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
         self.keep_texture(index, kept.flatten(), pin);
+        Ok(serial)
+    }
+
+    /// Replaces every sparse SRV in one unsubmitted private span that pins the
+    /// exact failed generation. Existing command lists keep their own spans
+    /// and owners; only this list's sealed span is rewritten.
+    pub(crate) fn release_sparse_serial_in_span(
+        &self,
+        first: u32,
+        count: u32,
+        version: u64,
+        serial: u64,
+    ) -> Result<Vec<(u32, std::sync::Arc<TextureDescriptorPin>)>, ()> {
+        if !self.private_span_current(first, count, version) {
+            return Err(());
+        }
+        let end = first.checked_add(count).ok_or(())?;
+        let mut slots = Vec::new();
+        for index in first..end {
+            let mut owner = self.kept.get(index as usize).ok_or(())?
+                .lock().unwrap_or_else(|e| e.into_inner());
+            if !owner.texture.as_ref().is_some_and(|pin| pin.sparse() && pin.serial() == serial) {
+                continue;
+            }
+            let pin = owner.texture.as_ref().expect("matching sparse pin").clone();
+            // Release every matching slot in every private span before any
+            // ordinary replacement is requested. Otherwise a second slot
+            // for this same texture keeps the generation self-pinned.
+            *owner = SlotOwner::default();
+            slots.push((index, pin));
+        }
+        Ok(slots)
+    }
+
+    pub(crate) fn make_ordinary_in_span(
+        &self,
+        first: u32,
+        count: u32,
+        version: u64,
+        slots: Vec<(u32, std::sync::Arc<TextureDescriptorPin>)>,
+    ) -> Result<Vec<(
+        crate::object::This,
+        u32,
+        std::sync::Arc<crate::resource::HostTexture>,
+        std::sync::Arc<crate::resource::TextureIdentityPin>,
+    )>, ()> {
+        if !self.private_span_current(first, count, version) {
+            return Err(());
+        }
+        let mut copies = Vec::new();
+        for (index, pin) in slots {
+            let resource = pin.resource();
+            let view = View::Shader(resource as usize, pin.desc);
+            self.make_at_sealed(index, &view, first, count, version)?;
+            let replacement = self.kept.get(index as usize).ok_or(())?
+                .lock().unwrap_or_else(|e| e.into_inner()).texture.clone().ok_or(())?;
+            if replacement.sparse() {
+                return Err(());
+            }
+            let copy = replacement.copy();
+            // The old sparse pin is still held by `pin` here. Acquire a new
+            // ordinary-generation lease before returning the raw Resource to
+            // the submission prelude.
+            let identity = std::sync::Arc::new(
+                crate::resource::pin_texture_identity(resource, &copy).ok_or(())?,
+            );
+            copies.push((resource, 0, copy, identity));
+        }
+        Ok(copies)
+    }
+
+    /// Makes a dynamic SRV slot from a sparse texture only when the shader
+    /// supplied a complete static-table read proof. The gate remains closed
+    /// until required-refresh failure and ordinary-generation fallback are
+    /// fully handled by list submission.
+    pub(crate) fn make_sparse_at(&self, index: u32, view: &View) -> Result<Option<u64>, ()> {
+        if !reserved_view_admission()
+            || !crate::tiles::sparse_policy_enabled()
+            || !self.writable_slot(index)
+            || !matches!(view, View::Shader(..))
+            || twinned(view)
+        {
+            return Err(());
+        }
+        let Some((kept, serial, pin)) = make_sparse_capture_for(view, self.at(index)) else {
+            return Err(());
+        };
+        let resource = Some(kept);
+        self.put(index);
+        self.twin_made(index, false);
+        self.write_stride(index, view_stride_word(view));
+        self.keep_texture(index, resource.flatten(), pin);
         Ok(serial)
     }
 
@@ -5018,7 +5166,7 @@ impl HostHeap {
             let made = if later {
                 None
             } else {
-                make_twinned_capture_for(&view, self.at(index), self.twin(index), None, true)
+                make_twinned_capture_for(&view, self.at(index), self.twin(index), None, true, false)
             };
             let (kept, serial, pin) = match made {
                 Some((kept, serial, pin)) => (Some(kept), serial, pin),
@@ -5222,6 +5370,13 @@ fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
             .cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>()
             .read_unaligned()
     }
+}
+
+/// Classifies a shader view without touching the guest Resource. A null
+/// descriptor requests the resource's default view; texture resources still
+/// need a lifetime lease before their descriptor/copy metadata is inspected.
+fn shader_view_is_texture(desc: Option<[u32; 10]>) -> bool {
+    desc.is_none_or(|words| srv_desc(&words).ViewDimension != D3D12_SRV_DIMENSION_BUFFER)
 }
 
 fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -5910,7 +6065,14 @@ fn make_twinned_capture(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<(Kept, Option<u64>, Option<std::sync::Arc<TextureDescriptorPin>>)> {
-    make_twinned_capture_for(view, at, twin, None, false)
+    make_twinned_capture_for(view, at, twin, None, false, false)
+}
+
+fn make_sparse_capture_for(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<(Kept, Option<u64>, Option<std::sync::Arc<TextureDescriptorPin>>)> {
+    make_twinned_capture_for(view, at, None, None, false, true)
 }
 
 fn make_twinned_capture_for(
@@ -5919,10 +6081,11 @@ fn make_twinned_capture_for(
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
     ahead_serial: Option<(u64, bool)>,
     static_slot: bool,
+    sparse_read: bool,
 ) -> Option<(Kept, Option<u64>, Option<std::sync::Arc<TextureDescriptorPin>>)> {
     let mut serial = None;
     let mut pin = None;
-    let kept = make_twinned_record(view, at, twin, ahead_serial, static_slot, &mut serial, &mut pin)?;
+    let kept = make_twinned_record(view, at, twin, ahead_serial, static_slot, sparse_read, &mut serial, &mut pin)?;
     Some((kept, serial, pin))
 }
 
@@ -5938,11 +6101,11 @@ fn ahead_view_resource(view: &View) -> Option<crate::object::This> {
 }
 
 pub(crate) fn deferred_ahead_view(view: &View) -> bool {
-    ahead_view_resource(view).is_some_and(crate::resource::ahead_publication_deferred)
+    ahead_view_resource(view).is_some_and(|resource| crate::resource::descriptor_ordinary_status(resource).0)
 }
 
 pub(crate) fn strict_ahead_view(view: &View) -> bool {
-    ahead_view_resource(view).is_some_and(crate::resource::ahead_preparation_required)
+    ahead_view_resource(view).is_some_and(|resource| crate::resource::descriptor_ordinary_status(resource).1)
 }
 
 /// Explicitly null descriptors have no texture dependency. Other supported
@@ -5963,8 +6126,8 @@ pub(crate) fn requires_texture_snapshot(view: &View) -> bool {
 /// exact ordinary upload serial, rather than a later native replacement.
 fn full_fallback_view(view: &View) -> bool {
     crate::tiles::ordinary_full_fallback() && required_texture_view(view)
-        && ahead_view_resource(view).and_then(crate::resource::existing_copy)
-            .is_none_or(|copy| copy.flags() & 0x7 == 0)
+        && ahead_view_resource(view).and_then(|resource| crate::resource::descriptor_ordinary_status(resource).2)
+            .is_none_or(|flags| flags & 0x7 == 0)
 }
 
 pub(crate) fn descriptor_serial(view: &View) -> Option<u64> {
@@ -5976,6 +6139,14 @@ pub(crate) fn descriptor_serial(view: &View) -> Option<u64> {
 /// descriptors). Reserved creation must use this gate, even on opt-in
 /// hardware. Keep the ordinary full committed texture available instead.
 pub(crate) const RESERVED_VIEW_ADMISSION: bool = false;
+
+/// The narrow private static-SRV path is not admitted yet, even with
+/// an explicit runtime opt-in. COPY-queue admission is independent.
+pub(crate) fn reserved_view_admission() -> bool {
+    // Keep native admission hard closed until the dual-generation fallback,
+    // backing lifetime and sealed-span submission tests are complete.
+    RESERVED_VIEW_ADMISSION
+}
 
 /// A view can expose every mip it names, including explicit integer Load
 /// indices. A minimum LOD clamp is not a proof that those mips are unused.
@@ -6053,6 +6224,24 @@ fn sparse_srv_initialized(serial: u64, requested: Option<u32>, completed: Option
 #[cfg(test)]
 mod sparse_descriptor20_tests {
     use super::*;
+
+    #[test]
+    fn cpu_sparse_descriptor20_admission_stays_hard_closed() {
+        assert!(!RESERVED_VIEW_ADMISSION);
+        assert!(!reserved_view_admission());
+        assert!(!crate::texture::ahead::RESERVED_COPY_QUEUE);
+    }
+
+    #[test]
+    fn cpu_sparse_descriptor20_null_srv_uses_texture_identity_path() {
+        let mut buffer = [0u32; 10];
+        buffer[1] = D3D12_SRV_DIMENSION_BUFFER.0 as u32;
+        let mut texture = [0u32; 10];
+        texture[1] = D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32;
+        assert!(!shader_view_is_texture(Some(buffer)));
+        assert!(shader_view_is_texture(Some(texture)));
+        assert!(shader_view_is_texture(None));
+    }
 
     fn texture(levels: u16) -> D3D12_RESOURCE_DESC {
         D3D12_RESOURCE_DESC {
@@ -6183,8 +6372,28 @@ pub(crate) fn reserved_view_refused(view: &View) -> bool {
     if !crate::tiles::requested() {
         return false;
     }
-    reserved_view_resource(view).and_then(crate::resource::existing_copy)
-        .is_some_and(|copy| copy.tiled.is_some())
+    reserved_view_resource(view).is_some_and(|resource| {
+        let (ordinary, sparse) = crate::resource::descriptor_generations(resource);
+        ordinary_generation_refused(ordinary, sparse)
+    })
+}
+
+fn ordinary_generation_refused(ordinary: Option<(u64, u32)>, sparse: Option<u64>) -> bool {
+    sparse.is_some() && !ordinary.is_some_and(|(_, base)| base == 0)
+}
+
+/// Sparse eligibility is separate from the availability of an ordinary SRV.
+pub(crate) fn sparse_view_candidate(view: &View) -> bool {
+    crate::tiles::requested() && ahead_view_resource(view).is_some_and(|resource|
+        crate::resource::descriptor_generations(resource).1.is_some())
+}
+
+#[test]
+fn cpu_sparse_descriptor20_coexisting_generations_keep_ordinary_available() {
+    assert!(!ordinary_generation_refused(Some((11, 0)), Some(22)));
+    assert!(ordinary_generation_refused(None, Some(22)));
+    assert!(ordinary_generation_refused(Some((11, 1)), Some(22)));
+    assert!(!ordinary_generation_refused(Some((11, 1)), None));
 }
 
 fn reserved_view_resource(view: &View) -> Option<crate::object::This> {
@@ -6202,9 +6411,11 @@ fn reserved_view_resource(view: &View) -> Option<crate::object::This> {
 /// it cannot supply the replacement, the consuming command must refuse.
 pub(crate) fn ordinary_view_available(view: &View) -> bool {
     if !reserved_view_refused(view) { return true; }
-    reserved_view_resource(view).and_then(crate::resource::host_copy)
-        .is_some_and(|copy| copy.tiled.is_none() && copy.base == 0)
-        && !reserved_view_refused(view)
+    let Some(resource) = reserved_view_resource(view) else { return false; };
+    let Some(_identity) = crate::resource::pin_texture_identity_live(resource) else { return false; };
+    crate::resource::host_copy(resource)
+        .is_some_and(|copy| copy.tiled.is_none() && copy.base == 0
+            && crate::resource::is_current_copy(resource, &copy))
 }
 
 /// The current candidate serial without admitting it to an ordinary
@@ -6219,7 +6430,7 @@ fn descriptor_candidate_serial(view: &View) -> Option<u64> {
         }
         _ => return None,
     };
-    crate::resource::existing_copy(resource).map(|copy| copy.serial)
+    crate::resource::descriptor_generations(resource).0.map(|(serial, _)| serial)
 }
 
 fn descriptor_identity_matches(
@@ -6301,7 +6512,8 @@ fn make_twinned_for(
     ahead_serial: Option<(u64, bool)>,
     static_slot: bool,
 ) -> Option<Kept> {
-    make_twinned_capture_for(view, at, twin, ahead_serial, static_slot).map(|(kept, _, _)| kept)
+    make_twinned_capture_for(view, at, twin, ahead_serial, static_slot, false)
+        .map(|(kept, _, _)| kept)
 }
 
 fn make_twinned_record(
@@ -6310,6 +6522,7 @@ fn make_twinned_record(
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
     ahead_serial: Option<(u64, bool)>,
     static_slot: bool,
+    sparse_read: bool,
     made_serial: &mut Option<u64>,
     made_pin: &mut Option<std::sync::Arc<TextureDescriptorPin>>,
 ) -> Option<Kept> {
@@ -6346,10 +6559,37 @@ fn make_twinned_record(
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
-            let copy = match ahead_serial {
-                Some((serial, worker)) => Some(crate::resource::publication_copy(resource, serial, worker)?),
-                None if static_slot => crate::resource::static_copy(resource),
-                None => crate::resource::host_copy(resource),
+            // The descriptor may outlive the title's last reference. Acquire
+            // the identity lease before the first Resource dereference or
+            // cache lookup; final Release is serialized by TEXTURES.
+            // Descriptor shape is enough to distinguish texture from buffer
+            // without dereferencing the guest Resource. The registry lease
+            // below must precede every Resource field/cache access.
+            let texture_view = shader_view_is_texture(*desc);
+            let identity = if texture_view {
+                Some(crate::resource::pin_texture_identity_live(resource)?)
+            } else {
+                None
+            };
+            if sparse_read && identity.is_none() {
+                return None;
+            }
+            let copy = if sparse_read {
+                if ahead_serial.is_some() || static_slot || twinned(view) {
+                    return None;
+                }
+                let current = crate::resource::existing_copy(resource)?;
+                // SAFETY: the exact current native texture owner is retained.
+                let own = unsafe { current.texture.GetDesc() };
+                let view_desc = desc.as_ref().map(srv_desc);
+                let requested = sparse_srv_range(&own, view_desc.as_ref())?;
+                crate::resource::sparse_read_copy(resource, requested)
+            } else {
+                match ahead_serial {
+                    Some((serial, worker)) => Some(crate::resource::publication_copy(resource, serial, worker)?),
+                    None if static_slot => crate::resource::static_copy(resource),
+                    None => crate::resource::host_copy(resource),
+                }
             };
             if let Some(copy) = copy {
                 let texture = &copy.texture;
@@ -6381,13 +6621,16 @@ fn make_twinned_record(
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
-                // A private slot alone is not a proof of the shader's
-                // complete descriptor footprint. No generic constructor,
-                // static or dynamic, may expose reserved textures.
-                if copy.tiled.is_some() {
-                    once!("generic descriptor requires an ordinary native identity");
-                    return None;
-                }
+                let range = if let Some(tiled) = &copy.tiled {
+                    if !sparse_read { return None; }
+                    // SAFETY: the native resource remains owned by `copy`.
+                    let own = unsafe { texture.GetDesc() };
+                    let requested = sparse_srv_range(&own, desc.as_ref())?;
+                    Some(tiled.pin_sampleable(requested)?)
+                } else {
+                    if sparse_read { return None; }
+                    None
+                };
                 if crate::tiles::ordinary_full_fallback() && copy.base != 0 {
                     return None;
                 }
@@ -6396,10 +6639,11 @@ fn make_twinned_record(
                 {
                     from_base(desc, copy.base);
                 }
-                let pin = std::sync::Arc::new(TextureDescriptorPin { copy: copy.clone(), desc: match view {
+                let identity = range.as_ref().and(identity);
+                let pin = std::sync::Arc::new(TextureDescriptorPin { copy: copy.clone(), resource: resource as usize, _identity: identity, desc: match view {
                     View::Shader(_, desc) => *desc,
                     _ => unreachable!("texture view resolved above"),
-                }, range: None });
+                }, range });
                 if !pin.current(view) {
                     return None;
                 }
@@ -6499,7 +6743,7 @@ fn make_twinned_record(
         }
         View::Placed(unordered, resource, desc) => {
             if let Some(view) = placed_texture(view) {
-                return make_twinned_record(&view, at, None, ahead_serial, static_slot, made_serial, made_pin);
+                return make_twinned_record(&view, at, None, ahead_serial, static_slot, false, made_serial, made_pin);
             }
             if ahead_serial.is_some() {
                 return None;

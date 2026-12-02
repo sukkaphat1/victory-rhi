@@ -298,7 +298,7 @@ impl InitialSparse {
 
     fn finish_inner(mut self, resource: This, origin: Option<ReplacementOrigin>) -> Option<HostTexture> {
         if self.status() != InitialStatus::Complete { return None; }
-        let flight = self.flight.take()?;
+        let mut flight = self.flight.take()?;
         if flight.origin != origin || flight.resource != resource as usize { return None; }
         let all = super::mip_mask(flight.staging.mips as usize)?;
         let ordinary = flight.copy.tiled.is_none();
@@ -310,6 +310,12 @@ impl InitialSparse {
         }
         if let Some(tiled) = &flight.copy.tiled {
             if !tiled.accept_initial_snapshot(all, flight.digest, &flight.fence, 1) { return None; }
+            // The sparse generation is a completed immutable snapshot too.
+            // Dynamic SRV consumers revalidate its source digest at submit;
+            // never refresh this native identity in place while descriptor
+            // pins or recorded lists may still reference it.
+            flight.copy.sparse_source = Some(flight.staging.clone());
+            flight.copy.ahead.store(DONE, Release);
         } else {
             // Strict ordinary preparation can reuse this worker-only
             // completed proof without using a fictitious ordinary fence
@@ -738,7 +744,7 @@ fn claim_copy(resource: This, copy: Arc<HostTexture>, first: u32, there: u64, ma
         None
     };
     let resource_pin = crate::resource::pin_texture_identity(resource, &copy)?;
-    let current = || crate::resource::existing_copy(resource).is_some_and(|made| Arc::ptr_eq(&made, &copy));
+    let current = || crate::resource::existing_copy_for(resource, &copy).is_some();
     if copy.ahead.load(Acquire) == PENDING {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         return way.iter().find(|(serial, job)| *serial == copy.serial && Arc::ptr_eq(&job.copy, &copy)

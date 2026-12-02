@@ -33,6 +33,7 @@ use super::host::{GraphicsState, HostPipeline};
 
 const SHADERS: &str = "known-shaders.bin";
 const PIPELINES: &str = "known-pipelines.bin";
+type ShaderKey = (u8, [u8; 32]);
 /// Stages by their number in the files.
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -46,7 +47,7 @@ fn on() -> bool {
 struct Book {
     dir: PathBuf,
     keys: HashSet<[u8; 16]>,
-    shaders: HashSet<[u8; 32]>,
+    shaders: HashSet<ShaderKey>,
     /// Not yet written: shaders, then pipelines.
     new: [Vec<u8>; 2],
     added: usize,
@@ -61,7 +62,7 @@ fn book() -> Option<&'static Mutex<Book>> {
         let mut keys = HashSet::new();
         let mut shaders = HashSet::new();
         let ends = [
-            walk_shaders(&dir, |_, hash, _, _| drop(shaders.insert(hash))),
+            walk_shaders(&dir, |stage, hash, _, _| { let _ = shaders.insert((stage, hash)); }),
             walk_pipelines(&dir, |_, bytes| {
                 keys.extend(bytes.first_chunk::<16>().copied());
             }),
@@ -95,31 +96,44 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
         *b = key.get(2 * at..2 * at + 2).and_then(|x| u8::from_str_radix(x, 16).ok()).unwrap_or(0);
     }
     let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
-    if shaders.is_empty() || !book.keys.insert(id) {
+    if shaders.is_empty() {
         return;
     }
-    let mut entry = id.to_vec();
-    entry.push(shaders.len() as u8);
-    for s in shaders {
-        let hash = *blake3::hash(&s.container).as_bytes();
-        let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u8;
-        entry.push(stage);
-        entry.extend(hash);
-        if book.shaders.insert(hash) {
-            let new = &mut book.new[0];
-            new.push(stage);
-            new.extend(hash);
-            new.extend((s.container.len() as u32).to_le_bytes());
-            new.extend(&s.container);
+    book.note(id, shaders, graphics);
+}
+
+impl Book {
+    fn note(&mut self, id: [u8; 16], shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) {
+        // Old books could contain the pipeline but only one record for a
+        // container shared by several stages. Repair the missing records
+        // whenever the pipeline is seen again, without duplicating its id.
+        let new_pipeline = self.keys.insert(id);
+        let mut entry = id.to_vec();
+        entry.push(shaders.len() as u8);
+        for s in shaders {
+            let hash = *blake3::hash(&s.container).as_bytes();
+            let stage = STAGES.iter().position(|&x| x == s.stage).expect("known shader stage") as u8;
+            entry.push(stage);
+            entry.extend(hash);
+            if self.shaders.insert((stage, hash)) {
+                let new = &mut self.new[0];
+                new.push(stage);
+                new.extend(hash);
+                new.extend((s.container.len() as u32).to_le_bytes());
+                new.extend(&s.container);
+            }
         }
+        if !new_pipeline {
+            return;
+        }
+        entry.push(u8::from(graphics.is_some()));
+        if let Some(g) = graphics {
+            g.put(&mut entry);
+        }
+        self.new[1].extend((entry.len() as u32).to_le_bytes());
+        self.new[1].extend(entry);
+        self.added += 1;
     }
-    entry.push(u8::from(graphics.is_some()));
-    if let Some(g) = graphics {
-        g.put(&mut entry);
-    }
-    book.new[1].extend((entry.len() as u32).to_le_bytes());
-    book.new[1].extend(entry);
-    book.added += 1;
 }
 
 /// Writes what was noted.
@@ -127,7 +141,7 @@ fn flush() {
     let Some(Some(book)) = BOOK.get() else { return };
     let (dir, new, added) = {
         let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
-        if book.added == 0 {
+        if book.new.iter().all(Vec::is_empty) {
             return;
         }
         (book.dir.clone(), std::mem::take(&mut book.new), std::mem::take(&mut book.added))
@@ -220,8 +234,8 @@ pub fn use_translations(dir: PathBuf) {
 /// the number before, and what came of it after: milliseconds and whether
 /// there is one.
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
-    let mut places = HashMap::new();
-    walk_shaders(dir, |stage, hash, at, len| drop(places.insert(hash, (stage, at, len))));
+    let mut places = HashMap::<ShaderKey, (u64, u32)>::new();
+    walk_shaders(dir, |stage, hash, at, len| { let _ = places.insert((stage, hash), (at, len)); });
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
@@ -230,13 +244,7 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
             entries.insert(n, bytes.to_vec());
         }
     });
-    let mut read = |hash: &[u8; 32]| {
-        let &(_, at, len) = places.get(hash)?;
-        let mut bytes = vec![0; len as usize];
-        file.seek(SeekFrom::Start(at)).ok()?;
-        file.read_exact(&mut bytes).ok()?;
-        Some(bytes)
-    };
+    let mut read = |stage: u8, hash: &[u8; 32]| read_shader(&mut file, &places, stage, hash);
     for n in which {
         let Some(entry) = entries.get(n) else { continue };
         each(*n, None);
@@ -248,10 +256,23 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
     }
 }
 
+fn read_shader(
+    file: &mut std::fs::File,
+    places: &HashMap<ShaderKey, (u64, u32)>,
+    stage: u8,
+    hash: &[u8; 32],
+) -> Option<Vec<u8>> {
+    let &(at, len) = places.get(&(stage, *hash))?;
+    let mut bytes = vec![0; len as usize];
+    file.seek(SeekFrom::Start(at)).ok()?;
+    file.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
 #[allow(clippy::type_complexity)]
 fn parse(
     entry: &[u8],
-    read: &mut impl FnMut(&[u8; 32]) -> Option<Vec<u8>>,
+    read: &mut impl FnMut(u8, &[u8; 32]) -> Option<Vec<u8>>,
 ) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
     let mut rest = entry.get(16..)?;
     let (&count, after) = rest.split_first()?;
@@ -262,7 +283,7 @@ fn parse(
         rest = after;
         let mut hash = [0; 32];
         hash.copy_from_slice(&head[1..]);
-        shaders.push(super::shader(STAGES.get(usize::from(head[0]))?, &read(&hash)?));
+        shaders.push(super::shader(STAGES.get(usize::from(head[0]))?, &read(head[0], &hash)?));
     }
     let (&graphics, rest) = rest.split_first()?;
     let g = match graphics {
@@ -477,5 +498,60 @@ mod tests {
         assert_eq!(walk_shaders(&dir, |stage, hash, at, len| seen.push((stage, hash[0], at, len))), one);
         assert_eq!(seen, [(5, 9, 37, 4)]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn identical_container_hashes_remain_distinct_per_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let contents = b"one combined container";
+        let hash = *blake3::hash(contents).as_bytes();
+        let mut bytes = Vec::new();
+        for stage in [0u8, 1u8] {
+            bytes.push(stage);
+            bytes.extend(hash);
+            bytes.extend((contents.len() as u32).to_le_bytes());
+            bytes.extend(contents);
+        }
+        std::fs::write(dir.join(SHADERS), &bytes).unwrap();
+        let mut places = HashMap::new();
+        walk_shaders(dir, |stage, hash, at, len| {
+            places.insert((stage, hash), (at, len));
+        });
+        let mut file = std::fs::File::open(dir.join(SHADERS)).unwrap();
+        assert_ne!(places[&(0, hash)].0, places[&(1, hash)].0);
+        assert_eq!(read_shader(&mut file, &places, 0, &hash).as_deref(), Some(contents.as_slice()));
+        assert_eq!(read_shader(&mut file, &places, 1, &hash).as_deref(), Some(contents.as_slice()));
+        assert!(read_shader(&mut file, &places, 5, &hash).is_none());
+    }
+
+    #[test]
+    fn revisiting_legacy_pipeline_repairs_missing_stage_record() {
+        let id = [0x2a; 16];
+        let contents = b"synthetic combined legacy container";
+        let hash = *blake3::hash(contents).as_bytes();
+        let mut book = Book {
+            dir: PathBuf::new(),
+            keys: HashSet::from([id]),
+            shaders: HashSet::from([(0, hash)]),
+            new: Default::default(),
+            added: 0,
+        };
+        let shaders = [
+            super::super::shader("vertex", contents),
+            super::super::shader("pixel", contents),
+        ];
+        book.note(id, &shaders, None);
+        assert_eq!(book.keys.len(), 1);
+        assert_eq!(book.shaders.len(), 2);
+        assert!(book.shaders.contains(&(1, hash)));
+        assert_eq!(book.new[0].len(), 37 + contents.len());
+        assert_eq!(book.new[0][0], 1);
+        assert_eq!(&book.new[0][1..33], &hash);
+        assert!(book.new[1].is_empty());
+        assert_eq!(book.added, 0);
+        let first = book.new[0].clone();
+        book.note(id, &shaders, None);
+        assert_eq!(book.new[0], first);
     }
 }

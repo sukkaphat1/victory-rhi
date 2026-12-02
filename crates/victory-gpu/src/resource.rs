@@ -2002,6 +2002,9 @@ pub(crate) struct HostTexture {
     /// levels have been given. Its `bytes` are 0: what it holds of the card
     /// is counted there.
     pub(crate) tiled: Option<std::sync::Arc<crate::tiles::Tiled>>,
+    /// CPU-only geometry and source ownership of the exact completed
+    /// sparse upload. Never enters the ordinary per-resource staging cache.
+    pub(crate) sparse_source: Option<std::sync::Arc<crate::texture::Staging>>,
     /// The title's level its level 0 is ([`held_only`]): larger levels have
     /// no place in it.
     pub(crate) base: u32,
@@ -2064,6 +2067,10 @@ struct Hosted {
     /// The host copy (and twin) once made. Taken out again only by
     /// [`let_go_idle`] and when the title releases the resource.
     made: std::sync::Mutex<Option<Made>>,
+    /// The last full committed ordinary generation. When `made` is a
+    /// sparse generation, ordinary consumers keep using this independent
+    /// copy even while sparse descriptors and command lists retain `made`.
+    ordinary: std::sync::Mutex<Option<Made>>,
     /// Speculative first residency is private until its exact fence and
     /// current full source qualify. Access under the made lock.
     pending_sparse: std::sync::Mutex<Option<PendingResidency>>,
@@ -2105,7 +2112,12 @@ struct PendingResidency {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TextureAccess {
     Ordinary,
+    /// A worker may prepare an ordinary generation, but never publishes a
+    /// sparse one. Used by the ordinary ahead path.
     Speculative,
+    /// Starts or polls sparse residency only after a ready ordinary
+    /// generation is available to serve as its fallback.
+    SparsePrefetch,
     /// Only a caller with an independently established finite,
     /// immutable SRV contract may ask for this access.
     SparseRead,
@@ -2113,14 +2125,34 @@ enum TextureAccess {
 
 #[cfg(windows)]
 impl TextureAccess {
-    fn may_publish_sparse(self) -> bool { self == Self::SparseRead }
-    fn speculative(self) -> bool { self == Self::Speculative }
+    fn may_publish_sparse(self) -> bool { matches!(self, Self::SparsePrefetch | Self::SparseRead) }
+    fn ordinary(self) -> bool { matches!(self, Self::Ordinary | Self::Speculative) }
 }
 
 #[cfg(windows)]
 fn candidate_matches_access(replaces: Option<u64>, current: Option<u64>,
     sparse: bool, access: TextureAccess) -> bool {
-    replaces == current && (!sparse || access.may_publish_sparse())
+    replaces == current && (if sparse { access.may_publish_sparse() } else { access.ordinary() })
+}
+
+#[cfg(windows)]
+fn ordinary_generation<T>(made: Option<T>, fallback: Option<T>, is_sparse: impl Fn(&T) -> bool) -> Option<T> {
+    match made {
+        Some(made) if is_sparse(&made) => fallback,
+        Some(made) => Some(made),
+        None => fallback,
+    }
+}
+
+#[cfg(windows)]
+fn sparse_generation<T>(made: Option<T>, requested: u32, is_sparse: impl Fn(&T) -> bool,
+    recoverable: impl Fn(&T) -> u32) -> Option<T> {
+    made.filter(|made| is_sparse(made) && requested != 0 && requested & !recoverable(made) == 0)
+}
+
+#[cfg(windows)]
+fn sparse_publication_allowed(ordinary_ready: bool, sparse_complete: bool, source_current: bool) -> bool {
+    ordinary_ready && sparse_complete && source_current
 }
 
 #[cfg(windows)]
@@ -2128,12 +2160,59 @@ fn candidate_matches_access(replaces: Option<u64>, current: Option<u64>,
 fn cpu_residency74_candidate_cannot_replace_another_generation_or_escape_to_generic_consumers() {
     use TextureAccess::*;
     assert!(candidate_matches_access(Some(11), Some(11), true, SparseRead));
+    assert!(candidate_matches_access(Some(11), Some(11), true, SparsePrefetch));
     assert!(candidate_matches_access(Some(11), Some(11), false, Ordinary));
+    assert!(!candidate_matches_access(Some(11), Some(11), false, SparseRead));
     assert!(!candidate_matches_access(Some(11), Some(12), true, SparseRead));
     assert!(!candidate_matches_access(None, Some(11), false, Ordinary));
     assert!(!candidate_matches_access(Some(11), Some(11), true, Ordinary));
     assert!(!candidate_matches_access(None, None, true, Speculative));
     assert!(!candidate_matches_access(Some(11), None, false, SparseRead));
+}
+
+#[cfg(windows)]
+#[test]
+fn cpu_residency75_ordinary_generation_survives_a_pinned_sparse_generation() {
+    use std::sync::Arc;
+    #[derive(Debug)]
+    struct Copy { sparse: bool, recoverable: u32 }
+
+    let sparse = Arc::new(Copy { sparse: true, recoverable: 0b111 });
+    let ordinary = Arc::new(Copy { sparse: false, recoverable: 0 });
+    let list_pin = sparse.clone();
+    let selected = ordinary_generation(Some(sparse.clone()), Some(ordinary.clone()), |copy| copy.sparse);
+
+    assert!(selected.is_some_and(|copy| Arc::ptr_eq(&copy, &ordinary)));
+    assert_eq!(Arc::strong_count(&sparse), 2);
+    assert!(list_pin.sparse);
+}
+
+#[cfg(windows)]
+#[test]
+fn cpu_residency76_incomplete_sparse_range_uses_ordinary_generation() {
+    use std::sync::Arc;
+    #[derive(Debug)]
+    struct Copy { sparse: bool, recoverable: u32 }
+
+    let sparse = Arc::new(Copy { sparse: true, recoverable: 0b001 });
+    let ordinary = Arc::new(Copy { sparse: false, recoverable: 0 });
+    let list_pin = sparse.clone();
+    assert!(sparse_generation(Some(sparse.clone()), 0b010, |copy| copy.sparse,
+        |copy| copy.recoverable).is_none());
+    let selected = ordinary_generation(Some(sparse.clone()), Some(ordinary.clone()), |copy| copy.sparse);
+
+    assert!(selected.is_some_and(|copy| Arc::ptr_eq(&copy, &ordinary)));
+    assert_eq!(Arc::strong_count(&sparse), 2);
+    assert!(list_pin.sparse);
+}
+
+#[cfg(windows)]
+#[test]
+fn cpu_residency77_first_sparse_publication_requires_a_ready_ordinary_fallback() {
+    assert!(!sparse_publication_allowed(false, true, true));
+    assert!(!sparse_publication_allowed(true, false, true));
+    assert!(!sparse_publication_allowed(true, true, false));
+    assert!(sparse_publication_allowed(true, true, true));
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -2256,6 +2335,12 @@ pub(crate) fn want_level(this: This, first: u32) {
         return;
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ordinary = r.host.ordinary.lock().unwrap_or_else(|e| e.into_inner());
+    if made.is_none() {
+        if let Some(fallback) = ordinary.take() {
+            *made = Some(fallback);
+        }
+    }
     let Some((host, _)) = made.as_ref() else {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
@@ -2290,6 +2375,14 @@ static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
 #[cfg(windows)]
 fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Membership-only texture classification for descriptor paths. The table
+/// removes an identity before its Resource is freed, so this never
+/// dereferences an untrusted guest pointer.
+#[cfg(windows)]
+pub(crate) fn is_live_texture(this: This) -> bool {
+    !this.is_null() && textures().contains(&(this as usize))
 }
 
 /// The title textures the host renders to or writes (targets, depth,
@@ -2563,9 +2656,12 @@ pub(crate) fn host_waits(this: This) -> bool {
         return false;
     }
     let r = resource(this);
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let ordinary = r.host.ordinary.lock().unwrap_or_else(|e| e.into_inner());
     r.desc.dimension != BUFFER
         && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
-        && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        && made.is_none()
+        && ordinary.is_none()
 }
 
 /// Only a replacement after abandonment or refused recovery is eligible
@@ -2643,6 +2739,173 @@ fn hosted_candidate(this: This, make: bool) -> Option<Made> {
 }
 
 #[cfg(windows)]
+fn ordinary_fallback_ready(copy: &HostTexture) -> bool {
+    copy.tiled.is_none()
+        && copy.base == 0
+        && copy.ahead_committed
+        && !copy.pooled
+        && !copy.host_written.load(std::sync::atomic::Ordering::Acquire)
+        && matches!(copy.ahead.load(std::sync::atomic::Ordering::Acquire),
+            crate::texture::ahead::DONE | crate::texture::ahead::RECOVERED)
+}
+
+#[cfg(windows)]
+fn sparse_prefetch_eligible(this: This, r: &Resource, clear: *const c_void) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    const TEXTURE_2D: u32 = 3;
+    if !crate::tiles::sparse_policy_enabled()
+        || !crate::tiles::wanted()
+        || !r.host.placed.load(Relaxed)
+        || !clear.is_null()
+        || has_alias_target(this)
+        || r.desc.flags & 7 != 0
+        || !fills(&r.desc)
+        || r.desc.dimension != TEXTURE_2D
+        || r.desc.depth_or_array_size != 1
+        || r.desc.mip_levels <= 1
+        || r.desc.sample_count > 1
+        || !texture_layout(&r.desc).is_some_and(|layout| layout.planes.len() == 1
+            && layout.planes[0].layout.addressable() && !layout.planes[0].layout.desc.swizzle.xor())
+    {
+        return false;
+    }
+    let bytes = footprint(&r.desc).map_or(0, |footprint| footprint.size);
+    let start = r.data() as u64;
+    bytes >= crate::tiles::floor()
+        && usize::try_from(bytes).ok().is_some_and(|len| crate::texture::committed(r.data().cast_const(), len))
+        && crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_none()
+        && crate::descriptor::host::first_viewed(start).is_none_or(|first| first == 0)
+}
+
+#[cfg(windows)]
+fn make_ordinary_fallback(this: This, r: &Resource) -> Option<Made> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if r.host.refused.load(Relaxed) {
+        return None;
+    }
+    if crate::host::coarse_ms() < r.host.retry_at.load(Relaxed) {
+        crate::residency::note_staging_deferred();
+        return None;
+    }
+    let clear = r.host.clear.as_ref().map_or(std::ptr::null(), |clear| std::ptr::from_ref(clear).cast::<c_void>());
+    let (texture, committed, pooled) = match host_texture(&r.desc, r.host.state, clear, true) {
+        Ok(texture) => texture,
+        Err(failure) => {
+            if let Some(retry_at) = failure.retry_at(crate::host::coarse_ms(), true) {
+                r.host.retry_at.store(retry_at, Relaxed);
+                crate::residency::note_staging_deferred();
+            } else {
+                r.host.refused.store(true, Relaxed);
+            }
+            return None;
+        }
+    };
+    if !committed || pooled {
+        return None;
+    }
+    let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
+    let mut copy = HostTexture::new(texture, state, false);
+    copy.base = 0;
+    copy.ahead_committed = true;
+    copy.pooled = false;
+    copy.filled = fills(&r.desc);
+    if copy.filled {
+        KINDS[0].fetch_add(1, Relaxed);
+        KINDS[1].fetch_add(copy.bytes, Relaxed);
+    }
+    if r.host.gone.load(Relaxed) {
+        KINDS[4].fetch_add(1, Relaxed);
+        KINDS[5].fetch_add(copy.bytes, Relaxed);
+    }
+    KINDS[6].fetch_add(1, Relaxed);
+    r.host.retry_at.store(0, Relaxed);
+    r.host.used.store(crate::host::moment(), Relaxed);
+    crate::descriptor::texture_made(this as usize);
+    Some((std::sync::Arc::new(copy), None))
+}
+
+#[cfg(windows)]
+fn start_sparse_candidate(this: This, r: &Resource, ordinary: &Made) -> Option<PendingResidency> {
+    if ordinary.1.is_some() || !ordinary_fallback_ready(&ordinary.0) {
+        return None;
+    }
+    let clear = r.host.clear.as_ref().map_or(std::ptr::null(), |clear| std::ptr::from_ref(clear).cast::<c_void>());
+    if !sparse_prefetch_eligible(this, r, clear) {
+        return None;
+    }
+    if !crate::resource::room(crate::host::host_made().and_then(|host| host.video_memory())) {
+        crate::residency::note_staging_deferred();
+        return None;
+    }
+    let (texture, _, _) = host_texture_as(&r.desc, 0, clear, true, false).ok()?;
+    let host = crate::host::host_made()?;
+    let tiled = crate::tiles::Tiled::make(&host.device, &texture, u32::from(r.desc.mip_levels))?;
+    let flight = crate::texture::ahead::InitialSparse::start(this, HostTexture::new_tiled(texture, 0, tiled))?;
+    Some(PendingResidency { replaces: Some(ordinary.0.serial), sparse: true, flight: Box::new(flight) })
+}
+
+#[cfg(windows)]
+enum SparsePoll {
+    Missing,
+    Pending,
+    Failed,
+    Published(Made),
+}
+
+#[cfg(windows)]
+fn poll_sparse_candidate(this: This, r: &Resource, made: &mut Option<Made>,
+    ordinary: &mut Option<Made>, access: TextureAccess) -> SparsePoll {
+    use crate::texture::ahead::InitialStatus;
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(current) = made.as_ref().cloned() else { return SparsePoll::Missing; };
+    if current.0.tiled.is_some() || !access.may_publish_sparse() {
+        return SparsePoll::Missing;
+    }
+    let serial = current.0.serial;
+    let mut pending = r.host.pending_sparse.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(candidate) = pending.as_ref() else { return SparsePoll::Missing; };
+    if !candidate_matches_access(candidate.replaces, Some(serial), candidate.sparse, access) {
+        if candidate.replaces != Some(serial) {
+            drop(pending.take());
+            return SparsePoll::Failed;
+        }
+        return SparsePoll::Missing;
+    }
+    match candidate.flight.status() {
+        InitialStatus::Pending => SparsePoll::Pending,
+        InitialStatus::Failed => {
+            drop(pending.take());
+            SparsePoll::Failed
+        }
+        InitialStatus::Complete => {
+            let Some(candidate) = pending.take() else { return SparsePoll::Failed; };
+            let Some(mut sparse) = candidate.flight.finish(this) else { return SparsePoll::Failed; };
+            if has_alias_target(this)
+                || !sparse_publication_allowed(ordinary_fallback_ready(&current.0), sparse.tiled.is_some(), true)
+            {
+                return SparsePoll::Failed;
+            }
+            sparse.filled = fills(&r.desc);
+            if sparse.filled {
+                KINDS[0].fetch_add(1, Relaxed);
+                KINDS[1].fetch_add(sparse.bytes, Relaxed);
+            }
+            KINDS[6].fetch_add(1, Relaxed);
+            let Some(retired) = made.replace((std::sync::Arc::new(sparse), None)) else {
+                return SparsePoll::Failed;
+            };
+            if let Some(previous) = ordinary.replace(retired) {
+                REPLACED.lock().unwrap_or_else(|error| error.into_inner())
+                    .push((crate::host::moment(), previous));
+            }
+            r.host.used.store(crate::host::moment(), Relaxed);
+            crate::descriptor::texture_made(this as usize);
+            SparsePoll::Published(made.clone().expect("published sparse generation"))
+        }
+    }
+}
+
+#[cfg(windows)]
 fn hosted_candidate_mode(this: This, make: bool, access: TextureAccess) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
@@ -2650,8 +2913,67 @@ fn hosted_candidate_mode(this: This, make: bool, access: TextureAccess) -> Optio
         return None;
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-    if make && made.as_ref().is_some_and(|(copy, _)| copy.tiled.is_some()) {
-        return sparse_demand_locked(this, r, &mut made, access);
+    let mut ordinary = r.host.ordinary.lock().unwrap_or_else(|e| e.into_inner());
+    if made.is_none() {
+        if let Some(fallback) = ordinary.take() {
+            *made = Some(fallback);
+        }
+    }
+    if let Some(current) = made.as_ref().cloned() {
+        if current.0.tiled.is_some() {
+            if access.ordinary() {
+                if let Some(fallback) = ordinary_generation(made.clone(), ordinary.clone(),
+                    |generation| generation.0.tiled.is_some())
+                {
+                    r.host.used.store(crate::host::moment(), Relaxed);
+                    return Some(fallback);
+                }
+                if !make {
+                    return None;
+                }
+                let fallback = make_ordinary_fallback(this, r)?;
+                *ordinary = Some(fallback.clone());
+                return Some(fallback);
+            }
+            // Sparse identities are immutable snapshots. A stale or
+            // incomplete sparse request returns no sparse generation;
+            // ordinary consumers independently select the fallback above.
+            return Some(current.clone());
+        }
+
+        match access {
+            TextureAccess::SparseRead => {
+                return match poll_sparse_candidate(this, r, &mut made, &mut ordinary, access) {
+                    SparsePoll::Published(sparse) => Some(sparse),
+                    SparsePoll::Missing | SparsePoll::Pending | SparsePoll::Failed => None,
+                };
+            }
+            TextureAccess::SparsePrefetch => {
+                match poll_sparse_candidate(this, r, &mut made, &mut ordinary, access) {
+                    SparsePoll::Published(sparse) => return Some(sparse),
+                    SparsePoll::Pending => return None,
+                    SparsePoll::Failed => return made.clone(),
+                    SparsePoll::Missing => {}
+                }
+                if !make || !ordinary_fallback_ready(&current.0) {
+                    return made.clone();
+                }
+                let mut pending = r.host.pending_sparse.lock().unwrap_or_else(|e| e.into_inner());
+                if pending.is_some() {
+                    return None;
+                }
+                if let Some(candidate) = start_sparse_candidate(this, r, &current) {
+                    *pending = Some(candidate);
+                    r.host.used.store(crate::host::moment(), Relaxed);
+                    return None;
+                }
+                return made.clone();
+            }
+            TextureAccess::Ordinary | TextureAccess::Speculative => return made.clone(),
+        }
+    }
+    if access == TextureAccess::SparseRead {
+        return None;
     }
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
@@ -2672,9 +2994,8 @@ fn hosted_candidate_mode(this: This, make: bool, access: TextureAccess) -> Optio
             .clear
             .as_ref()
             .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
-        // Ordinary rebased copies retain their existing single-layer
-        // eligibility. Sparse first publication separately requires a
-        // complete source and completed private initialization.
+        // A sparse generation is published only after this independent,
+        // committed ordinary copy has completed its first source snapshot.
         const TEXTURE_2D: u32 = 3;
         let shape_fits = fills(&r.desc)
             && r.desc.dimension == TEXTURE_2D
@@ -2686,60 +3007,11 @@ fn hosted_candidate_mode(this: This, make: bool, access: TextureAccess) -> Optio
             crate::residency::note_staging_deferred();
             return None;
         }
-        let mut initial = None;
-        if crate::tiles::sparse_policy_enabled() {
-            use crate::texture::ahead::InitialStatus;
-            let mut pending = r.host.pending_sparse.lock().unwrap_or_else(|e| e.into_inner());
-            let had_pending = pending.is_some();
-            if let Some(candidate) = pending.as_ref() {
-                match candidate.flight.status() {
-                    InitialStatus::Pending | InitialStatus::Complete if access.speculative() => return None,
-                    InitialStatus::Complete if !recovering
-                        && candidate_matches_access(candidate.replaces, None, candidate.sparse, access) => {
-                        initial = pending.take().and_then(|candidate| candidate.flight.finish(this));
-                    }
-                    _ => { drop(pending.take()); }
-                }
-            }
-            // Only a speculative request can begin a private candidate.
-            // Demand always receives the existing ordinary allocation
-            // path if the candidate was refused, stale or not complete.
-            if initial.is_none() && !had_pending && access.speculative() && !recovering
-                && fills(&r.desc) && r.desc.dimension == TEXTURE_2D
-                && r.desc.depth_or_array_size != 0 && r.desc.mip_levels > 1
-                && r.desc.sample_count <= 1 && clear.is_null()
-                && r.host.placed.load(Relaxed) && crate::tiles::wanted()
-                && !has_alias_target(this)
-                && texture_layout(&r.desc).is_some_and(|t| t.planes.len() == 1
-                    && t.planes[0].layout.addressable() && !t.planes[0].layout.desc.swizzle.xor())
-            {
-                let bytes = footprint(&r.desc).map_or(0, |f| f.size);
-                let start = r.data() as u64;
-                let full = bytes >= crate::tiles::floor()
-                    && usize::try_from(bytes).ok().is_some_and(|len| crate::texture::committed(r.data().cast_const(), len))
-                    && crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_none()
-                    && crate::descriptor::host::first_viewed(start).is_none_or(|first| first == 0);
-                if full {
-                    let candidate = host_texture_as(&r.desc, 0, clear, true, false).ok()
-                        .and_then(|(texture, _, _)| {
-                            let host = crate::host::host_made()?;
-                            let tiled = crate::tiles::Tiled::make(&host.device, &texture, u32::from(r.desc.mip_levels))?;
-                            crate::texture::ahead::InitialSparse::start(this, HostTexture::new_tiled(texture, 0, tiled))
-                        });
-                    if candidate.is_some() {
-                        *pending = candidate.map(|flight| PendingResidency {
-                            replaces: None, sparse: true, flight: Box::new(flight),
-                        });
-                        r.host.used.store(crate::host::moment(), Relaxed);
-                        return None;
-                    }
-                }
-            }
-        }
+        let sparse_fallback = !recovering && shape_fits && sparse_prefetch_eligible(this, r, clear);
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
         let mut base = 0;
-        if !recovering && initial.is_none() && shape_fits && r.host.placed.load(Relaxed) && held_only() && !has_alias_target(this) {
+        if !recovering && !sparse_fallback && shape_fits && r.host.placed.load(Relaxed) && held_only() && !has_alias_target(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -2747,10 +3019,8 @@ fn hosted_candidate_mode(this: This, make: bool, access: TextureAccess) -> Optio
                 base = base_level(&r.desc, first);
             }
         }
-        let (mut host, twin) = if let Some(initial) = initial {
-            (initial, None)
-        } else {
-            let (texture, committed, pooled) = match host_texture(&r.desc.from_level(base), r.host.state, clear, recovering) {
+        let (mut host, twin) = {
+            let (texture, committed, pooled) = match host_texture(&r.desc.from_level(base), r.host.state, clear, recovering || sparse_fallback) {
             Ok(texture) => texture,
             Err(failure) => {
                 // An abandoned copy requires a different identity, but a
@@ -2819,130 +3089,6 @@ fn hosted_candidate_mode(this: This, make: bool, access: TextureAccess) -> Optio
     made.clone()
 }
 
-/// Restore a sparse resource by preparing another independent native
-/// identity, not by changing storage underneath existing descriptors.
-/// The old generation remains the current owner until the replacement
-/// is both initialized and revalidated. This function holds made, but
-/// the private queue never waits for an ordinary submission or calls
-/// back into that lock.
-#[cfg(windows)]
-fn sparse_demand_locked(this: This, r: &Resource, made: &mut Option<Made>,
-    access: TextureAccess) -> Option<Made> {
-    use crate::texture::ahead::{InitialSparse, InitialStatus};
-    use std::sync::{Arc, atomic::Ordering::{Acquire, Relaxed}};
-    let (old, twin) = made.as_ref()?;
-    let tiled = old.tiled.as_ref()?;
-    // GPU-owned output, twin and alias transitions need a separate
-    // native-copy contract. Never reconstruct their contents from RAM.
-    if twin.is_some() || old.host_written.load(Acquire) || has_alias_target(this)
-        || tiled.replacement_source_digest().is_none() {
-        return None;
-    }
-    let serial = old.serial;
-    let mut pending = r.host.pending_sparse.lock().unwrap_or_else(|e| e.into_inner());
-    if access != TextureAccess::Ordinary
-        && crate::texture::recoverable_sparse_mask(this, old) == tiled.every_level() {
-        // A full current source and exact completed coverage, not just
-        // a mapping count. The descriptor constructor must pin the
-        // requested range before exposing it to any command.
-        drop(pending.take());
-        r.host.used.store(crate::host::moment(), Relaxed);
-        return if access.may_publish_sparse() { made.clone() } else { None };
-    }
-    // A published owner may have recorded but not yet submitted GPU
-    // writers. Their existence is not disproved by a completed upload
-    // fence. Until every consumer has an explicit read/write lease,
-    // exclude all external owners before a generation transition.
-    let quiescent = |copy: &Arc<HostTexture>| {
-        Arc::strong_count(copy) == 1 && crate::host::references(&copy.texture) == 1
-            && !copy.host_written.load(Acquire)
-    };
-    if !quiescent(old) {
-        return None;
-    }
-    // Speculation may start another sparse candidate; generic demand
-    // must always use independently initialized ordinary storage.
-    let may_sparse = access.speculative() || access.may_publish_sparse();
-    let mut replacement = None;
-    if let Some(candidate) = pending.as_ref() {
-        if candidate.replaces == Some(serial) && (!candidate.sparse || may_sparse) {
-            let status = candidate.flight.status();
-            if access.speculative() && matches!(status, InitialStatus::Pending | InitialStatus::Complete) {
-                return None;
-            }
-            if candidate_matches_access(candidate.replaces, Some(serial), candidate.sparse, access) {
-                // Required demand may wait only for the private
-                // occurrence. Never drain the main graphics queue.
-                let status = if status == InitialStatus::Pending {
-                    candidate.flight.wait_required(std::time::Duration::from_millis(100))
-                } else { status };
-                // Keep the same immutable occurrence for a later
-                // demand. A slow private fence is not an allocation
-                // failure and must not cause repeated uploads.
-                if status == InitialStatus::Pending {
-                    return None;
-                }
-                if status == InitialStatus::Complete {
-                    replacement = pending.take().and_then(|candidate| candidate.flight.finish_replacement(this, old));
-                }
-            }
-        }
-        drop(pending.take());
-    }
-    // A first attempt on renewed demand is ordinary if speculation
-    // wasn't ready. Keep a failed allocation's old generation intact;
-    // no raw pointer to an uninitialized resource is returned.
-    if replacement.is_none() {
-        let sparse = access.speculative();
-        if sparse && !crate::resource::room(crate::host::host_made().and_then(|h| h.video_memory())) {
-            return None;
-        }
-        let (texture, committed, pooled) = host_texture_as(&r.desc, 0, std::ptr::null(), sparse, true).ok()?;
-        let copy = if sparse {
-            let host = crate::host::host_made()?;
-            let tiled = crate::tiles::Tiled::make(&host.device, &texture, u32::from(r.desc.mip_levels))?;
-            HostTexture::new_tiled(texture, 0, tiled)
-        } else {
-            if !committed || pooled { return None; }
-            let mut copy = HostTexture::new(texture, 0, false);
-            copy.ahead_committed = true;
-            copy
-        };
-        let candidate = InitialSparse::start_replacement(this, old, copy)?;
-        if access.speculative() {
-            *pending = Some(PendingResidency { replaces: Some(serial), sparse, flight: Box::new(candidate) });
-            return None;
-        }
-        match candidate.wait_required(std::time::Duration::from_millis(100)) {
-            InitialStatus::Complete => replacement = candidate.finish_replacement(this, old),
-            InitialStatus::Pending => {
-                *pending = Some(PendingResidency { replaces: Some(serial), sparse, flight: Box::new(candidate) });
-                return None;
-            }
-            InitialStatus::Failed => {}
-        }
-    }
-    let mut new = replacement?;
-    if !quiescent(old) || !candidate_matches_access(Some(serial), Some(old.serial), new.tiled.is_some(), access)
-        || new.serial == serial || new.base != 0 {
-        return None;
-    }
-    new.filled = fills(&r.desc);
-    if new.filled {
-        KINDS[0].fetch_add(1, Relaxed);
-        KINDS[1].fetch_add(new.bytes, Relaxed);
-    }
-    KINDS[6].fetch_add(1, Relaxed);
-    // This cache is serial-specific. Recorded uploads and descriptor
-    // owners retain their original objects; no in-place mutation here.
-    crate::texture::unstage(this);
-    let retired = made.replace((Arc::new(new), None))?;
-    REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), retired));
-    r.host.used.store(crate::host::moment(), Relaxed);
-    crate::descriptor::texture_made(this as usize);
-    made.clone()
-}
-
 /// Every ordinary consumer reserves access before receiving a native
 /// identity. Pending work is waited for without holding the resource lock.
 /// An unproved worker submission can never be used by another queue.
@@ -2961,7 +3107,10 @@ fn hosted_mode(this: This, make: bool, access: TextureAccess) -> Option<Made> {
         let admitted = crate::texture::ahead::listed(&candidate.0);
         let r = resource(this);
         let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-        if !made.as_ref().is_some_and(|current| std::sync::Arc::ptr_eq(&current.0, &candidate.0)) {
+        let mut ordinary = r.host.ordinary.lock().unwrap_or_else(|e| e.into_inner());
+        let current_made = made.as_ref().is_some_and(|current| std::sync::Arc::ptr_eq(&current.0, &candidate.0));
+        let current_ordinary = ordinary.as_ref().is_some_and(|current| std::sync::Arc::ptr_eq(&current.0, &candidate.0));
+        if !current_made && !current_ordinary {
             continue;
         }
         if admitted {
@@ -2970,7 +3119,8 @@ fn hosted_mode(this: This, make: bool, access: TextureAccess) -> Option<Made> {
         // ABANDONED can only be reached from PENDING. An ordinary
         // consumer never received that identity; a worker retains its
         // resources until proven completion or process teardown.
-        if let Some(old) = made.take() {
+        let old = if current_made { made.take() } else { ordinary.take() };
+        if let Some(old) = old {
             r.host.ahead_recover.store(true, std::sync::atomic::Ordering::Relaxed);
             REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
         }
@@ -2995,9 +3145,41 @@ pub(crate) fn ahead_candidate(this: This) -> Option<std::sync::Arc<HostTexture>>
 /// Ordinary fallback remains possible; the caller must still acquire
 /// exact range pins and validate the native identity before recording.
 #[cfg(windows)]
-pub(crate) fn sparse_read_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
-    if this.is_null() { return None; }
-    hosted_mode(this, true, TextureAccess::SparseRead).map(|made| made.0)
+pub(crate) fn sparse_read_copy(this: This, requested: u32) -> Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() || requested == 0 || !crate::tiles::sparse_policy_enabled() {
+        return None;
+    }
+    let _ = hosted_candidate_mode(this, true, TextureAccess::SparseRead);
+    let copy = existing_sparse_copy(this)?;
+    let tiled = copy.tiled.as_ref()?;
+    if requested & !tiled.every_level() != 0 {
+        return None;
+    }
+    sparse_source_current(this, &copy, requested).then_some(copy)
+}
+
+/// Revalidates the immutable source snapshot behind a sparse descriptor.
+/// The caller uses this at submission time; a pin alone proves mapping
+/// lifetime, not that title memory stayed unchanged after recording.
+#[cfg(windows)]
+pub(crate) fn sparse_source_current(this: This, expected: &std::sync::Arc<HostTexture>, requested: u32) -> bool {
+    if this.is_null() || requested == 0 || expected.tiled.is_none()
+        || expected.ahead.load(std::sync::atomic::Ordering::Acquire) != crate::texture::ahead::DONE
+        || expected.base != 0 || expected.flags() & 0x7 != 0 || expected.pooled
+        || expected.host_written.load(std::sync::atomic::Ordering::Acquire)
+        || has_alias_target(this)
+    {
+        return false;
+    }
+    if !existing_sparse_copy(this).is_some_and(|current| std::sync::Arc::ptr_eq(&current, expected)) {
+        return false;
+    }
+    let recoverable = crate::texture::recoverable_sparse_mask(this, expected);
+    sparse_generation(Some(expected.clone()), requested,
+        |generation| generation.tiled.is_some(), |_| recoverable).is_some()
+        && !expected.host_written.load(std::sync::atomic::Ordering::Acquire)
+        && !has_alias_target(this)
+        && existing_sparse_copy(this).is_some_and(|current| std::sync::Arc::ptr_eq(&current, expected))
 }
 
 /// The descriptor sweep may defer its own speculative work, unlike a
@@ -3005,8 +3187,9 @@ pub(crate) fn sparse_read_copy(this: This) -> Option<std::sync::Arc<HostTexture>
 /// abandoned by the sweep's ordinary host_resource lookup.
 #[cfg(windows)]
 pub(crate) fn sparse_prefetch_pending(this: This) -> bool {
-    if !crate::tiles::wanted() || this.is_null() || !at_title_address(this) { return false; }
-    if hosted_candidate_mode(this, true, TextureAccess::Speculative).is_some() { return false; }
+    if !crate::tiles::wanted() || !crate::tiles::sparse_policy_enabled()
+        || this.is_null() || !at_title_address(this) { return false; }
+    if hosted_candidate_mode(this, true, TextureAccess::SparsePrefetch).is_some() { return false; }
     let r = resource(this);
     let pending = r.host.pending_sparse.lock().unwrap_or_else(|e| e.into_inner());
     pending.as_ref().is_some_and(|candidate|
@@ -3025,8 +3208,7 @@ pub(crate) fn pin_ahead(this: This, serial: u64) -> bool {
     if !all.contains(&(this as usize)) || !unsafe { object::try_add_live_ref(this) } {
         return false;
     }
-    let current = resource(this).host.made.lock().unwrap_or_else(|e| e.into_inner())
-        .as_ref().is_some_and(|(copy, _)| copy.serial == serial);
+    let current = existing_ordinary_copy(this).is_some_and(|copy| copy.serial == serial);
     drop(all);
     if !current {
         resource_release(this);
@@ -3055,9 +3237,26 @@ pub(crate) fn pin_texture_identity(
         return None;
     }
     let pin = TextureIdentityPin(this as usize);
-    existing_copy(this)
-        .is_some_and(|current| std::sync::Arc::ptr_eq(&current, expected))
+    is_current_copy(this, expected)
         .then_some(pin)
+}
+
+/// Acquires a live Resource identity lease before a sparse descriptor path
+/// reads any Resource fields. The TEXTURES registry lock linearizes the
+/// membership check with final Release before the strong object reference is
+/// acquired. The caller must subsequently validate the selected sparse copy
+/// and requested mip range with `sparse_source_current`.
+#[cfg(windows)]
+pub(crate) fn pin_texture_identity_live(this: This) -> Option<TextureIdentityPin> {
+    if this.is_null() {
+        return None;
+    }
+    let all = textures();
+    if !all.contains(&(this as usize)) || !unsafe { object::try_add_live_ref(this) } {
+        return None;
+    }
+    drop(all);
+    Some(TextureIdentityPin(this as usize))
 }
 
 /// Under the Resource's made lock, install the exact completed job staging
@@ -3073,8 +3272,10 @@ pub(crate) fn promote_ahead_staging(
     }
     let r = resource(this);
     let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let ordinary = r.host.ordinary.lock().unwrap_or_else(|e| e.into_inner());
     let exact = copy.ahead_committed && !copy.pooled
-        && made.as_ref().is_some_and(|(current, _)| std::sync::Arc::ptr_eq(current, copy))
+        && (made.as_ref().is_some_and(|(current, _)| std::sync::Arc::ptr_eq(current, copy))
+            || ordinary.as_ref().is_some_and(|(current, _)| std::sync::Arc::ptr_eq(current, copy)))
         && copy.ahead.load(std::sync::atomic::Ordering::Acquire) == crate::texture::ahead::PENDING;
     // Keep the Resource identity locked through both cache insertion and
     // PENDING->DONE. want_level cannot replace it in the gap between them.
@@ -3105,8 +3306,7 @@ pub(crate) fn publication_copy(this: This, serial: u64, worker: bool) -> Option<
     ) || !crate::texture::worker_publication_current(this, &copy) {
         return None;
     }
-    let made = resource(this).host.made.lock().unwrap_or_else(|e| e.into_inner());
-    (made.as_ref().is_some_and(|(current, _)| std::sync::Arc::ptr_eq(current, &copy))
+    (is_current_copy(this, &copy)
         && crate::texture::ahead::publication_matches(
             copy.ahead.load(std::sync::atomic::Ordering::Acquire), copy.serial, serial, worker,
         )).then_some(copy)
@@ -3123,8 +3323,7 @@ pub(crate) fn static_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
         || !crate::texture::worker_publication_current(this, &copy) {
         return None;
     }
-    let made = resource(this).host.made.lock().unwrap_or_else(|e| e.into_inner());
-    made.as_ref().is_some_and(|(current, _)| std::sync::Arc::ptr_eq(current, &copy)).then_some(copy)
+    is_current_copy(this, &copy).then_some(copy)
 }
 
 /// An ordinary list may record a recovery upload, but a static
@@ -3138,9 +3337,9 @@ pub(crate) fn ahead_publication_deferred(this: This) -> bool {
     if r.desc.dimension == BUFFER {
         return false;
     }
-    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let ordinary = existing_ordinary_copy(this);
     r.host.ahead_recover.load(std::sync::atomic::Ordering::Relaxed)
-        || made.as_ref().is_some_and(|(copy, _)| crate::texture::ahead::publication_deferred(copy))
+        || ordinary.as_ref().is_some_and(|copy| crate::texture::ahead::publication_deferred(copy))
 }
 
 /// Unlike static first-publication deferral, this persists for every
@@ -3152,9 +3351,9 @@ pub(crate) fn ahead_preparation_required(this: This) -> bool {
         return false;
     }
     let r = resource(this);
-    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let ordinary = existing_ordinary_copy(this);
     r.host.ahead_recover.load(Acquire)
-        || made.as_ref().is_some_and(|(copy, _)| {
+        || ordinary.as_ref().is_some_and(|copy| {
             crate::texture::ahead::requires_preparation(copy.ahead.load(Acquire))
         })
 }
@@ -3449,9 +3648,13 @@ pub(crate) fn copy_state(this: This) -> Option<(u8, u64, u64)> {
     }
     let memory = r.data() as u64;
     let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-    Some(match made.as_ref() {
-        Some((host, _)) => (2, host.bytes, memory),
-        None => (u8::from(r.host.gone.load(Relaxed)), footprint(&r.desc).map_or(0, |f| f.size), memory),
+    let ordinary = r.host.ordinary.lock().unwrap_or_else(|e| e.into_inner());
+    let bytes = made.as_ref().map_or(0, |(host, twin)| host.bytes + twin.as_ref().map_or(0, |twin| twin.colour.bytes))
+        + ordinary.as_ref().map_or(0, |(host, twin)| host.bytes + twin.as_ref().map_or(0, |twin| twin.colour.bytes));
+    Some(if made.is_some() || ordinary.is_some() {
+        (2, bytes, memory)
+    } else {
+        (u8::from(r.host.gone.load(Relaxed)), footprint(&r.desc).map_or(0, |f| f.size), memory)
     })
 }
 
@@ -3504,12 +3707,17 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
                 continue;
             }
             let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            match made.as_ref() {
-                Some((host, _)) => copies.push(match &host.tiled {
+            let ordinary = r.host.ordinary.lock().unwrap_or_else(|e| e.into_inner());
+            let mut found = false;
+            for (host, _) in made.iter().chain(ordinary.iter()) {
+                found = true;
+                copies.push(match &host.tiled {
                     Some(tiled) => (r.data() as usize, r.desc, tiled.given_bytes(), true),
                     None => (r.data() as usize, r.desc, host.bytes, false),
-                }),
-                None => without[usize::from(r.host.gone.load(Relaxed))] += 1,
+                });
+            }
+            if !found {
+                without[usize::from(r.host.gone.load(Relaxed))] += 1;
             }
         }
     }
@@ -3754,28 +3962,61 @@ pub(crate) fn let_go_idle() {
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
-        let gone = {
+        let (gone, no_copies, recover) = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = made.as_ref().is_some_and(|(host, _)| {
+            let mut ordinary = r.host.ordinary.lock().unwrap_or_else(|e| e.into_inner());
+            let idle = |host: &std::sync::Arc<HostTexture>| {
                 crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
-            });
-            if idle {
-                // Under the lock: the next use must not find the staging
-                // state of the texture let go (it says "uploaded").
-                if made.as_ref().is_some_and(|(copy, _)| crate::texture::ahead::publication_deferred(copy)) {
-                    r.host.ahead_recover.store(true, Relaxed);
+            };
+            let mut gone = Vec::new();
+            let mut recover = false;
+            if let Some((host, _)) = made.as_ref() {
+                if host.tiled.is_some() {
+                    if idle(host) {
+                        recover |= crate::texture::ahead::publication_deferred(host);
+                        if let Some(old) = made.take() { gone.push(old); }
+                        // Keep the ordinary fallback until the sparse
+                        // generation has retired. It can be promoted back to
+                        // made on the next ordinary request.
+                        if ordinary.as_ref().is_some_and(|(host, _)| idle(host)) {
+                            if let Some(old) = ordinary.take() {
+                                recover |= crate::texture::ahead::publication_deferred(&old.0);
+                                gone.push(old);
+                            }
+                        }
+                    }
+                } else if idle(host) {
+                    recover |= crate::texture::ahead::publication_deferred(host);
+                    if let Some(old) = made.take() { gone.push(old); }
+                    if ordinary.as_ref().is_some_and(|(host, _)| idle(host)) {
+                        if let Some(old) = ordinary.take() {
+                            recover |= crate::texture::ahead::publication_deferred(&old.0);
+                            gone.push(old);
+                        }
+                    }
                 }
+            } else if ordinary.as_ref().is_some_and(|(host, _)| idle(host)) {
+                if let Some(old) = ordinary.take() {
+                    recover |= crate::texture::ahead::publication_deferred(&old.0);
+                    gone.push(old);
+                }
+            }
+            let no_copies = made.is_none() && ordinary.is_none();
+            if no_copies && !gone.is_empty() {
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
-                made.take()
-            } else {
-                None
             }
+            (gone, no_copies, recover)
         };
-        if let Some((host, _)) = gone {
-            r.host.gone.store(true, Relaxed);
+        if !gone.is_empty() {
+            if no_copies {
+                r.host.gone.store(true, Relaxed);
+                if recover { r.host.ahead_recover.store(true, Relaxed); }
+            }
+        }
+        for (host, twin) in gone {
             KINDS[2].fetch_add(1, Relaxed);
             // Reserved textures report zero committed resource bytes. Count
             // their actually mapped tiles toward this sweep's retirement
@@ -3786,14 +4027,14 @@ pub(crate) fn let_go_idle() {
                 host.tiled.as_ref().map_or(host.bytes, |tiled| tiled.given_bytes())
             } else {
                 host.bytes
-            };
+            } + twin.as_ref().map_or(0, |twin| twin.colour.bytes);
             KINDS[3].fetch_add(retired_bytes, Relaxed);
             went += 1;
             bytes = bytes.saturating_add(retired_bytes);
             if first.is_none() {
                 first = Some(at);
             }
-            crate::host::retire(host);
+            crate::host::retire((host, twin));
         }
     }
     SWEPT_US[0].fetch_add(1, Relaxed);
@@ -3847,7 +4088,7 @@ pub(crate) fn evict_active_sparse() {
         let r = resource(this);
         let Ok(made) = r.host.made.try_lock() else { continue; };
         let Some((copy, _)) = made.as_ref() else { continue; };
-        let Some(tiled) = &copy.tiled else { continue; };
+        if copy.tiled.is_none() { continue; }
         if !crate::host::long_ago(r.host.used.load(Relaxed), 1000, 4)
             || std::sync::Arc::strong_count(copy) != 1
             || crate::host::references(&copy.texture) != 1
@@ -3857,14 +4098,28 @@ pub(crate) fn evict_active_sparse() {
             || has_alias_target(this) || copy.host_written.load(std::sync::atomic::Ordering::Acquire) {
             continue;
         }
-        let recoverable = crate::texture::recoverable_sparse_mask(this, copy);
+        // Capture outside the identity lock: source validation may enter
+        // descriptor/watch locks. Our clone and guest pin keep both owners
+        // alive while no residency change is made.
+        let copy = copy.clone();
+        drop(made);
+        let recoverable = crate::texture::recoverable_sparse_mask(this, &copy);
         if recoverable == 0 { continue; }
+        let Ok(made) = r.host.made.try_lock() else { continue; };
+        if !made.as_ref().is_some_and(|(current, _)| std::sync::Arc::ptr_eq(current, &copy))
+            || std::sync::Arc::strong_count(&copy) != 2
+            || crate::host::references(&copy.texture) != 1
+            || !crate::host::long_ago(r.host.used.load(Relaxed), 1000, 4)
+            || has_alias_target(this)
+            || copy.host_written.load(std::sync::atomic::Ordering::Acquire) {
+            continue;
+        }
+        let Some(tiled) = &copy.tiled else { continue; };
         match tiled.evict_active(&copy.texture, recoverable, remaining) {
             crate::tiles::ActiveEviction::Queued { bytes, .. } => {
                 remaining = remaining.saturating_sub(bytes);
-                // Geometry may be reused, but no previous upload flag
-                // can authorize the missing groups.
-                crate::texture::unstage(this);
+                // The sparse snapshot owns its own geometry and coverage;
+                // do not discard the independent ordinary staging cache.
             }
             crate::tiles::ActiveEviction::Refused => {}
             crate::tiles::ActiveEviction::Uncertain => {
@@ -3963,8 +4218,10 @@ pub(crate) fn census() -> [u64; 10] {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
         let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-        match made.as_ref() {
-            Some((host, twin)) => {
+        let ordinary = r.host.ordinary.lock().unwrap_or_else(|e| e.into_inner());
+        let mut found = false;
+        for (host, twin) in made.iter().chain(ordinary.iter()) {
+            found = true;
                 let kind = if host.filled { 4 } else { 0 };
                 count[kind] += 1;
                 count[kind + 1] += host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
@@ -3984,11 +4241,10 @@ pub(crate) fn census() -> [u64; 10] {
                         }
                     }
                 }
-            }
-            None => {
-                count[2] += 1;
-                count[3] += footprint(&r.desc).map_or(0, |f| f.size);
-            }
+        }
+        if !found {
+            count[2] += 1;
+            count[3] += footprint(&r.desc).map_or(0, |f| f.size);
         }
     }
     count
@@ -4036,6 +4292,7 @@ impl HostTexture {
             bytes,
             filled: false,
             tiled: None,
+            sparse_source: None,
             base: 0,
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
             grown: Default::default(),
@@ -4068,6 +4325,7 @@ impl HostTexture {
             bytes: 0,
             filled: false,
             tiled: Some(tiled),
+            sparse_source: None,
             base: 0,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
@@ -4165,12 +4423,114 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
 /// Reads only an already-published native identity without admitting it to
 /// another consumer or waiting for an ahead worker.
 #[cfg(windows)]
+/// Returns the active generation (sparse when one is published). Typed
+/// consumers should use existing_ordinary_copy or existing_sparse_copy.
 pub(crate) fn existing_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() || resource(this).desc.dimension == BUFFER {
         return None;
     }
     let made = resource(this).host.made.lock().unwrap_or_else(|e| e.into_inner());
     made.as_ref().map(|(copy, _)| copy.clone())
+}
+
+/// The ordinary generation remains independently addressable while the
+/// active generation is sparse. Ordinary descriptors and upload jobs must
+/// use this identity rather than the sparse owner in `made`.
+#[cfg(windows)]
+pub(crate) fn existing_ordinary_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() || resource(this).desc.dimension == BUFFER {
+        return None;
+    }
+    let r = resource(this);
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((copy, _)) = made.as_ref().filter(|(copy, _)| copy.tiled.is_none()) {
+        return Some(copy.clone());
+    }
+    let ordinary = r.host.ordinary.lock().unwrap_or_else(|e| e.into_inner());
+    ordinary.as_ref().map(|(copy, _)| copy.clone())
+}
+
+/// The sparse generation is published only as `made`; ordinary fallback
+/// owners never satisfy a sparse descriptor lookup.
+#[cfg(windows)]
+pub(crate) fn existing_sparse_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() || resource(this).desc.dimension == BUFFER {
+        return None;
+    }
+    let made = resource(this).host.made.lock().unwrap_or_else(|e| e.into_inner());
+    made.as_ref().filter(|(copy, _)| copy.tiled.is_some()).map(|(copy, _)| copy.clone())
+}
+
+/// Checks identity in the generation selected by the expected copy's kind.
+#[cfg(windows)]
+pub(crate) fn is_current_copy(this: This, expected: &std::sync::Arc<HostTexture>) -> bool {
+    let current = if expected.tiled.is_some() {
+        existing_sparse_copy(this)
+    } else {
+        existing_ordinary_copy(this)
+    };
+    current.is_some_and(|current| std::sync::Arc::ptr_eq(&current, expected))
+}
+
+#[cfg(windows)]
+pub(crate) fn existing_copy_for(this: This, expected: &std::sync::Arc<HostTexture>) -> Option<std::sync::Arc<HostTexture>> {
+    is_current_copy(this, expected).then(|| expected.clone())
+}
+
+/// Snapshot descriptor identities without borrowing a freed guest wrapper
+/// or releasing a guest reference under a descriptor slot lock. Lock order
+/// is TEXTURES -> made -> ordinary, as for the ahead identity lookup.
+#[cfg(windows)]
+pub(crate) fn descriptor_generations(this: This) -> (Option<(u64, u32)>, Option<u64>) {
+    with_descriptor_generations(this, |_, ordinary, sparse| (
+        ordinary.map(|copy| (copy.serial, copy.base)),
+        sparse.map(|copy| copy.serial),
+    )).unwrap_or((None, None))
+}
+
+/// Read only small identity/status values while the registry protects the
+/// guest storage. In particular, do not acquire and release a final guest
+/// reference while a descriptor caller holds a slot lock.
+#[cfg(windows)]
+fn with_descriptor_generations<T>(
+    this: This,
+    read: impl FnOnce(&Resource, Option<&HostTexture>, Option<&HostTexture>) -> T,
+) -> Option<T> {
+    let all = textures();
+    if !all.contains(&(this as usize)) {
+        return None;
+    }
+    let r = resource(this);
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((copy, _)) = made.as_ref() {
+        if copy.tiled.is_none() {
+            return Some(read(r, Some(copy), None));
+        }
+        let ordinary = r.host.ordinary.lock().unwrap_or_else(|e| e.into_inner());
+        return Some(read(r, ordinary.as_ref().map(|(copy, _)| copy.as_ref()), Some(copy)));
+    }
+    let ordinary = r.host.ordinary.lock().unwrap_or_else(|e| e.into_inner());
+    Some(read(r, ordinary.as_ref().map(|(copy, _)| copy.as_ref()), None))
+}
+
+#[cfg(windows)]
+pub(crate) fn descriptor_copy_current(this: This, expected: &HostTexture) -> bool {
+    with_descriptor_generations(this, |_, ordinary, sparse| {
+        let current = if expected.tiled.is_some() { sparse } else { ordinary };
+        current.is_some_and(|copy| std::ptr::eq(copy, expected))
+    }).unwrap_or(false)
+}
+
+#[cfg(windows)]
+pub(crate) fn descriptor_ordinary_status(this: This) -> (bool, bool, Option<u32>) {
+    use std::sync::atomic::Ordering::Acquire;
+    with_descriptor_generations(this, |r, ordinary, _| {
+        let recovering = r.host.ahead_recover.load(Acquire);
+        let deferred = recovering || ordinary.is_some_and(crate::texture::ahead::publication_deferred);
+        let strict = recovering || ordinary.is_some_and(|copy|
+            crate::texture::ahead::requires_preparation(copy.ahead.load(Acquire)));
+        (deferred, strict, ordinary.map(HostTexture::flags))
+    }).unwrap_or((false, false, None))
 }
 
 /// A host texture like the title's: same description, in GPU memory,
@@ -4520,6 +4880,7 @@ fn hand_out_resource(
         #[cfg(windows)]
         host: Hosted {
             made: std::sync::Mutex::new(None),
+            ordinary: std::sync::Mutex::new(None),
             pending_sparse: std::sync::Mutex::new(None),
             state,
             // SAFETY: the title passes a whole clear value (the format,
@@ -4617,6 +4978,12 @@ impl Drop for Resource {
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some((host, twin)) = made {
+            crate::host::retire(host);
+            if let Some(twin) = twin {
+                crate::host::retire(twin);
+            }
+        }
+        if let Some((host, twin)) = self.host.ordinary.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
             crate::host::retire(host);
             if let Some(twin) = twin {
                 crate::host::retire(twin);
@@ -5952,6 +6319,33 @@ mod tests {
             layout: 0,
             ..buffer(0)
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cpu_texture_identity_pin_retains_guest_resource_until_drop() {
+        // A title-address texture wrapper only; this proves the COM lifetime
+        // lease without creating a D3D12 device or touching physical VRAM.
+        let desc = texture(64, 64, 28, 1);
+        let size = footprint(&desc).unwrap().size as usize;
+        let memory = vec![0u8; size];
+        // texture_at() is a permanent cache owner; releasing its borrowed
+        // pointer would leave a dangling entry in PLACED_TEXTURES.
+        let null = std::ptr::null();
+        let mut guest = null;
+        assert_eq!(create_at_address(null, memory.as_ptr() as u64, &desc, 0,
+            null.cast(), &RESOURCE_IIDS[0], &mut guest), S_OK);
+        let address = guest as usize;
+        let pin = pin_texture_identity_live(guest).expect("live registered texture");
+
+        assert_eq!(resource_release(guest), 1, "the sparse pin owns the remaining reference");
+        assert!(textures().contains(&address));
+        assert_eq!(resource(pin.0 as This).data(), memory.as_ptr() as *mut u8);
+
+        drop(pin);
+        assert!(!textures().contains(&address), "final pin drop unregisters before freeing");
+        assert!(pin_texture_identity_live(guest).is_none());
+        assert_eq!(descriptor_generations(guest), (None, None));
     }
 
     fn heap(size: u64) -> This {

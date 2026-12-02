@@ -67,7 +67,7 @@ fn sparse_capable(requested: bool, policy: bool, safe_views: bool, tier: Option<
 }
 
 pub(crate) fn sparse_policy_enabled() -> bool {
-    requested() && virtual_streaming() && crate::descriptor::host::RESERVED_VIEW_ADMISSION
+    requested() && virtual_streaming() && crate::descriptor::host::reserved_view_admission()
         && !crate::host::two_queues::on()
 }
 
@@ -88,7 +88,7 @@ pub(crate) fn wanted() -> bool {
             )
         };
         let tier = options.TiledResourcesTier.0;
-        let on = sparse_capable(requested(), virtual_streaming(), crate::descriptor::host::RESERVED_VIEW_ADMISSION,
+        let on = sparse_capable(requested(), virtual_streaming(), crate::descriptor::host::reserved_view_admission(),
             asked.ok().map(|_| tier));
         tracing::info!(
             tier,
@@ -1064,12 +1064,17 @@ impl MipPins {
 }
 
 fn refresh_allowed(held: u32, pinned: u32, failed: bool, gpu_written: bool) -> bool {
-    held != 0 && pinned & !held == 0 && !failed && !gpu_written
+    // A descriptor pin is a snapshot lease, not merely a promise that the
+    // mapping stays allocated. Rewriting any mip while a consumer may still
+    // sample this native generation would race its reads. Refresh only after
+    // every sampleable pin has retired behind its list's submission fence.
+    held != 0 && pinned == 0 && !failed && !gpu_written
 }
 
 /// Exact native tile owner retained by a descriptor and its recorded users.
-/// This protects physical mappings, not arbitrary later source-content
-/// changes. The consuming record must also retain its native HostTexture.
+/// This protects mappings and prevents in-place refresh while the pin is
+/// alive, but it cannot prevent the title from changing its source memory.
+/// The consuming record must also retain its native HostTexture.
 pub(crate) struct SampleablePin {
     owner: Arc<Tiled>,
     mask: u32,
@@ -1133,6 +1138,15 @@ impl ResidentSnapshot {
         // A packed sibling may have been deliberately zero-filled. That
         // makes its storage initialized, but is not source-content proof.
         self.held & mapped & initialized
+    }
+
+    /// Full-source lineage and exact current completed coverage are
+    /// different from full-upload reuse. A retired mip is never sampleable
+    /// merely because its original source digest still matches.
+    fn source_sampleable(self, all: u32, digest: crate::texture::Digest, mapped: u32,
+        initialized: u32, finished: u64, gpu_written: bool) -> u32 {
+        if all == 0 || self.source_held != all || self.digest != digest { return 0; }
+        self.sampleable(mapped, initialized, finished, gpu_written)
     }
 
     fn retire(self, mask: u32) -> Option<Self> {
@@ -2022,6 +2036,21 @@ impl Tiled {
         self.sampleable_locked(&given)
     }
 
+    /// Revalidate the exact immutable source and the current mapped,
+    /// initialized range together under the physical owner lock.
+    pub(crate) fn source_sampleable_mask(&self, digest: crate::texture::Digest) -> u32 {
+        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        if given.failed || given.refreshing != 0 || given.reservation.active.is_some() {
+            return 0;
+        }
+        let (Some(proof), Some(fence)) = (given.snapshot, &given.upload_fence) else { return 0; };
+        let finished = unsafe { fence.GetCompletedValue() };
+        let all = self.every_level();
+        let mapped = all & !self.without_locked(&given, all);
+        proof.source_sampleable(all, digest, mapped, given.initialized.completed(finished),
+            finished, given.gpu_written)
+    }
+
     fn sampleable_locked(&self, given: &Given) -> u32 {
         if given.failed { return 0; }
         let (Some(proof), Some(fence)) = (given.snapshot, &given.upload_fence) else { return 0; };
@@ -2080,7 +2109,7 @@ impl Tiled {
     /// this merely because the resource has a low Arc reference count.
     pub(crate) fn evict_active(&self, texture: &ID3D12Resource,
         recoverable: u32, max_bytes: u64) -> ActiveEviction {
-        if !virtual_streaming() || !crate::descriptor::host::RESERVED_VIEW_ADMISSION {
+        if !virtual_streaming() || !crate::descriptor::host::reserved_view_admission() {
             return ActiveEviction::Refused;
         }
         let Some(host) = crate::host::host_made() else { return ActiveEviction::Refused; };
@@ -3477,6 +3506,25 @@ void look() {
     }
 
     #[test]
+    fn cpu_b80_source_sampleable_requires_exact_digest_and_current_completed_range() {
+        let digest = crate::texture::digest(b"original full source");
+        let changed = crate::texture::digest(b"changed full source");
+        let full = ResidentSnapshot { held: 0b1111, source_held: 0b1111,
+            mapped: 0b1111, digest, after: 9, reusable: true };
+        assert_eq!(full.source_sampleable(0b1111, digest, 0b1111, 0b1111, 9, false), 0b1111);
+        let reduced = full.retire(0b0011).unwrap();
+        assert_eq!(reduced.source_sampleable(0b1111, digest, 0b1100, 0b1100, 9, false), 0b1100);
+        assert_eq!(reduced.source_sampleable(0b1111, changed, 0b1100, 0b1100, 9, false), 0);
+        assert_eq!(reduced.source_sampleable(0b1111, digest, 0b1100, 0b1000, 9, false), 0b1000);
+        assert_eq!(reduced.source_sampleable(0b1111, digest, 0b1111, 0b1100, 9, false), 0);
+        assert_eq!(reduced.source_sampleable(0b1111, digest, 0b1100, 0b1100, 8, false), 0);
+        assert_eq!(reduced.source_sampleable(0b1111, digest, 0b1100, 0b1100, u64::MAX, false), 0);
+        assert_eq!(reduced.source_sampleable(0b1111, digest, 0b1100, 0b1100, 9, true), 0);
+        let partial = ResidentSnapshot { source_held: 0b1100, ..reduced };
+        assert_eq!(partial.source_sampleable(0b1111, digest, 0b1100, 0b1100, 9, false), 0);
+    }
+
+    #[test]
     fn cpu_b73_active21_private_completed_fence_adoption_never_fabricates_values() {
         let mut initialized = MipInitialization::default();
         assert!(initialized.note(0b111, 43));
@@ -3804,9 +3852,10 @@ void look() {
     }
 
     #[test]
-    fn virtual_tile_refresh_permit_refuses_missing_pins_and_gpu_written_content() {
-        assert!(refresh_allowed(0b111, 0b101, false, false));
+    fn virtual_tile_refresh_permit_refuses_live_pins_and_gpu_written_content() {
+        assert!(!refresh_allowed(0b111, 0b101, false, false));
         assert!(!refresh_allowed(0b011, 0b100, false, false));
+        assert!(refresh_allowed(0b011, 0, false, false));
         assert!(!refresh_allowed(0b111, 0b100, true, false));
         assert!(!refresh_allowed(0b111, 0b100, false, true));
         assert!(!refresh_allowed(0, 0, false, false));

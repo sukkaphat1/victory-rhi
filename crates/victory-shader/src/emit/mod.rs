@@ -450,6 +450,15 @@ pub struct HostShader {
     pub mesh_emu: Option<MeshEmu>,
 }
 
+/// A translated shader together with the descriptor-access proof produced
+/// from the same IR and native program. The proof is conservative and is
+/// consumed by the renderer only for private, recording-owned SRV tables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranslatedShader {
+    pub host: HostShader,
+    pub sparse_read: crate::resource::SparseReadContract,
+}
+
 /// What draws an emulated mesh program's outputs ([`HostShader::mesh_emu`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeshEmu {
@@ -499,32 +508,55 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    match translate_plain(container) {
+    match translate_impl(container, false, None) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
-            lower::with_first_half_pairs(|| translate_plain(container))
+            lower::with_first_half_pairs(|| translate_impl(container, false, None).map(|translated| translated.host))
+        }
+        Ok(translated) => Ok(translated.host),
+        Err(error) => Err(error),
+    }
+}
+
+/// Translates a shader and retains a per-access proof for the narrow static
+/// root-table SRV path. Multiple-program containers and wave64 compute
+/// translations are intentionally not admitted by this first contract.
+pub fn translate_with_contract(container: &[u8]) -> Result<TranslatedShader, ShaderError> {
+    match translate_impl(container, true, None) {
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
+            lower::with_first_half_pairs(|| translate_impl(container, true, None))
         }
         other => other,
     }
 }
 
-fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
+/// Translates the requested native stage from a multi-program container.
+/// The ordinary wrapper asks for a specific stage, so selecting the first
+/// program in container order would incorrectly reject later pixel/compute
+/// stages when a vertex/mesh program appears first.
+pub fn translate_with_contract_for_stage(
+    container: &[u8],
+    expected_stage: HwStage,
+) -> Result<TranslatedShader, ShaderError> {
+    match translate_impl(container, true, Some(expected_stage)) {
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
+            lower::with_first_half_pairs(|| translate_impl(container, true, Some(expected_stage)))
+        }
+        other => other,
+    }
+}
+
+fn translate_impl(
+    container: &[u8],
+    with_contract: bool,
+    expected_stage: Option<HwStage>,
+) -> Result<TranslatedShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
-            )
-        })
-        .ok_or(ShaderError::Unsupported {
-            offset: 0,
-            what: "a container without a vertex, pixel, compute or mesh program",
-        })?;
+    let programs = crate::native_programs(dxil.data)?;
+    let (native, single_program) = select_native_program(programs, expected_stage)?;
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
@@ -532,7 +564,151 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
     let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    let host = emit(&c, &native, &p, &st, &io, &res)?;
+    let sparse_read = if with_contract && single_program && !(native.stage == HwStage::Cs && native.wave64) {
+        resource::static_table_srv_contract(&p, &native.layout, &native.used, native.stage, &res)
+    } else {
+        resource::SparseReadContract::default()
+    };
+    Ok(TranslatedShader { host, sparse_read })
+}
+
+fn select_native_program(
+    programs: Vec<crate::native::NativeProgram>,
+    expected_stage: Option<HwStage>,
+) -> Result<(crate::native::NativeProgram, bool), ShaderError> {
+    let single_program = programs.len() == 1;
+    if let Some(stage) = expected_stage {
+        let matches = programs.iter().filter(|program| program.stage == stage).count();
+        if matches != 1 {
+            return Err(ShaderError::Unsupported {
+                offset: 0,
+                what: if matches == 0 {
+                    "a container without the requested vertex, pixel, compute or mesh program"
+                } else {
+                    "a container with duplicate programs for the requested stage"
+                },
+            });
+        }
+    }
+    let native = programs
+        .into_iter()
+        .find(|program| {
+            expected_stage.is_none_or(|stage| program.stage == stage)
+                && matches!(
+                    program.stage,
+                    HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
+                )
+        })
+        .ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "a container without the requested vertex, pixel, compute or mesh program",
+        })?;
+    Ok((native, single_program))
+}
+
+#[cfg(test)]
+mod stage_selection_tests {
+    use super::*;
+
+    fn program(stage: HwStage) -> crate::native::NativeProgram {
+        crate::native::NativeProgram {
+            stage,
+            wave64: false,
+            vgprs: 0,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: crate::native::StageIo::None,
+            code: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn requested_stage_is_selected_from_multi_program_container() {
+        let (pixel, single) = select_native_program(
+            vec![program(HwStage::Vs), program(HwStage::Ps)],
+            Some(HwStage::Ps),
+        )
+        .unwrap();
+        assert_eq!(pixel.stage, HwStage::Ps);
+        assert!(!single, "a multi-program container cannot prove sparse reads");
+
+        let (vertex, _) = select_native_program(
+            vec![program(HwStage::Vs), program(HwStage::Ps)],
+            Some(HwStage::Vs),
+        )
+        .unwrap();
+        assert_eq!(vertex.stage, HwStage::Vs);
+
+        assert!(select_native_program(vec![program(HwStage::Vs)], Some(HwStage::Ps)).is_err());
+        assert!(select_native_program(
+            vec![program(HwStage::Ps), program(HwStage::Ps)],
+            Some(HwStage::Ps),
+        )
+        .is_err());
+    }
+
+    /// Synthetic DXBC/XDAT/XBCH/FSSM container, with separate native vertex
+    /// and pixel records. Only independent test instructions are embedded.
+    fn combined_container() -> Vec<u8> {
+        let mut payload = vec![0u8; 0x68];
+        payload[..8].copy_from_slice(&6u64.to_le_bytes());
+        for slot in [0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x48, 0x60] {
+            payload[slot..slot + 8].copy_from_slice(&0xDEAD_BEEF_DEAD_BEEFu64.to_le_bytes());
+        }
+        for slot in [0x28, 0x30] {
+            let start = payload.len();
+            let stage_bytes = 0x14c + 8 * 404;
+            let code_at = start + 0x54 + stage_bytes;
+            payload[slot..slot + 8].copy_from_slice(&(start as u64).to_le_bytes());
+            payload.resize(code_at, 0);
+            payload[start..start + 8].copy_from_slice(&(code_at as u64).to_le_bytes());
+            payload[start + 8..start + 16].copy_from_slice(&4u64.to_le_bytes());
+            payload[start + 0x14..start + 0x18].copy_from_slice(&32u32.to_le_bytes());
+            payload[start + 0x50..start + 0x54].copy_from_slice(&4u32.to_le_bytes());
+            for mrt in 0..8 {
+                let patch = start + 0x54 + 0x14c + mrt * 404;
+                payload[patch..patch + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            }
+            payload.extend_from_slice(&0xBF81_0000u32.to_le_bytes()); // s_endpgm
+        }
+        let mut fssm = b"FSSM".to_vec();
+        fssm.extend_from_slice(&0x101u32.to_le_bytes());
+        fssm.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        fssm.extend_from_slice(&payload);
+        let mut compressed = vec![0; zlib_rs::compress_bound(fssm.len())];
+        let (stream, rc) = zlib_rs::compress_slice(
+            &mut compressed, &fssm, zlib_rs::DeflateConfig::new(6),
+        );
+        assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+        let mut blob = b"XBCH".to_vec();
+        blob.extend_from_slice(&3u32.to_le_bytes());
+        blob.extend_from_slice(&(stream.len() as u64).to_le_bytes());
+        blob.extend_from_slice(&(fssm.len() as u64).to_le_bytes());
+        blob.extend_from_slice(stream);
+        let mut part = vec![0u8; 0x18];
+        part.extend_from_slice(b"XDAT");
+        for word in [1u32, 0x24, 0x0d, 0x30, blob.len() as u32] {
+            part.extend_from_slice(&word.to_le_bytes());
+        }
+        part.extend_from_slice(&blob);
+        crate::dxbc::build(&[(FourCC::DXIL, &part)])
+    }
+
+    #[test]
+    fn actual_combined_container_translates_each_requested_stage() {
+        let bytes = combined_container();
+        let legacy = translate(&bytes).unwrap();
+        assert_eq!(legacy.stage, HwStage::Vs);
+        let vs = translate_with_contract_for_stage(&bytes, HwStage::Vs).unwrap();
+        let ps = translate_with_contract_for_stage(&bytes, HwStage::Ps).unwrap();
+        assert_eq!(vs.host, legacy);
+        assert_eq!(ps.host.stage, HwStage::Ps);
+        assert_ne!(vs.host.dxil, ps.host.dxil);
+        assert_eq!(vs.sparse_read, resource::SparseReadContract::default());
+        assert_eq!(ps.sparse_read, resource::SparseReadContract::default());
+        assert!(translate_with_contract_for_stage(&bytes, HwStage::Cs).is_err());
+    }
 }
 
 /// Emits a program whose earlier stages already ran.

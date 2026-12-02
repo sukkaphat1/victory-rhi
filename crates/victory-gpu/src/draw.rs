@@ -32,6 +32,14 @@ pub(crate) struct TablePlan {
     direct: Vec<(usize, usize)>,
 }
 
+/// Sparse admission is a draw-wide decision, while each stage retains its
+/// own table plan and host user-data root parameter.
+fn sparse_draw_complete<'a>(
+    contracts: impl IntoIterator<Item = &'a victory_shader::resource::SparseReadContract>,
+) -> bool {
+    contracts.into_iter().all(|contract| contract.complete)
+}
+
 struct TableGroup {
     slot: u8,
     has_cbv: bool,
@@ -41,6 +49,9 @@ struct TableGroup {
     indexed: Vec<RootIndexedView>,
     // Descriptor number -> first declaration, matching the bind-time search.
     by_descriptor: Vec<(u32, usize)>,
+    // Exact descriptor slots covered by a complete static SRV read proof.
+    sparse_read_slots: Vec<u32>,
+    sparse_read_safe: bool,
 }
 
 impl TablePlan {
@@ -62,6 +73,8 @@ impl TablePlan {
                 entries: Vec::new(),
                 by_descriptor: Vec::new(),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
+                sparse_read_slots: Vec::new(),
+                sparse_read_safe: false,
             })
             .collect();
         let mut direct = Vec::new();
@@ -84,6 +97,108 @@ impl TablePlan {
             group.by_descriptor.dedup_by_key(|item| item.0);
         }
         Self { groups, direct }
+    }
+
+    /// Adds sparse-read eligibility only when the shader translator supplied
+    /// a complete per-instruction proof and every native table entry is an
+    /// SRV represented by that proof. The ordinary constructor remains
+    /// deliberately non-sparse.
+    pub(crate) fn new_with_sparse_reads(
+        used: &[UsedResource],
+        indexed: &[RootIndexedView],
+        contract: &victory_shader::resource::SparseReadContract,
+        stage: victory_shader::HwStage,
+    ) -> Self {
+        let mut plan = Self::new(used, indexed);
+        if !contract.complete
+            || contract.uses.is_empty()
+            || !indexed.is_empty()
+            || contract.uses.iter().any(|use_| {
+                use_.role != victory_shader::resource::Role::Resource
+                    || use_.kind != ResourceType::Srv
+                    || use_.dwords != 8
+                    || use_.stage != stage
+                    || !use_.read_only
+                    || use_.table_offset_dwords & 7 != 0
+                    || !matches!(
+                        &use_.source,
+                        victory_shader::resource::Source::Loaded { first: 0, .. }
+                    )
+            })
+            || contract.uses.iter().any(|use_| {
+                !plan.groups.iter().any(|group| group.slot == use_.table_slot)
+            })
+        {
+            return plan;
+        }
+
+        for group in &mut plan.groups {
+            if !group.indexed.is_empty()
+                || group.has_cbv
+                || group.has_uav
+                || group.entries.is_empty()
+                || group.entries.iter().any(|entry| {
+                    entry.root != RootType::Table
+                        || entry.kind != ResourceType::Srv
+                        || entry.dwords != 8
+                        || entry.stride != 0
+                })
+            {
+                continue;
+            }
+
+            let mut slots: Vec<u32> = contract
+                .uses
+                .iter()
+                .filter(|use_| {
+                    use_.table_slot == group.slot
+                        && use_.role == victory_shader::resource::Role::Resource
+                        && use_.kind == ResourceType::Srv
+                        && use_.read_only
+                })
+                .map(|use_| use_.table_offset_dwords / 8)
+                .collect();
+            slots.sort_unstable();
+            slots.dedup();
+            if slots.is_empty() {
+                continue;
+            }
+
+            let entries_covered = group.entries.iter().all(|entry| {
+                slots.contains(&(entry.table_offset_dwords / 8))
+                    && contract.uses.iter().any(|use_| {
+                        use_.table_slot == group.slot
+                            && use_.table_offset_dwords == entry.table_offset_dwords
+                            && use_.role == victory_shader::resource::Role::Resource
+                            && use_.kind == ResourceType::Srv
+                            && use_.dwords == entry.dwords
+                            && use_.user_data == entry.user_data
+                            && use_.base_register == entry.lower_bound
+                            && entry.stride == 0
+                            && use_.read_only
+                    })
+            });
+            let proof_covered = contract
+                .uses
+                .iter()
+                .filter(|use_| use_.table_slot == group.slot)
+                .all(|use_| {
+                    group.entries.iter().any(|entry| {
+                        entry.table_offset_dwords == use_.table_offset_dwords
+                            && entry.kind == ResourceType::Srv
+                            && entry.root == RootType::Table
+                        && entry.dwords == use_.dwords
+                        && entry.user_data == use_.user_data
+                        && entry.lower_bound == use_.base_register
+                        && entry.stride == 0
+                    })
+                });
+            if entries_covered && proof_covered {
+                group.sparse_read_slots = slots;
+                group.sparse_read_safe = true;
+            }
+        }
+        plan
     }
 }
 
@@ -2178,13 +2293,19 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        // A draw can use sparse descriptors only when every participating
+        // shader stage has a complete access proof. Each stage keeps its own
+        // descriptor table/offsets, but admission is a draw-wide decision.
+        let sparse_draw_safe = sparse_draw_complete(
+            p.stages.iter().map(|stage| &stage.translated().sparse_read),
+        );
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables(list, &t.tables, compute);
+            let made = self.tables(list, &t.tables, compute, sparse_draw_safe);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -5134,6 +5255,7 @@ impl State {
         list: &HostList,
         plan: &TablePlan,
         compute: bool,
+        sparse_draw_safe: bool,
     ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
@@ -5149,6 +5271,15 @@ impl State {
                                         .and_then(crate::descriptor::view)
                                         .is_some_and(|view| crate::descriptor::host::requires_texture_snapshot(&view))
                                 })
+                                || (sparse_draw_safe
+                                    && group.sparse_read_safe
+                                    && crate::descriptor::host::reserved_view_admission()
+                                    && !crate::resource::native_title_used()
+                                    && group.entries.iter().any(|u| {
+                                        table.checked_add(u64::from(u.table_offset_dwords) * 4)
+                                            .and_then(crate::descriptor::view)
+                                            .is_some_and(|view| crate::descriptor::host::reserved_view_refused(&view))
+                                    }))
                                 || group.indexed.iter().any(|index| {
                                     let constant = self.user_value(compute, index.constant_slot,
                                         RootType::Constants, index.constant_dword);
@@ -5244,6 +5375,11 @@ impl State {
                             _ => false,
                         }
                 }));
+            let sparse_table = sparse_draw_safe
+                && group.sparse_read_safe
+                && crate::descriptor::host::reserved_view_admission()
+                && native_views.is_none()
+                && !native_snapshot;
             let (key, mut strict, mut reserved_refused, records, current_serials) = {
                 let mut h = RecordHash::default();
                 let mut strict = false;
@@ -5252,20 +5388,33 @@ impl State {
                 let mut current_serials = Vec::with_capacity(n as usize);
                 for k in 0..n {
                     let at = table + u64::from(k) * 32;
+                    let sparse_slot = sparse_table && group.sparse_read_slots.binary_search(&k).is_ok();
+                    let sparse_gap = sparse_table && !sparse_slot;
                     // SAFETY: a descriptor slot in title memory.
-                    let words = native_views.as_ref().map_or_else(
+                    let source_words = native_views.as_ref().map_or_else(
                         || unsafe { (at as *const [u32; 3]).read_unaligned() },
                         |views| views[k as usize].0);
+                    // A complete shader proof lets us null every table slot
+                    // that no read instruction can address. Do not retain an
+                    // unproved guest descriptor in a private sparse table.
+                    let words = if sparse_gap { [0; 3] } else { source_words };
                     h.add(words);
                     records.push(words);
-                    let view = if let Some(views) = &native_views {
+                    let view = if sparse_gap {
+                        None
+                    } else if let Some(views) = &native_views {
                         views[k as usize].1.as_ref().map(|(view, _)| view.clone())
                     } else {
                         crate::descriptor::view_record(words)
                     };
                     if let Some(view) = &view {
                         strict |= crate::descriptor::host::requires_texture_snapshot(view);
-                        reserved_refused |= !crate::descriptor::host::ordinary_view_available(view);
+                        let sparse_candidate = sparse_slot
+                            && group.entry(k).is_some_and(|u| u.kind == ResourceType::Srv)
+                            && crate::descriptor::host::sparse_view_candidate(view);
+                        if !sparse_candidate {
+                            reserved_refused |= !crate::descriptor::host::ordinary_view_available(view);
+                        }
                     }
                     current_serials.push(view.as_ref().and_then(crate::descriptor::host::descriptor_serial));
                 }
@@ -5285,7 +5434,7 @@ impl State {
             }
             // Record hashes are an index, not an identity proof. A host
             // copy may also change while the guest record stays identical.
-            if self.fresh_tables.get(&key).is_some_and(|known| {
+            if !sparse_table && self.fresh_tables.get(&key).is_some_and(|known| {
                 known.heap != host.id()
                     || known.version.is_some_and(|version| !host.private_span_current(known.first, n, version))
                     || !table_identity_matches(&known.records, &known.serials, &records, &current_serials)
@@ -5297,7 +5446,7 @@ impl State {
             }
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
-            if !native_snapshot && let Some(known) = self.fresh_tables.get_mut(&key) {
+            if !native_snapshot && !sparse_table && let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -5317,16 +5466,17 @@ impl State {
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let k = u.table_offset_dwords / 8;
                     if let Some(view) = records.get(k as usize).and_then(|&words| crate::descriptor::view_record(words)) {
-                        if crate::descriptor::host::reserved_view_refused(&view) {
+                        let pin = host.texture_pin(first + k, &view);
+                        let sparse_pin = pin.as_ref().is_some_and(|pin| pin.sparse());
+                        if crate::descriptor::host::reserved_view_refused(&view) && !sparse_pin {
                             made.push((slot, u32::MAX));
                             return made;
                         }
-                        let pin = host.texture_pin(first + k, &view);
                         if !read_bound_view(list, Some(u.kind), &view, pin, current_serials[k as usize]) {
                             made.push((slot, u32::MAX));
                             return made;
                         }
-                        if crate::descriptor::host::reserved_view_refused(&view) {
+                        if crate::descriptor::host::reserved_view_refused(&view) && !sparse_pin {
                             made.push((slot, u32::MAX));
                             return made;
                         }
@@ -5413,7 +5563,7 @@ impl State {
                 let words = records[k as usize];
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
-                if list_views && native_views.is_none()
+                if list_views && native_views.is_none() && !sparse_table
                     && crate::descriptor::view_record(words).is_some()
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
@@ -5558,12 +5708,19 @@ impl State {
                         host.constant_at_with_upload(index, &buffer, gpu, size, upload);
                     }
                     Some(view) => {
-                        if crate::descriptor::host::reserved_view_refused(&view) {
+                        let sparse_slot = sparse_table && group.sparse_read_slots.binary_search(&k).is_ok();
+                        let reserved = crate::descriptor::host::reserved_view_refused(&view);
+                        if reserved && !sparse_slot {
                             complete = false;
                             reserved_refused = true;
                             break;
                         }
-                        let Ok(descriptor_serial) = host.make_at(index, &view) else {
+                        let made_descriptor = if sparse_slot && crate::descriptor::host::sparse_view_candidate(&view) {
+                            host.make_sparse_at(index, &view).or_else(|_| host.make_at(index, &view))
+                        } else {
+                            host.make_at(index, &view)
+                        };
+                        let Ok(descriptor_serial) = made_descriptor else {
                             complete = false;
                             break;
                         };
@@ -5575,16 +5732,18 @@ impl State {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         }).or_else(|| crate::descriptor::host::requires_texture_snapshot(&view).then_some(ResourceType::Srv));
                         let pin = host.texture_pin(index, &view);
+                        let sparse_pin = pin.as_ref().is_some_and(|pin| pin.sparse());
+                        let texture_pin = pin.is_some();
                         if !read_bound_view(list, kind, &view, pin, descriptor_serial) {
                             complete = false;
                             break;
                         }
-                        if crate::descriptor::host::reserved_view_refused(&view) {
+                        if crate::descriptor::host::reserved_view_refused(&view) && !sparse_pin {
                             complete = false;
                             reserved_refused = true;
                             break;
                         }
-                        if !recovery_ready(list, &view, descriptor_serial) {
+                        if !sparse_pin && !recovery_ready(list, &view, descriptor_serial) {
                             if requires_preparation {
                                 complete = false;
                                 break;
@@ -5598,7 +5757,7 @@ impl State {
                         // place as the texture pass would have made it,
                         // for a shader that picks it by index all the same.
                         if let Some(title) = title_first
-                            && crate::descriptor::host::is_texture_view(&view)
+                            && texture_pin
                         {
                             host.texture_slot_tabled(title + k, kind.is_some() && !recovering);
                             if kind.is_some() {
@@ -5626,14 +5785,23 @@ impl State {
                 match host.seal_private_span(first, n) {
                     Some(version) => {
                         self.dynamic[allocation].4 = Some(version);
+                        if sparse_table {
+                            list.keep_private_span(
+                                std::ptr::from_ref(heap) as usize,
+                                host.id(),
+                                first,
+                                n,
+                                version,
+                            );
+                        }
                         Some(version)
                     },
                     None => { complete = false; None }
                 }
             } else { None };
-            if strict || reserved_refused || !complete {
+            if strict || reserved_refused || !complete || sparse_table {
                 self.fresh_tables.remove(&key);
-            } else if !native_snapshot {
+            } else if !native_snapshot && !sparse_table {
                 self.fresh_tables.insert(key, FreshTable {
                     heap: host.id(), first, version, epoch: 0, ready: Vec::new(), records, serials: made_serials,
                 });
@@ -6623,13 +6791,41 @@ fn read_bound_view(
         return false;
     }
     let copy = pin.copy();
+    // Keep the guest texture registered across every remaining Resource
+    // lookup in this binding operation, including alias checks, host writes
+    // and strict recovery readiness. `current()`'s validation lease ends
+    // when that check returns.
+    let _identity = if pin.sparse() {
+        crate::resource::pin_texture_identity_live(pin.resource())
+    } else {
+        crate::resource::pin_texture_identity(pin.resource(), &copy)
+    };
+    if _identity.is_none() {
+        return false;
+    }
+    // Sparse SRVs already own initialized coverage for the exact view.
+    // Do not route them through ordinary alias, twin or staging paths:
+    // those operate on the whole texture and can select another generation.
+    if pin.sparse() {
+        if kind != Some(ResourceType::Srv) || copy.flags() & 0x7 != 0 {
+            return false;
+        }
+        crate::list::ensure_state_copy(list, copy, SHADER_RESOURCE);
+        if !pin.current(view) {
+            return false;
+        }
+        list.first_use(pin.resource() as usize);
+        list.keep_sparse_descriptor_pin(pin);
+        return true;
+    }
     if let Some(kind) = kind {
         readable_with_copy(list, kind, view, Some(copy.clone()));
     }
     if !pin.current(view) || !recovery_ready(list, view, serial) {
         return false;
     }
-    if crate::tiles::ordinary_full_fallback() && kind == Some(ResourceType::Srv) && copy.flags() & 0x7 == 0 {
+    if crate::tiles::ordinary_full_fallback()
+        && kind == Some(ResourceType::Srv) && copy.flags() & 0x7 == 0 {
         // The ordinary fallback has the original whole mip chain. Its
         // exact serial must have been prepared or written on the ordered
         // queue, including an explicit full native write.
@@ -6965,6 +7161,8 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn texture_predictive_prefetch_bounds_charge_and_attempt() {
         use super::*;
@@ -7105,6 +7303,121 @@ mod tests {
         assert_eq!(got.len(), 1024);
         assert_eq!(got.first(), Some(&2999));
         assert!(bake_candidates(vec![0, 0], |_| true).is_empty());
+    }
+
+    #[test]
+    fn sparse_table_plan_requires_complete_exact_static_srv_coverage() {
+        let used = [UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot: 0,
+        }];
+        let proof = victory_shader::resource::SparseReadContract {
+            complete: true,
+            uses: vec![victory_shader::resource::SparseSrvUse {
+                site: (1, 2),
+                source: victory_shader::resource::Source::Loaded { load: (3, 4), first: 0 },
+                role: victory_shader::resource::Role::Resource,
+                table_slot: 0,
+                user_data: 0,
+                base_register: 0,
+                table_offset_dwords: 0,
+                kind: ResourceType::Srv,
+                dwords: 8,
+                stage: victory_shader::HwStage::Ps,
+                read_only: true,
+            }],
+        };
+
+        let plan = TablePlan::new_with_sparse_reads(&used, &[], &proof, victory_shader::HwStage::Ps);
+        assert_eq!(plan.groups.len(), 1);
+        assert!(plan.groups[0].sparse_read_safe);
+        assert_eq!(plan.groups[0].sparse_read_slots, vec![0]);
+        assert!(!TablePlan::new(&used, &[]).groups[0].sparse_read_safe);
+
+        let mut incomplete = proof.clone();
+        incomplete.complete = false;
+        assert!(!TablePlan::new_with_sparse_reads(&used, &[], &incomplete, victory_shader::HwStage::Ps).groups[0].sparse_read_safe);
+
+        let mut mismatched = proof.clone();
+        mismatched.uses[0].table_offset_dwords = 8;
+        assert!(!TablePlan::new_with_sparse_reads(&used, &[], &mismatched, victory_shader::HwStage::Ps).groups[0].sparse_read_safe);
+
+        let mut dynamic = proof.clone();
+        dynamic.uses[0].source = victory_shader::resource::Source::Fetched { load: (3, 4), first: 0 };
+        assert!(!TablePlan::new_with_sparse_reads(&used, &[], &dynamic, victory_shader::HwStage::Ps).groups[0].sparse_read_safe);
+
+        let mut write = proof.clone();
+        write.uses[0].read_only = false;
+        assert!(!TablePlan::new_with_sparse_reads(&used, &[], &write, victory_shader::HwStage::Ps).groups[0].sparse_read_safe);
+
+        let mut uav = used;
+        uav[0].kind = ResourceType::Uav;
+        assert!(!TablePlan::new_with_sparse_reads(&uav, &[], &proof, victory_shader::HwStage::Ps).groups[0].sparse_read_safe);
+
+        let indexed = [RootIndexedView {
+            table_slot: 0,
+            constant_slot: 1,
+            constant_dword: 0,
+            byte_offset: 0,
+            shift: 0,
+        }];
+        assert!(!TablePlan::new_with_sparse_reads(&used, &indexed, &proof, victory_shader::HwStage::Ps).groups[0].sparse_read_safe);
+    }
+
+    #[test]
+    fn overlapping_graphics_stage_slots_keep_separate_plans_but_share_admission() {
+        let used = |offset| [UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: offset,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot: 0,
+        }];
+        let proof = |stage, offset| victory_shader::resource::SparseReadContract {
+            complete: true,
+            uses: vec![victory_shader::resource::SparseSrvUse {
+                site: (1, 2),
+                source: victory_shader::resource::Source::Loaded { load: (3, 4), first: 0 },
+                role: victory_shader::resource::Role::Resource,
+                table_slot: 0,
+                user_data: 0,
+                base_register: 0,
+                table_offset_dwords: offset,
+                kind: ResourceType::Srv,
+                dwords: 8,
+                stage,
+                read_only: true,
+            }],
+        };
+
+        // Guest root-table slot zero can be used by both stages, but the
+        // vertex and pixel shaders can read different descriptor indices.
+        let vertex = proof(victory_shader::HwStage::Vs, 8);
+        let pixel = proof(victory_shader::HwStage::Ps, 0);
+        let vertex_plan = TablePlan::new_with_sparse_reads(&used(8), &[], &vertex, victory_shader::HwStage::Vs);
+        let pixel_plan = TablePlan::new_with_sparse_reads(&used(0), &[], &pixel, victory_shader::HwStage::Ps);
+        assert!(vertex_plan.groups[0].sparse_read_safe);
+        assert!(pixel_plan.groups[0].sparse_read_safe);
+        assert_eq!(vertex_plan.groups[0].slot, pixel_plan.groups[0].slot);
+        assert_eq!(vertex_plan.groups[0].sparse_read_slots, vec![1]);
+        assert_eq!(pixel_plan.groups[0].sparse_read_slots, vec![0]);
+
+        let empty = victory_shader::resource::SparseReadContract {
+            complete: true,
+            uses: Vec::new(),
+        };
+        let unproven = victory_shader::resource::SparseReadContract::default();
+        assert!(sparse_draw_complete([&empty, &vertex, &pixel]));
+        assert!(!sparse_draw_complete([&empty, &vertex, &unproven]));
     }
 }
 

@@ -15,7 +15,7 @@
 use crate::ShaderError;
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
-use crate::native::{HwStage, RootParam, RootType};
+use crate::native::{HwStage, ResourceType, RootParam, RootType, UsedResource};
 use crate::structure::{Bool, LaneExit, Meets, Structured};
 
 /// An instruction: block and index in [`crate::ir::Block::insts`].
@@ -158,6 +158,178 @@ pub struct Resources {
     /// Every `image_bvh_intersect_ray` and `image_bvh64_intersect_ray`: where
     /// its nodes are.
     pub bvh: Vec<(Site, BvhNodes)>,
+}
+
+/// One shader instruction whose read-only SRV descriptor address is known
+/// exactly at translation time. Keep the source and consuming site: a lossy
+/// `UsedResource` range alone is not an access-footprint proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SparseSrvUse {
+    pub site: Site,
+    pub source: Source,
+    pub role: Role,
+    pub table_slot: u8,
+    /// The exact root-table parameter identity, not just its guest slot.
+    pub user_data: u8,
+    pub base_register: u32,
+    pub table_offset_dwords: u32,
+    pub kind: ResourceType,
+    pub dwords: u8,
+    pub stage: HwStage,
+    pub read_only: bool,
+}
+
+/// Complete, finite descriptor-read proof for one translated shader stage.
+/// An incomplete contract never carries partial uses into renderer admission.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SparseReadContract {
+    pub complete: bool,
+    pub uses: Vec<SparseSrvUse>,
+}
+
+fn sparse_read_name(name: &str) -> bool {
+    name.starts_with("image_sample")
+        || name.starts_with("image_gather")
+        || matches!(name, "image_load" | "image_load_mip")
+}
+
+fn sparse_read_instruction(inst: &crate::ir::Inst) -> bool {
+    matches!(&inst.fields, Fields::Image { .. }) && sparse_read_name(inst.name())
+}
+
+/// Build a deliberately narrow descriptor-footprint proof. Every resource
+/// access must be a read-only instruction whose descriptor is loaded from a
+/// fixed, 32-byte-aligned root-table slot and has an exact matching native SRV
+/// record. Dynamic/root-constant indexing, ResourceHeap/SamplerHeap, root
+/// descriptors, per-lane sources, CFG-selected descriptors, UAV/CBV/Other
+/// records, samplers from a heap, and BVH/RT accesses are refused.
+///
+/// This proves only descriptor enumeration. The renderer must still validate
+/// the runtime view, acquire its exact initialized-mip pin, retain it through
+/// submission completion, and provide a ready ordinary fallback.
+///
+/// Current support is base-only: an access must equal its root-table
+/// parameter's `table_offset_dwords` and `base_register`. Interior offsets in
+/// a broader `UsedResource` range are conservative false negatives until the
+/// range/bound relationship is independently validated and expanded.
+pub(crate) fn static_table_srv_contract(
+    program: &Program,
+    layout: &[RootParam],
+    used: &[UsedResource],
+    stage: HwStage,
+    resources: &Resources,
+) -> SparseReadContract {
+    if !resources.root_indexed_views.is_empty()
+        || !resources.bvh.is_empty()
+        || !resources.lane_copied.is_empty()
+        || !resources.waterfall.compares.is_empty()
+        || !resources.waterfall.reads.is_empty()
+        || !resources.waterfall.loads.is_empty()
+    {
+        return SparseReadContract::default();
+    }
+
+    // A stage with no resource descriptor accesses is proven empty, not
+    // unproven. This distinction is required when admitting a draw whose
+    // other stages do have a finite sparse-read footprint.
+    if resources.descriptors.is_empty() {
+        return if used.is_empty() {
+            SparseReadContract { complete: true, uses: Vec::new() }
+        } else {
+            SparseReadContract::default()
+        };
+    }
+    if used.is_empty() {
+        return if resources.descriptors.iter().all(|descriptor| {
+            descriptor.role == Role::Sampler
+                && matches!(&descriptor.source, Source::Constant(_))
+        }) {
+            SparseReadContract { complete: true, uses: Vec::new() }
+        } else {
+            SparseReadContract::default()
+        };
+    }
+    if used.iter().any(|u| {
+        u.root != RootType::Table || u.kind != ResourceType::Srv || u.stride != 0
+    }) {
+        return SparseReadContract::default();
+    }
+
+    let mut uses = Vec::new();
+    for descriptor in &resources.descriptors {
+        match (&descriptor.role, &descriptor.source) {
+            (Role::Sampler, Source::Constant(_)) => {}
+            (Role::Sampler, _) => return SparseReadContract::default(),
+            (Role::Resource, Source::Loaded { load, first }) => {
+                if *first != 0 {
+                    return SparseReadContract::default();
+                }
+                let Some((_, address)) = resources.scalar.iter().find(|(site, _)| site == load) else {
+                    return SparseReadContract::default();
+                };
+                let Some(param) = layout.get(address.param) else {
+                    return SparseReadContract::default();
+                };
+                if param.root != RootType::Table
+                    || param.table_offset_dwords != address.offset / 4
+                    || address.dynamic.is_some()
+                    || address.offset & 31 != 0
+                {
+                    return SparseReadContract::default();
+                }
+                let dword = address.offset / 4;
+                let Some(inst) = program.blocks.get(descriptor.site.0)
+                    .and_then(|block| block.insts.get(descriptor.site.1))
+                else {
+                    return SparseReadContract::default();
+                };
+                if !sparse_read_instruction(inst)
+                    || !used.iter().any(|u| {
+                    u.root == RootType::Table
+                        && u.kind == ResourceType::Srv
+                        && u.slot == param.slot
+                        && u.user_data == param.user_data
+                        && u.lower_bound == param.base_register
+                        && u.table_offset_dwords == dword
+                        && u.dwords == 8
+                        && u.stride == 0
+                    })
+                {
+                    return SparseReadContract::default();
+                }
+                uses.push(SparseSrvUse {
+                    site: descriptor.site,
+                    source: descriptor.source.clone(),
+                    role: descriptor.role,
+                    table_slot: param.slot,
+                    user_data: param.user_data,
+                    base_register: param.base_register,
+                    table_offset_dwords: dword,
+                    kind: ResourceType::Srv,
+                    dwords: 8,
+                    stage,
+                    read_only: true,
+                });
+            }
+            (Role::Resource, _) => return SparseReadContract::default(),
+        }
+    }
+
+    if uses.is_empty()
+        || used.iter().any(|u| {
+            !uses.iter().any(|use_| {
+                use_.table_slot == u.slot
+                    && use_.user_data == u.user_data
+                    && use_.base_register == u.lower_bound
+                    && use_.table_offset_dwords == u.table_offset_dwords
+                    && use_.dwords == u.dwords
+            })
+        })
+    {
+        return SparseReadContract::default();
+    }
+
+    SparseReadContract { complete: true, uses }
 }
 
 /// Where a ray-tracing node test ([`crate::bvh`]) reads its nodes. Its
@@ -4147,5 +4319,220 @@ pub(crate) mod tests {
             "guarded join should resolve the immediate sampler from the live arm: {:?}",
             r.descriptors
         );
+    }
+}
+
+#[cfg(test)]
+mod sparse_read_contract_tests {
+    use super::*;
+    use crate::native::RootType::Table;
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    fn lanes(p: &Program) -> Option<Structured> {
+        crate::structure::structure(p).ok()
+    }
+
+    fn param(root: RootType, user_data: u8, sgprs: u32) -> RootParam {
+        RootParam {
+            root,
+            table_offset_dwords: 0,
+            sgprs,
+            base_register: 0,
+            user_data,
+            slot: 0,
+        }
+    }
+
+    fn static_sample() -> (Program, Vec<RootParam>, Vec<UsedResource>, Resources) {
+        let code: Vec<u8> = [
+            0xBE84_0300u32,
+            0xBE85_0380,
+            0xF40C_0302,
+            0xFA00_0000, // s_load_dwordx8 from a fixed root-table slot
+            0x7E04_0D00,
+            0x7E06_0302,
+            0x7D88_0090,
+            0xBF8C_C07F,
+            0x877E_6A7E,
+            0xBF88_0004,
+            0xBE88_0380,
+            0xBE89_0380,
+            0xBE8A_0380,
+            0xBE8B_0380,
+            0xF09C_0F08,
+            0x0043_0C02, // image_sample_lz
+            S_ENDPGM,
+        ]
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+        let program = crate::ir::build(&code, false, 256).unwrap();
+        let layout = vec![param(Table, 0, 1)];
+        let structured = lanes(&program).unwrap();
+        let resources = track(&program, &layout, HwStage::Cs, Some(&structured)).unwrap();
+        let descriptor = resources.descriptors.iter().find(|d| d.role == Role::Resource).unwrap();
+        let Source::Loaded { load, first } = descriptor.source else { panic!("{:?}", descriptor.source) };
+        let address = resources.scalar.iter().find(|(site, _)| *site == load).unwrap().1;
+        let offset = address.offset / 4 + u32::from(first);
+        let used = vec![UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: offset,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: layout[0].user_data,
+            slot: layout[0].slot,
+        }];
+        (program, layout, used, resources)
+    }
+
+    #[test]
+    fn static_root_table_sample_produces_complete_per_access_proof() {
+        let (program, layout, used, resources) = static_sample();
+        let contract = static_table_srv_contract(&program, &layout, &used, HwStage::Cs, &resources);
+        assert!(contract.complete, "{contract:?}");
+        assert_eq!(contract.uses.len(), 1);
+        let access = &contract.uses[0];
+        assert_eq!(access.role, Role::Resource);
+        assert_eq!(access.kind, ResourceType::Srv);
+        assert_eq!(access.stage, HwStage::Cs);
+        assert!(access.read_only);
+        assert_eq!(access.source, resources.descriptors.iter().find(|d| d.role == Role::Resource).unwrap().source);
+        assert_eq!(access.site, resources.descriptors.iter().find(|d| d.role == Role::Resource).unwrap().site);
+        assert_eq!(access.table_slot, layout[0].slot);
+        assert_eq!(access.table_offset_dwords, used[0].table_offset_dwords);
+    }
+
+    #[test]
+    fn sparse_read_contract_rejects_unbounded_sources_and_non_read_accesses() {
+        let (program, layout, used, resources) = static_sample();
+
+        let mut dynamic = resources.clone();
+        dynamic.scalar[0].1.dynamic = Some(Value(7));
+        assert!(!static_table_srv_contract(&program, &layout, &used, HwStage::Cs, &dynamic).complete);
+
+        let mut fetched = resources.clone();
+        let resource = fetched.descriptors.iter_mut().find(|d| d.role == Role::Resource).unwrap();
+        resource.source = Source::Fetched { load: (0, 0), first: 0 };
+        assert!(!static_table_srv_contract(&program, &layout, &used, HwStage::Cs, &fetched).complete);
+
+        let mut indexed = resources.clone();
+        indexed.root_indexed_views.push(RootIndexedView {
+            table_slot: 0,
+            constant_slot: 0,
+            constant_dword: 0,
+            byte_offset: 0,
+            shift: 0,
+        });
+        assert!(!static_table_srv_contract(&program, &layout, &used, HwStage::Cs, &indexed).complete);
+
+        let mut heap_layout = layout.clone();
+        heap_layout[0].root = RootType::ResourceHeap;
+        let mut heap_used = used.clone();
+        heap_used[0].root = RootType::ResourceHeap;
+        assert!(!static_table_srv_contract(&program, &heap_layout, &heap_used, HwStage::Cs, &resources).complete);
+
+        let mut uav = used.clone();
+        uav[0].kind = ResourceType::Uav;
+        assert!(!static_table_srv_contract(&program, &layout, &uav, HwStage::Cs, &resources).complete);
+
+        let mut wrong_slot = used.clone();
+        wrong_slot[0].slot = wrong_slot[0].slot.wrapping_add(1);
+        assert!(!static_table_srv_contract(&program, &layout, &wrong_slot, HwStage::Cs, &resources).complete);
+
+        let mut wrong_offset = used.clone();
+        wrong_offset[0].table_offset_dwords = wrong_offset[0].table_offset_dwords.wrapping_add(8);
+        assert!(!static_table_srv_contract(&program, &layout, &wrong_offset, HwStage::Cs, &resources).complete);
+
+        let mut wrong_range = layout.clone();
+        wrong_range[0].table_offset_dwords = wrong_range[0].table_offset_dwords.wrapping_add(8);
+        assert!(!static_table_srv_contract(&program, &wrong_range, &used, HwStage::Cs, &resources).complete);
+
+        let mut wrong_width = used.clone();
+        wrong_width[0].dwords = 4;
+        assert!(!static_table_srv_contract(&program, &layout, &wrong_width, HwStage::Cs, &resources).complete);
+
+        let mut wrong_stride = used.clone();
+        wrong_stride[0].stride = 16;
+        assert!(!static_table_srv_contract(&program, &layout, &wrong_stride, HwStage::Cs, &resources).complete);
+
+        // A duplicate native range at the same offset must not be hidden by
+        // the valid zero-stride record.
+        let mut conflicting_stride = used.clone();
+        let mut conflicting = used[0];
+        conflicting.stride = 16;
+        conflicting_stride.push(conflicting);
+        assert!(!static_table_srv_contract(&program, &layout, &conflicting_stride, HwStage::Cs, &resources).complete);
+
+        // Interior offsets in a broader UsedResource range are intentionally
+        // not admitted by the current base-only proof.
+        let mut interior = resources.clone();
+        let Source::Loaded { load, .. } = resources.descriptors.iter().find(|d| d.role == Role::Resource).unwrap().source else { unreachable!() };
+        interior.scalar.iter_mut().find(|(site, _)| *site == load).unwrap().1.offset += 32;
+        assert!(!static_table_srv_contract(&program, &layout, &used, HwStage::Cs, &interior).complete);
+
+        let mut wrong_lower_bound = used.clone();
+        wrong_lower_bound[0].lower_bound = wrong_lower_bound[0].lower_bound.wrapping_add(1);
+        assert!(!static_table_srv_contract(&program, &layout, &wrong_lower_bound, HwStage::Cs, &resources).complete);
+
+        let mut wrong_user_data = used.clone();
+        wrong_user_data[0].user_data = wrong_user_data[0].user_data.wrapping_add(1);
+        assert!(!static_table_srv_contract(&program, &layout, &wrong_user_data, HwStage::Cs, &resources).complete);
+
+        let resource_site = resources.descriptors.iter().find(|d| d.role == Role::Resource).unwrap().site;
+        assert!(sparse_read_instruction(&program.blocks[resource_site.0].insts[resource_site.1]));
+        let mut non_image = program.clone();
+        non_image.blocks[resource_site.0].insts[resource_site.1].fields = Fields::Sopp { imm: 0 };
+        assert!(!static_table_srv_contract(&non_image, &layout, &used, HwStage::Cs, &resources).complete);
+
+        let mut dynamic_sampler = resources.clone();
+        dynamic_sampler.descriptors.push(Descriptor {
+            site: (0, 0),
+            role: Role::Sampler,
+            source: Source::Loaded { load: (0, 0), first: 0 },
+        });
+        assert!(!static_table_srv_contract(&program, &layout, &used, HwStage::Cs, &dynamic_sampler).complete);
+
+        let mut bvh = resources.clone();
+        bvh.bvh.push(((0, 0), BvhNodes::Resource));
+        assert!(!static_table_srv_contract(&program, &layout, &used, HwStage::Cs, &bvh).complete);
+
+        assert!(sparse_read_name("image_sample_lz"));
+        assert!(sparse_read_name("image_gather4_lz"));
+        assert!(sparse_read_name("image_load_mip"));
+        assert!(!sparse_read_name("image_get_resinfo"));
+        assert!(!sparse_read_name("image_get_lod"));
+        assert!(!sparse_read_name("image_store"));
+        assert!(!sparse_read_name("image_atomic_add"));
+        assert!(!sparse_read_name("buffer_load_dword"));
+        assert!(!sparse_read_name("buffer_store_dword"));
+    }
+
+    #[test]
+    fn a_shader_stage_without_descriptor_reads_has_a_complete_empty_proof() {
+        let (program, layout, _, _) = static_sample();
+        let empty = static_table_srv_contract(
+            &program,
+            &layout,
+            &[],
+            HwStage::Cs,
+            &Resources::default(),
+        );
+        assert!(empty.complete);
+        assert!(empty.uses.is_empty());
+
+        let sampler_only = Resources {
+            descriptors: vec![Descriptor {
+                site: (0, 0),
+                role: Role::Sampler,
+                source: Source::Constant(vec![0; 4]),
+            }],
+            ..Resources::default()
+        };
+        let sampler = static_table_srv_contract(&program, &layout, &[], HwStage::Cs, &sampler_only);
+        assert!(sampler.complete);
+        assert!(sampler.uses.is_empty());
     }
 }

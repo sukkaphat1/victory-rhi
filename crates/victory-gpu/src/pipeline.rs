@@ -74,8 +74,8 @@ impl std::fmt::Debug for Shader {
     }
 }
 
-/// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+/// Every container seen, by full content hash and wrapper stage.
+static SHADERS: Mutex<Option<HashMap<([u8; 32], &'static str), Arc<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
@@ -106,7 +106,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     shaders
         .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
+        .entry((*full.as_bytes(), stage))
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -127,6 +127,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 #[cfg(windows)]
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
+    /// Per-stage proof retained so the draw can require every participating
+    /// stage to be complete before admitting any sparse SRV for that draw.
+    pub(crate) sparse_read: victory_shader::resource::SparseReadContract,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
@@ -148,7 +151,7 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let done = translate(&self.container);
+                let done = translate(&self.container, self.stage);
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
@@ -197,7 +200,7 @@ impl Shader {
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8]) -> Result<Translated, String> {
+fn translate(container: &[u8], expected_stage: &str) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -206,26 +209,44 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let threads = programs.iter().find_map(|p| match &p.io {
+    let single_program = programs.len() == 1;
+    let expected = match expected_stage {
+        "vertex" => HwStage::Vs,
+        "pixel" => HwStage::Ps,
+        "mesh" => HwStage::Ms,
+        "compute" => HwStage::Cs,
+        _ => return Err(format!("unsupported wrapper shader stage {expected_stage}")),
+    };
+    let translated = crate::shader_cache::host_shader_with_contract(container, expected)?;
+    let host = translated.host;
+    if host.stage != expected {
+        return Err(format!("shader stage mismatch: wrapper is {expected_stage}, native translation is {:?}", host.stage));
+    }
+    let sparse_read = if single_program {
+        translated.sparse_read
+    } else {
+        victory_shader::resource::SparseReadContract::default()
+    };
+    let selected = programs
+        .into_iter()
+        .find(|p| p.stage == expected)
+        .ok_or_else(|| format!("missing native program for {expected_stage}"))?;
+    let stores = stores(&selected);
+    let stores_by_address = stores_by_address(&selected);
+    let threads = match &selected.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
         _ => None,
-    });
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let used = programs
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-            )
-        })
-        .map(|p| p.used)
-        .unwrap_or_default();
-    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    };
+    let used = selected.used;
+    let tables = crate::draw::TablePlan::new_with_sparse_reads(
+        &used,
+        &host.root_indexed_views,
+        &sparse_read,
+        host.stage,
+    );
     Ok(Translated {
         host,
+        sparse_read,
         threads,
         used,
         tables,
@@ -821,6 +842,18 @@ mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
+
+    #[test]
+    fn identical_container_is_interned_separately_per_wrapper_stage() {
+        let bytes = b"synthetic combined container for interning";
+        let vs = shader("vertex", bytes);
+        let ps = shader("pixel", bytes);
+        assert!(Arc::ptr_eq(&vs, &shader("vertex", bytes)));
+        assert!(Arc::ptr_eq(&ps, &shader("pixel", bytes)));
+        assert!(!Arc::ptr_eq(&vs, &ps));
+        assert_eq!(vs.hash, ps.hash);
+        assert_eq!((vs.stage, ps.stage), ("vertex", "pixel"));
+    }
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
         pipeline(p)
