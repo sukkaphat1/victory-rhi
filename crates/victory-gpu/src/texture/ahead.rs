@@ -623,7 +623,13 @@ fn collect_initial_quarantine() {
         let mut pending = RESTORE_QUARANTINE.lock().unwrap_or_else(|e| e.into_inner());
         take_completed(&mut pending, |flight| (unsafe { flight.fence.GetCompletedValue() }, 1))
     };
-    drop(restored);
+    for mut flight in restored {
+        // The GPU copy physically landed even if its worker timed out.
+        // Preserve the exact copied-byte proof, not a claim that the
+        // guest still contains those bytes. Future readers independently
+        // revalidate backing, requested source ranges and current owner.
+        flight.record_completed_contents();
+    }
 }
 
 /// Same-native expansion is intentionally more conservative than first
@@ -650,6 +656,41 @@ struct RestoreFlight {
 // SAFETY: exact immutable source, destination, queue and mapping exclusion
 // all move together; D3D12 interfaces are free-threaded.
 unsafe impl Send for RestoreFlight {}
+
+impl RestoreFlight {
+    fn record_completed_contents(&mut self) -> bool {
+        if !restored_contents_complete(self.signalled, unsafe { self.fence.GetCompletedValue() },
+            self.copy.host_written.load(Acquire))
+            || !self.permit.finish(self.digest, self.levels.take(), self.copied, &self.fence, 1) {
+            return false;
+        }
+        COMPLETED_UPLOAD_BYTES.fetch_add(self.plan.bytes, Relaxed);
+        self.plan.traffic().publish(&COMPLETED_UPLOAD_PAYLOAD);
+        true
+    }
+}
+
+fn restored_contents_complete(signalled: bool, seen: u64, written: bool) -> bool {
+    signalled && !written && fence_state(seen, 1) == FenceState::Complete
+}
+
+#[test]
+fn cpu_b87_restore_retains_only_exact_completed_native_contents() {
+    assert!(restored_contents_complete(true, 1, false));
+    assert!(!restored_contents_complete(false, 1, false));
+    assert!(!restored_contents_complete(true, 0, false));
+    assert!(!restored_contents_complete(true, u64::MAX, false));
+    assert!(!restored_contents_complete(true, 1, true));
+    // Source-currentness is separate from proof of physical contents.
+    // A stale source never becomes a current sparse read by completing
+    // an upload, but the exact copied bytes are reusable on a later
+    // refresh of this identity.
+    let old = super::digest(b"old source");
+    let changed = super::digest(b"changed source");
+    assert!(restored_contents_complete(true, 1, false));
+    assert!(!initial_source_eligible(old, Some(changed), true, false));
+    assert!(initial_source_eligible(old, Some(old), true, false));
+}
 static RESTORE_QUARANTINE: Mutex<Vec<RestoreFlight>> = Mutex::new(Vec::new());
 
 pub(crate) struct InPlaceRestore {
@@ -775,28 +816,29 @@ impl InPlaceRestore {
     pub(crate) fn finish(mut self, resource: This) -> Option<u32> {
         if self.status() != InitialStatus::Complete { return None; }
         let mut flight = self.flight.take()?;
-        if resource as usize != flight.resource || flight.copy.host_written.load(Acquire) {
-            return None;
-        }
-        let staging = flight.copy.sparse_source.as_ref()?;
-        let all = flight.copy.tiled.as_ref()?.every_level();
-        if !staging.initial_source_current(resource)
-            || staging.capture_initial(all, |_, digest| Some(digest)) != Some(flight.digest)
-            || !staging.initial_source_current(resource)
-            || !flight.permit.finish(flight.digest, flight.levels.take(), flight.copied, &flight.fence, 1) {
-            return None;
-        }
-        COMPLETED_UPLOAD_BYTES.fetch_add(flight.plan.bytes, Relaxed);
-        flight.plan.traffic().publish(&COMPLETED_UPLOAD_PAYLOAD);
-        Some(flight.permit.coverage())
+        let current = resource as usize == flight.resource
+            && flight.copy.sparse_source.as_ref().is_some_and(|staging| {
+                flight.copy.tiled.as_ref().is_some_and(|tiled| {
+                    staging.initial_source_current(resource)
+                        && staging.capture_initial(tiled.every_level(), |_, digest| Some(digest)) == Some(flight.digest)
+                        && staging.initial_source_current(resource)
+                })
+            });
+        // Record what the completed GPU operation actually copied even
+        // if the source changed in flight. No caller can sample it solely
+        // from this proof: current source and range checks are mandatory.
+        let completed = flight.record_completed_contents();
+        (current && completed).then_some(flight.permit.coverage())
     }
 }
 
 impl Drop for InPlaceRestore {
     fn drop(&mut self) {
-        if let Some(flight) = self.flight.take() {
+        if let Some(mut flight) = self.flight.take() {
             if fence_state(unsafe { flight.fence.GetCompletedValue() }, 1) != FenceState::Complete {
                 RESTORE_QUARANTINE.lock().unwrap_or_else(|e| e.into_inner()).push(flight);
+            } else {
+                flight.record_completed_contents();
             }
         }
     }

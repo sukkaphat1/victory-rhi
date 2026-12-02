@@ -2007,6 +2007,15 @@ pub(crate) struct HostTexture {
     /// acquisition transfers a range lease before exposing it. The serial
     /// names the exact independently available ordinary fallback.
     sparse_fallback_serial: Option<u64>,
+    /// Fully covered private owner without an ordinary allocation. It
+    /// never satisfies generic native acquisition or the paired SRV path.
+    single_native_private: bool,
+    /// A newly recreated ordinary generation must finish its required
+    /// recovery before a raw reader receives an untracked native borrow.
+    single_native_recovery: bool,
+    /// A raw ordinary borrower cannot be proven quiescent from Arc/COM
+    /// counts. Once exposed, exclude this identity from migration.
+    raw_exposed: std::sync::atomic::AtomicBool,
     /// CPU-only geometry and source ownership of the exact completed
     /// sparse upload. Never enters the ordinary per-resource staging cache.
     pub(crate) sparse_source: Option<std::sync::Arc<crate::texture::Staging>>,
@@ -2117,6 +2126,7 @@ struct PendingResidency {
     sparse: bool,
     ordinary_serial: u64,
     requested: u32,
+    single_native: bool,
     flight: ResidencyFlight,
 }
 
@@ -2883,7 +2893,7 @@ fn sparse_prefetch_eligible(this: This, r: &Resource, clear: *const c_void) -> b
 }
 
 #[cfg(windows)]
-fn make_ordinary_fallback(this: This, r: &Resource) -> Option<Made> {
+fn make_ordinary_fallback(r: &Resource, single_native: bool) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
     if r.host.refused.load(Relaxed) {
         return None;
@@ -2899,6 +2909,11 @@ fn make_ordinary_fallback(this: This, r: &Resource) -> Option<Made> {
             if let Some(retry_at) = failure.retry_at(crate::host::coarse_ms(), true) {
                 r.host.retry_at.store(retry_at, Relaxed);
                 crate::residency::note_staging_deferred();
+            } else if single_native {
+                // The old private owner is still intact. This previously
+                // supported shape must remain retryable on a late miss.
+                r.host.retry_at.store(crate::host::coarse_ms().saturating_add(1000), Relaxed);
+                crate::residency::note_staging_deferred();
             } else {
                 r.host.refused.store(true, Relaxed);
             }
@@ -2913,6 +2928,12 @@ fn make_ordinary_fallback(this: This, r: &Resource) -> Option<Made> {
     copy.base = 0;
     copy.ahead_committed = true;
     copy.pooled = false;
+    if single_native {
+        // Static descriptors must not see uninitialized replacement
+        // contents; required consumers follow the ordinary recovery path.
+        copy.ahead.store(crate::texture::ahead::RECOVERY_NEEDED, Relaxed);
+        copy.single_native_recovery = true;
+    }
     copy.filled = fills(&r.desc);
     if copy.filled {
         KINDS[0].fetch_add(1, Relaxed);
@@ -2925,13 +2946,18 @@ fn make_ordinary_fallback(this: This, r: &Resource) -> Option<Made> {
     KINDS[6].fetch_add(1, Relaxed);
     r.host.retry_at.store(0, Relaxed);
     r.host.used.store(crate::host::moment(), Relaxed);
-    crate::descriptor::texture_made(this as usize);
     Some((std::sync::Arc::new(copy), None))
 }
 
+// No environment option can open the incomplete sparse-only recording
+// contract. A future qualified consumer must establish how a closed list
+// handles a changed source without an already-recorded ordinary pair.
+#[cfg(windows)]
+const SINGLE_NATIVE_ADMISSION: bool = false;
+
 #[cfg(windows)]
 fn start_sparse_candidate(this: This, r: &Resource, ordinary: &Made,
-    replaces: u64, requested: u32) -> Option<PendingResidency> {
+    replaces: u64, requested: u32, single_native: bool) -> Option<PendingResidency> {
     if ordinary.1.is_some() || !ordinary_fallback_ready(&ordinary.0) {
         return None;
     }
@@ -2947,13 +2973,17 @@ fn start_sparse_candidate(this: This, r: &Resource, ordinary: &Made,
     let host = crate::host::host_made()?;
     let tiled = crate::tiles::Tiled::make(&host.device, &texture, u32::from(r.desc.mip_levels))?;
     let (coverage, mapped_bytes) = tiled.private_coverage(requested)?;
-    if !sparse_partial_benefit(coverage, tiled.every_level(), mapped_bytes, ordinary.0.bytes) {
+    if single_native {
+        if !SINGLE_NATIVE_ADMISSION || coverage != tiled.every_level() || mapped_bytes == 0 {
+            return None;
+        }
+    } else if !sparse_partial_benefit(coverage, tiled.every_level(), mapped_bytes, ordinary.0.bytes) {
         return None;
     }
     if !crate::tiles::private_candidate_room() { return None; }
     let flight = crate::texture::ahead::InitialSparse::start_masked(this, HostTexture::new_tiled(texture, 0, tiled), requested)?;
     Some(PendingResidency { replaces: Some(replaces), sparse: true,
-        ordinary_serial: ordinary.0.serial, requested,
+        ordinary_serial: ordinary.0.serial, requested, single_native,
         flight: ResidencyFlight::Replacement(Box::new(flight)) })
 }
 
@@ -3030,7 +3060,8 @@ fn prepare_sparse_range(this: This, requested: u32, required: bool) -> bool {
         demand.required = false;
         demand
     };
-    if demand.requested == (1u32 << levels) - 1 { return false; }
+    if demand.requested == (1u32 << levels) - 1
+        && !(SINGLE_NATIVE_ADMISSION && required && current.0.tiled.is_none()) { return false; }
     if !required && current.0.tiled.is_none() && !ordinary_duplicate_allowed(&current, &fallback) {
         return false;
     }
@@ -3136,6 +3167,92 @@ fn sparse_partial_benefit(coverage: u32, all: u32, mapped_bytes: u64, ordinary_b
 }
 
 #[cfg(windows)]
+fn single_native_migration_eligible(enabled: bool, required: bool, exact_pair: bool,
+    unowned: bool, raw_exposed: bool, ordinary_landed: bool, complete: bool) -> bool {
+    enabled && required && exact_pair && unowned && !raw_exposed && ordinary_landed && complete
+}
+
+#[cfg(windows)]
+fn single_native_old_ready(current: &Made, fallback: &Made) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    let (_, finished) = crate::host::submissions();
+    let copy = &current.0;
+    single_native_migration_eligible(SINGLE_NATIVE_ADMISSION, true,
+        std::sync::Arc::ptr_eq(copy, &fallback.0) && current.1.is_none() && fallback.1.is_none(),
+        ordinary_duplicate_allowed(current, fallback),
+        copy.raw_exposed.load(Acquire),
+        ordinary_fallback_ready(copy) && copy.snapshot_after.load(Acquire) <= finished,
+        true)
+}
+
+/// Exact owner transfer. The caller proves identity, completed coverage,
+/// source and exclusion under both generation locks before moving owners.
+/// On refusal neither slot changes; the candidate remains caller-owned.
+#[cfg(windows)]
+fn commit_single_native<T>(made: &mut Option<T>, ordinary: &Option<T>,
+    candidate: &mut Option<T>, eligible: bool) -> Option<T> {
+    if !eligible || ordinary.is_some() || made.is_none() || candidate.is_none() {
+        return None;
+    }
+    made.replace(candidate.take().expect("validated candidate"))
+}
+
+/// Allocate before modifying ownership. A failed late allocation does
+/// not consume the current private owner or a retryable ordinary slot.
+#[cfg(windows)]
+fn install_missing_ordinary<T: Clone>(ordinary: &mut Option<T>,
+    allocate: impl FnOnce() -> Option<T>) -> Option<T> {
+    if let Some(owner) = ordinary.as_ref() { return Some(owner.clone()); }
+    let candidate = allocate()?;
+    *ordinary = Some(candidate.clone());
+    Some(candidate)
+}
+
+#[cfg(windows)]
+#[test]
+fn cpu_b87_single_native_migration_is_exact_and_failure_preserves_owner() {
+    use std::sync::Arc;
+    assert!(!SINGLE_NATIVE_ADMISSION);
+    assert!(single_native_migration_eligible(true, true, true, true, false, true, true));
+    for denied in [
+        (false, true, true, true, false, true, true),
+        (true, false, true, true, false, true, true),
+        (true, true, false, true, false, true, true),
+        (true, true, true, false, false, true, true),
+        (true, true, true, true, true, true, true),
+        (true, true, true, true, false, false, true),
+        (true, true, true, true, false, true, false),
+    ] {
+        assert!(!single_native_migration_eligible(denied.0, denied.1, denied.2, denied.3,
+            denied.4, denied.5, denied.6));
+    }
+    let original = Arc::new(9u64);
+    let private = Arc::new(11u64);
+    let mut made = Some(original.clone());
+    let mut ordinary = None;
+    let mut candidate = Some(private.clone());
+    assert!(commit_single_native(&mut made, &ordinary, &mut candidate, false).is_none());
+    assert!(Arc::ptr_eq(made.as_ref().unwrap(), &original));
+    assert!(Arc::ptr_eq(candidate.as_ref().unwrap(), &private));
+    let retired = commit_single_native(&mut made, &ordinary, &mut candidate, true).unwrap();
+    assert!(Arc::ptr_eq(&retired, &original));
+    assert!(candidate.is_none() && ordinary.is_none());
+    assert!(Arc::ptr_eq(made.as_ref().unwrap(), &private));
+    assert!(install_missing_ordinary(&mut ordinary, || None).is_none());
+    assert!(ordinary.is_none());
+    assert!(Arc::ptr_eq(made.as_ref().unwrap(), &private));
+    let recreated = Arc::new(12u64);
+    let copy = install_missing_ordinary(&mut ordinary, || Some(recreated.clone())).unwrap();
+    assert!(Arc::ptr_eq(&copy, &recreated));
+    assert!(Arc::ptr_eq(made.as_ref().unwrap(), &private));
+    assert!(Arc::ptr_eq(&install_missing_ordinary(&mut ordinary, || panic!("already owned")).unwrap(), &recreated));
+    let (retired, ()) = promote_ordinary(&mut made, &mut ordinary, |_, _| Some(())).unwrap();
+    assert!(Arc::ptr_eq(&retired, &private));
+    assert!(Arc::ptr_eq(made.as_ref().unwrap(), &recreated));
+    assert!(ordinary.is_none());
+}
+
+#[cfg(windows)]
 #[test]
 fn cpu_b84_duplicate_admission_requires_qualified_partial_exclusive_demand() {
     let generations = SparseGenerations { current: 11, ordinary: 9 };
@@ -3186,6 +3303,10 @@ fn sparse_work_start(work: &SparseWork) -> Option<PendingResidency> {
     }
     let retained = current.0.tiled.as_ref().map_or(0, |tiled| tiled.completed_sampleable_mask());
     let demand = sparse_replacement_demand(requested, retained, false);
+    let all = (1u32 << u32::from(r.desc.mip_levels)) - 1;
+    let single_native = SINGLE_NATIVE_ADMISSION && request.required && demand == all
+        && current.0.tiled.is_none();
+    if single_native && !single_native_old_ready(&current, &fallback) { return None; }
     if let Some(tiled) = &current.0.tiled {
         let (coverage, bytes) = tiled.private_coverage(demand)?;
         if !sparse_partial_benefit(coverage, tiled.every_level(), bytes, fallback.0.bytes) {
@@ -3210,7 +3331,7 @@ fn sparse_work_start(work: &SparseWork) -> Option<PendingResidency> {
             let flight = crate::texture::ahead::InPlaceRestore::start(this, current.0.clone(), permit)?;
             return Some(PendingResidency {
                 replaces: Some(current.0.serial), sparse: true, ordinary_serial: fallback.0.serial,
-                requested: demand, flight: ResidencyFlight::Restore(Box::new(flight)),
+                requested: demand, single_native: false, flight: ResidencyFlight::Restore(Box::new(flight)),
             });
         }
     }
@@ -3218,7 +3339,7 @@ fn sparse_work_start(work: &SparseWork) -> Option<PendingResidency> {
     // already hold the committed copy. Same-native restore may still
     // reuse the existing sparse owner without another allocation.
     if !ordinary_duplicate_allowed(&current, &fallback) { return None; }
-    start_sparse_candidate(this, r, &fallback, current.0.serial, demand)
+    start_sparse_candidate(this, r, &fallback, current.0.serial, demand, single_native)
 }
 
 #[cfg(windows)]
@@ -3232,6 +3353,7 @@ fn sparse_work_publish(work: &SparseWork, candidate: PendingResidency) -> Option
         return None;
     }
     let requested = candidate.requested;
+    let single_native = candidate.single_native;
     let flight = match candidate.flight {
         ResidencyFlight::Restore(flight) => {
             if !flight.matches_copy(&current.0) || !ordinary_fallback_ready(&fallback.0)
@@ -3253,6 +3375,7 @@ fn sparse_work_publish(work: &SparseWork, candidate: PendingResidency) -> Option
     let mut sparse = flight.finish(this)?;
     let coverage = sparse.tiled.as_ref()?.completed_sampleable_mask();
     if coverage & requested != requested { return None; }
+    let full = sparse.tiled.as_ref()?.every_level();
     let mut made = r.host.made.try_lock().ok()?;
     let mut ordinary = r.host.ordinary.try_lock().ok()?;
     if !made.as_ref().is_some_and(|(copy, _)| std::sync::Arc::ptr_eq(copy, &current.0))
@@ -3264,18 +3387,26 @@ fn sparse_work_publish(work: &SparseWork, candidate: PendingResidency) -> Option
         || !sparse_publication_allowed(ordinary_fallback_ready(&fallback.0), sparse.tiled.is_some(), true) {
         return None;
     }
+    if single_native && (!single_native_old_ready(&current, &fallback)
+        || ordinary.is_some() || coverage != full || requested != full) {
+        return None;
+    }
     sparse.filled = fills(&r.desc);
-    sparse.sparse_fallback_serial = Some(fallback.0.serial);
+    sparse.single_native_private = single_native;
+    sparse.sparse_fallback_serial = (!single_native).then_some(fallback.0.serial);
     if sparse.filled {
         KINDS[0].fetch_add(1, Relaxed);
         KINDS[1].fetch_add(sparse.bytes, Relaxed);
     }
     KINDS[6].fetch_add(1, Relaxed);
-    let retired = made.replace((std::sync::Arc::new(sparse), None)).expect("validated current");
-    let replaced = if retired.0.tiled.is_some() {
-        Some(retired)
+    let mut owner = Some((std::sync::Arc::new(sparse), None));
+    let replaced = if single_native {
+        // Keep the candidate's exact serial. Never populate an ordinary
+        // slot with a reserved resource or retire before all checks pass.
+        commit_single_native(&mut made, &ordinary, &mut owner, true)
     } else {
-        ordinary.replace(retired)
+        let retired = made.replace(owner.take().expect("candidate")).expect("validated current");
+        if retired.0.tiled.is_some() { Some(retired) } else { ordinary.replace(retired) }
     };
     r.host.used.store(crate::host::moment(), Relaxed);
     r.host.sparse_used.store(crate::host::moment(), Relaxed);
@@ -3388,13 +3519,35 @@ fn hosted_candidate_mode(this: This, make: bool, access: TextureAccess) -> Optio
                     |generation| generation.0.tiled.is_some())
                 {
                     if make { r.host.used.store(crate::host::moment(), Relaxed); }
+                    // The sole private owner is retained throughout late
+                    // ordinary allocation and initialization. Only once
+                    // recovery has landed and no private native consumer
+                    // remains may the exact ordinary owner replace it.
+                    if current.0.single_native_private && ordinary_fallback_ready(&fallback.0)
+                        && fallback.0.snapshot_after.load(std::sync::atomic::Ordering::Acquire)
+                            <= crate::host::submissions().1
+                        && std::sync::Arc::strong_count(&current.0) == 2
+                        && crate::host::references(&current.0.texture) == 1
+                        && current.0.tiled.as_ref().is_some_and(|tiled| std::sync::Arc::strong_count(tiled) == 2)
+                    {
+                        let retired = promote_ordinary(&mut made, &mut ordinary, |_, _| Some(()));
+                        drop(ordinary);
+                        drop(made);
+                        drop(current);
+                        if let Some((retired, ())) = retired {
+                            crate::host::retire(retired);
+                        }
+                    }
                     return Some(fallback);
                 }
                 if !make {
                     return None;
                 }
-                let fallback = make_ordinary_fallback(this, r)?;
-                *ordinary = Some(fallback.clone());
+                let fallback = install_missing_ordinary(&mut ordinary,
+                    || make_ordinary_fallback(r, current.0.single_native_private))?;
+                drop(ordinary);
+                drop(made);
+                crate::descriptor::texture_made(this as usize);
                 return Some(fallback);
             }
             return None;
@@ -3605,6 +3758,48 @@ pub(crate) fn sparse_read_copy(this: This, requested: u32)
     // generation only after the worker has completed and validated it.
     // Do not repeat the full source check on the recording thread.
     None
+}
+
+/// Future qualified one-native consumers only. The existing paired SRV
+/// constructor must never substitute this acquisition for its guaranteed
+/// ordinary fallback. The lease deliberately covers the complete texture,
+/// not just the requested SRV, until that separate recording contract is
+/// established. Caller retains the live guest identity through submission.
+#[cfg(windows)]
+pub(crate) fn single_native_read_copy(this: This, requested: u32)
+    -> Option<(std::sync::Arc<HostTexture>, crate::tiles::SampleablePin)> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    if !SINGLE_NATIVE_ADMISSION || this.is_null() || requested == 0
+        || !crate::tiles::sparse_policy_enabled() { return None; }
+    let _identity = pin_texture_identity_live(this)?;
+    let copy = existing_sparse_copy(this)?;
+    if !copy.single_native_private || copy.sparse_fallback_serial.is_some()
+        || copy.raw_exposed.load(Acquire) || copy.base != 0 || copy.pooled
+        || copy.flags() & 0xf != 0 || copy.host_written.load(Acquire)
+        || copy.ahead.load(Acquire) != crate::texture::ahead::DONE
+        || has_alias_target(this) { return None; }
+    let tiled = copy.tiled.as_ref()?;
+    let all = tiled.every_level();
+    if requested & !all != 0 || tiled.completed_sampleable_mask() != all { return None; }
+    let range = tiled.pin_sampleable(all)?;
+    let source_current = match crate::texture::ahead::private_range_current(this, &copy, all) {
+        Some(current) => current,
+        None => crate::texture::recoverable_sparse_mask(this, &copy) & all == all,
+    };
+    if !source_current { return None; }
+    let r = resource(this);
+    let made = r.host.made.try_lock().ok()?;
+    let ordinary = r.host.ordinary.try_lock().ok()?;
+    if ordinary.is_some() || !made.as_ref().is_some_and(|(current, twin)|
+        twin.is_none() && std::sync::Arc::ptr_eq(current, &copy))
+        || copy.host_written.load(Acquire) || has_alias_target(this)
+        || tiled.completed_sampleable_mask() != all { return None; }
+    let now = crate::host::moment();
+    r.host.used.store(now, Relaxed);
+    r.host.sparse_used.store(now, Relaxed);
+    drop(ordinary);
+    drop(made);
+    Some((copy, range))
 }
 
 #[cfg(windows)]
@@ -3858,6 +4053,7 @@ pub(crate) fn host_made<'a>(
         return None;
     }
     let (host, _) = hosted(this, false)?;
+    if !host.raw_ordinary_borrow() { return None; }
     // SAFETY: as in `host_resource`.
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
 }
@@ -4889,6 +5085,24 @@ impl HostTexture {
         self.flags
     }
 
+    /// Raw borrowers have no immutable ownership token. Exclude these
+    /// identities permanently from future one-native migration, and never
+    /// let a lazy recovery's uninitialized native copy escape this way.
+    fn raw_ordinary_borrow(&self) -> bool {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        if self.tiled.is_some() { return false; }
+        if self.single_native_recovery {
+            crate::texture::ahead::ordinary_landed(self);
+            if !matches!(self.ahead.load(Acquire),
+                crate::texture::ahead::DONE | crate::texture::ahead::RECOVERED)
+                || self.snapshot_after.load(Acquire) > crate::host::submissions().1 {
+                return false;
+            }
+        }
+        self.raw_exposed.store(true, Release);
+        true
+    }
+
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32, pooled: bool) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
@@ -4903,6 +5117,9 @@ impl HostTexture {
             filled: false,
             tiled: None,
             sparse_fallback_serial: None,
+            single_native_private: false,
+            single_native_recovery: false,
+            raw_exposed: std::sync::atomic::AtomicBool::new(false),
             sparse_source: None,
             base: 0,
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
@@ -4937,6 +5154,9 @@ impl HostTexture {
             filled: false,
             tiled: Some(tiled),
             sparse_fallback_serial: None,
+            single_native_private: false,
+            single_native_recovery: false,
+            raw_exposed: std::sync::atomic::AtomicBool::new(false),
             sparse_source: None,
             base: 0,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
@@ -4981,6 +5201,7 @@ pub(crate) fn placed_textures() -> u64 {
 pub(crate) fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u32)> {
     use windows::core::Interface;
     let (host, _) = hosted(this, true)?;
+    if !host.raw_ordinary_borrow() { return None; }
     let before = host
         .state
         .swap(wanted, std::sync::atomic::Ordering::Relaxed);
@@ -4998,6 +5219,7 @@ pub(crate) fn host_resource<'a>(
         return None;
     }
     let (host, _) = hosted(this, true)?;
+    if !host.raw_ordinary_borrow() { return None; }
     // SAFETY: the resource holds the host copy until the title releases it
     // (lists and slots that name the texture hold it past that), or until
     // `let_go_idle` takes it: only from a texture the title fills, that no

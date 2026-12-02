@@ -2768,9 +2768,10 @@ struct Deferred {
     /// detached flight retirement, not merely until queue submission.
     descriptor_pins: std::collections::HashMap<usize, Arc<dyn Send + Sync>>,
     sparse_descriptor_pins: std::collections::HashMap<usize, Arc<crate::descriptor::host::TextureDescriptorPin>>,
-    /// Each sparse draw also records the exact ordinary generation's state
-    /// at that draw. Submission may rewrite its descriptor but cannot add
-    /// barriers inside the already-closed main list.
+    /// Each sparse draw reserves the ordinary read-state contract. If no
+    /// command has actually used that allocation, the SRV state remains
+    /// prelude-only; a subsequent real use materializes the initial SRV
+    /// state before recording its own barriers.
     sparse_fallback_states: std::collections::HashMap<u64, SparseFallbackState>,
     /// A sibling of a private cut recording also needs occurrence ordering
     /// when its exact command list can be detached again.
@@ -2865,6 +2866,7 @@ struct SparseFallbackState {
 struct PreparedSparseFallback {
     serial: u64,
     pair: SparseFallbackState,
+    read_state: LateReadState,
     spans: Vec<(PrivateSpanToken, Vec<crate::descriptor::host::OrdinarySpanSlot>)>,
 }
 
@@ -3456,6 +3458,58 @@ mod relay_tests {
         assert!(!super::sparse_fallback_binding_compatible(Some((SRV, COPY_DEST)), true, false));
         assert!(!super::sparse_fallback_binding_compatible(Some((SRV, SRV)), true, false));
         assert!(!super::sparse_fallback_binding_compatible(Some((SRV, SRV)), false, true));
+    }
+
+    #[test]
+    fn cpu_b87_deferred_srv_state_can_select_owner_only_at_prelude() {
+        use super::{FALLBACK_SRV, LateReadState, late_read_state, install_late_read};
+        use std::collections::HashMap;
+        let mut states = HashMap::new();
+        // No native state or native owner is recorded merely because a
+        // sparse read reserves fallback. A later exact selected owner is
+        // the only allocation that enters the submission state ledger.
+        assert_eq!(late_read_state(None, false, false), Some(LateReadState::PreludeOnly));
+        assert!(states.is_empty());
+        assert!(install_late_read(&mut states, 22, "late ordinary", LateReadState::PreludeOnly));
+        assert_eq!(states.get(&22), Some(&(FALLBACK_SRV, FALLBACK_SRV, "late ordinary")));
+        assert!(!states.contains_key(&11));
+        // Replay keeps the initial/final SRV metadata rather than
+        // requiring a native command to be recorded a second time.
+        assert_eq!(late_read_state(Some((FALLBACK_SRV, FALLBACK_SRV)), false, false),
+            Some(LateReadState::Recorded));
+        assert!(install_late_read(&mut states, 22, "late ordinary", LateReadState::Recorded));
+        assert!(!install_late_read(&mut states, 22, "wrong", LateReadState::PreludeOnly));
+        assert!(!install_late_read(&mut states, 11, "wrong", LateReadState::Recorded));
+        assert_eq!(late_read_state(None, true, false), None);
+        assert_eq!(late_read_state(None, false, true), None);
+        assert_eq!(late_read_state(Some((0x400, 0x400)), false, false), None);
+    }
+
+    #[test]
+    fn cpu_b87_deferred_srv_materializes_before_first_actual_ordinary_barrier() {
+        use super::{FALLBACK_SRV, LateReadState, record_native_state, late_read_state, install_late_read};
+        use std::collections::HashMap;
+        const COPY_DEST: u32 = 0x400;
+        const COPY_SOURCE: u32 = 0x800;
+        let mut states = HashMap::new();
+        // Baseline first use of an unrelated native resource is unchanged.
+        assert_eq!(record_native_state(&mut states, 1, "ordinary", COPY_DEST, false), (true, None));
+        // A copy after a potential sparse draw must preserve the SRV
+        // before-state in its actual native barrier, even if fallback
+        // is not selected on the first execution.
+        assert_eq!(record_native_state(&mut states, 2, "paired", COPY_DEST, true),
+            (true, Some(FALLBACK_SRV)));
+        assert_eq!(states[&2], (FALLBACK_SRV, COPY_DEST, "paired"));
+        assert_eq!(record_native_state(&mut states, 2, "paired", COPY_SOURCE, true),
+            (false, Some(COPY_DEST)));
+        assert_eq!(late_read_state(Some((FALLBACK_SRV, COPY_SOURCE)), true, true),
+            Some(LateReadState::Recorded));
+        // Late fallback cannot erase or reorder a real recorded barrier.
+        assert!(install_late_read(&mut states, 2, "paired", LateReadState::Recorded));
+        assert_eq!(states[&2], (FALLBACK_SRV, COPY_SOURCE, "paired"));
+        // A first actual SRV use needs no in-list barrier.
+        assert_eq!(record_native_state(&mut states, 3, "read", FALLBACK_SRV, true), (true, None));
+        assert_eq!(states[&3], (FALLBACK_SRV, FALLBACK_SRV, "read"));
     }
 
     #[test]
@@ -7839,13 +7893,72 @@ fn serial_occurrences<T, R>(runs: impl IntoIterator<Item = T>, mut submit_and_la
     receipt
 }
 
+const FALLBACK_SRV: u32 = 0x40 | 0x80;
+
 /// The first sparse binding must not occur after a conflicting ordinary
-/// use. Subsequent ordinary state changes are safe: the ordinary read
-/// state was recorded at the precise sparse draw position beforehand.
+/// use. A logical SRV read can remain deferred until a real command first
+/// uses the exact ordinary allocation, or until fallback at submission.
 fn sparse_fallback_binding_compatible(state: Option<(u32, u32)>, changed: bool, written: bool) -> bool {
-    const SHADER_RESOURCE: u32 = 0x40 | 0x80;
     !changed && !written && state.is_none_or(|(first, last)|
-        first == SHADER_RESOURCE && last == SHADER_RESOURCE)
+        first == FALLBACK_SRV && last == FALLBACK_SRV)
+}
+
+/// The first actual use following an earlier logical sparse fallback read
+/// must record its barrier from SRV, not adopt the requested state as the
+/// list's initial state. Without the logical read, preserve the baseline
+/// first-use behavior. Existing native barriers always retain their order.
+fn record_native_state<T>(
+    states: &mut std::collections::HashMap<usize, (u32, u32, T)>,
+    key: usize, owner: T, wanted: u32, deferred_read: bool,
+) -> (bool, Option<u32>) {
+    match states.entry(key) {
+        std::collections::hash_map::Entry::Vacant(v) => {
+            let first = if deferred_read { FALLBACK_SRV } else { wanted };
+            v.insert((first, wanted, owner));
+            (true, (first != wanted).then_some(first))
+        }
+        std::collections::hash_map::Entry::Occupied(mut o) => {
+            let before = std::mem::replace(&mut o.get_mut().1, wanted);
+            (false, (before != wanted).then_some(before))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LateReadState {
+    /// No native command in the closed recording refers to this state.
+    PreludeOnly,
+    /// Actual native commands already depend on this initial state.
+    Recorded,
+}
+
+/// Only a completely unreferenced ordinary allocation can acquire a new
+/// SRV state at submission. A recorded entry may end in a different state,
+/// because the actual barriers are already fixed and must be preserved.
+fn late_read_state(state: Option<(u32, u32)>, changed: bool, written: bool) -> Option<LateReadState> {
+    match state {
+        None if !changed && !written => Some(LateReadState::PreludeOnly),
+        Some((FALLBACK_SRV, _)) => Some(LateReadState::Recorded),
+        _ => None,
+    }
+}
+
+/// Install a logical read in the submission's state metadata, never by
+/// recording a barrier into the closed main list. The normal prelude
+/// transitions the selected allocation from its actual queue state.
+fn install_late_read<T>(
+    states: &mut std::collections::HashMap<usize, (u32, u32, T)>,
+    key: usize, owner: T, plan: LateReadState,
+) -> bool {
+    match (states.entry(key), plan) {
+        (std::collections::hash_map::Entry::Vacant(v), LateReadState::PreludeOnly) => {
+            v.insert((FALLBACK_SRV, FALLBACK_SRV, owner));
+            true
+        }
+        (std::collections::hash_map::Entry::Occupied(o), LateReadState::Recorded) =>
+            o.get().0 == FALLBACK_SRV,
+        _ => false,
+    }
 }
 
 fn private_span_group(runs: impl IntoIterator<Item = (usize, bool, bool)>) -> Option<bool> {
@@ -8300,24 +8413,18 @@ impl HostList {
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let wanted = legal_for(copy.flags(), wanted);
-        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((wanted, wanted, copy));
-                self.changed_something();
-                None
-            }
-            std::collections::hash_map::Entry::Occupied(mut o) => {
-                let before = std::mem::replace(&mut o.get_mut().1, wanted);
-                if before != wanted {
-                    let key = *o.key();
-                    drop(states);
-                    self.deferred().texture_state_changes.insert(key);
-                    self.changed_something();
-                }
-                (before != wanted).then_some((texture, before))
-            }
+        let key = Arc::as_ptr(&copy) as usize;
+        let deferred_read = self.has_logical_fallback_read(&copy);
+        let (first, before) = record_native_state(
+            &mut self.states.lock().unwrap_or_else(|e| e.into_inner()),
+            key, copy, wanted, deferred_read);
+        if before.is_some() {
+            self.deferred().texture_state_changes.insert(key);
         }
+        if first || before.is_some() {
+            self.changed_something();
+        }
+        before.map(|before| (texture, before))
     }
 
     /// Moves host texture `copy` to `wanted` (a host state) in this list,
@@ -8327,18 +8434,10 @@ impl HostList {
     pub(crate) fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
-        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((wanted, wanted, copy.clone()));
-                None
-            }
-            std::collections::hash_map::Entry::Occupied(mut o) => {
-                let before = std::mem::replace(&mut o.get_mut().1, wanted);
-                (before != wanted).then_some(before)
-            }
-        };
-        drop(states);
+        let deferred_read = self.has_logical_fallback_read(copy);
+        let (_, before) = record_native_state(
+            &mut self.states.lock().unwrap_or_else(|e| e.into_inner()),
+            Arc::as_ptr(copy) as usize, copy.clone(), wanted, deferred_read);
         if let Some(before) = before {
             self.deferred().texture_state_changes.insert(Arc::as_ptr(copy) as usize);
             let barrier = transition(
@@ -9329,15 +9428,16 @@ impl HostList {
         deferred.sparse_descriptor_pins.entry(key).or_insert(pin);
     }
 
-    /// Before binding an exact sparse SRV, retain its exact ordinary
-    /// fallback and register the ordinary shader-read state at this point
-    /// in the open list. A refusal tells the caller to rebuild the slot
-    /// as ordinary before recording the required draw.
+    /// Before binding an exact sparse SRV, retain its guaranteed ordinary
+    /// fallback and reserve its logical shader-read state. Do not add an
+    /// unused allocation to the actual native state ledger. The first
+    /// real ordinary command materializes that initial SRV state, if
+    /// necessary, before recording its barrier. A refusal tells the caller
+    /// to rebuild the slot as ordinary before recording the required draw.
     pub(crate) fn prepare_sparse_fallback_state(
         &self,
         pin: &crate::descriptor::host::TextureDescriptorPin,
     ) -> bool {
-        const SHADER_RESOURCE: u32 = 0x40 | 0x80;
         if !pin.sparse() {
             return false;
         }
@@ -9368,13 +9468,47 @@ impl HostList {
                 return false;
             }
         }
-        // Only an initial or already-shader-read state is admitted above;
-        // nevertheless use the normal open-list transition path.
-        crate::list::ensure_state_copy(self, copy.clone(), SHADER_RESOURCE);
-        self.deferred().sparse_fallback_states.entry(pin.serial()).or_insert(SparseFallbackState {
-            resource: resource as usize, copy, _identity: identity,
-        });
+        let mut deferred = self.deferred();
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            deferred.sparse_fallback_states.entry(pin.serial()) {
+            entry.insert(SparseFallbackState {
+                resource: resource as usize, copy, _identity: identity,
+            });
+            self.changed_something();
+        }
+        // A redundant guest identity lease can run final Release; do not
+        // hold the deferred lock when dropping it.
+        drop(deferred);
         true
+    }
+
+    /// Recording-only query used before either native state transition
+    /// entry point. Ordinary-only lists retain their original first-use
+    /// behavior; the hard-closed sparse gate avoids a new hot-path lock.
+    fn has_logical_fallback_read(&self, copy: &Arc<crate::resource::HostTexture>) -> bool {
+        crate::descriptor::host::reserved_view_admission()
+            && self.deferred().sparse_fallback_states.values()
+                .any(|pair| Arc::ptr_eq(&pair.copy, copy))
+    }
+
+    /// A closed list either has an actual initial SRV state (possibly
+    /// followed by recorded barriers), or has never used the ordinary
+    /// allocation. Only the latter permits a prelude-only state install.
+    fn ordinary_fallback_read_state(&self, pair: &SparseFallbackState) -> Option<LateReadState> {
+        let key = Arc::as_ptr(&pair.copy) as usize;
+        let state = {
+            let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+            match states.get(&key) {
+                Some((first, last, copy)) if Arc::ptr_eq(copy, &pair.copy) => Some((*first, *last)),
+                Some(_) => return None,
+                None => None,
+            }
+        };
+        let deferred = self.deferred();
+        late_read_state(state, deferred.texture_state_changes.contains(&key),
+            deferred.snapshot_writes.contains_key(&pair.copy.serial)
+                || deferred.texture_written.contains_key(&pair.copy.serial)
+                || deferred.reserved_writes.contains_key(&pair.copy.serial))
     }
 
     /// A private descriptor that never became a bound table must not retain
@@ -9695,11 +9829,8 @@ impl HostList {
             let pair = deferred.sparse_fallback_states.get(&serial).cloned()?;
             (deferred.private_spans.clone(), expected, pair)
         };
-        let ordinary_state_matches = self.states.lock().unwrap_or_else(|e| e.into_inner())
-                .get(&(Arc::as_ptr(&pair.copy) as usize))
-                .is_some_and(|(_, _, copy)| Arc::ptr_eq(copy, &pair.copy));
+        let read_state = self.ordinary_fallback_read_state(&pair)?;
         if !crate::resource::is_current_copy(pair.resource as crate::object::This, &pair.copy)
-            || !ordinary_state_matches
             || !self.can_release_sparse_descriptor_pins(serial)
         {
             return None;
@@ -9722,14 +9853,15 @@ impl HostList {
             || !crate::resource::is_current_copy(pair.resource as crate::object::This, &pair.copy) {
             return None;
         }
-        Some(PreparedSparseFallback { serial, pair, spans: planned })
+        Some(PreparedSparseFallback { serial, pair, read_state, spans: planned })
     }
 
     fn commit_sparse_fallback(&self, prepared: PreparedSparseFallback) -> bool {
-        let PreparedSparseFallback { serial, pair, spans } = prepared;
+        let PreparedSparseFallback { serial, pair, read_state, spans } = prepared;
         if !apply_prepared_span_rewrites(Some(spans), || {
             crate::resource::is_current_copy(pair.resource as crate::object::This, &pair.copy)
                 && self.can_release_sparse_descriptor_pins(serial)
+                && self.ordinary_fallback_read_state(&pair) == Some(read_state)
         }, |span, slots| {
             let result = crate::descriptor::with_heap(span.heap, |heap| {
                 let Some(host) = heap.host() else { return Err(()); };
@@ -9740,6 +9872,16 @@ impl HostList {
             });
             matches!(result, Some(Ok(())))
         }) {
+            return false;
+        }
+        // The main list is closed. Install only its submission-state
+        // metadata, never issue a ResourceBarrier into the recording.
+        // The ordinary prelude will transition this exact owner after
+        // any required upload; subsequent Execute calls retain the entry
+        // and bring the owner back to SRV from its real queue state.
+        if !install_late_read(
+            &mut self.states.lock().unwrap_or_else(|e| e.into_inner()),
+            Arc::as_ptr(&pair.copy) as usize, pair.copy.clone(), read_state) {
             return false;
         }
         if !self.release_sparse_descriptor_pins(serial) {
@@ -9859,7 +10001,8 @@ impl HostList {
         // Recheck all exact pairs before committing any rewrite.
         if replacements.iter().any(|replacement|
             !crate::resource::is_current_copy(replacement.pair.resource as crate::object::This, &replacement.pair.copy)
-                || !self.can_release_sparse_descriptor_pins(replacement.serial)) {
+                || !self.can_release_sparse_descriptor_pins(replacement.serial)
+                || self.ordinary_fallback_read_state(&replacement.pair) != Some(replacement.read_state)) {
             self.deferred().prelude_refused = true;
             return ready;
         }
