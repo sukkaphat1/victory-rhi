@@ -233,3 +233,10 @@ range to a placeholder removes that range's charge after the OS confirms
 success and the ledger verifies the surviving allocation identities.
 The wrappers preserve the native last-error result. Native
 allocations outside the covered imports still require separate evidence.
+
+B129 reports live issued 64 KiB guest physical page numbers from the
+authoritative page table, separately from section backing capacity and
+commitment. Freeing numbers does not imply that a section's backing
+has been released: aliases or other remaining owners can retain it.
+The count is not added to the tracked subtotal and does not change
+guest-visible working-set statistics.

@@ -131,6 +131,24 @@ class BenchmarkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             summarize(data + "\n" + header + "4", (2, 4))
 
+    def test_issued_guest_pages_are_not_added_to_retained_backing(self):
+        intervals = "\n".join(sample(i, 10_000_000) for i in range(1, 5))
+        header = f"{GUEST_TARGET}: sample_valid=true present_sample="
+        totals = (" owned_section_capacity=262144 owned_section_committed=131072 "
+                  "owned_private_capacity=0 owned_private_committed=0 "
+                  "default_heap_logical_bytes=0 tracked_subtotal=131072")
+        data = "\n".join([intervals, header + "1" + totals,
+                          header + "2" + totals + " issued_physical_pages=4",
+                          header + "3" + totals + " issued_physical_pages=0"])
+        result = summarize(data, (1, 4))
+        self.assertEqual(result["guest_ownership_samples"], 3)
+        self.assertEqual(result["guest_issued_physical_page_samples"], 2)
+        self.assertEqual(result["guest_issued_physical_pages_max"], 4)
+        self.assertEqual(result["guest_issued_physical_pages_mean"], 2)
+        self.assertEqual(result["guest_tracked_subtotal_max"], 131072)
+        with self.assertRaises(ValueError):
+            summarize(data + "\n" + header + "4" + totals + " issued_physical_pages=5", (1, 4))
+
     def test_private_reclaim_does_not_confuse_reservation_and_commit(self):
         data = "\n".join([sample(i, 10_000_000) for i in range(1, 201)] + [
             window(100) + " private_card_cpu_reserved_bytes=65536 private_card_cpu_commit_bytes=16384 private_card_cpu_metadata_bytes=128 private_card_cpu_reclaimed_bytes_total=4096 private_card_cpu_restored_bytes_total=0",

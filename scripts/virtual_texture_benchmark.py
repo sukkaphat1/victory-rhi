@@ -91,6 +91,16 @@ def summarize(text, bounds):
         for field in guest_fields:
             result["guest_" + field + "_max"] = max(w[field] for w in guest_samples)
             result["guest_" + field + "_mean"] = statistics.mean(w[field] for w in guest_samples)
+        # Older captures lack this field. Never treat missing coverage as zero.
+        issued = [w for w in guest_samples if "issued_physical_pages" in w]
+        for w in issued:
+            pages = w["issued_physical_pages"]
+            if type(pages) is not int or pages < 0 or pages * 65536 > w["owned_section_capacity"]:
+                raise ValueError("inconsistent issued physical pages")
+        if issued:
+            result["guest_issued_physical_page_samples"] = len(issued)
+            result["guest_issued_physical_pages_max"] = max(w["issued_physical_pages"] for w in issued)
+            result["guest_issued_physical_pages_mean"] = statistics.mean(w["issued_physical_pages"] for w in issued)
     selected = [
         (i, w) for i, w in enumerate(windows)
         if w["presents"] > 0

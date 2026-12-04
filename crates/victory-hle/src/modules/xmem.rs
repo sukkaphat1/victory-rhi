@@ -868,6 +868,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         };
         table.pages.insert(first + index * FRAMES, slice);
     }
+    title_memory::note_physical_pages(table.pages.len());
     // Title memory is touched without our locks: a fault there may wait for
     // a mapping call, which takes them.
     drop(table);
@@ -895,6 +896,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     let mut table = page_table_mut();
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
+    title_memory::note_physical_pages(table.pages.len());
     drop(table);
     drop(gone);
     1
@@ -3122,6 +3124,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
                 tracing::info!(target: "victory_hle::title_memory_accounting",
                     sample_valid = true, present_sample, owned_section_capacity = owned.section_capacity,
                     owned_section_committed = owned.section_committed,
+                    issued_physical_pages = owned.issued_physical_pages,
                     owned_private_capacity = owned.private_capacity,
                     owned_private_committed = owned.private_committed,
                     default_heap_logical_bytes = owned.default_heap_bytes,

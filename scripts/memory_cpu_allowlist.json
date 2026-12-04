@@ -379,7 +379,8 @@
             "modules::xmem::title_memory::cpu_b116_private_extent_counts_real_commit_not_repeated_requests",
             "modules::xmem::title_memory::cpu_b121_existing_commit_never_claims_untracked_reservation",
             "modules::xmem::title_memory::cpu_b121_sample_requires_both_ledgers_and_keeps_domains_separate",
-            "modules::xmem::title_memory::cpu_b124_placeholder_replacement_releases_exact_private_owner"
+            "modules::xmem::title_memory::cpu_b124_placeholder_replacement_releases_exact_private_owner",
+            "modules::xmem::title_memory::cpu_b129_issued_pages_are_distinct_from_retained_section_backing"
         ]
     }
 ]

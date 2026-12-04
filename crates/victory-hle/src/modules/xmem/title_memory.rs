@@ -24,12 +24,14 @@ pub(super) fn enabled() -> bool {
 struct TrackedTotals {
     section_capacity: usize,
     section_committed: usize,
+    issued_physical_pages: usize,
     default_heap_bytes: usize,
     invalid: bool,
 }
 
 static TOTALS: Mutex<TrackedTotals> = Mutex::new(TrackedTotals {
-    section_capacity: 0, section_committed: 0, default_heap_bytes: 0, invalid: false,
+    section_capacity: 0, section_committed: 0, issued_physical_pages: 0,
+    default_heap_bytes: 0, invalid: false,
 });
 
 /// Lives through the last Section Arc, not the first guest free or unmap.
@@ -81,6 +83,19 @@ impl Drop for SectionCharge<'_> {
 
 pub(super) fn section_charge(capacity: usize, eager: bool) -> Option<SectionCharge<'static>> {
     enabled().then(|| SectionCharge::new(&TOTALS, capacity, eager))
+}
+
+/// The authoritative page-number table is write-locked by the caller.
+/// This count is logical guest ownership, not additional backing bytes.
+pub(super) fn note_physical_pages(count: usize) {
+    if enabled() {
+        record_physical_pages(&TOTALS, count);
+    }
+}
+
+fn record_physical_pages(totals: &Mutex<TrackedTotals>, count: usize) {
+    let mut totals = totals.lock().unwrap_or_else(|e| e.into_inner());
+    totals.issued_physical_pages = count;
 }
 
 // The heap subtotal counts only the default allocator's non-virtual host
@@ -295,6 +310,7 @@ pub(super) fn private_free(base: usize, size: usize, kind: u32, free: impl FnOnc
 pub(super) struct Snapshot {
     pub(super) section_capacity: usize,
     pub(super) section_committed: usize,
+    pub(super) issued_physical_pages: usize,
     pub(super) private_capacity: usize,
     pub(super) private_committed: usize,
     pub(super) default_heap_bytes: usize,
@@ -317,16 +333,49 @@ fn sample_ledgers(private: &Mutex<PrivateLedger>, totals: &Mutex<TrackedTotals>)
     let private = private.try_lock().ok()?;
     let (private_capacity, private_committed) = private.sample()?;
     let totals = totals.try_lock().ok()?;
-    if totals.invalid { return None; }
+    if totals.invalid
+        || totals.issued_physical_pages.checked_mul(PAGE)? > totals.section_capacity {
+        return None;
+    }
     let snapshot = Snapshot {
         section_capacity: totals.section_capacity,
         section_committed: totals.section_committed,
+        issued_physical_pages: totals.issued_physical_pages,
         private_capacity,
         private_committed,
         default_heap_bytes: totals.default_heap_bytes,
     };
     snapshot.tracked_bytes()?;
     Some(snapshot)
+}
+
+#[test]
+fn cpu_b129_issued_pages_are_distinct_from_retained_section_backing() {
+    use std::sync::Arc;
+    let private = Mutex::new(PrivateLedger::default());
+    let totals = Mutex::new(TrackedTotals::default());
+    let section = Arc::new(SectionCharge::new(&totals, 4 * PAGE, false));
+    let alias = section.clone();
+    section.newly_committed(2);
+    record_physical_pages(&totals, 4);
+    let issued = sample_ledgers(&private, &totals).unwrap();
+    assert_eq!(issued.issued_physical_pages, 4);
+    assert_eq!(issued.tracked_bytes(), Some(2 * PAGE));
+    record_physical_pages(&totals, 1);
+    record_physical_pages(&totals, 1); // duplicate/unknown free does not alter table length
+    assert_eq!(sample_ledgers(&private, &totals).unwrap().issued_physical_pages, 1);
+    record_physical_pages(&totals, 0);
+    drop(section);
+    let retained = sample_ledgers(&private, &totals).unwrap();
+    assert_eq!(retained.issued_physical_pages, 0);
+    assert_eq!(retained.section_capacity, 4 * PAGE);
+    assert_eq!(retained.tracked_bytes(), Some(2 * PAGE));
+    drop(alias);
+    assert_eq!(sample_ledgers(&private, &totals).unwrap().tracked_bytes(), Some(0));
+    record_physical_pages(&totals, 1);
+    assert!(sample_ledgers(&private, &totals).is_none());
+    record_physical_pages(&totals, usize::MAX);
+    assert!(sample_ledgers(&private, &totals).is_none());
 }
 
 #[test]
