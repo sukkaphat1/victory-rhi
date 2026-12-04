@@ -12170,6 +12170,15 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
+#[cfg(feature = "diagnostics")]
+static BENCHMARK_PRESENT_SAMPLE: AtomicU64 = AtomicU64::new(0);
+
+/// The last recorded benchmark interval. Zero before the first interval.
+#[cfg(feature = "diagnostics")]
+pub fn benchmark_present_sample() -> u64 {
+    BENCHMARK_PRESENT_SAMPLE.load(Ordering::Acquire)
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
@@ -12234,6 +12243,7 @@ impl Meter {
         if let Some((last, count)) = self.benchmark.as_mut() {
             let now = std::time::Instant::now();
             if *count != 0 {
+                BENCHMARK_PRESENT_SAMPLE.store(*count, Ordering::Release);
                 tracing::info!(
                     target: "victory_gpu::virtual_texture_benchmark",
                     present_sample = *count,

@@ -15,19 +15,25 @@ from pathlib import Path
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 FIELD = re.compile(r"\b([a-z_][a-z_0-9]*)=(\d+|true|false)\b")
 TARGET = "victory_gpu::virtual_texture_benchmark"
+GUEST_TARGET = "victory_hle::title_memory_accounting"
 
 
-def parse(text):
+def parse(text, *, guest_samples=None):
     samples, windows = {}, []
     for raw in text.splitlines():
         line = ANSI.sub("", raw)
-        if TARGET not in line:
+        guest_event = guest_samples is not None and GUEST_TARGET in line
+        if TARGET not in line and not guest_event:
             continue
         fields = {
             k: (v == "true" if v in ("true", "false") else int(v))
             for k, v in FIELD.findall(line)
         }
-        if "presentation interval" in line:
+        if guest_event:
+            sample = fields.get("present_sample")
+            if type(sample) is int and sample > 0 and fields.get("sample_valid") is True:
+                guest_samples.append(fields)
+        elif "presentation interval" in line:
             sample, ns = fields["present_sample"], fields["interval_ns"]
             if sample in samples or ns <= 0:
                 raise ValueError("duplicate sample or invalid interval; use one process per log")
@@ -50,7 +56,8 @@ def percentile(sorted_values, fraction):
 
 
 def summarize(text, bounds):
-    samples, windows = parse(text)
+    guest_samples = []
+    samples, windows = parse(text, guest_samples=guest_samples)
     first, last = bounds
     if first < min(samples) or last > max(samples) or first > last:
         raise ValueError("requested sample range is not fully captured")
@@ -68,6 +75,22 @@ def summarize(text, bounds):
         "max_frame_ms": values[-1] / 1e6,
         "complete_metric_windows": 0,
     }
+    guest_samples = [w for w in guest_samples if first <= w["present_sample"] <= last]
+    if guest_samples:
+        guest_fields = ("owned_section_capacity", "owned_section_committed", "owned_private_capacity",
+                        "owned_private_committed", "default_heap_logical_bytes", "tracked_subtotal")
+        for w in guest_samples:
+            if not all(type(w.get(field)) is int for field in guest_fields):
+                raise ValueError("incomplete guest ownership sample")
+            subtotal = w["owned_section_committed"] + w["owned_private_committed"] + w["default_heap_logical_bytes"]
+            if (w["owned_section_committed"] > w["owned_section_capacity"]
+                    or w["owned_private_committed"] > w["owned_private_capacity"]
+                    or w["tracked_subtotal"] != subtotal):
+                raise ValueError("inconsistent guest ownership sample")
+        result["guest_ownership_samples"] = len(guest_samples)
+        for field in guest_fields:
+            result["guest_" + field + "_max"] = max(w[field] for w in guest_samples)
+            result["guest_" + field + "_mean"] = statistics.mean(w[field] for w in guest_samples)
     selected = [
         (i, w) for i, w in enumerate(windows)
         if w["presents"] > 0

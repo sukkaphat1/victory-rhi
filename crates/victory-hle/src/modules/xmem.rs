@@ -3104,9 +3104,23 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             "the title asks how much memory it uses"
         );
         if title_memory::enabled() {
-            if let Some(owned) = title_memory::sample() {
+            #[cfg(feature = "diagnostics")]
+            let interval_before = victory_gpu::benchmark_present_sample();
+            let owned = title_memory::sample();
+            #[cfg(feature = "diagnostics")]
+            let present_sample = if interval_before != 0
+                && interval_before == victory_gpu::benchmark_present_sample() {
+                // The sample belongs to the interval still in progress.
+                // The parser requires that interval's closing present.
+                interval_before.saturating_add(1)
+            } else {
+                0
+            };
+            #[cfg(not(feature = "diagnostics"))]
+            let present_sample = 0;
+            if let Some(owned) = owned {
                 tracing::info!(target: "victory_hle::title_memory_accounting",
-                    sample_valid = true, owned_section_capacity = owned.section_capacity,
+                    sample_valid = true, present_sample, owned_section_capacity = owned.section_capacity,
                     owned_section_committed = owned.section_committed,
                     owned_private_capacity = owned.private_capacity,
                     owned_private_committed = owned.private_committed,
@@ -3116,7 +3130,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
                     "tracked guest memory subtotal; guest budget reporting unchanged");
             } else {
                 tracing::info!(target: "victory_hle::title_memory_accounting",
-                    sample_valid = false, "guest ownership sample unavailable");
+                    sample_valid = false, present_sample, "guest ownership sample unavailable");
             }
         }
     }

@@ -1,6 +1,6 @@
 """Independently authored synthetic logs; no rendering or game execution."""
 import unittest
-from virtual_texture_benchmark import summarize, parse, validate_comparison, TARGET
+from virtual_texture_benchmark import summarize, parse, validate_comparison, GUEST_TARGET, TARGET
 
 
 def sample(i, ns):
@@ -106,6 +106,30 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(result["private_card_cpu_commit_bytes_max"], 12288)
         self.assertEqual(result["private_card_cpu_commit_bytes_mean"], 8192)
         self.assertEqual(result["logical_staging_bytes_max"], 8192)
+
+    def test_guest_ownership_spot_samples_are_valid_and_inside_the_interval(self):
+        intervals = "\n".join(sample(i, 10_000_000) for i in range(1, 5))
+        header = f"{GUEST_TARGET}: sample_valid=true present_sample="
+        totals = (
+            " owned_section_capacity=8000 owned_section_committed=4000 "
+            "owned_private_capacity=6000 owned_private_committed=2000 "
+            "default_heap_logical_bytes=512 tracked_subtotal="
+        )
+        data = "\n".join([intervals, header + "0" + totals + "999",
+                          header + "1" + totals + "999",
+                          f"{GUEST_TARGET}: sample_valid=false present_sample=2",
+                          header + "3" + totals + "6512"])
+        result = summarize(data, (2, 4))
+        self.assertEqual(result["complete_metric_windows"], 0)
+        self.assertEqual(result["guest_ownership_samples"], 1)
+        self.assertEqual(result["guest_owned_section_committed_mean"], 4000)
+        self.assertEqual(result["guest_tracked_subtotal_max"], 6512)
+        self.assertNotIn("process_memory_samples", result)
+        self.assertNotIn("guest_ownership_samples", summarize(data, (2, 2)))
+        with self.assertRaises(ValueError):
+            summarize(data + "\n" + header + "4" + totals + "999", (2, 4))
+        with self.assertRaises(ValueError):
+            summarize(data + "\n" + header + "4", (2, 4))
 
     def test_private_reclaim_does_not_confuse_reservation_and_commit(self):
         data = "\n".join([sample(i, 10_000_000) for i in range(1, 201)] + [

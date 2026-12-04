@@ -121,6 +121,8 @@ mod texback;
 pub use host::on_failure;
 #[cfg(windows)]
 pub use host::{FenceLandingWait, pending_fence_landing};
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use host::benchmark_present_sample;
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).

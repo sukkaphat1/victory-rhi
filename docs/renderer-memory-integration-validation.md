@@ -70,6 +70,15 @@ describe logical prepared bytes as PCIe counters. Inspect image parity,
 debug-layer messages, device removal and recovery progress before accepting
 performance results. No gameplay measurements have been collected.
 
+With the title memory diagnostic and presentation benchmark both
+enabled, the parser reports valid guest ownership spot samples within
+the selected present range. The title's regular statistics call samples
+the ledger. The parser includes samples within a single observed
+presentation interval that also has a closing present. Use the sample
+count with its committed, reserved,
+default heap and tracked subtotal fields. Process and adapter memory
+remain separate measurements.
+
 ## Reproducible CPU-only validation
 
 From the source checkout, with the pinned Rust toolchain and dependencies
@@ -82,8 +91,8 @@ configurations, compiles the four library test executables with
 `scripts/memory_cpu_allowlist.json`, and executes only that explicit
 selection, in small groups with one test thread. It also runs the
 synthetic benchmark parser regressions. All cargo commands are locked
-and offline. The B125 manifest contains 347 selected Rust tests and
-the parser has 12 tests; this is not the complete native GPU suite.
+and offline. The B126 manifest contains 347 selected Rust tests and
+the parser has 13 tests. The native GPU suite requires separate validation.
 Do not broaden the selection by substring, module prefix or blanket
 test execution. Any new test must be reviewed for indirect native GPU
 initialization before adding it to the manifest.
