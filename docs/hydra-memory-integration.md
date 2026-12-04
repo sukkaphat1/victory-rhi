@@ -1,0 +1,59 @@
+# Hydra memory integration
+
+The objective is to combine the existing replacement renderer and virtual
+texture residency system with compatible Hydra memory improvements, without
+changing the original title files or sacrificing graphical accuracy.
+
+Reference: [VIctory-Hydra Stage 18, commit 60d36c7](https://github.com/ToLIManl/VIctory-Hydra/tree/60d36c72792e60643b6905947444af4ea98c0c58).
+Its root LICENSE is GPLv3 and its workspace declares GPL-3.0-or-later.
+That is a starting point for compatibility review, not a blanket audit of
+individual contributions, dependencies, or redistributed SDKs. The
+implementation below is an independent adaptation, not a wholesale merge.
+
+## Integrated experimental change
+
+`VICTORY_HYDRA_WINDOW_RECLAIM=1` opts into earlier retirement of unused
+duplicate card-buffer windows through the existing `shadow::let_go_idle`
+path. The default remains off. With known DXGI budget and elevated pressure,
+the candidate age is 20 seconds (and the original four-frame minimum); on
+cards with a budget no larger than 12 GiB the earlier threshold is 75%
+usage, and larger cards use the existing renderer room line. A stricter
+ordinary RAM retention policy is never lengthened. At most 128 MiB of
+additional logical window bytes are scheduled per sweep.
+
+Only an independent duplicate loose window with no declared shader writes,
+unknown-store retention, unsized use, dirty or sent ranges, readback or
+pending work, and exclusive current CPU and GPU backing ownership is
+eligible. Lock contention refuses the earlier path. Retirement follows the
+existing lifetime mechanism rather than directly freeing a live allocation.
+Original title backing remains available for reconstruction. Scheduled
+retirement bytes are not proof of physically returned RAM or VRAM.
+
+CPU tests cover the policy at 8, 12, 16 and 24 GiB budgets, unknown budgets,
+ordinary retention preservation, and exclusion decisions. Physical behavior,
+including older driver/device-loss risks from shorter window retention,
+remains unvalidated. Do not enable by default or claim Hydra's reported
+memory savings from this change.
+
+## Other Hydra techniques: compatibility status
+
+| Reference area | Current renderer integration decision |
+| --- | --- |
+| Read-only sparse CPU mirrors in `shadow.rs`, upload/send lifetime | High-priority candidate. Existing `Card::staging` is a persistently mapped D3D12 resource, not a private VirtualAlloc region. Decommit is invalid on that existing mapping. First establish explicit backing ownership, fallible recommit, source validity, and immutable fence-retained upload data for every consumer. Preserve full CPU mirrors for write/readback, unknown-store and unsupported paths. |
+| Discarding title texture pages | Withheld. The current virtual texture system requires exact live source bytes for later mip restoration and ordinary fallback. No discard of authoritative source pages until a separately proven lossless recovery contract exists. |
+| Mapped-view overflow and in-place buffers | Reconcile with existing native title ownership, section mapping, alias and reference rules. No default admission changes. |
+| Title-only memory accounting | Verify commit coverage and alias accounting independently; preserve real DXGI and host commit budgeting, and distinguish the guest's accounting from the renderer's physical budget. |
+| Remap history expansion | Hydra's sequence-based history is not the current renderer's drain-and-coalesce queue. Preserve the descriptor replacement contracts and investigate overflow correctness before adapting capacity. |
+| Storage/cache/decode and optional rendering settings | Review separately after the mandatory residency lifecycle is ready. Avoid proprietary dependencies and do not use image quality changes or frame generation as substitutes for native performance. |
+
+## Validation and integration
+
+The main renderer milestones, virtual residency feature and memory
+improvements must reconcile against the latest validated renderer branch.
+Keep unsupported paths ordinary, preserve source bytes, and leave the
+existing three virtual texture admission gates closed. CPU tests and
+compilation are prerequisites, not substitutes for real GPU validation.
+Compare identical scenes, settings and native frame rates with the
+experimental policies disabled and enabled; record memory usage, upload
+bandwidth, frame-time tails, visual correctness and device failures. No
+physical comparison has been performed for this change.

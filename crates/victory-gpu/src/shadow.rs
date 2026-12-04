@@ -3020,6 +3020,88 @@ pub(crate) fn window_use() -> [u64; 8] {
     out
 }
 
+// Independent adaptation of Hydra Stage 18's idle card-window recycling
+// (ToLIManl/VIctory-Hydra, 60d36c7). Do not change the baseline retention
+// policy or decommit the title's source backing. This experiment releases
+// only independently reconstructible, fully idle duplicate windows.
+fn hydra_window_reclaim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HYDRA_WINDOW_RECLAIM")
+        .is_some_and(|v| v == "1"))
+}
+
+fn hydra_window_idle_policy(memory: Option<[u64; 4]>, normal_ms: u64, room_line: u64) -> Option<u64> {
+    const SMALL_CARD: u64 = 12 << 30;
+    const EARLY_MS: u64 = 20_000;
+    let [budget, used, ..] = memory?;
+    if budget == 0 || normal_ms <= EARLY_MS || room_line == 0 { return None; }
+    // On small cards, start earlier when the working set grows; on
+    // larger cards use the renderer's own live pressure boundary.
+    let small_pressure = budget <= SMALL_CARD
+        && u128::from(used) * 4 >= u128::from(budget) * 3;
+    (small_pressure || used >= room_line).then_some(EARLY_MS)
+}
+
+fn hydra_idle_window_safe(window: bool, duplicate: bool, direct: bool,
+    written: bool, unknown_stores: bool, unsized_ask: bool, busy: bool,
+    staging_refs: u32) -> bool {
+    window && duplicate && !direct && !written && !unknown_stores
+        && !unsized_ask && !busy && staging_refs == 1
+}
+
+impl Shadow {
+    fn hydra_idle_window_ready(&self) -> bool {
+        let Some(card) = &self.card else { return false; };
+        // No lock is waited for while the registry is held. Keep the
+        // established pending->flights and dirty->sent lock order.
+        let Ok(pending) = self.pending.try_lock() else { return false; };
+        let Ok(flights) = self.flights.try_lock() else { return false; };
+        let Ok(dirty) = card.dirty.try_lock() else { return false; };
+        let Ok(sent) = card.sent.try_lock() else { return false; };
+        let Ok(before) = card.before.try_lock() else { return false; };
+        let busy = !pending.is_empty() || !flights.0.is_empty()
+            || !dirty.is_empty() || !sent.0.is_empty() || before.is_some()
+            || card.touched.load(Ordering::Acquire);
+        hydra_idle_window_safe(self.window, true,
+            self.direct || self.mapped || self.place.is_some(),
+            self.written.load(Ordering::Acquire), self.changes_only.load(Ordering::Acquire),
+            self.unsized_asks.load(Ordering::Acquire) != 0, busy,
+            crate::host::references(&card.staging))
+    }
+}
+
+#[test]
+fn cpu_b94_hydra_window_policy_scales_with_budget_without_extending_ram_retention() {
+    const GIB: u64 = 1 << 30;
+    for size in [8, 12, 16, 24] {
+        let budget = size * GIB;
+        let line = budget * 85 / 100;
+        let sample = |used| Some([budget, used, 0, 0]);
+        assert_eq!(hydra_window_idle_policy(sample(budget / 2), 300_000, line), None);
+        assert_eq!(hydra_window_idle_policy(sample(budget * 3 / 4), 300_000, line),
+            if size <= 12 { Some(20_000) } else { None });
+        assert_eq!(hydra_window_idle_policy(sample(line), 300_000, line), Some(20_000));
+        assert_eq!(hydra_window_idle_policy(sample(line), 10_000, line), None);
+    }
+    assert_eq!(hydra_window_idle_policy(None, 300_000, 1), None);
+    assert_eq!(hydra_window_idle_policy(Some([0, 1, 0, 0]), 300_000, 1), None);
+}
+
+#[test]
+fn cpu_b94_hydra_window_reclamation_excludes_every_unproved_source_or_owner() {
+    let safe = [true, true, false, false, false, false, false];
+    let check = |v: [bool; 7], refs| hydra_idle_window_safe(
+        v[0], v[1], v[2], v[3], v[4], v[5], v[6], refs);
+    assert!(check(safe, 1));
+    for i in 0..safe.len() {
+        let mut blocked = safe;
+        blocked[i] = !blocked[i];
+        assert!(!check(blocked, 1));
+    }
+    assert!(!check(safe, 0));
+    assert!(!check(safe, 2));
+}
+
 /// Lets go of the copies of windows outside buffers that nothing names any
 /// more. They were never freed, and the world's streaming keeps asking for
 /// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
@@ -3036,7 +3118,12 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
-    let gone: Vec<Arc<Shadow>> = {
+    // Query DXGI outside the registry lock, and only for the opt-in path.
+    let card_budget = if hydra_window_reclaim() {
+        crate::host::host_made().and_then(|h| h.video_memory())
+            .map(|memory| (memory, crate::resource::room_line(memory[0])))
+    } else { None };
+    let (gone, early_bytes): (Vec<Arc<Shadow>>, u64) = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
@@ -3044,17 +3131,35 @@ pub(crate) fn let_go_idle() {
             return;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let card_ms = card_budget.and_then(|(memory, line)|
+            hydra_window_idle_policy(Some(memory), idle_ms, line));
+        // Limit additional retirement work per sweep. Ordinary age-based
+        // cleanup is unchanged, and this counts scheduled, not freed bytes.
+        const EARLY_LIMIT: u64 = 128 << 20;
+        let mut early_bytes = 0u64;
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
+                if Arc::strong_count(s) != 1 { return false; }
+                let used = s.used.load(Ordering::Relaxed);
+                let normal = crate::host::long_ago(used, idle_ms, IDLE_FRAMES);
+                if normal { return crate::host::references(&s.buffer) == 1; }
+                let early = s.len != 0 && s.len <= EARLY_LIMIT.saturating_sub(early_bytes)
+                    && card_ms.is_some_and(|ms|
+                    crate::host::long_ago(used, ms, IDLE_FRAMES))
+                    && s.hydra_idle_window_ready()
+                    && Arc::strong_count(s) == 1
+                    && crate::host::references(&s.buffer) == 1;
+                if early { early_bytes += s.len; }
+                early
             })
             .map(|(key, _)| *key)
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        (idle.into_iter().filter_map(|key| map.remove(&key)).collect(), early_bytes)
     };
+    if early_bytes != 0 {
+        tracing::debug!(early_bytes, "early duplicate window retirement scheduled");
+    }
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
