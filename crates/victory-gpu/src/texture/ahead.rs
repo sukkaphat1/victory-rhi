@@ -644,11 +644,14 @@ fn collect_initial_quarantine() {
     }
 }
 
-/// The private DIRECT queue owns mapping, alias activation and state
-/// transitions. The COPY queue only touches a COMMON destination.
-/// Retain the whole chain until the final DIRECT restoration lands.
+/// The private preparation DIRECT queue owns mapping and alias
+/// activation. The COPY queue only touches a COMMON destination.
+/// Independent final DIRECT restoration can run on a separate queue
+/// without blocking preparation of the next disjoint native owner.
+/// Retain every queue until the final restoration lands.
 struct RestoreCopyHandoff {
     queue: ID3D12CommandQueue,
+    restore_queue: ID3D12CommandQueue,
     prepare: ClosedTransferList,
     restore: ClosedTransferList,
     prepared: ID3D12Fence,
@@ -665,6 +668,24 @@ enum RestoreCopyStep {
     WaitCopied,
     RestoreState,
     SignalComplete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestoreQueueRole {
+    Prepare,
+    Copy,
+    Restore,
+}
+
+fn restore_queue_role(step: RestoreCopyStep, separate_restore: bool) -> RestoreQueueRole {
+    use RestoreCopyStep::*;
+    match step {
+        Prepare | SignalPrepared => RestoreQueueRole::Prepare,
+        WaitPrepared | Copy | SignalCopied => RestoreQueueRole::Copy,
+        WaitCopied | RestoreState | SignalComplete => {
+            if separate_restore { RestoreQueueRole::Restore } else { RestoreQueueRole::Prepare }
+        }
+    }
 }
 
 fn send_restore_copy<E>(mut step: impl FnMut(RestoreCopyStep) -> Result<(), E>) -> Result<(), E> {
@@ -699,6 +720,33 @@ fn cpu_b99_in_place_copy_orders_mapping_activation_transfer_and_restoration() {
         assert_eq!(seen.as_slice(), &expected[..=i]);
     }
     assert!(!IN_PLACE_COPY_QUEUE);
+}
+
+#[test]
+fn cpu_b108_independent_restore_queue_never_blocks_next_mapping_preparation() {
+    use RestoreCopyStep::*;
+    use RestoreQueueRole as Q;
+    let mut per_queue = [Vec::new(), Vec::new(), Vec::new()];
+    // The real issue order is retained; only the final DIRECT operations
+    // are routed away from the preparation queue for disjoint owners.
+    for owner in [1, 2] {
+        send_restore_copy(|step| {
+            let queue = match restore_queue_role(step, true) {
+                Q::Prepare => 0, Q::Copy => 1, Q::Restore => 2
+            };
+            per_queue[queue].push((owner, step));
+            Ok::<(), ()>(())
+        }).unwrap();
+    }
+    assert_eq!(per_queue[0], vec![(1, Prepare), (1, SignalPrepared),
+        (2, Prepare), (2, SignalPrepared)]);
+    assert_eq!(per_queue[1], vec![(1, WaitPrepared), (1, Copy), (1, SignalCopied),
+        (2, WaitPrepared), (2, Copy), (2, SignalCopied)]);
+    assert_eq!(per_queue[2], vec![(1, WaitCopied), (1, RestoreState), (1, SignalComplete),
+        (2, WaitCopied), (2, RestoreState), (2, SignalComplete)]);
+    for step in [WaitCopied, RestoreState, SignalComplete] {
+        assert_eq!(restore_queue_role(step, false), Q::Prepare);
+    }
 }
 
 #[test]
@@ -1116,8 +1164,8 @@ impl InPlaceRestore {
         // All cross-queue objects are created before mapping or any
         // execution. A settled mandatory occurrence or an exclusive
         // quiescent restore permit may use this path. The existing private DIRECT path remains the fallback
-        // if this preflight fails. The queue lock serializes the entire
-        // mapping/prepare/COPY/restore chain.
+        // if this preflight fails. The queue lock serializes issue of
+        // each exact mapping/prepare/COPY/restore chain, not its execution.
         let private_transfer = if IN_PLACE_COPY_QUEUE && private_copy_requested() {
             (|| {
                 static COPY: OnceLock<Option<Queue>> = OnceLock::new();
@@ -1126,6 +1174,14 @@ impl InPlaceRestore {
                         Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default()
                     }).ok().map(|queue| Queue(Mutex::new(queue)))
                 }).as_ref()?.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let restore_queue = if BATCH_SUBMISSION_RESTORE {
+                    static RESTORE: OnceLock<Option<Queue>> = OnceLock::new();
+                    RESTORE.get_or_init(|| unsafe {
+                        host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                            Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default()
+                        }).ok().map(|queue| Queue(Mutex::new(queue)))
+                    }).as_ref()?.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                } else { queue.clone() };
                 let prepare = ClosedTransferList::record(&host.device, D3D12_COMMAND_LIST_TYPE_DIRECT, |list| {
                     unsafe {
                         if permit.changes_mapping() {
@@ -1150,7 +1206,7 @@ impl InPlaceRestore {
                 }).ok()?;
                 let prepared = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()? };
                 let copied = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()? };
-                Some((transfer, RestoreCopyHandoff { queue: copy_queue, prepare, restore, prepared, copied }))
+                Some((transfer, RestoreCopyHandoff { queue: copy_queue, restore_queue, prepare, restore, prepared, copied }))
             })()
         } else { None };
         // Restore the same tracked state before signalling. No other
@@ -1196,15 +1252,20 @@ impl InPlaceRestore {
             signalled: false, began: std::time::Instant::now() };
         flight.signalled = if let Some(handoff) = &flight.handoff {
             send_restore_copy(|step| unsafe {
+                let target = match restore_queue_role(step, BATCH_SUBMISSION_RESTORE) {
+                    RestoreQueueRole::Prepare => &*queue,
+                    RestoreQueueRole::Copy => &handoff.queue,
+                    RestoreQueueRole::Restore => &handoff.restore_queue,
+                };
                 match step {
-                    RestoreCopyStep::Prepare => queue.ExecuteCommandLists(&[Some(handoff.prepare.list.clone())]),
-                    RestoreCopyStep::SignalPrepared => queue.Signal(&handoff.prepared, 1)?,
-                    RestoreCopyStep::WaitPrepared => handoff.queue.Wait(&handoff.prepared, 1)?,
-                    RestoreCopyStep::Copy => handoff.queue.ExecuteCommandLists(&[Some(flight._command.list.clone())]),
-                    RestoreCopyStep::SignalCopied => handoff.queue.Signal(&handoff.copied, 1)?,
-                    RestoreCopyStep::WaitCopied => queue.Wait(&handoff.copied, 1)?,
-                    RestoreCopyStep::RestoreState => queue.ExecuteCommandLists(&[Some(handoff.restore.list.clone())]),
-                    RestoreCopyStep::SignalComplete => queue.Signal(&flight.fence, 1)?,
+                    RestoreCopyStep::Prepare => target.ExecuteCommandLists(&[Some(handoff.prepare.list.clone())]),
+                    RestoreCopyStep::SignalPrepared => target.Signal(&handoff.prepared, 1)?,
+                    RestoreCopyStep::WaitPrepared => target.Wait(&handoff.prepared, 1)?,
+                    RestoreCopyStep::Copy => target.ExecuteCommandLists(&[Some(flight._command.list.clone())]),
+                    RestoreCopyStep::SignalCopied => target.Signal(&handoff.copied, 1)?,
+                    RestoreCopyStep::WaitCopied => target.Wait(&handoff.copied, 1)?,
+                    RestoreCopyStep::RestoreState => target.ExecuteCommandLists(&[Some(handoff.restore.list.clone())]),
+                    RestoreCopyStep::SignalComplete => target.Signal(&flight.fence, 1)?,
                 }
                 Ok::<(), windows::core::Error>(())
             }).is_ok()

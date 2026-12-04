@@ -194,3 +194,14 @@ The removed logical owners are not a physical memory receipt. A new
 OS sample, successful allocation and existing exact source/descriptor
 proofs are required. Failed recovery remains fail-closed, and the
 global speculative upload cooldown is never cleared.
+
+B108 separates the final DIRECT state-restoration queue from the DIRECT
+mapping/preparation queue when the grouped COPY path is admitted. This
+removes the explicit wait on the prior COPY operation from subsequent
+independent preparation work. Each transfer retains all three queues,
+command lists, mapping permit, immutable source and three exact fence
+proofs through completion or quarantine. All queue creation occurs
+before mapping; DIRECT fallback remains pre-issue only. The existing
+exclusive native permits prohibit overlap on the same owner. The
+grouped and COPY admission constants remain hard false; CPU coverage
+checks issue ordering and queue routing, not actual hardware overlap.
