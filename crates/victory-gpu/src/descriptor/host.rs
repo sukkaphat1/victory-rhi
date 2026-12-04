@@ -606,6 +606,9 @@ pub(crate) struct HostHeap {
     /// other memory there makes stale, and which to look at again when the
     /// runtime maps, unmaps or writes memory ([`remapped`]).
     placed: std::sync::Arc<Mutex<Spans>>,
+    // An independent watermark for the optional shared remap journal.
+    // The cursor is held until this heap has queued all affected slots.
+    remap_seen: Mutex<u64>,
     /// The slots that may be in `placed` (a slot noted there is put here
     /// under its lock, and taken out when it is forgotten there; a slot
     /// another's view made stale stays, which says only "may"): a write of
@@ -1391,6 +1394,171 @@ pub(crate) fn page_written(at: usize, len: usize) {
 /// texture pass last took the ranges ([`remapped`]).
 static REMAPPED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
+// Hydra stage18 identifies a real problem in the old one-consumer,
+// lossy remap queue. Use a bounded, independently implemented journal
+// without changing descriptor ownership or the title's mapped bytes.
+const REMAP_HISTORY_LIMIT: usize = 1 << 18;
+static REMAP_HISTORY: Mutex<RemapHistory> = Mutex::new(RemapHistory::new());
+
+fn remap_history_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HYDRA_REMAP_HISTORY").is_some_and(|v| v == "1"))
+}
+
+#[derive(Clone, Copy)]
+struct RemapEvent {
+    seq: u64,
+    start: u64,
+    end: u64,
+}
+
+struct RemapHistory {
+    events: std::collections::VecDeque<RemapEvent>,
+    latest: u64,
+    observed: u64,
+    lost_through: u64,
+    exhausted: bool,
+}
+
+impl RemapHistory {
+    const fn new() -> Self {
+        Self { events: std::collections::VecDeque::new(), latest: 0,
+            observed: 0, lost_through: 0, exhausted: false }
+    }
+
+    /// Returns how many entries were lost. Coalesce only the suffix no
+    /// reader has observed; otherwise a reader could miss the extension.
+    fn record(&mut self, mut start: u64, mut end: u64, limit: usize) -> u64 {
+        if start >= end { return 0; }
+        let Some(seq) = self.latest.checked_add(1) else {
+            self.exhausted = true;
+            return 1;
+        };
+        self.latest = seq;
+        if limit == 0 {
+            self.lost_through = seq;
+            return 1;
+        }
+        // Mapping notifications from multiple producers can interleave.
+        // Search only a short unpublished tail; do not sort the entire
+        // journal while the runtime holds its own memory locks.
+        let floor = self.events.len().saturating_sub(8);
+        for i in (floor..self.events.len()).rev() {
+            let prior = self.events[i];
+            if prior.seq <= self.observed { break; }
+            if prior.start <= end && start <= prior.end {
+                start = start.min(prior.start);
+                end = end.max(prior.end);
+                self.events.remove(i);
+            }
+        }
+        let mut lost = 0;
+        while self.events.len() >= limit {
+            let first = self.events.pop_front().expect("nonempty bounded remap journal");
+            self.lost_through = self.lost_through.max(first.seq);
+            lost += 1;
+        }
+        if self.events.try_reserve(1).is_err() {
+            self.lost_through = seq;
+            return lost + 1;
+        }
+        self.events.push_back(RemapEvent { seq, start, end });
+        lost
+    }
+
+    fn pending(&self, cursor: u64) -> bool {
+        self.exhausted || cursor != self.latest
+    }
+
+    /// None is an explicit full-rescan obligation, never "no changes".
+    /// Capture a watermark under the producer lock; commit the reader's
+    /// cursor only after its own placed texture slots are made due.
+    fn snapshot(&mut self, cursor: u64) -> (u64, Option<Vec<(u64, u64)>>) {
+        self.observed = self.latest;
+        let end = self.latest;
+        if self.exhausted || cursor < self.lost_through || cursor > end {
+            return (end, None);
+        }
+        let first = self.events.partition_point(|event| event.seq <= cursor);
+        let mut ranges = Vec::new();
+        if ranges.try_reserve(self.events.len() - first).is_err() {
+            return (end, None);
+        }
+        ranges.extend(self.events.iter().skip(first).map(|e| (e.start, e.end)));
+        (end, Some(ranges))
+    }
+}
+
+#[test]
+fn cpu_b97_remap_journal_independent_readers_do_not_lose_extensions() {
+    let mut history = RemapHistory::new();
+    assert_eq!(history.record(10, 20, 4), 0);
+    assert_eq!(history.record(0, 10, 4), 0);
+    let (first, ranges) = history.snapshot(0);
+    assert_eq!(ranges, Some(vec![(0, 20)]));
+    assert_eq!(history.record(20, 30, 4), 0);
+    assert!(history.pending(first));
+    let (second, ranges) = history.snapshot(first);
+    assert_eq!(ranges, Some(vec![(20, 30)]));
+    assert!(!history.pending(second));
+    assert_eq!(history.snapshot(0), (second, Some(vec![(0, 20), (20, 30)])));
+    assert_eq!(history.snapshot(second), (second, Some(vec![])));
+}
+
+#[test]
+fn cpu_b97_remap_journal_overflow_requires_laggard_rescan() {
+    let mut history = RemapHistory::new();
+    assert_eq!(history.record(1, 2, 2), 0);
+    let (first, _) = history.snapshot(0);
+    assert_eq!(history.record(4, 5, 2), 0);
+    assert_eq!(history.record(7, 8, 2), 1);
+    assert_eq!(history.snapshot(0), (3, None));
+    assert_eq!(history.snapshot(first), (3, Some(vec![(4, 5), (7, 8)])));
+    assert_eq!(history.record(12, 12, 2), 0);
+    assert_eq!(history.latest, 3);
+    history.latest = u64::MAX;
+    assert_eq!(history.record(1, 2, 2), 1);
+    assert!(history.pending(u64::MAX));
+    assert_eq!(history.snapshot(u64::MAX), (u64::MAX, None));
+}
+
+#[test]
+fn cpu_b97_interleaved_unpublished_ranges_compact_without_losing_coverage() {
+    let mut history = RemapHistory::new();
+    for n in 0..128 {
+        assert_eq!(history.record(n*16, (n+1)*16, 2), 0);
+        assert_eq!(history.record(8192+n*16, 8192+(n+1)*16, 2), 0);
+    }
+    let (seen, ranges) = history.snapshot(0);
+    assert_eq!(seen, 256);
+    assert_eq!(ranges, Some(vec![(0, 2048), (8192, 10240)]));
+    assert_eq!(history.record(2048, 2064, 2), 1);
+    assert_eq!(history.snapshot(seen).1, Some(vec![(2048, 2064)]));
+    assert_eq!(history.snapshot(0).1, None);
+}
+
+fn remap_slots(placed: &Spans, ranges: Option<&[(u64, u64)]>) -> Vec<u32> {
+    match ranges {
+        Some(ranges) => ranges.iter().flat_map(|&(start,end)| placed.slots_in(start,end)).collect(),
+        // A lost journal range could overlap any existing placed slot.
+        // Requeue rather than assuming stale content is still valid.
+        None => placed.by_slot.keys().copied().collect(),
+    }
+}
+
+#[test]
+fn cpu_b97_remap_overflow_rescan_covers_every_current_placed_slot() {
+    let mut spans = Spans::default();
+    spans.note(3, 0x1000, 0x2000, true);
+    spans.note(8, 0x5000, 0x7000, true);
+    assert_eq!(remap_slots(&spans, Some(&[(0x5000, 0x5100)])), vec![8]);
+    let mut full = remap_slots(&spans, None);
+    full.sort_unstable();
+    assert_eq!(full, vec![3, 8]);
+    spans.forget(3);
+    assert_eq!(remap_slots(&spans, None), vec![8]);
+}
+
 /// The lowest start and the highest end of any span of [`Spans`] so far
 /// (the start is `u64::MAX` until there is one): what the runtime does to
 /// memory outside is none of the texture pass's business.
@@ -1432,6 +1600,13 @@ pub(crate) fn remapped(at: usize, len: usize) {
     const MOST: usize = 1 << 15;
     let (start, end) = (at as u64, at.saturating_add(len) as u64);
     if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
+        return;
+    }
+    if remap_history_on() {
+        let mut history = REMAP_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+        STALE[1].fetch_add(1, Relaxed);
+        let lost = history.record(start, end, REMAP_HISTORY_LIMIT);
+        STALE[2].fetch_add(lost, Relaxed);
         return;
     }
     let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
@@ -2720,6 +2895,9 @@ impl HostHeap {
                 spans
             },
             spanned: Slots::new((count + extra) as usize),
+            remap_seen: Mutex::new(if remap_history_on() {
+                REMAP_HISTORY.lock().unwrap_or_else(|e| e.into_inner()).latest
+            } else { 0 }),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -3029,7 +3207,11 @@ impl HostHeap {
     pub(crate) fn texture_news(&self) -> (u64, bool) {
         let writes = self.queue(super::queue_site::OTHER).writes;
         let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
+        let remaps = if self.sampler { false } else if remap_history_on() {
+            let seen = self.remap_seen.lock().unwrap_or_else(|e| e.into_inner());
+            REMAP_HISTORY.lock().unwrap_or_else(|e| e.into_inner()).pending(*seen)
+        } else { noted(&REMAPPED) };
+        (writes, remaps || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
     }
 
     /// Every title slot of the queue that is due at `frame`, and whether
@@ -3118,6 +3300,28 @@ impl HostHeap {
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         self.texture_slots_page_written(frame);
+        if remap_history_on() {
+            if self.sampler { return 0; }
+            let mut seen = self.remap_seen.lock().unwrap_or_else(|e| e.into_inner());
+            let (watermark, mut ranges) = {
+                let mut history = REMAP_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+                if !history.pending(*seen) { return 0; }
+                history.snapshot(*seen)
+            };
+            if let Some(ranges) = ranges.as_mut() { join(ranges); }
+            let mut slots = {
+                let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+                remap_slots(&placed, ranges.as_deref())
+            };
+            slots.sort_unstable();
+            slots.dedup();
+            slots.retain(|&slot| !self.tabled_lately(slot, frame));
+            let mut textures = self.queue(super::queue_site::MADE_DUE);
+            for &slot in &slots { textures.changed(slot, frame, frame + 1); }
+            *seen = watermark;
+            STALE[3].fetch_add(slots.len() as u64, Relaxed);
+            return slots.len();
+        }
         let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
         if ranges.is_empty() {
             return 0;
