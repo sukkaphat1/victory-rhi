@@ -3,7 +3,7 @@
 //! The native allocator remains authoritative. No host heap call runs with
 //! our ledger locked; a missing observation cannot authorize a budget
 //! reduction. Requested bytes are not heap commitment, and direct Rtl/CRT
-//! or unwrapped native callers are not implied by this coverage.
+//! or unwrapped native callers are not implied by the Win32 coverage.
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
@@ -176,10 +176,17 @@ fn ledger() -> &'static Mutex<Ledger> {
     LEDGER.get_or_init(|| Mutex::new(Ledger::default()))
 }
 
-fn book<T>(f: impl FnOnce(&mut Ledger) -> T) -> T {
+fn book_on<T>(ledger: &Mutex<Ledger>, f: impl FnOnce(&mut Ledger) -> T) -> T {
     // Bookkeeping must not alter even the incoming native last-error value.
     let error = unsafe { GetLastError() };
-    let result = f(&mut ledger().lock().unwrap_or_else(|e| e.into_inner()));
+    let result = f(&mut ledger.lock().unwrap_or_else(|e| e.into_inner()));
+    unsafe { SetLastError(error) };
+    result
+}
+
+fn book<T>(f: impl FnOnce(&mut Ledger) -> T) -> T {
+    let error = unsafe { GetLastError() };
+    let result = book_on(ledger(), f);
     unsafe { SetLastError(error) };
     result
 }
@@ -240,6 +247,321 @@ pub(super) fn exports() -> [crate::HleExport; 5] {
         crate::HleExport { name: "HeapDestroy", address: destroy as *const () as usize },
     ]
 }
+
+// The native Windows 8+ RtlFreeHeap return is LOGICAL (32 bits).
+// RtlDestroyHeap returns NULL on success, not a Win32 BOOL.
+// RtlReAllocateHeap follows the native phnt signature. No CRT or
+// kernel32 translation is performed on these guest import calls.
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn RtlCreateHeap(flags: u32, base: *const c_void, reserve: usize, commit: usize,
+        lock: *const c_void, parameters: *const c_void) -> *mut c_void;
+    fn RtlAllocateHeap(heap: *const c_void, flags: u32, bytes: usize) -> *mut c_void;
+    fn RtlReAllocateHeap(heap: *const c_void, flags: u32, old: *const c_void, bytes: usize) -> *mut c_void;
+    fn RtlFreeHeap(heap: *const c_void, flags: u32, ptr: *const c_void) -> u32;
+    fn RtlDestroyHeap(heap: *const c_void) -> *mut c_void;
+}
+
+extern "system" fn rtl_create(flags: u32, base: *const c_void, reserve: usize, commit: usize,
+    lock: *const c_void, parameters: *const c_void) -> *mut c_void {
+    book(Ledger::begin_create);
+    let heap = unsafe { RtlCreateHeap(flags, base, reserve, commit, lock, parameters) };
+    book(|l| l.finish_create(heap as usize, flags));
+    heap
+}
+
+extern "system" fn rtl_alloc(heap: *const c_void, flags: u32, bytes: usize) -> *mut c_void {
+    let ticket = book(|l| l.begin(heap as usize, flags, Op::Alloc));
+    let ptr = unsafe { RtlAllocateHeap(heap, flags, bytes) };
+    if let Some(ticket) = ticket {
+        book(|l| l.finish(ticket, !ptr.is_null(), ptr as usize, bytes));
+    }
+    ptr
+}
+
+extern "system" fn rtl_realloc(heap: *const c_void, flags: u32, old: *const c_void, bytes: usize) -> *mut c_void {
+    let ticket = book(|l| l.begin(heap as usize, flags, Op::Realloc(old as usize)));
+    let ptr = unsafe { RtlReAllocateHeap(heap, flags, old, bytes) };
+    if let Some(ticket) = ticket {
+        book(|l| l.finish(ticket, !ptr.is_null(), ptr as usize, bytes));
+    }
+    ptr
+}
+
+extern "system" fn rtl_free(heap: *const c_void, flags: u32, ptr: *const c_void) -> u32 {
+    let ticket = book(|l| l.begin(heap as usize, flags, Op::Free(ptr as usize)));
+    let result = unsafe { RtlFreeHeap(heap, flags, ptr) };
+    if let Some(ticket) = ticket {
+        book(|l| l.finish(ticket, result != 0, 0, 0));
+    }
+    result
+}
+
+extern "system" fn rtl_destroy(heap: *const c_void) -> *mut c_void {
+    let ticket = book(|l| l.begin(heap as usize, 0, Op::Destroy));
+    let result = unsafe { RtlDestroyHeap(heap) };
+    if let Some(ticket) = ticket {
+        book(|l| l.finish(ticket, result.is_null(), 0, 0));
+    }
+    result
+}
+
+pub(super) fn rtl_exports() -> [crate::HleExport; 5] {
+    [
+        crate::HleExport { name: "RtlCreateHeap", address: rtl_create as *const () as usize },
+        crate::HleExport { name: "RtlAllocateHeap", address: rtl_alloc as *const () as usize },
+        crate::HleExport { name: "RtlReAllocateHeap", address: rtl_realloc as *const () as usize },
+        crate::HleExport { name: "RtlFreeHeap", address: rtl_free as *const () as usize },
+        crate::HleExport { name: "RtlDestroyHeap", address: rtl_destroy as *const () as usize },
+    ]
+}
+
+// UCRT is a different observation boundary: its allocations may be backed
+// by a native heap, and aligned pointers may not name the underlying block.
+// Never add these requested bytes to the native heap or committed subtotal.
+mod crt {
+    use super::*;
+
+    const NORMAL: usize = 1;
+    const ALIGNED: usize = 2;
+    static BOOK: OnceLock<Mutex<Ledger>> = OnceLock::new();
+    static API: OnceLock<Option<Api>> = OnceLock::new();
+
+    type P = *mut c_void;
+    struct Api {
+        malloc: unsafe extern "C" fn(usize) -> P,
+        calloc: unsafe extern "C" fn(usize, usize) -> P,
+        realloc: unsafe extern "C" fn(P, usize) -> P,
+        recalloc: unsafe extern "C" fn(P, usize, usize) -> P,
+        expand: unsafe extern "C" fn(P, usize) -> P,
+        free: unsafe extern "C" fn(P),
+        aligned_malloc: unsafe extern "C" fn(usize, usize) -> P,
+        aligned_realloc: unsafe extern "C" fn(P, usize, usize) -> P,
+        aligned_recalloc: unsafe extern "C" fn(P, usize, usize, usize) -> P,
+        aligned_offset_malloc: unsafe extern "C" fn(usize, usize, usize) -> P,
+        aligned_offset_realloc: unsafe extern "C" fn(P, usize, usize, usize) -> P,
+        aligned_offset_recalloc: unsafe extern "C" fn(P, usize, usize, usize, usize) -> P,
+        aligned_free: unsafe extern "C" fn(P),
+        errno: unsafe extern "C" fn() -> *mut i32,
+        doserrno: unsafe extern "C" fn() -> *mut u32,
+    }
+
+    fn api() -> Option<&'static Api> {
+        API.get_or_init(|| {
+            // Resolve the actual System32 provider before advertising any
+            // of these imports. Never substitute another CRT's allocator.
+            macro_rules! host {
+                ($name:literal) => {
+                    unsafe { std::mem::transmute(crate::host::function("ucrtbase.dll", $name)?) }
+                };
+            }
+            Some(Api {
+                malloc: host!("malloc"), calloc: host!("calloc"),
+                realloc: host!("realloc"), recalloc: host!("_recalloc"),
+                expand: host!("_expand"), free: host!("free"),
+                aligned_malloc: host!("_aligned_malloc"), aligned_realloc: host!("_aligned_realloc"),
+                aligned_recalloc: host!("_aligned_recalloc"),
+                aligned_offset_malloc: host!("_aligned_offset_malloc"),
+                aligned_offset_realloc: host!("_aligned_offset_realloc"),
+                aligned_offset_recalloc: host!("_aligned_offset_recalloc"),
+                aligned_free: host!("_aligned_free"),
+                errno: host!("_errno"), doserrno: host!("__doserrno"),
+            })
+        }).as_ref()
+    }
+
+    fn book<T>(f: impl FnOnce(&mut Ledger) -> T) -> T {
+        let error = unsafe { GetLastError() };
+        let a = api().expect("registered UCRT provider");
+        // The actual CRT's thread-local error locations, not a Rust or
+        // another CRT's errno. No heap call occurs inside the ledger lock.
+        let errno = unsafe { (a.errno)() };
+        let doserrno = unsafe { (a.doserrno)() };
+        let e = (!errno.is_null()).then(|| unsafe { errno.read() });
+        let d = (!doserrno.is_null()).then(|| unsafe { doserrno.read() });
+        let result = book_on(BOOK.get_or_init(|| Mutex::new(Ledger::default())), |l| {
+            if e.is_none() || d.is_none() { l.invalid = true; }
+            f(l)
+        });
+        unsafe {
+            if let Some(e) = e { errno.write(e); }
+            if let Some(d) = d { doserrno.write(d); }
+            SetLastError(error);
+        }
+        result
+    }
+
+    fn allocate(family: usize, bytes: Option<usize>, make: impl FnOnce() -> P) -> P {
+        let ticket = book(|l| l.begin(family, 0, Op::Alloc));
+        let ptr = make();
+        if let Some(ticket) = ticket {
+            book(|l| {
+                if !ptr.is_null() && bytes.is_none() { l.invalid = true; }
+                l.finish(ticket, !ptr.is_null(), ptr as usize, bytes.unwrap_or(0));
+            });
+        }
+        ptr
+    }
+
+    fn resize(family: usize, old: P, bytes: Option<usize>, frees_zero: bool,
+        make: impl FnOnce() -> P) -> P {
+        if old.is_null() {
+            return allocate(family, bytes, make);
+        }
+        // CRT realloc(p, 0) frees p. HeapReAlloc(p, 0) does not have
+        // that contract. _expand is also not a free operation.
+        let releases = frees_zero && bytes == Some(0);
+        let op = if releases { Op::Free(old as usize) } else { Op::Realloc(old as usize) };
+        let ticket = book(|l| l.begin(family, 0, op));
+        let ptr = make();
+        if let Some(ticket) = ticket {
+            book(|l| {
+                if (releases && !ptr.is_null()) || (!ptr.is_null() && bytes.is_none()) {
+                    l.invalid = true;
+                }
+                l.finish(ticket, releases || !ptr.is_null(), ptr as usize, bytes.unwrap_or(0));
+            });
+        }
+        ptr
+    }
+
+    fn release(family: usize, ptr: P, free: impl FnOnce()) {
+        // free(NULL) is a no-op, not evidence of a missing allocation.
+        let ticket = if ptr.is_null() { None } else {
+            book(|l| l.begin(family, 0, Op::Free(ptr as usize)))
+        };
+        free();
+        if let Some(ticket) = ticket {
+            book(|l| l.finish(ticket, true, 0, 0));
+        }
+    }
+
+    fn alignment_valid(bytes: Option<usize>, align: usize, offset: usize) -> bool {
+        align.is_power_of_two() && bytes.is_some_and(|n| offset == 0 || offset < n)
+    }
+
+    fn resize_aligned(old: P, bytes: Option<usize>, align: usize, offset: usize,
+        make: impl FnOnce() -> P) -> P {
+        // Invalid arguments can return through a user invalid-parameter
+        // handler without freeing a zero-sized request. Do not infer it.
+        if !alignment_valid(bytes, align, offset) || (!old.is_null() && bytes == Some(0)) {
+            // We cannot prove the supplied alignment/offset matches the
+            // original allocation. A zero-size NULL result alone cannot
+            // distinguish release from an invalid-parameter refusal.
+            book(|l| l.invalid = true);
+            return make();
+        }
+        resize(ALIGNED, old, bytes, true, make)
+    }
+
+    extern "C" fn malloc(bytes: usize) -> P {
+        allocate(NORMAL, Some(bytes), || unsafe { (api().unwrap().malloc)(bytes) })
+    }
+    extern "C" fn calloc(n: usize, bytes: usize) -> P {
+        allocate(NORMAL, n.checked_mul(bytes), || unsafe { (api().unwrap().calloc)(n, bytes) })
+    }
+    extern "C" fn realloc(old: P, bytes: usize) -> P {
+        resize(NORMAL, old, Some(bytes), true, || unsafe { (api().unwrap().realloc)(old, bytes) })
+    }
+    extern "C" fn recalloc(old: P, n: usize, bytes: usize) -> P {
+        resize(NORMAL, old, n.checked_mul(bytes), true, || unsafe { (api().unwrap().recalloc)(old, n, bytes) })
+    }
+    extern "C" fn expand(old: P, bytes: usize) -> P {
+        resize(NORMAL, old, Some(bytes), false, || unsafe { (api().unwrap().expand)(old, bytes) })
+    }
+    extern "C" fn free(ptr: P) {
+        release(NORMAL, ptr, || unsafe { (api().unwrap().free)(ptr) });
+    }
+    extern "C" fn aligned_malloc(bytes: usize, align: usize) -> P {
+        allocate(ALIGNED, Some(bytes), || unsafe { (api().unwrap().aligned_malloc)(bytes, align) })
+    }
+    extern "C" fn aligned_realloc(old: P, bytes: usize, align: usize) -> P {
+        resize_aligned(old, Some(bytes), align, 0, || unsafe { (api().unwrap().aligned_realloc)(old, bytes, align) })
+    }
+    extern "C" fn aligned_recalloc(old: P, n: usize, bytes: usize, align: usize) -> P {
+        resize_aligned(old, n.checked_mul(bytes), align, 0, || unsafe { (api().unwrap().aligned_recalloc)(old, n, bytes, align) })
+    }
+    extern "C" fn aligned_offset_malloc(bytes: usize, align: usize, offset: usize) -> P {
+        allocate(ALIGNED, Some(bytes), || unsafe { (api().unwrap().aligned_offset_malloc)(bytes, align, offset) })
+    }
+    extern "C" fn aligned_offset_realloc(old: P, bytes: usize, align: usize, offset: usize) -> P {
+        resize_aligned(old, Some(bytes), align, offset, || unsafe { (api().unwrap().aligned_offset_realloc)(old, bytes, align, offset) })
+    }
+    extern "C" fn aligned_offset_recalloc(old: P, n: usize, bytes: usize, align: usize, offset: usize) -> P {
+        resize_aligned(old, n.checked_mul(bytes), align, offset, || unsafe { (api().unwrap().aligned_offset_recalloc)(old, n, bytes, align, offset) })
+    }
+    extern "C" fn aligned_free(ptr: P) {
+        release(ALIGNED, ptr, || unsafe { (api().unwrap().aligned_free)(ptr) });
+    }
+
+    pub(super) fn sample() -> Option<Sample> {
+        api()?;
+        BOOK.get_or_init(|| Mutex::new(Ledger::default())).try_lock().ok()?.sample()
+    }
+
+    pub(super) fn exports() -> Option<Vec<crate::HleExport>> {
+        api()?;
+        macro_rules! export {
+            ($name:literal, $f:ident) => { crate::HleExport { name: $name, address: $f as *const () as usize } };
+        }
+        Some(vec![
+            export!("malloc", malloc), export!("calloc", calloc), export!("realloc", realloc),
+            export!("_recalloc", recalloc), export!("_expand", expand), export!("free", free),
+            export!("_aligned_malloc", aligned_malloc), export!("_aligned_realloc", aligned_realloc),
+            export!("_aligned_recalloc", aligned_recalloc), export!("_aligned_offset_malloc", aligned_offset_malloc),
+            export!("_aligned_offset_realloc", aligned_offset_realloc),
+            export!("_aligned_offset_recalloc", aligned_offset_recalloc), export!("_aligned_free", aligned_free),
+        ])
+    }
+
+    #[test]
+    fn cpu_b140_crt_zero_resize_and_aligned_roundtrip() {
+        let a = api().unwrap();
+        let before = sample().unwrap();
+        unsafe { (a.errno)().write(42); (a.doserrno)().write(43); SetLastError(44); }
+        book(|_| {});
+        assert_eq!(unsafe { (a.errno)().read() }, 42);
+        assert_eq!(unsafe { (a.doserrno)().read() }, 43);
+        assert_eq!(unsafe { GetLastError() }, 44);
+        let p = calloc(4, 16);
+        assert!(!p.is_null());
+        assert!(unsafe { std::slice::from_raw_parts(p.cast::<u8>(), 64) }.iter().all(|&b| b == 0));
+        unsafe { p.cast::<u8>().write_bytes(7, 64); }
+        let p = recalloc(p, 8, 16);
+        assert!(!p.is_null());
+        let data = unsafe { std::slice::from_raw_parts(p.cast::<u8>(), 128) };
+        assert!(data[..64].iter().all(|&b| b == 7));
+        assert!(data[64..].iter().all(|&b| b == 0));
+        assert_eq!(sample().unwrap().logical_bytes, before.logical_bytes + 128);
+        assert!(realloc(p, 0).is_null());
+        let p = aligned_offset_malloc(128, 64, 16);
+        assert!(!p.is_null());
+        assert_eq!((p as usize + 16) % 64, 0);
+        let p = aligned_offset_recalloc(p, 2, 128, 64, 16);
+        assert!(!p.is_null());
+        assert_eq!((p as usize + 16) % 64, 0);
+        assert_eq!(sample().unwrap().logical_bytes, before.logical_bytes + 256);
+        aligned_free(p);
+        free(std::ptr::null_mut());
+        assert_eq!(sample().unwrap(), before);
+    }
+
+    #[test]
+    fn cpu_b140_crt_failed_resize_preserves_ownership() {
+        let before = sample().unwrap();
+        let ptr = malloc(24);
+        assert!(!ptr.is_null());
+        // Exercise the actual resize bookkeeping without asking the native
+        // allocator for an enormous block or invoking an invalid handler.
+        assert!(resize(NORMAL, ptr, Some(48), true, std::ptr::null_mut).is_null());
+        assert_eq!(sample().unwrap().logical_bytes, before.logical_bytes + 24);
+        free(ptr);
+        assert_eq!(sample().unwrap(), before);
+    }
+}
+
+pub(super) fn crt_sample() -> Option<Sample> { crt::sample() }
+pub(super) fn crt_exports() -> Option<Vec<crate::HleExport>> { crt::exports() }
 
 #[cfg(test)]
 mod tests {
@@ -320,6 +642,27 @@ mod tests {
         assert_eq!(sample().unwrap().logical_bytes, before.logical_bytes + 128);
         assert_ne!(free(heap, 0, next), 0);
         assert_ne!(destroy(heap), 0);
+        assert_eq!(sample().unwrap(), before);
+    }
+
+    #[test]
+    fn cpu_b140_win32_and_rtl_share_exact_heap_ownership() {
+        let before = sample().unwrap();
+        let heap = rtl_create(2, std::ptr::null(), 0, 0, std::ptr::null(), std::ptr::null());
+        assert!(!heap.is_null());
+        let ptr = alloc(heap, 0, 48);
+        assert!(!ptr.is_null());
+        unsafe { ptr.cast::<u8>().write_bytes(0x37, 48) };
+        let ptr = rtl_realloc(heap, 0, ptr, 96);
+        assert!(!ptr.is_null());
+        assert!(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), 48) }
+            .iter().all(|&byte| byte == 0x37));
+        assert_eq!(sample().unwrap().logical_bytes, before.logical_bytes + 96);
+        assert_ne!(rtl_free(heap, 0, ptr), 0);
+        let ptr = rtl_alloc(heap, 0, 32);
+        assert!(!ptr.is_null());
+        assert_ne!(free(heap, 0, ptr), 0);
+        assert!(rtl_destroy(heap).is_null());
         assert_eq!(sample().unwrap(), before);
     }
 }

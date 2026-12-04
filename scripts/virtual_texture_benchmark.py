@@ -17,24 +17,26 @@ FIELD = re.compile(r"\b([a-z_][a-z_0-9]*)=(\d+|true|false)\b")
 TARGET = "victory_gpu::virtual_texture_benchmark"
 GUEST_TARGET = "victory_hle::title_memory_accounting"
 NATIVE_HEAP_TARGET = "victory_hle::native_heap_accounting"
+CRT_HEAP_TARGET = "victory_hle::crt_heap_accounting"
 
 
-def parse(text, *, guest_samples=None, native_heap_samples=None):
+def parse(text, *, guest_samples=None, native_heap_samples=None, crt_heap_samples=None):
     samples, windows = {}, []
     for raw in text.splitlines():
         line = ANSI.sub("", raw)
         guest_event = guest_samples is not None and GUEST_TARGET in line
         heap_event = native_heap_samples is not None and NATIVE_HEAP_TARGET in line
-        if TARGET not in line and not guest_event and not heap_event:
+        crt_event = crt_heap_samples is not None and CRT_HEAP_TARGET in line
+        if TARGET not in line and not guest_event and not heap_event and not crt_event:
             continue
         fields = {
             k: (v == "true" if v in ("true", "false") else int(v))
             for k, v in FIELD.findall(line)
         }
-        if guest_event or heap_event:
+        if guest_event or heap_event or crt_event:
             sample = fields.get("present_sample")
             if type(sample) is int and sample > 0 and fields.get("sample_valid") is True:
-                (guest_samples if guest_event else native_heap_samples).append(fields)
+                (guest_samples if guest_event else native_heap_samples if heap_event else crt_heap_samples).append(fields)
         elif "presentation interval" in line:
             sample, ns = fields["present_sample"], fields["interval_ns"]
             if sample in samples or ns <= 0:
@@ -60,7 +62,9 @@ def percentile(sorted_values, fraction):
 def summarize(text, bounds):
     guest_samples = []
     native_heap_samples = []
-    samples, windows = parse(text, guest_samples=guest_samples, native_heap_samples=native_heap_samples)
+    crt_heap_samples = []
+    samples, windows = parse(text, guest_samples=guest_samples, native_heap_samples=native_heap_samples,
+                             crt_heap_samples=crt_heap_samples)
     first, last = bounds
     if first < min(samples) or last > max(samples) or first > last:
         raise ValueError("requested sample range is not fully captured")
@@ -104,21 +108,24 @@ def summarize(text, bounds):
             result["guest_issued_physical_page_samples"] = len(issued)
             result["guest_issued_physical_pages_max"] = max(w["issued_physical_pages"] for w in issued)
             result["guest_issued_physical_pages_mean"] = statistics.mean(w["issued_physical_pages"] for w in issued)
-    native_heap_samples = [w for w in native_heap_samples if first <= w["present_sample"] <= last]
-    if native_heap_samples:
-        fields = ("native_heap_logical_bytes", "native_heap_blocks",
-                  "native_heap_created", "native_heap_unknown_successes")
-        for w in native_heap_samples:
+    for domain, observations, extra in (("native_heap", native_heap_samples, ("native_heap_created",)),
+                                         ("crt_heap", crt_heap_samples, ())):
+        rows = [w for w in observations if first <= w["present_sample"] <= last]
+        if not rows:
+            continue
+        fields = (domain + "_logical_bytes", domain + "_blocks",
+                  domain + "_unknown_successes") + extra
+        for w in rows:
             if not all(type(w.get(field)) is int for field in fields):
-                raise ValueError("incomplete native heap sample")
-            if w["native_heap_blocks"] == 0 and w["native_heap_logical_bytes"] != 0:
-                raise ValueError("inconsistent native heap sample")
+                raise ValueError("incomplete " + domain + " sample")
+            if w[domain + "_blocks"] == 0 and w[domain + "_logical_bytes"] != 0:
+                raise ValueError("inconsistent " + domain + " sample")
         # Concurrent callers can publish spot samples in a different order
         # from observation. Report the counter, not an inferred event rate.
-        result["native_heap_samples"] = len(native_heap_samples)
+        result[domain + "_samples"] = len(rows)
         for field in fields:
-            result[field + "_max"] = max(w[field] for w in native_heap_samples)
-            result[field + "_mean"] = statistics.mean(w[field] for w in native_heap_samples)
+            result[field + "_max"] = max(w[field] for w in rows)
+            result[field + "_mean"] = statistics.mean(w[field] for w in rows)
     selected = [
         (i, w) for i, w in enumerate(windows)
         if w["presents"] > 0

@@ -445,7 +445,10 @@
                       "modules::xmem::native_heap::tests::cpu_b139_realloc_failure_and_address_reuse",
                       "modules::xmem::native_heap::tests::cpu_b139_destroy_failure_and_generation",
                       "modules::xmem::native_heap::tests::cpu_b139_unknown_and_exception_paths_cannot_invent_coverage",
-                      "modules::xmem::native_heap::tests::cpu_b139_native_heap_roundtrip_preserves_data_and_last_error"
+                      "modules::xmem::native_heap::tests::cpu_b139_native_heap_roundtrip_preserves_data_and_last_error",
+                      "modules::xmem::native_heap::tests::cpu_b140_win32_and_rtl_share_exact_heap_ownership",
+                      "modules::xmem::native_heap::crt::cpu_b140_crt_zero_resize_and_aligned_roundtrip",
+                      "modules::xmem::native_heap::crt::cpu_b140_crt_failed_resize_preserves_ownership"
                   ]
     }
 ]

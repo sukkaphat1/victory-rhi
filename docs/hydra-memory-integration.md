@@ -270,3 +270,26 @@ allocation paths, external heap mutations and native heap commitment
 remain unproved. Exception-generating calls and heap lifetimes require
 runtime compatibility validation. This is an independent adaptation
 of the guest ownership approach, not a copy of Hydra's budget policy.
+
+B140 adds direct native Windows RtlCreateHeap, RtlAllocateHeap,
+RtlReAllocateHeap, RtlFreeHeap and RtlDestroyHeap imports to the same
+Win32 heap ledger. The native Windows 8+ free result is a 32-bit LOGICAL,
+and destroy returns NULL on success. The wrappers preserve the native
+return and Win32 last-error value. A separate UCRT ledger covers
+malloc/calloc/realloc/recalloc/expand/free and the aligned/offset
+allocation, reallocation, recallocation and free family. It resolves
+the actual System32 UCRT provider before advertising overrides and
+preserves its errno and DOS error state. NULL frees do not count;
+ordinary realloc(p,0) retires the old request. Ambiguous aligned
+zero-resize or invalid parameters invalidate the sample rather than
+guessing that the old allocation was freed.
+
+The CRT may allocate within a native heap, so its observed logical
+requests must not be added to native heap logical bytes or to guest
+backing commitment. The parser keeps all three domains independent.
+Windows-host direct Rtl and UCRT hooks remain opt-in, with Wine retaining
+its original import resolution. Calls internal to an unwrapped library,
+static CRTs, direct native virtual allocation and heap commitment remain
+coverage gaps. Guest budget reporting and native sparse admission are
+unchanged. The current Hydra source's sum of physical, virtual and
+default XMem heap bytes does not establish these missing identities.

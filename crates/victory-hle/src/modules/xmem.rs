@@ -3111,6 +3111,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             let interval_before = victory_gpu::benchmark_present_sample();
             let owned = title_memory::sample();
             let native_owned = native_heap::sample();
+            let crt_owned = if on_wine() { None } else { native_heap::crt_sample() };
             #[cfg(feature = "diagnostics")]
             let present_sample = if interval_before != 0
                 && interval_before == victory_gpu::benchmark_present_sample() {
@@ -3127,10 +3128,19 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
                     sample_valid = true, present_sample, native_heap_logical_bytes = heap.logical_bytes,
                     native_heap_blocks = heap.blocks, native_heap_created = heap.created_heaps,
                     native_heap_unknown_successes = heap.unknown_successes,
-                    "observed guest Win32 heap requests; not native heap commitment");
+                    "observed guest Win32 and Rtl heap requests; not native heap commitment");
             } else {
                 tracing::info!(target: "victory_hle::native_heap_accounting",
                     sample_valid = false, present_sample, "native heap ownership sample unavailable");
+            }
+            if let Some(crt) = crt_owned {
+                tracing::info!(target: "victory_hle::crt_heap_accounting",
+                    sample_valid = true, present_sample, crt_heap_logical_bytes = crt.logical_bytes,
+                    crt_heap_blocks = crt.blocks, crt_heap_unknown_successes = crt.unknown_successes,
+                    "observed guest UCRT requests; may overlap native heap requests");
+            } else {
+                tracing::info!(target: "victory_hle::crt_heap_accounting",
+                    sample_valid = false, present_sample, "UCRT ownership sample unavailable");
             }
             if let Some(owned) = owned {
                 tracing::info!(target: "victory_hle::title_memory_accounting",
@@ -3250,6 +3260,24 @@ pub(crate) fn module() -> HleModule {
         ])
         .collect(),
     }
+}
+
+pub(crate) fn rtl_heap_module() -> Option<HleModule> {
+    // Native Windows 8+ LOGICAL ABI; keep Wine and the default path intact.
+    (title_memory::enabled() && !on_wine()).then(|| HleModule {
+        name: "native_heap",
+        dlls: &["ntdll.dll"],
+        exports: native_heap::rtl_exports().into(),
+    })
+}
+
+pub(crate) fn crt_heap_module() -> Option<HleModule> {
+    if !title_memory::enabled() || on_wine() { return None; }
+    Some(HleModule {
+        name: "crt_heap",
+        dlls: &["ucrtbase.dll", "api-ms-win-crt-heap-*"],
+        exports: native_heap::crt_exports()?,
+    })
 }
 
 #[cfg(test)]

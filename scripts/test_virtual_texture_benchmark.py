@@ -168,6 +168,21 @@ class BenchmarkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             summarize(data + "\n" + header + "4 native_heap_logical_bytes=64 native_heap_blocks=0 native_heap_created=1 native_heap_unknown_successes=1", (1, 4))
 
+    def test_crt_heap_requests_never_sum_with_native_heap(self):
+        data = "\n".join([sample(i, 10_000_000) for i in range(1, 5)] + [
+            "victory_hle::native_heap_accounting: sample_valid=true present_sample=2 native_heap_logical_bytes=96 native_heap_blocks=1 native_heap_created=1 native_heap_unknown_successes=0",
+            "victory_hle::crt_heap_accounting: sample_valid=true present_sample=2 crt_heap_logical_bytes=64 crt_heap_blocks=1 crt_heap_unknown_successes=0",
+            "victory_hle::crt_heap_accounting: sample_valid=false present_sample=3",
+        ])
+        result = summarize(data, (1, 4))
+        self.assertEqual(result["native_heap_logical_bytes_max"], 96)
+        self.assertEqual(result["crt_heap_logical_bytes_max"], 64)
+        self.assertEqual(result["crt_heap_samples"], 1)
+        self.assertNotIn("guest_tracked_subtotal_max", result)
+        self.assertNotIn("crt_heap_samples", summarize(data, (3, 4)))
+        with self.assertRaises(ValueError):
+            summarize(data + "\nvictory_hle::crt_heap_accounting: sample_valid=true present_sample=4 crt_heap_logical_bytes=64 crt_heap_blocks=0 crt_heap_unknown_successes=0", (1, 4))
+
     def test_private_reclaim_does_not_confuse_reservation_and_commit(self):
         data = "\n".join([sample(i, 10_000_000) for i in range(1, 201)] + [
             window(100) + " private_card_cpu_reserved_bytes=65536 private_card_cpu_commit_bytes=16384 private_card_cpu_metadata_bytes=128 private_card_cpu_reclaimed_bytes_total=4096 private_card_cpu_restored_bytes_total=0",
