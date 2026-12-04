@@ -135,6 +135,45 @@ fn on_card() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
 }
 
+fn reclaim_on_failure() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_RECLAIM").is_some_and(|v| v == "1"))
+}
+
+fn allocate_snapshot<T>(size: u64, recover: bool,
+    mut allocate: impl FnMut(u64) -> Option<T>,
+    release_completed: impl FnOnce() -> bool) -> Option<(T, u64)> {
+    if size == 0 { return None; }
+    let rounded = size.max(8 << 20).checked_next_power_of_two()?;
+    if let Some(made) = allocate(rounded) { return Some((made, rounded)); }
+    if !recover { return None; }
+    let released = release_completed();
+    if !released && rounded == size { return None; }
+    Some((allocate(size)?, size))
+}
+
+#[test]
+fn cpu_b95_upload_retry_releases_only_after_failure_and_is_bounded() {
+    use std::cell::{Cell, RefCell};
+    let requested = 9 << 20;
+    let calls = RefCell::new(Vec::new());
+    let released = Cell::new(false);
+    let result = allocate_snapshot(requested, true, |size| {
+        calls.borrow_mut().push(size);
+        released.get().then_some(size)
+    }, || { released.set(true); true });
+    assert_eq!(result, Some((requested, requested)));
+    assert_eq!(*calls.borrow(), vec![16 << 20, requested]);
+    let result = allocate_snapshot(8 << 20, true, |_| None::<u64>, || false);
+    assert_eq!(result, None);
+    assert_eq!(allocate_snapshot(requested, false, |_| None::<u64>,
+        || panic!("disabled reclaim")), None);
+    assert_eq!(allocate_snapshot(requested, true, Some,
+        || panic!("successful initial allocation")), Some((16 << 20, 16 << 20)));
+    assert_eq!(allocate_snapshot(u64::MAX, true, Some,
+        || panic!("overflow")), None);
+}
+
 fn memory(host: &Host, size: u64) -> Option<Memory> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -145,12 +184,21 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     }
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => host.upload_buffer(size)?,
+    let allocate = |bytes| {
+        let mapped = if on_card() { host.mapped_card_buffer(bytes, false) } else { None };
+        mapped.or_else(|| host.upload_buffer(bytes))
     };
+    let ((buffer, data), size) = allocate_snapshot(size, reclaim_on_failure(),
+        allocate, || {
+            // Only completed submissions return memory here. Release those
+            // snapshots outside the mutex, before retrying the allocation.
+            let retired = std::mem::take(&mut *SPARE.lock().unwrap_or_else(|e| e.into_inner()));
+            let released = !retired.is_empty();
+            let retired_bytes: u64 = retired.iter().map(|memory| memory.size).sum();
+            drop(retired);
+            tracing::debug!(retired_bytes, requested_bytes = size, "retrying a submission upload allocation");
+            released
+        })?;
     name(&buffer, || "bytes a submission sends up".into());
     Some(Memory {
         buffer,

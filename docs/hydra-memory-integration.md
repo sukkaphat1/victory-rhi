@@ -57,3 +57,5 @@ Compare identical scenes, settings and native frame rates with the
 experimental policies disabled and enabled; record memory usage, upload
 bandwidth, frame-time tails, visual correctness and device failures. No
 physical comparison has been performed for this change.
+
+B95 also adds a separate opt-in VICTORY_SEND_RECLAIM=1 policy to the existing immutable submission upload path. If a rounded snapshot allocation fails, release only completed pooled send snapshots outside their mutex and retry once at the exact requested size; an exhausted retry uses the existing fallback. In-flight snapshots and authoritative title source remain untouched. Logical retired bytes do not establish actual released RAM. This is not active mirror decommit; active Card staging remains a persistent D3D12 resource and is required by direct-copy, diagnostics and readback consumers. CPU-only mock allocation regression covers successful first allocation, disabled recovery, exact retry, failure and overflow. Hardware validation remains necessary before enabling the policy by default.

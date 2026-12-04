@@ -7249,6 +7249,13 @@ impl Host {
                     "required sparse texture refresh failed and its ordinary descriptor fallback could not be prepared"
                 ));
             }
+            // Mandatory recovery gets first access to available capacity.
+            // Periodic sole-owner eviction never targets pinned readers
+            // or pending demands, and never forces another queue drain.
+            if let Some(proof) = settled_private.as_ref()
+                && !crate::resource::evict_cold_sole_sparse(proof) {
+                fail(format_args!("uncertain cold sparse texture retirement"));
+            }
             let writes = list.prepare_reserved_writes(self, &mut reserved_write_plan);
             if let Some(prelude) = list.prelude(&mut uploads, &writes, &mut aliasing_planned) {
                 lists.push(Some(prelude));
@@ -7929,7 +7936,13 @@ impl SettledPrivateSubmission<'_> {
 }
 
 fn claim_pressure_bytes(left: &std::cell::Cell<u64>, bytes: u64) -> u64 {
-    let grant = bytes.min(16 << 20).min(left.get());
+    // A single mip/array group is indivisible. The old 16 MiB ceiling
+    // could never retire a larger group, and a one-tile miss could not
+    // retire even a modest larger group. Round up by a bounded amount
+    // while preserving the occurrence-wide 64 MiB work ceiling.
+    const GRANULARITY: u64 = 4 << 20;
+    let wanted = bytes.min(64 << 20).div_ceil(GRANULARITY) * GRANULARITY;
+    let grant = wanted.min(left.get());
     left.set(left.get() - grant);
     grant
 }
@@ -7938,13 +7951,25 @@ fn claim_pressure_bytes(left: &std::cell::Cell<u64>, bytes: u64) -> u64 {
 fn cpu_b91_required_pressure_relief_is_bounded_per_occurrence() {
     let left = std::cell::Cell::new(64 << 20);
     for _ in 0..4 {
-        assert_eq!(claim_pressure_bytes(&left, u64::MAX), 16 << 20);
+        assert_eq!(claim_pressure_bytes(&left, 16 << 20), 16 << 20);
     }
     assert_eq!(claim_pressure_bytes(&left, 1 << 20), 0);
     let left = std::cell::Cell::new(1 << 20);
     assert_eq!(claim_pressure_bytes(&left, 0), 0);
-    assert_eq!(claim_pressure_bytes(&left, 64 << 10), 64 << 10);
-    assert_eq!(left.get(), (1 << 20) - (64 << 10));
+    assert_eq!(claim_pressure_bytes(&left, 64 << 10), 1 << 20);
+    assert_eq!(left.get(), 0);
+}
+
+#[test]
+fn cpu_b95_required_pressure_can_exchange_large_indivisible_groups() {
+    let left = std::cell::Cell::new(64 << 20);
+    assert_eq!(claim_pressure_bytes(&left, 64 << 10), 4 << 20);
+    assert_eq!(claim_pressure_bytes(&left, 21 << 20), 24 << 20);
+    assert_eq!(claim_pressure_bytes(&left, u64::MAX), 36 << 20);
+    assert_eq!(claim_pressure_bytes(&left, 1), 0);
+    let left = std::cell::Cell::new(64 << 20);
+    assert_eq!(claim_pressure_bytes(&left, u64::MAX), 64 << 20);
+    assert_eq!(left.get(), 0);
 }
 
 fn settled_private_predecessor(fence: u64, completed: u64, preceding: u64, landed: u64) -> bool {

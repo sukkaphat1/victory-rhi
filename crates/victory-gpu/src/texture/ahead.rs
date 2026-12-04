@@ -719,6 +719,35 @@ fn restore_charge_limit(required: bool) -> u64 {
     }
 }
 
+/// Only evict a sole-native victim if the worst-case whole-chain
+/// reconstruction fits the existing mandatory transfer contract.
+/// This proves the geometry and bounded work, not future availability.
+pub(crate) fn sole_victim_reconstruction_bounded(copy: &HostTexture) -> bool {
+    if INITIAL_DISABLED.load(Acquire) { return false; }
+    let (Some(tiled), Some(staging)) = (&copy.tiled, &copy.sparse_source) else { return false; };
+    let all = tiled.every_level();
+    let Some((coverage, native)) = tiled.private_coverage(all) else { return false; };
+    let Some(upload) = staging.private_mip_upload(all) else { return false; };
+    coverage == all && staging.serial == copy.serial
+        && sole_restore_cost_bounded(staging.read as u64, native, upload.bytes,
+            restore_charge_limit(true))
+}
+
+fn sole_restore_cost_bounded(source: u64, native: u64, upload: u64, limit: u64) -> bool {
+    source != 0 && source <= INITIAL_LIMIT && native != 0 && upload != 0
+        && native.checked_add(upload).is_some_and(|bytes| bytes <= limit)
+}
+
+#[test]
+fn cpu_b95_sole_eviction_requires_bounded_worst_case_reconstruction() {
+    assert!(sole_restore_cost_bounded(INITIAL_LIMIT, 32<<20, 32<<20, INITIAL_LIMIT));
+    assert!(!sole_restore_cost_bounded(INITIAL_LIMIT+1, 1, 1, INITIAL_LIMIT));
+    assert!(!sole_restore_cost_bounded(1, 32<<20, (32<<20)+1, INITIAL_LIMIT));
+    assert!(!sole_restore_cost_bounded(1, u64::MAX, 1, INITIAL_LIMIT));
+    assert!(!sole_restore_cost_bounded(1, 1, 1, 0));
+    assert!(!sole_restore_cost_bounded(0, 1, 1, INITIAL_LIMIT));
+}
+
 #[test]
 fn cpu_b90_required_restore_charge_is_independent_and_exactly_released() {
     static OPTIONAL: AtomicU64 = AtomicU64::new(0);

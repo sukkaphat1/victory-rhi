@@ -3312,6 +3312,34 @@ fn install_missing_ordinary<T: Clone>(ordinary: &mut Option<T>,
     Some(candidate)
 }
 
+/// The made and ordinary generation locks serialize both allocation and
+/// publication. A refused allocation exposes no ordinary owner and must
+/// not permanently disqualify the existing exact private owner. The
+/// allocation's retry deadline remains independently enforced.
+#[cfg(windows)]
+fn install_single_native_fallback<T: Clone>(ordinary: &mut Option<T>,
+    requested: &std::sync::atomic::AtomicBool, allocate: impl FnOnce() -> Option<T>) -> Option<T> {
+    let candidate = install_missing_ordinary(ordinary, allocate)?;
+    requested.store(true, std::sync::atomic::Ordering::Release);
+    Some(candidate)
+}
+
+#[cfg(windows)]
+#[test]
+fn cpu_b95_failed_fallback_does_not_poison_private_owner() {
+    use std::sync::atomic::{AtomicBool, Ordering::Acquire};
+    let requested = AtomicBool::new(false);
+    let mut ordinary: Option<u64> = None;
+    assert_eq!(install_single_native_fallback(&mut ordinary, &requested, || None), None);
+    assert!(ordinary.is_none());
+    assert!(!requested.load(Acquire));
+    assert_eq!(install_single_native_fallback(&mut ordinary, &requested, || Some(42)), Some(42));
+    assert_eq!(ordinary, Some(42));
+    assert!(requested.load(Acquire));
+    assert_eq!(install_single_native_fallback(&mut ordinary, &requested, || panic!("existing exact owner")), Some(42));
+    assert!(requested.load(Acquire));
+}
+
 #[cfg(windows)]
 #[test]
 fn cpu_b87_single_native_migration_is_exact_and_failure_preserves_owner() {
@@ -3501,7 +3529,8 @@ fn publish_first_private(work: &SparseWork, candidate: PendingResidency) -> Opti
     let mut copy = flight.finish(this)?;
     let tiled = copy.tiled.as_ref()?;
     let coverage = tiled.completed_sampleable_mask();
-    if !single_native_coverage(candidate.requested, coverage, tiled.every_level()) { return None; }
+    if !single_native_coverage(candidate.requested, coverage, tiled.every_level())
+        || !crate::texture::ahead::sole_victim_reconstruction_bounded(&copy) { return None; }
     let mut made = r.host.made.try_lock().ok()?;
     let ordinary = r.host.ordinary.try_lock().ok()?;
     if !first_private_available(r, &made, &ordinary) || has_alias_target(this) { return None; }
@@ -3581,6 +3610,9 @@ fn sparse_work_publish(work: &SparseWork, candidate: PendingResidency) -> Option
     let coverage = sparse.tiled.as_ref()?.completed_sampleable_mask();
     if coverage & requested != requested { return None; }
     let full = sparse.tiled.as_ref()?.every_level();
+    if single_native && !crate::texture::ahead::sole_victim_reconstruction_bounded(&sparse) {
+        return None;
+    }
     let mut made = r.host.made.try_lock().ok()?;
     let mut ordinary = r.host.ordinary.try_lock().ok()?;
     if !made.as_ref().is_some_and(|(copy, _)| std::sync::Arc::ptr_eq(copy, &current.0))
@@ -3764,12 +3796,12 @@ fn hosted_candidate_mode(this: This, make: bool, access: TextureAccess) -> Optio
                     // A prediction is not an ordinary requirement.
                     return None;
                 }
-                if current.0.single_native_private {
-                    current.0.single_native_fallback_requested.store(true,
-                        std::sync::atomic::Ordering::Release);
-                }
-                let fallback = install_missing_ordinary(&mut ordinary,
-                    || make_ordinary_fallback(r, current.0.single_native_private))?;
+                let fallback = if current.0.single_native_private {
+                    install_single_native_fallback(&mut ordinary,
+                        &current.0.single_native_fallback_requested, || make_ordinary_fallback(r, true))
+                } else {
+                    install_missing_ordinary(&mut ordinary, || make_ordinary_fallback(r, false))
+                }?;
                 drop(ordinary);
                 drop(made);
                 crate::descriptor::texture_made(this as usize);
@@ -4223,9 +4255,9 @@ pub(crate) fn materialize_single_native_ordinary(this: This, expected: &std::syn
     let mut ordinary = r.host.ordinary.try_lock().ok()?;
     if !made.as_ref().is_some_and(|(copy, twin)| twin.is_none()
         && std::sync::Arc::ptr_eq(copy, expected)) { return None; }
-    expected.single_native_fallback_requested.store(true, std::sync::atomic::Ordering::Release);
     let new = ordinary.is_none();
-    let (copy, twin) = install_missing_ordinary(&mut ordinary, || make_ordinary_fallback(r, true))?;
+    let (copy, twin) = install_single_native_fallback(&mut ordinary,
+        &expected.single_native_fallback_requested, || make_ordinary_fallback(r, true))?;
     let state = copy.ahead.load(Acquire);
     if twin.is_some() || !copy.single_native_recovery || copy.tiled.is_some()
         || copy.base != 0 || copy.pooled || !copy.ahead_committed || copy.host_written.load(Acquire)
@@ -5381,10 +5413,9 @@ pub(crate) fn evict_active_sparse() {
     }
 }
 
-/// Mandatory recovery may reclaim only other exact paired sparse owners.
-/// A sole-native owner has no independently ready fallback; do not trade
-/// one mandatory restore failure for another. An active worker claim also
-/// protects its candidate even before a descriptor acquires a range pin.
+/// The preferred mandatory victims are exact paired sparse owners.
+/// A separate more restrictive policy below admits reconstructible sole
+/// owners. Active worker claims protect either kind of candidate.
 #[cfg(windows)]
 fn required_pressure_victim(serial: u64, excluded: u64, paired: bool,
     idle: bool, raw_exposed: bool, claimed: bool) -> bool {
@@ -5463,6 +5494,127 @@ fn issue_required_self_relief(this: This, target: &std::sync::Arc<HostTexture>,
     tiled.evict_required_self(&target.texture, recoverable, requested, remaining, proof)
 }
 
+/// Unlike the target's own unused groups, unrelated sole-native victims
+/// must be cold and must fit the whole-chain required restore contract.
+/// The cost proof deliberately does not promise future physical room.
+#[cfg(windows)]
+fn sole_pressure_victim(serial: u64, excluded: u64, exact: bool, sole: bool,
+    ready: bool, aged: bool, fallback_requested: bool, claimed: bool,
+    aliased: bool, bounded: bool) -> bool {
+    serial != 0 && serial != excluded && aged && bounded
+        && self_pressure_eligible(exact, sole, ready, fallback_requested, claimed, aliased)
+}
+
+#[cfg(windows)]
+#[test]
+fn cpu_b95_sole_pressure_victim_requires_exact_cold_reconstructible_owner() {
+    let eligible = |serial, exact, sole, ready, aged, fallback, claim, alias, bounded|
+        sole_pressure_victim(serial, 1, exact, sole, ready, aged, fallback, claim, alias, bounded);
+    assert!(eligible(2, true, true, true, true, false, false, false, true));
+    assert!(!eligible(1, true, true, true, true, false, false, false, true));
+    assert!(!eligible(2, false, true, true, true, false, false, false, true));
+    assert!(!eligible(2, true, false, true, true, false, false, false, true));
+    assert!(!eligible(2, true, true, false, true, false, false, false, true));
+    assert!(!eligible(2, true, true, true, false, false, false, false, true));
+    assert!(!eligible(2, true, true, true, true, true, false, false, true));
+    assert!(!eligible(2, true, true, true, true, false, true, false, true));
+    assert!(!eligible(2, true, true, true, true, false, false, true, true));
+    assert!(!eligible(2, true, true, true, true, false, false, false, false));
+}
+
+/// Only called from the settled private occurrence, using either the
+/// mandatory recovery allowance or the periodic pressure allowance.
+#[cfg(windows)]
+fn issue_required_sole_victim(this: This, excluded: u64, remaining: u64,
+    proof: &crate::host::SettledPrivateSubmission<'_>, periodic: bool) -> crate::tiles::ActiveEviction {
+    use crate::tiles::ActiveEviction::*;
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    let r = resource(this);
+    let copy = {
+        let Ok(made) = r.host.made.try_lock() else { return Refused; };
+        let Ok(ordinary) = r.host.ordinary.try_lock() else { return Refused; };
+        let Ok(claim) = r.host.sparse_demand.try_lock() else { return Refused; };
+        let Some((copy, twin)) = made.as_ref() else { return Refused; };
+        if !sole_pressure_victim(copy.serial, excluded, twin.is_none(), ordinary.is_none(),
+            single_native_owner_ready(copy),
+            crate::host::long_ago(r.host.sparse_used.load(Relaxed), 5000, 16),
+            copy.single_native_fallback_requested.load(Acquire), claim.is_some(),
+            has_alias_target(this), true) { return Refused; }
+        copy.clone()
+    };
+    let Some(tiled) = &copy.tiled else { return Refused; };
+    if tiled.restore_uncertain() { return Refused; }
+    // Source proof and full reconstruction geometry outside all
+    // resource locks; the guest pin and exact native Arc remain live.
+    if !crate::texture::ahead::sole_victim_reconstruction_bounded(&copy) { return Refused; }
+    let recoverable = crate::texture::recoverable_sparse_mask(this, &copy);
+    if recoverable == 0 { return Refused; }
+    let Ok(made) = r.host.made.try_lock() else { return Refused; };
+    let Ok(ordinary) = r.host.ordinary.try_lock() else { return Refused; };
+    let Ok(claim) = r.host.sparse_demand.try_lock() else { return Refused; };
+    if !sole_pressure_victim(copy.serial, excluded,
+        made.as_ref().is_some_and(|(current, twin)| twin.is_none() && std::sync::Arc::ptr_eq(current, &copy)),
+        ordinary.is_none(), single_native_owner_ready(&copy) && !tiled.restore_uncertain(),
+        crate::host::long_ago(r.host.sparse_used.load(Relaxed), 5000, 16),
+        copy.single_native_fallback_requested.load(Acquire), claim.is_some(),
+        has_alias_target(this), true) { return Refused; }
+    // No explicit demand from this occurrence on the unrelated victim.
+    // Protect its coarsest logical level in addition to the tile owner's
+    // coarsest completed group and all sampleable/pending reservations.
+    let all = tiled.every_level();
+    if all == 0 { return Refused; }
+    let coarsest = 1 << (31 - all.leading_zeros());
+    if periodic {
+        tiled.evict_active_sole(&copy.texture, recoverable, coarsest, remaining, proof)
+    } else {
+        tiled.evict_required_self(&copy.texture, recoverable, coarsest, remaining, proof)
+    }
+}
+
+/// Automatic pressure relief for cold sole owners. Reuse the exact
+/// mandatory victim checks; never force a queue drain or speculate about
+/// completed credit. Leave mandatory recovery its own allowance.
+#[cfg(windows)]
+pub(crate) fn evict_cold_sole_sparse(proof: &crate::host::SettledPrivateSubmission<'_>) -> bool {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use crate::tiles::ActiveEviction::*;
+    if !SINGLE_NATIVE_ADMISSION || !crate::tiles::sparse_policy_enabled()
+        || !crate::tiles::active_pressure() { return true; }
+    const SCAN: usize = 128;
+    const PROOFS: usize = 2;
+    static FROM: AtomicUsize = AtomicUsize::new(0);
+    let Ok(all) = TEXTURES.try_lock() else { return true; };
+    let from = FROM.load(Relaxed);
+    let mut next = 0;
+    let mut candidates = Vec::new();
+    for &at in all.range(from..).take(SCAN) {
+        next = at.saturating_add(1);
+        let r = unsafe { &*(at as *const Resource) };
+        if !fills(&r.desc) { continue; }
+        let Ok(made) = r.host.made.try_lock() else { continue; };
+        if !crate::host::long_ago(r.host.sparse_used.load(Relaxed), 5000, 16)
+            || !made.as_ref().is_some_and(|(copy, twin)|
+                twin.is_none() && single_native_owner_ready(copy)) { continue; }
+        if unsafe { object::try_add_live_ref(at as This) } {
+            candidates.push(TextureIdentityPin(at));
+            if candidates.len() == PROOFS { break; }
+        }
+    }
+    if next == 0 || next == from || all.range(next..).next().is_none() { next = 0; }
+    FROM.store(next, Relaxed);
+    drop(all);
+    let mut remaining = 16 << 20;
+    for pin in candidates {
+        if remaining == 0 || !crate::tiles::active_pressure() { break; }
+        match issue_required_sole_victim(pin.resource(), 0, remaining, proof, true) {
+            Queued { bytes, .. } => remaining = remaining.saturating_sub(bytes),
+            Refused => {}
+            Uncertain => return false,
+        }
+    }
+    true
+}
+
 /// Bounded mandatory pressure relief at an already-settled, serialized
 /// private submission. This is a retry opportunity, NOT a reservation:
 /// only landed tile returns count, and the caller must repeat the normal
@@ -5523,6 +5675,7 @@ pub(crate) fn relieve_required_pressure(resource: This, target: &std::sync::Arc<
     let from = FROM.load(Relaxed);
     let mut next = 0;
     let mut candidates = Vec::new();
+    let mut sole_candidates = Vec::new();
     for &at in all.range(from..).take(SCAN) {
         next = at.saturating_add(1);
         if at == resource as usize { continue; }
@@ -5531,22 +5684,30 @@ pub(crate) fn relieve_required_pressure(resource: This, target: &std::sync::Arc<
         let Ok(made) = r.host.made.try_lock() else { continue; };
         let Ok(ordinary) = r.host.ordinary.try_lock() else { continue; };
         let Ok(claim) = r.host.sparse_demand.try_lock() else { continue; };
-        if made.as_ref().zip(ordinary.as_ref()).is_some_and(|(sparse, fallback)|
+        if candidates.len() < PROOFS && made.as_ref().zip(ordinary.as_ref()).is_some_and(|(sparse, fallback)|
             required_pressure_victim(sparse.0.serial, exclude_serial,
                 !sparse.0.single_native_private && range_eviction_pair_ready(sparse, fallback),
                 crate::host::long_ago(r.host.sparse_used.load(Relaxed), 2000, 8),
                 sparse.0.raw_exposed.load(Acquire), claim.is_some()))
             && unsafe { object::try_add_live_ref(at as This) } {
             candidates.push(TextureIdentityPin(at));
-            if candidates.len() == PROOFS { break; }
+        } else if sole_candidates.len() < PROOFS && made.as_ref().is_some_and(|(copy, twin)|
+            sole_pressure_victim(copy.serial, exclude_serial, twin.is_none(), ordinary.is_none(),
+                single_native_owner_ready(copy),
+                crate::host::long_ago(r.host.sparse_used.load(Relaxed), 5000, 16),
+                copy.single_native_fallback_requested.load(Acquire), claim.is_some(), false, true))
+            && unsafe { object::try_add_live_ref(at as This) } {
+            sole_candidates.push(TextureIdentityPin(at));
         }
+        if candidates.len() == PROOFS && sole_candidates.len() == PROOFS { break; }
     }
     if next == 0 || next == from || all.range(next..).next().is_none() { next = 0; }
     FROM.store(next, Relaxed);
     drop(all);
-    let mut paired_receipts = Vec::new();
+    let mut receipts = Vec::new();
+    let mut proofs = 0;
     for pin in candidates {
-        if remaining == 0 { break; }
+        if remaining == 0 || proofs == PROOFS { break; }
         let this = pin.resource();
         let r = self::resource(this);
         let Some((sparse, fallback)) = sparse_work_generations(r) else { continue; };
@@ -5555,6 +5716,7 @@ pub(crate) fn relieve_required_pressure(resource: This, target: &std::sync::Arc<
             continue;
         }
         // Hash the immutable source geometry outside every resource lock.
+        proofs += 1;
         let recoverable = crate::texture::recoverable_sparse_mask(this, &sparse.0);
         if recoverable == 0 { continue; }
         let result = {
@@ -5579,17 +5741,29 @@ pub(crate) fn relieve_required_pressure(resource: This, target: &std::sync::Arc<
             crate::tiles::ActiveEviction::Queued { bytes, receipt, .. } => {
                 // Issued bytes limit work only, never grant allocation credit.
                 remaining = remaining.saturating_sub(bytes);
-                paired_receipts.push(receipt);
+                receipts.push(receipt);
+            }
+            crate::tiles::ActiveEviction::Refused => {}
+            crate::tiles::ActiveEviction::Uncertain => return Uncertain,
+        }
+    }
+    for pin in sole_candidates {
+        if remaining == 0 || proofs == PROOFS { break; }
+        proofs += 1;
+        match issue_required_sole_victim(pin.resource(), exclude_serial, remaining, proof, false) {
+            crate::tiles::ActiveEviction::Queued { bytes, receipt, .. } => {
+                remaining = remaining.saturating_sub(bytes);
+                receipts.push(receipt);
             }
             crate::tiles::ActiveEviction::Refused => {}
             crate::tiles::ActiveEviction::Uncertain => return Uncertain,
         }
     }
     // No registry, resource, claim or tile lock spans the bounded wait.
-    if paired_receipts.is_empty() {
+    if receipts.is_empty() {
         return if self_reclaimed { Reclaimed } else { Refused };
     }
-    crate::tiles::reclaim_required_receipts(&paired_receipts,
+    crate::tiles::reclaim_required_receipts(&receipts,
         std::time::Duration::from_millis(16).saturating_sub(wait_spent))
 }
 

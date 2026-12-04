@@ -39,6 +39,12 @@ const TILE: u64 = 64 << 10;
 /// Tiles in one heap of the pool (64 MiB). The largest level given is a
 /// 4096x4096 one of one byte a texel: 256 tiles.
 const HEAP_TILES: u32 = 1024;
+// Preserve a small, physically reusable lane in already committed heaps.
+// No heap is preallocated for this reserve, and mandatory writers retain
+// priority over it. Keep this reserve modest relative to the 64 MiB
+// occurrence-wide pressure-relief bound.
+const RECOVERY_TILES: u32 = 256;
+const RECOVERY_BYTES: u64 = RECOVERY_TILES as u64 * TILE;
 const MAX_GROUP_PARTS: usize = 16;
 const MAX_GROUP_TILES: u32 = HEAP_TILES * MAX_GROUP_PARTS as u32;
 
@@ -226,6 +232,17 @@ impl<B> TilePool<B> {
         full.map(|(index, _)| (index, count)).or(best)
     }
 
+    fn free_tiles(&self) -> u64 {
+        self.heaps.iter().flatten().map(|h| u64::from(h.free_tiles())).sum()
+    }
+
+    fn space_for(&self, count: u32, partial: bool, pack: bool, preserve: bool) -> Option<(usize, u32)> {
+        let count = if preserve {
+            recovery_allocation_count(self.free_tiles(), count, partial, true)?
+        } else { count };
+        self.space_with_policy(count, partial, pack)
+    }
+
     // Include pending fence returns and in-progress reservations. The
     // public mapped-byte counter does not include the latter until a
     // complete group is issued.
@@ -366,6 +383,33 @@ impl<B> TilePool<B> {
 }
 
 static POOL: Mutex<TilePool<ID3D12Heap>> = Mutex::new(TilePool::new());
+
+fn recovery_allocation_count(free: u64, count: u32, partial: bool, preserve: bool) -> Option<u32> {
+    if count == 0 { return None; }
+    if !preserve { return Some(count); }
+    let usable = free.saturating_sub(u64::from(RECOVERY_TILES));
+    let grant = u64::from(count).min(usable) as u32;
+    (grant != 0 && (partial || grant == count)).then_some(grant)
+}
+
+#[test]
+fn cpu_b95_optional_pool_capacity_preserves_landed_recovery_tiles() {
+    let mut pool = TilePool::new();
+    pool.heaps.push(Some(Heap { heap: 1u8, free: vec![(0, HEAP_TILES)] }));
+    let (_, n) = pool.space_for(HEAP_TILES, true, true, true).unwrap();
+    assert_eq!(n, HEAP_TILES - RECOVERY_TILES);
+    assert!(pool.space_for(HEAP_TILES, false, true, true).is_none());
+    let optional = pool.take_runs(0, n).unwrap();
+    assert!(pool.space_for(1, true, true, true).is_none());
+    let required = pool.take_runs(0, RECOVERY_TILES).unwrap();
+    assert_eq!(pool.return_lease(optional, 5, 4), (0, 0));
+    assert!(pool.space_for(1, true, true, true).is_none());
+    assert_eq!(pool.reclaim(5).0, u64::from(n)*TILE);
+    assert_eq!(pool.space_for(n, true, true, true), Some((0, n-RECOVERY_TILES)));
+    assert_eq!(pool.space_for(n, false, true, false), Some((0,n)));
+    assert_eq!(pool.return_lease(required, 0, 0).0, RECOVERY_BYTES);
+    assert!(pool.ledger_matches());
+}
 
 /// Exclusive optional-allocation priority, not a budget bypass or a
 /// promise of available memory. No pool lock survives acquisition.
@@ -853,7 +897,7 @@ pub(crate) fn private_candidate_limit() -> u64 {
     });
     private_budget_headroom(memory, line, reserve,
         crate::resource::KINDS[1].load(Ordering::Relaxed).saturating_add(given_total()),
-        crate::resource::texture_budget_limit(), active_pressure())
+        crate::resource::texture_budget_limit(), active_pressure()).saturating_sub(RECOVERY_BYTES)
 }
 
 pub(crate) fn private_candidate_room() -> bool {
@@ -885,9 +929,10 @@ fn cpu_b82_private_candidates_preserve_required_budget_at_all_card_sizes() {
         GIB, 0, None, false), 0);
 }
 
-fn cap_allows<B>(pool: &TilePool<B>, count: u32, required: bool) -> bool {
+fn cap_allows<B>(pool: &TilePool<B>, count: u32, required: bool, preserve: bool) -> bool {
     if required || !virtual_streaming() { return true; }
     let Some(limit) = crate::resource::texture_budget_limit() else { return true; };
+    let limit = limit.saturating_sub(if preserve { RECOVERY_BYTES } else { 0 });
     within_texture_cap(Some(limit), crate::resource::KINDS[1].load(Ordering::Relaxed),
         pool.reserved_bytes(), count)
 }
@@ -944,18 +989,21 @@ pub(crate) fn completed(finished: u64) {
 /// the heap, its place in the pool and the runs (first tile, tiles). A new
 /// heap is made when no heap has that many free.
 fn take(device: &ID3D12Device, count: u32, required: bool, partial: bool,
-    recovery: Option<&RecoveryCapacity>) -> Option<(ID3D12Heap, TileLease)> {
+    recovery: Option<&RecoveryCapacity>, mandatory_restore: bool) -> Option<(ID3D12Heap, TileLease)> {
     if count == 0 || count > HEAP_TILES {
         return None;
     }
+    // Required private restoration is still budget checked. Only its
+    // allocation priority differs from speculative work.
+    let preserve = !required && !mandatory_restore && sparse_policy_enabled();
     // Fast path: reuse already committed tiles without another DXGI query.
     let mut held = POOL.lock().unwrap_or_else(|e| e.into_inner());
     account_return(held.reclaim(crate::host::submissions().1));
-    if !held.admits_recovery_lane(required, recovery.is_some()) || !cap_allows(&held, count, required) {
+    if !held.admits_recovery_lane(required, recovery.is_some()) || !cap_allows(&held, count, required, preserve) {
         GROWTH_REFUSED.fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    if let Some((index, count)) = held.space_with_policy(count, partial, virtual_streaming()) {
+    if let Some((index, count)) = held.space_for(count, partial, virtual_streaming(), preserve) {
         let heap = held.heaps[index].as_ref()?.heap.clone();
         let lease = held.take_runs(index, count)?;
         return Some((heap, lease));
@@ -972,7 +1020,7 @@ fn take(device: &ID3D12Device, count: u32, required: bool, partial: bool,
         });
         held = POOL.lock().unwrap_or_else(|e| e.into_inner());
         account_return(held.reclaim(crate::host::submissions().1));
-        if !held.admits_recovery_lane(required, recovery.is_some()) || !cap_allows(&held, count, required) {
+        if !held.admits_recovery_lane(required, recovery.is_some()) || !cap_allows(&held, count, required, preserve) {
             GROWTH_REFUSED.fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -981,11 +1029,18 @@ fn take(device: &ID3D12Device, count: u32, required: bool, partial: bool,
         None
     };
     let current = HEAP_GROWTH.load(Ordering::Relaxed);
-    let found = held.space_with_policy(count, partial, virtual_streaming());
+    let found = held.space_for(count, partial, virtual_streaming(), preserve);
+    // Check the actual grant before committing another heap. Do not
+    // create a reserve-only heap or split an indivisible request.
+    let fresh_count = if preserve && found.is_none() {
+        recovery_allocation_count(held.free_tiles().saturating_add(u64::from(HEAP_TILES)),
+            count, partial, true)
+    } else { Some(count) };
     let pool = &mut held.heaps;
     let (index, count) = match found {
         Some(found) => found,
         None => {
+            let count = fresh_count?;
             if let Some(terms) = budget {
                 if !terms.is_some_and(|(line, used, reserve, before)|
                     growth_room(line, used, reserve, current.saturating_sub(before))) {
@@ -1711,7 +1766,7 @@ impl RestorePermit {
         }
         let result = if self.changes_mapping() {
             self.owner.map_required_locked_report(&mut given, queue, device, texture,
-                self.coverage, 0, true, allocation_refused, recovery)
+                self.coverage, 0, true, allocation_refused, recovery, self.required)
         } else {
             RequiredMapping::Ready { mapped: self.before, changed: false }
         };
@@ -2256,7 +2311,7 @@ impl Tiled {
         // Do not make the claim visible until every allocation succeeded.
         // Given serializes competing mappings throughout the allocation.
         let reserved = reserve_required_groups(&wanted,
-            |group| self.reserve_group(&host.device, group, None), return_part)
+            |group| self.reserve_group(&host.device, group, None, false), return_part)
             .ok_or_else(|| {
                 GROUP_REFUSED.fetch_add(1, Ordering::Relaxed);
                 RequiredMapping::Refused
@@ -2312,13 +2367,13 @@ impl Tiled {
     fn map_required_locked(&self, given: &mut Given, queue: &ID3D12CommandQueue,
         device: &ID3D12Device, texture: &ID3D12Resource,
         requested: u32, required: u32, room: bool) -> RequiredMapping {
-        self.map_required_locked_report(given, queue, device, texture, requested, required, room, &mut false, None)
+        self.map_required_locked_report(given, queue, device, texture, requested, required, room, &mut false, None, false)
     }
 
     fn map_required_locked_report(&self, given: &mut Given, queue: &ID3D12CommandQueue,
         device: &ID3D12Device, texture: &ID3D12Resource,
         requested: u32, required: u32, room: bool, allocation_refused: &mut bool,
-        recovery: Option<&RecoveryCapacity>) -> RequiredMapping {
+        recovery: Option<&RecoveryCapacity>, mandatory_restore: bool) -> RequiredMapping {
         *allocation_refused = false;
         if given.failed { return RequiredMapping::Uncertain; }
         if given.reservation.active.is_some() || !self.matches_native(texture) {
@@ -2333,7 +2388,7 @@ impl Tiled {
         // Reserve every group and every slice first. The same pool and
         // required/optional budget decisions as give_locked are used.
         let (result, reserved) = match required_transaction_report(&wanted,
-            |group| self.reserve_group(device, group, recovery), return_part, |reserved| {
+            |group| self.reserve_group(device, group, recovery, mandatory_restore), return_part, |reserved| {
             // A single mapping flight covers the entire batch. The queue's
             // preflight (fence creation, available value) precedes every call.
             queue_mapping(device, queue, texture, &mut Vec::new(), None, || {
@@ -2355,11 +2410,11 @@ impl Tiled {
     }
 
     fn reserve_group(&self, device: &ID3D12Device, group: RequiredGroup,
-        recovery: Option<&RecoveryCapacity>)
+        recovery: Option<&RecoveryCapacity>, mandatory_restore: bool)
         -> Option<Vec<Vec<(ID3D12Heap, TileLease)>>> {
         reserve_slices(self.layers, |_| {
             group_parts(group.tiles, virtual_streaming(), |left, partial| {
-                let part = take(device, left, group.required, partial, recovery)?;
+                let part = take(device, left, group.required, partial, recovery, mandatory_restore)?;
                 let n = part.1.runs.iter().map(|run| run.1).sum();
                 Some((part, n))
             }, return_part)
@@ -2918,9 +2973,30 @@ impl Tiled {
         }
         let mut budget = ACTIVE_EVICT_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
         let max_bytes = max_bytes.min(*budget);
-        let result = self.evict_active_inner(texture, recoverable, max_bytes, 0);
+        let result = self.evict_active_inner(texture, recoverable, max_bytes, 0, false);
         match &result {
             ActiveEviction::Queued { bytes, .. } => *budget -= *bytes,
+            ActiveEviction::Uncertain => *budget = 0,
+            ActiveEviction::Refused => {}
+        }
+        result
+    }
+
+    /// Periodic sole-owner reclamation uses the same bounded pressure
+    /// budget as paired retirement, but only at a settled private
+    /// occurrence and with all source and future restore proofs.
+    pub(crate) fn evict_active_sole(&self, texture: &ID3D12Resource,
+        recoverable: u32, coarsest: u32, max_bytes: u64,
+        _proof: &crate::host::SettledPrivateSubmission<'_>) -> ActiveEviction {
+        if coarsest.count_ones() != 1 || coarsest & !self.every_level() != 0
+            || !sparse_policy_enabled() || !native_mapping_idle(self.native) {
+            return ActiveEviction::Refused;
+        }
+        let mut budget = ACTIVE_EVICT_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+        let result = self.evict_active_inner(texture, recoverable,
+            max_bytes.min(*budget), coarsest, true);
+        match &result {
+            ActiveEviction::Queued { bytes, .. } => *budget = budget.saturating_sub(*bytes),
             ActiveEviction::Uncertain => *budget = 0,
             ActiveEviction::Refused => {}
         }
@@ -2938,7 +3014,7 @@ impl Tiled {
             return ActiveEviction::Refused;
         }
         let mut budget = ACTIVE_EVICT_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
-        let result = self.evict_active_inner(texture, recoverable, max_bytes.min(ACTIVE_EVICT_LIMIT), 0);
+        let result = self.evict_active_inner(texture, recoverable, max_bytes.min(ACTIVE_EVICT_LIMIT), 0, false);
         match &result {
             ActiveEviction::Queued { bytes, .. } => *budget = budget.saturating_sub(*bytes),
             ActiveEviction::Uncertain => *budget = 0,
@@ -2958,7 +3034,7 @@ impl Tiled {
             || !virtual_streaming() || !crate::descriptor::host::reserved_view_admission()
             || !native_mapping_idle(self.native) { return ActiveEviction::Refused; }
         let mut budget = ACTIVE_EVICT_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
-        let result = self.evict_active_inner(texture, recoverable, max_bytes.min(ACTIVE_EVICT_LIMIT), requested);
+        let result = self.evict_active_inner(texture, recoverable, max_bytes.min(ACTIVE_EVICT_LIMIT), requested, false);
         match &result {
             ActiveEviction::Queued { bytes, .. } => *budget = budget.saturating_sub(*bytes),
             ActiveEviction::Uncertain => *budget = 0,
@@ -2997,11 +3073,14 @@ impl Tiled {
     }
 
     fn evict_active_inner(&self, texture: &ID3D12Resource,
-        recoverable: u32, max_bytes: u64, protected_extra: u32) -> ActiveEviction {
+        recoverable: u32, max_bytes: u64, protected_extra: u32, idle_only: bool) -> ActiveEviction {
         if max_bytes == 0 { return ActiveEviction::Refused; }
         let Some(host) = crate::host::host_made() else { return ActiveEviction::Refused; };
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         if given.failed { return ActiveEviction::Uncertain; }
+        if idle_only && (given.pins.mask() != 0 || given.pending_pins.mask() != 0) {
+            return ActiveEviction::Refused;
+        }
         if !self.matches_native(texture) || given.gpu_written || given.refreshing != 0
             || given.reservation.active.is_some() { return ActiveEviction::Refused; }
         let (Some(snapshot), Some(fence)) = (given.snapshot, &given.upload_fence) else {
@@ -3146,7 +3225,7 @@ impl Tiled {
             let split = virtual_streaming();
             let Some(groups) = reserve_slices(self.layers, |_| {
                 group_parts(tiles, split, |left, partial| {
-                    let part = take(device, left, required & self.with_level(subresource) != 0, partial, None)?;
+                    let part = take(device, left, required & self.with_level(subresource) != 0, partial, None, false)?;
                     let n = part.1.runs.iter().map(|run| run.1).sum();
                     Some((part, n))
                 }, return_part)
@@ -4021,7 +4100,7 @@ void look() {
         rig.step = "step 4, a level on several ranges of the heap";
         // Three single tiles; the first and the last go back, the middle
         // one stays taken.
-        let singles: Vec<_> = (0..3).map(|_| take(&rig.device, 1, true, false, None).expect("a tile")).collect();
+        let singles: Vec<_> = (0..3).map(|_| take(&rig.device, 1, true, false, None, false).expect("a tile")).collect();
         give_back(singles[0].1.clone());
         give_back(singles[2].1.clone());
         let desc = Rig::desc(DXGI_FORMAT_BC7_UNORM, SIDE, LEVELS, true);
