@@ -91,7 +91,7 @@ configurations, compiles the four library test executables with
 `scripts/memory_cpu_allowlist.json`, and executes only that explicit
 selection, in small groups with one test thread. It also runs the
 synthetic benchmark parser regressions. All cargo commands are locked
-and offline. The B140 manifest contains 416 selected Rust tests and
+and offline. The B144 manifest contains 437 selected Rust tests and
 the parser has 16 tests. The native GPU suite requires separate validation.
 Do not broaden the selection by substring, module prefix or blanket
 test execution. Any new test must be reviewed for indirect native GPU
@@ -120,3 +120,27 @@ No benchmark or CPU test authorizes changing them. Do not describe the
 subsystem as production-ready, or guarantee recovery from arbitrary
 exhaustion, until the relevant native paths have demonstrated correct
 behavior under the agreed physical validation protocol.
+
+## B144 integrated ownership changes
+
+The original close-ring drain and submit enqueue candidates preserve the
+two credit domains, wrapped packet range, fence serial and callback order.
+The original submit consumer still executes and retires the packets. Both
+new hooks are default-off; an inconsistent full-ring credit remains a
+refusal, not proof of submission or a recovery path.
+
+Private initial and restore transfers reserve quarantine ownership before
+mapping or issuing work. Failed signals retain the exact native owners;
+retirement drains bounded groups outside the quarantine mutex. Private
+initial COPY completion checks both the mapping and final-copy fences.
+Initial and optional restore uploads may reuse an exclusive existing
+staging slice, with checked rebased footprints and lifetime through the
+private queue receipt. No sparse admission constant was changed.
+
+Guest Ex/Alloc2, NtAllocate/NtFree and UCRT duplication wrappers extend
+the existing private-reservation and logical-heap ledgers. Unknown or
+ambiguous successful mutations invalidate the relevant observation.
+These are diagnostic ownership domains, not additive physical commit
+and not authority to change the guest-facing budget. NtAllocateVirtualMemoryEx,
+unobserved imports, aliasing, and complete overlap reconciliation remain
+open. The physical validation and release/install boundaries are unchanged.
