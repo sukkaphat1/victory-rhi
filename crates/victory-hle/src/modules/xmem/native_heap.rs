@@ -342,6 +342,8 @@ mod crt {
         aligned_offset_realloc: unsafe extern "C" fn(P, usize, usize, usize) -> P,
         aligned_offset_recalloc: unsafe extern "C" fn(P, usize, usize, usize, usize) -> P,
         aligned_free: unsafe extern "C" fn(P),
+        strdup: Option<unsafe extern "C" fn(*const i8) -> P>,
+        wcsdup: Option<unsafe extern "C" fn(*const u16) -> P>,
         errno: unsafe extern "C" fn() -> *mut i32,
         doserrno: unsafe extern "C" fn() -> *mut u32,
     }
@@ -365,6 +367,10 @@ mod crt {
                 aligned_offset_realloc: host!("_aligned_offset_realloc"),
                 aligned_offset_recalloc: host!("_aligned_offset_recalloc"),
                 aligned_free: host!("_aligned_free"),
+                strdup: crate::host::function("ucrtbase.dll", "_strdup")
+                    .map(|p| unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*const i8) -> P>(p) }),
+                wcsdup: crate::host::function("ucrtbase.dll", "_wcsdup")
+                    .map(|p| unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*const u16) -> P>(p) }),
                 errno: host!("_errno"), doserrno: host!("__doserrno"),
             })
         }).as_ref()
@@ -392,9 +398,14 @@ mod crt {
     }
 
     fn allocate(family: usize, bytes: Option<usize>, make: impl FnOnce() -> P) -> P {
+        allocate_measured(family, make, |_| bytes)
+    }
+
+    fn allocate_measured(family: usize, make: impl FnOnce() -> P, measure: impl FnOnce(P) -> Option<usize>) -> P {
         let ticket = book(|l| l.begin(family, 0, Op::Alloc));
         let ptr = make();
         if let Some(ticket) = ticket {
+            let bytes = if ptr.is_null() { None } else { measure(ptr) };
             book(|l| {
                 if !ptr.is_null() && bytes.is_none() { l.invalid = true; }
                 l.finish(ticket, !ptr.is_null(), ptr as usize, bytes.unwrap_or(0));
@@ -472,6 +483,23 @@ mod crt {
     extern "C" fn free(ptr: P) {
         release(NORMAL, ptr, || unsafe { (api().unwrap().free)(ptr) });
     }
+    extern "C" fn strdup(source: *const i8) -> P {
+        allocate_measured(NORMAL, || unsafe { (api().unwrap().strdup.unwrap())(source) }, |ptr| {
+            // Successful UCRT duplication returns a new, exclusively
+            // owned NUL-terminated allocation. Never probe the input.
+            Some(unsafe { std::ffi::CStr::from_ptr(ptr.cast()).to_bytes_with_nul().len() })
+        })
+    }
+    extern "C" fn wcsdup(source: *const u16) -> P {
+        allocate_measured(NORMAL, || unsafe { (api().unwrap().wcsdup.unwrap())(source) }, |ptr| {
+            let mut len = 0usize;
+            // Windows wchar_t is 16 bits; count code units including NUL.
+            while unsafe { ptr.cast::<u16>().add(len).read() } != 0 {
+                len = len.checked_add(1)?;
+            }
+            len.checked_add(1)?.checked_mul(std::mem::size_of::<u16>())
+        })
+    }
     extern "C" fn aligned_malloc(bytes: usize, align: usize) -> P {
         allocate(ALIGNED, Some(bytes), || unsafe { (api().unwrap().aligned_malloc)(bytes, align) })
     }
@@ -500,18 +528,21 @@ mod crt {
     }
 
     pub(super) fn exports() -> Option<Vec<crate::HleExport>> {
-        api()?;
+        let api = api()?;
         macro_rules! export {
             ($name:literal, $f:ident) => { crate::HleExport { name: $name, address: $f as *const () as usize } };
         }
-        Some(vec![
+        let mut exports = vec![
             export!("malloc", malloc), export!("calloc", calloc), export!("realloc", realloc),
             export!("_recalloc", recalloc), export!("_expand", expand), export!("free", free),
             export!("_aligned_malloc", aligned_malloc), export!("_aligned_realloc", aligned_realloc),
             export!("_aligned_recalloc", aligned_recalloc), export!("_aligned_offset_malloc", aligned_offset_malloc),
             export!("_aligned_offset_realloc", aligned_offset_realloc),
             export!("_aligned_offset_recalloc", aligned_offset_recalloc), export!("_aligned_free", aligned_free),
-        ])
+        ];
+        if api.strdup.is_some() { exports.push(export!("_strdup", strdup)); }
+        if api.wcsdup.is_some() { exports.push(export!("_wcsdup", wcsdup)); }
+        Some(exports)
     }
 
     #[test]
@@ -556,6 +587,36 @@ mod crt {
         assert!(resize(NORMAL, ptr, Some(48), true, std::ptr::null_mut).is_null());
         assert_eq!(sample().unwrap().logical_bytes, before.logical_bytes + 24);
         free(ptr);
+        assert_eq!(sample().unwrap(), before);
+    }
+
+    #[test]
+    fn cpu_b144_crt_duplicate_strings_share_normal_heap_lifetime() {
+        let a = api().unwrap();
+        let before = sample().unwrap();
+        let narrow = b"guest\0";
+        let wide = [0xd83du16, 0xde00, 65, 0];
+        unsafe { (a.errno)().write(42); (a.doserrno)().write(43); SetLastError(44); }
+        let p = strdup(narrow.as_ptr().cast());
+        assert!(!p.is_null());
+        assert_eq!(unsafe { std::slice::from_raw_parts(p.cast::<u8>(), narrow.len()) }, narrow);
+        assert_eq!(unsafe { (a.errno)().read() }, 42);
+        assert_eq!(unsafe { (a.doserrno)().read() }, 43);
+        assert_eq!(sample().unwrap().logical_bytes, before.logical_bytes + narrow.len());
+        let q = wcsdup(wide.as_ptr());
+        assert!(!q.is_null());
+        assert_eq!(unsafe { std::slice::from_raw_parts(q.cast::<u16>(), wide.len()) }, &wide);
+        assert_eq!(sample().unwrap().logical_bytes, before.logical_bytes + narrow.len() + wide.len() * 2);
+        let p = realloc(p, 16);
+        assert!(!p.is_null());
+        assert_eq!(sample().unwrap().logical_bytes, before.logical_bytes + 16 + wide.len() * 2);
+        free(p);
+        free(q);
+        assert_eq!(sample().unwrap(), before);
+        let empty = wcsdup([0u16].as_ptr());
+        assert!(!empty.is_null());
+        assert_eq!(sample().unwrap().logical_bytes, before.logical_bytes + 2);
+        free(empty);
         assert_eq!(sample().unwrap(), before);
     }
 }

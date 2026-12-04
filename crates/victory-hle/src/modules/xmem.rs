@@ -3268,7 +3268,8 @@ pub(crate) fn rtl_heap_module() -> Option<HleModule> {
     (title_memory::enabled() && !on_wine()).then(|| HleModule {
         name: "native_heap",
         dlls: &["ntdll.dll"],
-        exports: native_heap::rtl_exports().into(),
+        exports: native_heap::rtl_exports().into_iter()
+            .chain(title_memory::nt_exports().into_iter().flatten()).collect(),
     })
 }
 
@@ -3276,7 +3277,7 @@ pub(crate) fn crt_heap_module() -> Option<HleModule> {
     if !title_memory::enabled() || on_wine() { return None; }
     Some(HleModule {
         name: "crt_heap",
-        dlls: &["ucrtbase.dll", "api-ms-win-crt-heap-*"],
+        dlls: &["ucrtbase.dll", "api-ms-win-crt-heap-*", "api-ms-win-crt-string-*"],
         exports: native_heap::crt_exports()?,
     })
 }

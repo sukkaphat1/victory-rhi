@@ -1,0 +1,305 @@
+//! Native guest VM imports. The kernel owns validation and mutation of
+//! the caller's in/out pointers. Bookkeeping only observes guarded copies.
+use super::*;
+use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, PAGE_GUARD, PAGE_NOACCESS};
+
+type Allocate = unsafe extern "system" fn(HANDLE, *mut *mut c_void, usize, *mut usize, u32, u32) -> i32;
+type Free = unsafe extern "system" fn(HANDLE, *mut *mut c_void, *mut usize, u32) -> i32;
+
+struct Api {
+    allocate: Allocate,
+    free: Free,
+    get_status: unsafe extern "system" fn() -> i32,
+    set_status: unsafe extern "system" fn(i32),
+}
+
+fn api() -> Option<&'static Api> {
+    static API: OnceLock<Option<Api>> = OnceLock::new();
+    API.get_or_init(|| {
+        macro_rules! host {
+            ($name:literal) => {
+                unsafe { std::mem::transmute(crate::host::function("ntdll.dll", $name)?) }
+            };
+        }
+        Some(Api {
+            allocate: host!("NtAllocateVirtualMemory"),
+            free: host!("NtFreeVirtualMemory"),
+            get_status: host!("RtlGetLastNtStatus"),
+            set_status: host!("RtlSetLastWin32ErrorAndNtStatusFromNtStatus"),
+        })
+    }).as_ref()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ThreadErrors {
+    win32: u32,
+    nt: i32,
+}
+
+impl ThreadErrors {
+    fn capture(api: &Api) -> Self {
+        Self { win32: unsafe { GetLastError() }, nt: unsafe { (api.get_status)() } }
+    }
+
+    fn restore(self, api: &Api) {
+        // This Rtl helper sets the TEB's last NT status and its mapped
+        // Win32 error. Restore the actual Win32 value independently.
+        unsafe { (api.set_status)(self.nt); SetLastError(self.win32); }
+    }
+}
+
+/// Copy a pointer-sized value using a kernel-mediated read. Never
+/// dereference the title's raw in/out pointers in Rust. Avoid touching
+/// known guard pages (their one-shot semantics belong to the caller).
+/// Concurrent protection changes may still make the copy fail.
+fn probe_word(address: usize) -> Option<usize> {
+    let end = address.checked_add(std::mem::size_of::<usize>())?;
+    let mut at = address;
+    while at < end {
+        let info = query(at)?;
+        if info.State != MEM_COMMIT || info.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 {
+            return None;
+        }
+        let next = (info.BaseAddress as usize).checked_add(info.RegionSize)?;
+        if next <= at { return None; }
+        at = next;
+    }
+    let mut value = 0usize;
+    let mut copied = 0usize;
+    let bytes = std::mem::size_of::<usize>();
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), address as *const c_void,
+            (&mut value as *mut usize).cast(), bytes, &mut copied)
+    };
+    (ok != 0 && copied == bytes).then_some(value)
+}
+
+#[derive(Clone, Copy)]
+struct Range {
+    base: usize,
+    size: usize,
+}
+
+fn probe_range(base: *mut *mut c_void, size: *mut usize) -> Option<Range> {
+    let b = base as usize;
+    let s = size as usize;
+    let width = std::mem::size_of::<usize>();
+    // Overlapping outputs cannot prove the original or final tuple.
+    if b < s.checked_add(width)? && s < b.checked_add(width)? { return None; }
+    Some(Range { base: probe_word(b)?, size: probe_word(s)? })
+}
+
+#[derive(Clone, Copy)]
+enum Operation { Allocate(u32), Free(u32) }
+
+fn record(ledger: &mut PrivateLedger, op: Operation, before: Range, after: Range) {
+    match op {
+        Operation::Allocate(kind) => {
+            if creates_private_owner(before.base as *const c_void, kind) {
+                ledger.record_allocation(after.base, Some(after.size));
+            }
+        }
+        Operation::Free(MEM_RELEASE) => {
+            // Native MEM_RELEASE with a zero input size releases the
+            // entire reservation. A nonzero successful request is only
+            // credited if the returned range exactly covers a known
+            // owner; never silently erase a partial allocation.
+            let end = after.base.checked_add(after.size);
+            if before.base == 0 || after.base == 0 || end.is_none() {
+                ledger.invalid = true;
+                return;
+            }
+            let owner = ledger.owners.iter().copied().find(|owner| {
+                (owner.base <= before.base && before.base < owner.end)
+                    || (owner.base <= after.base && after.base < owner.end)
+                    || end.is_some_and(|end| after.base < owner.end && owner.base < end)
+            });
+            if let Some(owner) = owner {
+                let exact = before.base == owner.base && after.base == owner.base
+                    && ((before.size == 0 && after.size == 0) || end == Some(owner.end));
+                if exact { ledger.forget(owner.base); }
+                else { ledger.invalid = true; }
+            }
+        }
+        Operation::Free(kind) if kind == MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER => {
+            if after.base == 0 || after.size == 0 { ledger.invalid = true; }
+            else { ledger.restore_placeholder(after.base); }
+        }
+        Operation::Free(MEM_DECOMMIT) => {
+            // Retain reservation identity. Sampling walks the actual
+            // committed subranges after a successful native decommit.
+        }
+        Operation::Free(kind) if kind == MEM_RELEASE | 1 => {
+            // MEM_COALESCE_PLACEHOLDERS changes no private backing.
+        }
+        Operation::Free(_) => ledger.invalid = true,
+    }
+}
+
+fn transaction(api: &Api, ledger: &Mutex<PrivateLedger>, process: HANDLE,
+    base: *mut *mut c_void, size: *mut usize, op: Operation, call: impl FnOnce() -> i32) -> i32 {
+    let input = ThreadErrors::capture(api);
+    let scope = process_scope(process, false);
+    if scope == ProcessScope::Other {
+        input.restore(api);
+        return call();
+    }
+    let (status, output) = {
+        let mut ledger = ledger.lock().unwrap_or_else(|e| e.into_inner());
+        let before = (scope == ProcessScope::Current).then(|| probe_range(base, size)).flatten();
+        input.restore(api);
+        let status = call();
+        let output = ThreadErrors::capture(api);
+        // NT_SUCCESS includes nonnegative informational statuses. Failed
+        // requests are never interpreted as allocation or release evidence.
+        if status >= 0 {
+            match before.and_then(|before| probe_range(base, size).map(|after| (before, after))) {
+                Some((before, after)) => record(&mut ledger, op, before, after),
+                None => ledger.invalid = true,
+            }
+        }
+        (status, output)
+    };
+    output.restore(api);
+    status
+}
+
+extern "system" fn allocate(process: HANDLE, base: *mut *mut c_void, zero_bits: usize,
+    size: *mut usize, kind: u32, protect: u32) -> i32 {
+    let api = api().expect("registered native VM provider");
+    transaction(api, &PRIVATE, process, base, size, Operation::Allocate(kind),
+        || unsafe { (api.allocate)(process, base, zero_bits, size, kind, protect) })
+}
+
+extern "system" fn free(process: HANDLE, base: *mut *mut c_void, size: *mut usize, kind: u32) -> i32 {
+    let api = api().expect("registered native VM provider");
+    transaction(api, &PRIVATE, process, base, size, Operation::Free(kind),
+        || unsafe { (api.free)(process, base, size, kind) })
+}
+
+pub(in super::super) fn exports() -> Option<[crate::HleExport; 2]> {
+    api()?;
+    Some([
+        crate::HleExport { name: "NtAllocateVirtualMemory", address: allocate as *const () as usize },
+        crate::HleExport { name: "NtFreeVirtualMemory", address: free as *const () as usize },
+    ])
+}
+
+#[test]
+fn cpu_b144_nt_private_roundtrip_preserves_native_outputs_and_errors() {
+    use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+    let api = api().unwrap();
+    let ledger = Mutex::new(PrivateLedger::default());
+    let process = unsafe { GetCurrentProcess() };
+    let mut base: *mut c_void = std::ptr::null_mut();
+    let mut size = PAGE - 1;
+    let errors = ThreadErrors { win32: 4321, nt: 0xc000000du32 as i32 };
+    let b = &raw mut base;
+    let s = &raw mut size;
+    errors.restore(api);
+    assert_eq!(ThreadErrors::capture(api), errors);
+    let status = transaction(api, &ledger, process, b, s, Operation::Allocate(MEM_RESERVE), || {
+        assert_eq!(ThreadErrors::capture(api), errors);
+        unsafe { (api.allocate)(process, b, 0, s, MEM_RESERVE, PAGE_READWRITE) }
+    });
+    assert!(status >= 0);
+    assert_eq!(ThreadErrors::capture(api), errors);
+    assert!(!base.is_null());
+    assert_eq!(size, PAGE);
+    assert_eq!(ledger.lock().unwrap().sample(), Some((PAGE, 0)));
+    let owner = base;
+    // The kernel rounds the input range and returns it through both
+    // pointers. Neither rounding nor repeated commit claims new backing.
+    for _ in 0..2 {
+        base = unsafe { owner.cast::<u8>().add(1).cast() };
+        size = 4096;
+        let b = &raw mut base;
+        let s = &raw mut size;
+        assert!(transaction(api, &ledger, process, b, s, Operation::Allocate(MEM_COMMIT),
+            || unsafe { (api.allocate)(process, b, 0, s, MEM_COMMIT, PAGE_READWRITE) }) >= 0);
+        assert_eq!(base, owner);
+        assert_eq!(size, 8192);
+        assert_eq!(ledger.lock().unwrap().sample(), Some((PAGE, 8192)));
+    }
+    base = owner;
+    size = 4096;
+    let b = &raw mut base;
+    let s = &raw mut size;
+    assert!(transaction(api, &ledger, process, b, s, Operation::Free(MEM_DECOMMIT),
+        || unsafe { (api.free)(process, b, s, MEM_DECOMMIT) }) >= 0);
+    assert_eq!(ledger.lock().unwrap().sample(), Some((PAGE, 4096)));
+    // Failed release of a non-base address cannot erase the reservation.
+    base = unsafe { owner.cast::<u8>().add(4096).cast() };
+    size = 0;
+    let b = &raw mut base;
+    let s = &raw mut size;
+    assert!(transaction(api, &ledger, process, b, s, Operation::Free(MEM_RELEASE),
+        || unsafe { (api.free)(process, b, s, MEM_RELEASE) }) < 0);
+    assert_eq!(ledger.lock().unwrap().sample(), Some((PAGE, 4096)));
+    base = owner;
+    size = 0;
+    let b = &raw mut base;
+    let s = &raw mut size;
+    assert!(transaction(api, &ledger, process, b, s, Operation::Free(MEM_RELEASE),
+        || unsafe { (api.free)(process, b, s, MEM_RELEASE) }) >= 0);
+    assert_eq!(ledger.lock().unwrap().sample(), Some((0, 0)));
+}
+
+#[test]
+fn cpu_b144_nt_private_invalid_pointers_fail_without_ledger_guesses() {
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect};
+    let api = api().unwrap();
+    let ledger = Mutex::new(PrivateLedger::default());
+    let process = unsafe { GetCurrentProcess() };
+    let mut size = PAGE;
+    let invalid = 1usize as *mut *mut c_void;
+    let s = &mut size as *mut usize;
+    let errors = ThreadErrors { win32: 2468, nt: 0xc0000022u32 as i32 };
+    errors.restore(api);
+    let raw_status = unsafe { (api.allocate)(process, invalid, 0, s, MEM_RESERVE, PAGE_READWRITE) };
+    let raw_errors = ThreadErrors::capture(api);
+    assert!(raw_status < 0);
+    errors.restore(api);
+    assert_eq!(transaction(api, &ledger, process, invalid, s, Operation::Allocate(MEM_RESERVE),
+        || unsafe { (api.allocate)(process, invalid, 0, s, MEM_RESERVE, PAGE_READWRITE) }), raw_status);
+    assert_eq!(ThreadErrors::capture(api), raw_errors);
+    assert_eq!(ledger.lock().unwrap().sample(), Some((0, 0)));
+    size = 0;
+    let s = &raw mut size;
+    errors.restore(api);
+    let raw_status = unsafe { (api.free)(process, invalid, s, MEM_RELEASE) };
+    let raw_errors = ThreadErrors::capture(api);
+    assert!(raw_status < 0);
+    errors.restore(api);
+    assert_eq!(transaction(api, &ledger, process, invalid, s, Operation::Free(MEM_RELEASE),
+        || unsafe { (api.free)(process, invalid, s, MEM_RELEASE) }), raw_status);
+    assert_eq!(ThreadErrors::capture(api), raw_errors);
+    assert_eq!(ledger.lock().unwrap().sample(), Some((0, 0)));
+
+    let guard = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!guard.is_null());
+    let mut old = 0;
+    assert_ne!(unsafe { VirtualProtect(guard, 4096, PAGE_READWRITE | PAGE_GUARD, &mut old) }, 0);
+    assert_eq!(probe_word(guard as usize), None);
+    assert_ne!(query(guard as usize).unwrap().Protect & PAGE_GUARD, 0);
+    assert_ne!(unsafe { VirtualFree(guard, 0, MEM_RELEASE) }, 0);
+
+    // A successful operation with an unreadable input cannot be reconciled.
+    assert_eq!(transaction(api, &ledger, process, invalid, s, Operation::Free(MEM_RELEASE), || 1), 1);
+    assert!(ledger.lock().unwrap().sample().is_none());
+
+    // A successful operation can also invalidate its own output slots.
+    // Verify that a post-call read failure is handled identically.
+    let ledger = Mutex::new(PrivateLedger::default());
+    let slots = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!slots.is_null());
+    let b = slots.cast::<*mut c_void>();
+    let s = unsafe { slots.cast::<usize>().add(1) };
+    assert!(probe_range(b, s).is_some());
+    assert_eq!(transaction(api, &ledger, process, b, s, Operation::Free(MEM_RELEASE), || {
+        assert_ne!(unsafe { VirtualFree(slots, 0, MEM_RELEASE) }, 0);
+        1
+    }), 1);
+    assert!(ledger.lock().unwrap().sample().is_none());
+}

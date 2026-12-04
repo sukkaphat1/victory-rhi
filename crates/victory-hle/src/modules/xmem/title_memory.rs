@@ -139,13 +139,19 @@ impl PrivateLedger {
         // A commit into an existing address is not ownership of its
         // reservation. Known owners pick up changed commitment at sampling.
         if new_owner && !at.is_null() {
-            let mut budget = MAX_REGIONS;
-            match private_extent(at as usize, &mut budget) {
-                Some((owner, _)) if owner.base == at as usize => self.remember(owner),
-                _ => self.invalid = true,
-            }
+            self.record_allocation(at as usize, None);
         }
         at
+    }
+
+    fn record_allocation(&mut self, at: usize, reported_size: Option<usize>) {
+        let mut budget = MAX_REGIONS;
+        match private_extent(at, &mut budget) {
+            Some((owner, _)) if owner.base == at
+                && reported_size.is_none_or(|size| size != 0 && size <= owner.end - owner.base) =>
+                    self.remember(owner),
+            _ => self.invalid = true,
+        }
     }
 
     fn free(&mut self, base: usize, size: usize, kind: u32, free: impl FnOnce() -> i32) -> i32 {
@@ -410,6 +416,9 @@ pub(super) fn native_exports() -> [crate::HleExport; 3] {
         crate::HleExport { name: "VirtualFreeEx", address: free_ex as *const () as usize },
     ]
 }
+
+mod nt;
+pub(super) use nt::exports as nt_exports;
 
 /// A tracked subtotal, not an assertion that all title allocations or
 /// bandwidth classes have been identified. Keep the host process and
