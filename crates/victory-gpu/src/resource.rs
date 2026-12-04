@@ -2843,6 +2843,7 @@ fn retry_recovery_allocation(recovering: bool, cooldown: bool) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TextureAllocationFailure {
     Memory,
+    ResidencyProbeMemory,
     Unavailable,
     Unsupported,
     DeviceLost,
@@ -2861,9 +2862,16 @@ impl TextureAllocationFailure {
 
     fn retry_at(self, now: u64, retry_memory: bool) -> Option<u64> {
         match self {
-            Self::Memory if retry_memory => Some(now.saturating_add(500)),
+            Self::Memory | Self::ResidencyProbeMemory if retry_memory => Some(now.saturating_add(500)),
             Self::Unavailable => Some(now.saturating_add(500)),
             _ => None,
+        }
+    }
+
+    fn from_probe_error(error: &windows::core::Error) -> Self {
+        match Self::from_error(error) {
+            Self::Memory => Self::ResidencyProbeMemory,
+            failure => failure,
         }
     }
 }
@@ -2879,11 +2887,13 @@ fn cpu_virtual_fallback_allocation_failure_is_local_and_retryable() {
     let oom = windows::core::Error::from_hresult(windows::Win32::Foundation::E_OUTOFMEMORY);
     let unsupported = windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG);
     assert_eq!(TextureAllocationFailure::from_error(&oom), Memory);
+    assert_eq!(TextureAllocationFailure::from_probe_error(&oom), ResidencyProbeMemory);
     assert_eq!(TextureAllocationFailure::from_error(&unsupported), Unsupported);
     let lost = windows::core::Error::from_hresult(windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED);
     assert_eq!(TextureAllocationFailure::from_error(&lost), DeviceLost);
     assert_eq!(Memory.retry_at(100, true), Some(600));
     assert_eq!(Memory.retry_at(100, false), None);
+    assert_eq!(ResidencyProbeMemory.retry_at(100, true), Some(600));
     assert_eq!(Unsupported.retry_at(100, true), None);
     assert_eq!(DeviceLost.retry_at(100, true), None);
     assert_eq!(Unavailable.retry_at(100, true), Some(600));
@@ -6672,13 +6682,16 @@ fn host_texture_as(
     if !reserved
         && made.is_ok()
         && let Some(t) = &texture
-        && let Err(e) = crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device))
+        && let Err((failure, e)) = crate::host::resident(&host.device, t)
+            .map_err(|e| (TextureAllocationFailure::from_error(&e), e))
+            .and_then(|()| crate::host::mapped(&host.device)
+                .map_err(|e| (TextureAllocationFailure::from_probe_error(&e), e)))
     {
         if independent || crate::tiles::virtual_streaming() {
             crate::residency::allocation_error(&e);
         }
         tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
-        return Err(TextureAllocationFailure::from_error(&e));
+        return Err(failure);
     }
     if let Some(t) = &texture {
         crate::host::name(t, || {

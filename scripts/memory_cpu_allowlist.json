@@ -56,6 +56,7 @@
                       "fence::tests::wait47_delayed_fence_owns_exact_object_until_landing",
                       "host::cpu_b107_required_host_relief_resamples_and_is_once_per_occurrence",
                       "host::cpu_b123_required_upload_rechecks_admission_and_charges_both_attempts",
+                      "host::cpu_b127_residency_probe_reuses_only_a_completed_signalled_list",
                       "host::cpu_b114_pressure_allowance_refunds_only_unissued_work_and_bounds_scans",
                       "host::cpu_b89_private_refresh_requires_fence_and_landing",
                       "host::cpu_b91_required_pressure_relief_is_bounded_per_occurrence",

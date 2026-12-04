@@ -324,12 +324,63 @@ struct Aside {
     list: ID3D12CommandList,
     fence: ID3D12Fence,
     event: windows::Win32::Foundation::HANDLE,
-    value: u64,
+    progress: ResidencyProbe,
     _keep: (ID3D12CommandAllocator, [ID3D12Resource; 2]),
 }
 // SAFETY: D3D12 objects are free-threaded, the event is waited on by one
 // thread at a time (the lock).
 unsafe impl Send for Aside {}
+
+enum ResidencyProbe {
+    Ready(u64),
+    Issued,
+    Signalled(u64),
+}
+
+impl ResidencyProbe {
+    fn begin(&mut self, observed: u64) -> Option<u64> {
+        if matches!(self, Self::Signalled(_)) {
+            self.complete(observed);
+        }
+        let Self::Ready(last) = *self else { return None; };
+        let next = last.checked_add(1).filter(|&n| n != u64::MAX)?;
+        *self = Self::Issued;
+        Some(next)
+    }
+
+    fn complete(&mut self, observed: u64) -> bool {
+        if observed == u64::MAX || !matches!(*self, Self::Signalled(value) if value == observed) {
+            return false;
+        }
+        *self = Self::Ready(observed);
+        true
+    }
+}
+
+fn residency_probe_error(observed: u64) -> windows::core::Error {
+    windows::core::Error::from_hresult(if observed == u64::MAX {
+        DXGI_ERROR_DEVICE_REMOVED
+    } else {
+        windows::Win32::Foundation::E_FAIL
+    })
+}
+
+#[test]
+fn cpu_b127_residency_probe_reuses_only_a_completed_signalled_list() {
+    let mut probe = ResidencyProbe::Ready(0);
+    assert_eq!(probe.begin(0), Some(1));
+    assert_eq!(probe.begin(1), None); // signal failed or was never issued
+    assert!(!probe.complete(1));
+    probe = ResidencyProbe::Signalled(1);
+    assert_eq!(probe.begin(0), None);
+    assert_eq!(probe.begin(2), None); // no later value was issued
+    assert_eq!(probe.begin(u64::MAX), None);
+    assert_eq!(probe.begin(1), Some(2)); // late exact completion
+    probe = ResidencyProbe::Signalled(2);
+    assert!(probe.complete(2));
+    assert_eq!(probe.begin(2), Some(3));
+    assert_eq!(ResidencyProbe::Ready(u64::MAX - 1).begin(0), None);
+}
 
 /// New memory of the card is mapped into its address space when this
 /// returns: a copy of a few bytes is sent to a queue of ours after the
@@ -383,17 +434,32 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
                 list: list.cast()?,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                 event: CreateEventW(None, false, false, None)?,
-                value: 0,
+                progress: ResidencyProbe::Ready(0),
                 _keep: (allocator, [from, to]),
             });
         }
         let Some(a) = aside.as_mut() else { return Ok(()) };
+        let previous = if matches!(a.progress, ResidencyProbe::Signalled(_)) {
+            a.fence.GetCompletedValue()
+        } else {
+            0
+        };
+        let value = a.progress.begin(previous).ok_or_else(|| residency_probe_error(previous))?;
         a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
-        a.value += 1;
-        a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
-            a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
+        a.queue.Signal(&a.fence, value)?;
+        a.progress = ResidencyProbe::Signalled(value);
+        let mut seen = a.fence.GetCompletedValue();
+        if seen < value {
+            a.fence.SetEventOnCompletion(value, a.event)?;
+            while seen < value {
+                if WaitForSingleObject(a.event, INFINITE) != WAIT_OBJECT_0 {
+                    return Err(residency_probe_error(seen));
+                }
+                seen = a.fence.GetCompletedValue();
+            }
+        }
+        if !a.progress.complete(seen) {
+            return Err(residency_probe_error(seen));
         }
     }
     let us = started.elapsed().as_micros() as u64;

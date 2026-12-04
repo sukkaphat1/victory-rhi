@@ -342,3 +342,10 @@ texture lookup and submission-time descriptor recovery. If an issued
 mapping reports unexpected coverage or a wrong mapping-change status,
 the restore invalidates the prior contents and retains failed ownership
 instead of making the discrepancy eligible for ordinary fallback.
+
+B127 requires the shared residency probe to observe its exact,
+successfully signalled fence before releasing the waiting texture or
+reusing its copy list. Failed signal and device-removed states retain
+the probe objects. A late exact completion after a wait failure permits
+reuse. Probe OOM stays separate from a failed texture allocation when
+deciding whether to retire sparse mips for an ordinary fallback.
