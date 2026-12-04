@@ -116,6 +116,10 @@ static MISSING: AtomicU64 = AtomicU64::new(0);
 static PROVEN: AtomicU64 = AtomicU64::new(0);
 static UNPROVEN: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+// Nonblocking pool replenishment can run before the original lazy
+// publisher and during the original hand-out without replacing either
+// publisher. This is separate from strict ownership admission.
+static POOL_PROGRESS_ACTIVE: AtomicBool = AtomicBool::new(false);
 // The original credit wake does not by itself publish an allocator slot.
 // The normal empty-pool continuation must be proven before any of the
 // strict replacements can alter original node/serial ownership.
@@ -181,11 +185,7 @@ fn classify_head(head: u64, count: usize) -> PoolHead {
 }
 
 pub(super) fn pressure_progress_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    active()
-        && *ON.get_or_init(|| {
-            std::env::var_os("VICTORY_RING_POOL_PROGRESS").is_some_and(|v| v == "1")
-        })
+    POOL_PROGRESS_ACTIVE.load(Acquire) && !POOL_QUARANTINED.load(Acquire)
 }
 
 /// Snapshot of the exact live class-zero pool. This does NOT reserve
@@ -692,13 +692,45 @@ unsafe fn lazy_after_locked(l: usize, lifetime: &PoolLifetime) {
 }
 
 type Original = unsafe extern "win64" fn(usize) -> usize;
+
+// A successful scan may make a slot available, but only the original
+// publisher's pop transfers it. Always enter the original exactly once,
+// including if another publisher wins the slot or nothing can retire.
+fn original_with_pool_progress<T>(
+    new_record: bool,
+    progress_enabled: bool,
+    head: impl FnOnce() -> PoolHead,
+    replenish: impl FnOnce(),
+    original: impl FnOnce() -> T,
+) -> T {
+    if new_record && progress_enabled && head() == PoolHead::Empty {
+        replenish();
+    }
+    original()
+}
+
 unsafe fn lazy(site: &Shadow, l: usize) -> usize {
     let original: Original = unsafe { std::mem::transmute(site.original()) };
     let new_record = l != 0 && l.checked_add(0x50).is_some() && unsafe { get(l + 8) } == 0;
     if active() && new_record {
         return unsafe { ring_lazy::create(l, std::ptr::eq(site, &C)) };
     }
-    let result = unsafe { original(l) };
+    let class = if std::ptr::eq(site, &C) {
+        PoolClass::Compute
+    } else {
+        PoolClass::Graphics
+    };
+    let result = original_with_pool_progress(
+        new_record,
+        pressure_progress_enabled(),
+        || pool_head(class),
+        || {
+            // No pool lifetime or provenance ledger guard is held.
+            // The original call may perform its own block acquisition.
+            let _ = super::ring_handout::replenish_for_lazy(class);
+        },
+        || unsafe { original(l) },
+    );
     if new_record {
         unsafe { lazy_after(l) };
     }
@@ -824,10 +856,11 @@ pub(super) fn install(base: usize, size: usize) {
         );
         let _ = shadow::install(base, size, &SHUTDOWN, shutdown as *const () as usize);
     }
-    if std::env::var_os("VICTORY_RING_SERIAL_RETIRE").is_some_and(|v| v == "1") {
-        let ok = strict_admission(|| victory_gpu::list::allocator_completion_enabled()
-            && std::env::var_os("VICTORY_RING_POOL_ACQUIRE").is_some_and(|v| v == "1")
-            && ring_lazy::checked(base, size)
+    // Replenishment needs all original publishers, pool lifetime hooks,
+    // checked selection, serial and unlock contracts. It does not need
+    // the strict lazy CAS replacement: the original still owns the pop.
+    let retirement_checked = || {
+        victory_gpu::list::allocator_completion_enabled()
             && G.stats.installed.load(Relaxed)
             && C.stats.installed.load(Relaxed)
             && INIT.stats.installed.load(Relaxed)
@@ -843,7 +876,19 @@ pub(super) fn install(base: usize, size: usize) {
                 (0x5C330, 0x5E, 0x1240f0c3784d5bd1),
             ]
             .into_iter()
-            .all(|(r, n, h)| check(r, n, h)));
+            .all(|(r, n, h)| check(r, n, h))
+    };
+    let progress_requested =
+        std::env::var_os("VICTORY_RING_POOL_PROGRESS").is_some_and(|v| v == "1");
+    let progress = progress_requested && retirement_checked();
+    POOL_PROGRESS_ACTIVE.store(progress, Release);
+    if progress_requested && !progress {
+        eprintln!("VIctory: original allocator pool progress refused (missing checked retirement dependencies)");
+    }
+    if std::env::var_os("VICTORY_RING_SERIAL_RETIRE").is_some_and(|v| v == "1") {
+        let ok = strict_admission(|| retirement_checked()
+            && std::env::var_os("VICTORY_RING_POOL_ACQUIRE").is_some_and(|v| v == "1")
+            && ring_lazy::checked(base, size));
         ACTIVE.store(ok, Release);
         if !ok {
             if !PRESSURE_CONTRACT_COMPLETE {
@@ -1039,6 +1084,76 @@ unsafe fn retire_slot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn b144_original_lazy_returns_exact_slot_before_original_pop() {
+        use std::cell::Cell;
+        let mut slots = [[0u64; 6]; 2];
+        slots[1][1] = (3u64 << 32) | 4;
+        let pool = slots.as_mut_ptr() as usize;
+        let head = AtomicU64::new(0x1234567800000002);
+        let slot = unsafe {
+            Slot::of(pool, 2, &head as *const _ as usize, pool + SLOT_STRIDE, PoolClass::Graphics)
+        }.unwrap();
+        let scans = Cell::new(0);
+        let calls = Cell::new(0);
+        let resets = Cell::new(0);
+        let got = original_with_pool_progress(
+            true,
+            true,
+            || classify_head(head.load(Acquire), 2),
+            || {
+                scans.set(scans.get() + 1);
+                assert!(replenish_ready(
+                    &[slot],
+                    || classify_head(head.load(Acquire), 2),
+                    |_| true,
+                    |slot| unsafe { retire_slot(*slot, 4, unlock, || false, || {
+                        resets.set(resets.get() + 1);
+                        true
+                    }) },
+                ));
+            },
+            || {
+                calls.set(calls.get() + 1);
+                assert_eq!(head.load(Acquire), 0x1234567800000001);
+                assert_eq!(unsafe { slot.completed() }, 4);
+                assert_eq!(unsafe { slot.current() }, 5);
+                // The original old-chain wait checks the signed serial
+                // difference before invoking Reset or returning a slot.
+                assert!(serial_passed(unsafe { slot.completed() }, 4));
+                assert!(unsafe { retire_slot(slot, 4, unlock, || true, || panic!("duplicate reset")) });
+                0x1234
+            },
+        );
+        assert_eq!((got, scans.get(), calls.get(), resets.get()), (0x1234, 1, 1, 1));
+        assert_eq!(head.load(Acquire), 0x1234567800000001);
+        assert_eq!(slots[0], [0; 6]);
+    }
+
+    #[test]
+    fn b144_original_lazy_never_invents_credit_or_replays_original() {
+        use std::cell::Cell;
+        for (new_record, enabled, state) in [
+            (false, true, PoolHead::Empty),
+            (true, false, PoolHead::Empty),
+            (true, true, PoolHead::Unknown),
+            (true, true, PoolHead::Available),
+            (true, true, PoolHead::Empty),
+        ] {
+            let scans = Cell::new(0);
+            let original = Cell::new(0);
+            assert_eq!(original_with_pool_progress(
+                new_record,
+                enabled,
+                || state,
+                || { scans.set(scans.get() + 1); },
+                || { original.set(original.get() + 1); 17 },
+            ), 17);
+            let attempts = usize::from(new_record && enabled && state == PoolHead::Empty);
+            assert_eq!((scans.get(), original.get()), (attempts, 1));
+        }
+    }
+
     #[test]
     fn pressure51_all_checked_sites_cannot_admit_incomplete_progress() {
         // Fingerprints, installed hooks and opt-in flags cannot establish
@@ -1505,6 +1620,6 @@ pub(super) unsafe fn observe_before_selection(at: usize) {
 #[cfg(feature = "diagnostics")]
 pub(super) fn summary() -> Option<String> {
     enabled().then(|| format!(
-        "ring serial provenance: observed={} unknown={} retired_observations={} unproved={} guarded_selection={} exact_retirements={} refused={}",
-        CAPTURED.load(Relaxed), MISSING.load(Relaxed), PROVEN.load(Relaxed), UNPROVEN.load(Relaxed),active(),RETIRED.load(Relaxed),REFUSED.load(Relaxed)))
+        "ring serial provenance: observed={} unknown={} retired_observations={} unproved={} guarded_selection={} pool_progress={} exact_retirements={} refused={}",
+        CAPTURED.load(Relaxed), MISSING.load(Relaxed), PROVEN.load(Relaxed), UNPROVEN.load(Relaxed),active(),pressure_progress_enabled(),RETIRED.load(Relaxed),REFUSED.load(Relaxed)))
 }

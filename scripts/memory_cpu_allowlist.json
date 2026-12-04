@@ -400,6 +400,8 @@
                       "ring_provenance::ring_lazy::tests::acquire46_stale_observation_rechecks_head_and_tag_wrap",
                       "ring_provenance::ring_lazy::tests::acquire46_real_slot_requires_serial_class_and_idle_owner",
                       "ring_provenance::ring_lazy::tests::classes50_compute_pop_never_uses_graphics_class",
+                      "ring_provenance::tests::b144_original_lazy_returns_exact_slot_before_original_pop",
+                      "ring_provenance::tests::b144_original_lazy_never_invents_credit_or_replays_original",
                       "ring_provenance::tests::pressure51_all_checked_sites_cannot_admit_incomplete_progress",
                       "ring_provenance::tests::serial43_pool_generation_and_exact_bounds",
                       "ring_provenance::tests::pressure44_class_zero_head_uses_real_count_sentinel",

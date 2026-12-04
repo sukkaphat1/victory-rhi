@@ -276,7 +276,10 @@ pub(super) fn landing_for_lazy(
     class: super::ring_provenance::PoolClass,
 ) -> Option<PoolLanding> {
     use super::ring_provenance::{self as provenance, PoolHead};
-    if !provenance::pressure_progress_enabled() || provenance::pool_head(class) != PoolHead::Empty {
+    if !provenance::active()
+        || !provenance::pressure_progress_enabled()
+        || provenance::pool_head(class) != PoolHead::Empty
+    {
         return None;
     }
     let base = BASE.load(Relaxed);

@@ -846,3 +846,31 @@ allocator/ring fallback remains in place. The opt-in allocator
 completion path requires strict wait evidence and refuses unsupported
 recording replay. The merged implementation passes the selected CPU
 suite; title equivalence and GPU execution remain unverified.
+
+### B144 candidate: original allocator-pool pressure assistance
+
+The existing opt-in `VICTORY_RING_POOL_PROGRESS=1` can now be admitted
+independently of strict ring ownership. It requires allocator epoch
+tracking, both checked lazy publishers, ring/pool initialization and
+teardown, both block publishers, the checked hand-out selector and
+the existing serial and unlock fingerprints. Without these dependencies
+the original behavior is retained.
+
+Before a new graphics or compute lazy record enters the original
+publisher, the matching empty pool may receive an exact retired slot
+from a validated, completed, still-linked free node. No slot is
+reserved by this assist; the original publisher still performs its
+pop and is called exactly once. The original serial wait checks the
+signed difference against the slot's completed serial before Reset,
+so the already published retirement is not repeated. The hand-out
+path can also replenish either empty class without modifying the
+node selection policy. The assist does not wait on host landing or
+inspect the deferred fence table: the original caller's outer lock
+ownership is not established.
+
+This addresses the reachable completed slot
+recovery case; it does not establish a continuation for an empty pool
+whose owners are all open, held, unsubmitted or otherwise unproved,
+nor native writable backing relocation. Strict ownership admission
+remains hard-disabled. The original pressure/credit protocol and
+fallback remain authoritative.
