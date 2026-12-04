@@ -282,6 +282,7 @@
                       "tiles::cpu_b134_retirement_preparation_preserves_owner_and_moves_exact_runs",
                       "tiles::cpu_b135_retirement_slots_preserve_identity_until_last_handle_and_reset",
                       "tiles::cpu_b135_fixed_heap_trim_keeps_pending_live_and_excess_owners",
+                      "tiles::cpu_b136_inconsistent_pending_return_stays_charged_and_fragmented_overlap_refuses",
                       "tiles::cpu_b91_retirement_retry_requires_actual_completed_credit",
                       "tiles::cpu_b92_recovery_preserves_landed_empty_heaps_until_retry_or_cancellation",
                       "tiles::cpu_b92_required_recovery_excludes_optional_allocators_without_bypassing_required",

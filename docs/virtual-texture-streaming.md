@@ -411,3 +411,13 @@ start with no completion credit. Periodic trimming detaches at most
 preserving the existing occurrence budget. COM owners are dropped
 outside the pool lock. Scratch preparation and driver allocation can
 still refuse; arbitrary exhaustion recovery is not guaranteed.
+
+B136 validates fragmented tile returns against a fixed scratch bitmap
+instead of comparing every run with every previous and pending run.
+The exact live lease is validated once before transfer. Completed
+pending returns are revalidated before removing the charged owner;
+an inconsistent return retains its pending record and supplies no
+allocation credit. The CPU fault-injection fixture verifies this
+accounting behavior, not recovery from arbitrary ledger corruption.
+The test-only whole-heap trim adapter now exercises the production
+bounded detach implementation.

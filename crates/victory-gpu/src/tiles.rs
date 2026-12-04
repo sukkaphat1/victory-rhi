@@ -186,6 +186,15 @@ impl FreeTiles {
         self.next_bit(start, true) < start + count
     }
 
+    // Validate and mark a range in scratch ownership bits. Checking the
+    // existing bits before setting also rejects overlapping input runs.
+    fn claim_disjoint(&mut self, start: u32, count: u32) -> bool {
+        if count == 0 || start.checked_add(count).is_none_or(|end| end > HEAP_TILES)
+            || self.overlaps(start, count) { return false; }
+        self.set(start, count, true);
+        true
+    }
+
     fn set(&mut self, start: u32, count: u32, free: bool) {
         let end = start + count;
         debug_assert!(count != 0 && end <= HEAP_TILES);
@@ -397,24 +406,29 @@ impl<B> TilePool<B> {
         let bytes = lease.runs.iter().map(|r| u64::from(r.1) * TILE).sum::<u64>();
         self.live_bytes = self.live_bytes.checked_sub(bytes).expect("live tile accounting");
         self.live.remove(&lease.id);
-        self.return_runs(lease.index, lease.runs, after, finished)
+        self.return_validated(lease.index, lease.runs, after, finished, bytes)
     }
 
     // Reject malformed, duplicate, and already pending returns before changing
     // accounting or making physical memory available to another texture.
     fn valid_return(&self, index: usize, runs: &[(u32, u32)]) -> bool {
+        self.valid_return_except(index, runs, None)
+    }
+
+    fn valid_return_except(&self, index: usize, runs: &[(u32, u32)], except: Option<usize>) -> bool {
         let Some(Some(heap)) = self.heaps.get(index) else { return false; };
         if runs.is_empty() { return false; }
-        let overlaps = |a: (u32, u32), b: (u32, u32)| {
-            a.0 < b.0.saturating_add(b.1) && b.0 < a.0.saturating_add(a.1)
-        };
-        runs.iter().enumerate().all(|(i, &run)| {
-            run.1 != 0 && run.0.checked_add(run.1).is_some_and(|end| end <= HEAP_TILES)
-                && !runs[..i].iter().any(|&other| overlaps(run, other))
-                && !heap.free.overlaps(run.0, run.1)
-                && !self.pending.iter().filter(|pending| pending.index == index)
-                    .flat_map(|pending| &pending.runs).any(|&other| overlaps(run, other))
-        })
+        // One fixed-size scratch bitmap combines free and pending
+        // ownership, avoiding a scan of all pending ranges for every
+        // fragmented run. The actual ledger is untouched on refusal.
+        let mut unavailable = heap.free.clone();
+        for (at, pending) in self.pending.iter().enumerate() {
+            if Some(at) == except || pending.index != index { continue; }
+            for &(start, count) in &pending.runs {
+                if !unavailable.claim_disjoint(start, count) { return false; }
+            }
+        }
+        runs.iter().all(|&(start, count)| unavailable.claim_disjoint(start, count))
     }
 
     // Release only wholly free heaps, never heaps with outstanding returns.
@@ -426,27 +440,22 @@ impl<B> TilePool<B> {
 
     #[cfg(test)]
     fn trim_idle_limit(&mut self, limit: usize) -> Vec<B> {
-        if self.optional_paused() { return Vec::new(); }
-        self.trim_idle_inner(limit)
+        self.trim_idle_inner(limit, false)
     }
 
     #[cfg(test)]
     fn trim_idle_for_recovery(&mut self, limit: usize) -> Vec<B> {
-        if !self.recovery_active { return Vec::new(); }
-        self.trim_idle_inner(limit)
+        self.trim_idle_inner(limit, true)
     }
 
     #[cfg(test)]
-    fn trim_idle_inner(&mut self, limit: usize) -> Vec<B> {
+    fn trim_idle_inner(&mut self, limit: usize, recovery: bool) -> Vec<B> {
         let mut released = Vec::new();
-        for (index, slot) in self.heaps.iter_mut().enumerate() {
-            if released.len() == limit { break; }
-            if slot.as_ref().is_some_and(|h| h.free_tiles() == HEAP_TILES)
-                && !self.pending.iter().any(|p| p.index == index) && !self.live.values().any(|lease| lease.index == index)
-            {
-                if released.try_reserve(1).is_err() { break; }
-                released.push(slot.take().unwrap().heap);
-            }
+        while released.len() < limit {
+            let mut slots: [Option<B>; 16] = std::array::from_fn(|_| None);
+            let count = self.trim_idle_into(&mut slots, limit - released.len(), recovery);
+            released.extend(slots.into_iter().flatten());
+            if count == 0 { break; }
         }
         released
     }
@@ -474,18 +483,23 @@ impl<B> TilePool<B> {
     }
 
     // Return (bytes reclaimed, empty heaps released).
+    #[cfg(test)]
     fn return_runs(&mut self, index: usize, runs: Vec<(u32, u32)>, after: u64, finished: u64) -> (u64, u64) {
         if !self.valid_return(index, &runs) {
             tracing::warn!(index, "refusing invalid texture tile return");
             return (0, 0);
         }
+        let bytes = runs.iter().map(|r| u64::from(r.1) * TILE).sum();
+        self.return_validated(index, runs, after, finished, bytes)
+    }
+
+    fn return_validated(&mut self, index: usize, runs: Vec<(u32, u32)>,
+        after: u64, finished: u64, bytes: u64) -> (u64, u64) {
         if after > finished {
-            let bytes = runs.iter().map(|r| u64::from(r.1) * TILE).sum::<u64>();
             self.pending_bytes = self.pending_bytes.checked_add(bytes).expect("pending tile accounting");
             self.pending.push(PendingRuns { index, runs, after });
             return (0, 0);
         }
-        let bytes = runs.iter().map(|r| u64::from(r.1) * TILE).sum();
         (bytes, u64::from(self.free_now(index, &runs)))
     }
 
@@ -498,10 +512,18 @@ impl<B> TilePool<B> {
                 at += 1;
                 continue;
             }
+            // A refused return must retain its charged pending owner.
+            // Validate before removing it, ignoring only this exact slot.
+            let pending = &self.pending[at];
+            if !self.valid_return_except(pending.index, &pending.runs, Some(at)) {
+                tracing::warn!(index = pending.index, "refusing inconsistent pending texture tile return");
+                at += 1;
+                continue;
+            }
             let ready = self.pending.swap_remove(at);
             let bytes = ready.runs.iter().map(|r| u64::from(r.1) * TILE).sum::<u64>();
             self.pending_bytes = self.pending_bytes.checked_sub(bytes).expect("pending tile accounting");
-            let (bytes, heaps) = self.return_runs(ready.index, ready.runs, ready.after, finished);
+            let (bytes, heaps) = self.return_validated(ready.index, ready.runs, ready.after, finished, bytes);
             reclaimed.0 += bytes;
             reclaimed.1 += heaps;
         }
@@ -514,7 +536,9 @@ impl<B> TilePool<B> {
         };
         for &(from, tiles) in runs { h.free.set(from, tiles, true); }
         let all_free = h.free_tiles() == HEAP_TILES;
-        if all_free && !self.optional_paused() && self.heaps.iter().flatten().count() > 1 {
+        if all_free && !self.optional_paused() && self.heaps.iter().flatten().count() > 1
+            && !self.pending.iter().any(|p| p.index == index)
+            && !self.live.values().any(|lease| lease.index == index) {
             self.heaps[index] = None;
             true
         } else {
@@ -525,6 +549,33 @@ impl<B> TilePool<B> {
 
 static POOL: std::sync::LazyLock<Mutex<TilePool<ID3D12Heap>>> =
     std::sync::LazyLock::new(|| Mutex::new(TilePool::new()));
+
+#[test]
+fn cpu_b136_inconsistent_pending_return_stays_charged_and_fragmented_overlap_refuses() {
+    let mut pool = TilePool::new();
+    pool.heaps.push(Some(Heap { heap: 1u8, free: FreeTiles::full() }));
+    let lease = pool.take_runs(0, 128).unwrap();
+    assert_eq!(pool.return_lease(lease, 7, 6), (0, 0));
+    // Fault-injection: a conflicting free bit must not cause the
+    // pending owner to disappear or produce completion credit.
+    pool.heaps[0].as_mut().unwrap().free.set(64, 1, true);
+    assert_eq!(pool.reclaim(7), (0, 0));
+    assert_eq!(pool.pending.len(), 1);
+    assert_eq!(pool.pending_bytes, 128 * TILE);
+    assert!(pool.memory_snapshot().is_none());
+    pool.heaps[0].as_mut().unwrap().free.set(64, 1, false);
+    assert_eq!(pool.reclaim(7), (128 * TILE, 0));
+    assert_eq!(pool.memory_snapshot(), Some([1024*TILE, 0, 0, 1024*TILE]));
+
+    let mut scratch = FreeTiles::from_runs(&[]);
+    assert!(scratch.claim_disjoint(63, 66));
+    assert!(!scratch.claim_disjoint(128, 2));
+    assert!(!scratch.claim_disjoint(u32::MAX, 2));
+    assert!(!scratch.claim_disjoint(0, 0));
+    assert!(scratch.claim_disjoint(129, HEAP_TILES - 129));
+    assert!(scratch.claim_disjoint(0, 63));
+    assert_eq!(scratch, FreeTiles::full());
+}
 
 #[test]
 fn cpu_b132_bitmap_preserves_exact_fragmented_lease_and_pending_ownership() {
