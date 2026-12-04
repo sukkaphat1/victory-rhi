@@ -128,7 +128,7 @@ struct BasicInfo {
 }
 const _: () = assert!(size_of::<BasicInfo>() == 48);
 
-fn read<T: Copy>(at: usize) -> Option<T> {
+pub(super) fn read<T: Copy>(at: usize) -> Option<T> {
     let len = size_of::<T>();
     if at == 0 || at.checked_add(len).is_none() {
         return None;

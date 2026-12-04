@@ -412,7 +412,11 @@
                       "ring_handout::tests::serial40_failed_retirement_never_unlinks_or_updates_node",
                       "ring_handout::tests::serial40_successful_retirement_precedes_unlink",
                       "ring_handout::tests::pressure44_reclaims_slot_from_reserve_without_unlink",
-                      "ring_handout::tests::pressure44_skips_busy_unknown_and_failed_completion"
+                      "ring_handout::tests::pressure44_skips_busy_unknown_and_failed_completion",
+                      "tracker_resolve::tests::resolver_chain_refuses_cycle_or_unreadable_link",
+                      "tracker_resolve::tests::resolver_walk_reads_next_after_callback",
+                      "tracker_resolve::tests::resolver_context_restored_after_recursive_finish",
+                      "tracker_resolve::tests::resolver_normalizes_only_exact_loader_thunk"
                   ]
     },
     {

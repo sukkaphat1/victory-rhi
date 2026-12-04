@@ -777,11 +777,27 @@ the original packet/chain order.
 
 These leaves keep the existing close-thread caller's ownership and
 serialization contract; memory probes do not establish record lifetime.
-The original resolver still creates and queues the fix-up list, publishes
-the packet, traverses its final-state chain, manages record allocation and
-retirement, and owns shared default-context ordering. No new lock or GPU
-completion is inferred. CPU tests are not title equivalence or a white-flash
-fix; the resolver and complete tracker milestone remain unfinished.
+
+B141 adds two independently guarded traversal replacements:
+`VICTORY_HOOK_TRACK_RESOLVE_A=1` (0x2474F80) and
+`VICTORY_HOOK_TRACK_RESOLVE_B=1` (0x4DA9930). A selects the actual
+per-thread default context, resolves each barrier node, invokes the
+original fix-up close once (including the pending-only empty-chain case),
+and restores the prior context. B publishes each final-state node in
+chain order and composes with TRACK_CLOSE_PUBLISH_NODE. Both read the
+next link after the node callback, as the original does. A validates the
+complete function fingerprint including the loader's two relocated TLS
+loads and their exact OS-indexed thunks. B validates its full span.
+Unsupported preflight retains the original; there is no fallback after
+entering the fix-up close. These switches are off by default; check mode
+does not double-execute side effects.
+
+The enclosing dispatcher (0x2A42D0) still owns the packet ring, shared
+credits, recursive submission, publication order, resource allocation
+and retirement. Original node-resolution and fix-up-close helpers
+retain their contracts. No new lock or GPU completion is inferred.
+CPU tests are not title equivalence or a white-flash fix; the complete
+resolver and tracker milestone remain unfinished.
 
 ### Wait-cut recording ownership
 
