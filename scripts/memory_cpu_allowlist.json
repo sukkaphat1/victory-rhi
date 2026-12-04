@@ -416,7 +416,11 @@
                       "tracker_resolve::tests::resolver_chain_refuses_cycle_or_unreadable_link",
                       "tracker_resolve::tests::resolver_walk_reads_next_after_callback",
                       "tracker_resolve::tests::resolver_context_restored_after_recursive_finish",
-                      "tracker_resolve::tests::resolver_normalizes_only_exact_loader_thunk"
+                      "tracker_resolve::tests::resolver_normalizes_only_exact_loader_thunk",
+                      "tracker_dispatch::tests::dispatcher_resolves_before_credit_and_publishes_after_enqueue",
+                      "tracker_dispatch::tests::dispatcher_nested_skip_and_callback_overflow_use_original_helpers",
+                      "tracker_dispatch::tests::dispatcher_credit_loss_requires_real_wait_not_fabricated_slot",
+                      "tracker_dispatch::tests::dispatcher_index_chain_and_empty_packet_callback_flush"
                   ]
     },
     {

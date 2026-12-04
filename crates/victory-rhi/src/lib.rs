@@ -25,6 +25,7 @@ mod ring_block;
 mod graphics_wrappers;
 mod tracker_close;
 mod tracker_resolve;
+mod tracker_dispatch;
 mod ring_provenance;
 pub mod shadow;
 pub mod snap;
@@ -202,6 +203,7 @@ pub fn install_hooks(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
     ring_block::install(base, size);
     ring_handout::install(base, size);
     graphics_wrappers::install(base, size);
+    tracker_dispatch::install(base, size, tls);
     tracker_resolve::install(base, size, tls);
     tracker_close::install(base, size);
     ring_provenance::install(base, size);
@@ -268,6 +270,9 @@ fn log_summary() {
     }
     if let Some(line) = tracker_resolve::summary() {
         tracing::info!("title tracker resolver chains, since the start: {line}");
+    }
+    if let Some(line) = tracker_dispatch::summary() {
+        tracing::info!("title tracker packet dispatcher, since the start: {line}");
     }
     if let Some(line) = ring_provenance::summary() {
         tracing::info!("{line}");

@@ -792,12 +792,24 @@ Unsupported preflight retains the original; there is no fallback after
 entering the fix-up close. These switches are off by default; check mode
 does not double-execute side effects.
 
-The enclosing dispatcher (0x2A42D0) still owns the packet ring, shared
-credits, recursive submission, publication order, resource allocation
-and retirement. Original node-resolution and fix-up-close helpers
-retain their contracts. No new lock or GPU completion is inferred.
-CPU tests are not title equivalence or a white-flash fix; the complete
-resolver and tracker milestone remain unfinished.
+B143 adds `VICTORY_HOOK_TRACK_DISPATCH=1` for the enclosing packet
+dispatcher (0x2A42D0). It preserves the original recursion guard, index
+chain, transition flushes, fix-up-before-dependent ordering, signed
+credit acquisition, slot copy/stamp, wrap, final-state publication,
+deferred callback arrays and root release. The original queue flush,
+slow semaphore acquisition, owner stamp, retirement attachment and
+pool release helpers are called with their original contracts. There
+is no synthetic credit, retirement or completion. Full dispatcher
+and helper fingerprints are checked, including the actual TLS redirect
+in the slow wait helper. Read-only preflight checks packet and index
+chains before any mutation; rejected input retains the original.
+After the first mutation the dispatcher never retries the original.
+This replacement and the chain replacements remain default-off pending
+native validation. They rely on the original caller's serialization
+and object lifetimes; the node resolver, fix-up close, pool allocator,
+and final native submission remain original helpers. CPU tests do not
+establish title equivalence or a white-flash fix, and the complete
+tracker/allocator milestones remain unfinished.
 
 ### Wait-cut recording ownership
 
