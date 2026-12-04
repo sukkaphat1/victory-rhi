@@ -250,6 +250,19 @@ impl<B> TilePool<B> {
         self.live_bytes.saturating_add(self.pending_bytes)
     }
 
+    // One coherent accounting domain, captured under the pool lock.
+    // Live includes prepared reservations and mapping-flight leases;
+    // pending includes returned leases still waiting for a fence.
+    // These are owned heap bytes, not sampled physical residency.
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn memory_snapshot(&self) -> Option<[u64; 4]> {
+        let capacity = (self.heaps.iter().flatten().count() as u64)
+            .checked_mul(u64::from(HEAP_TILES) * TILE)?;
+        let free = self.free_tiles().checked_mul(TILE)?;
+        (self.live_bytes.checked_add(self.pending_bytes)?.checked_add(free)? == capacity)
+            .then_some([capacity, self.live_bytes, self.pending_bytes, free])
+    }
+
     #[cfg(test)]
     fn ledger_matches(&self) -> bool {
         let bytes = |runs: &[(u32, u32)]| runs.iter()
@@ -397,6 +410,13 @@ impl<B> TilePool<B> {
 }
 
 static POOL: Mutex<TilePool<ID3D12Heap>> = Mutex::new(TilePool::new());
+
+/// Diagnostics must not wait behind a native heap allocation. Missing
+/// or inconsistent samples are explicitly invalid, never assumed empty.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn pool_memory_snapshot() -> Option<[u64; 4]> {
+    POOL.try_lock().ok()?.memory_snapshot()
+}
 
 fn recovery_allocation_count(free: u64, count: u32, partial: bool, preserve: bool) -> Option<u32> {
     if count == 0 { return None; }
@@ -575,6 +595,28 @@ fn cpu_b84_budget_ledger_tracks_live_pending_and_stale_returns() {
     for lease in leases { assert_ne!(pool.return_lease(lease, 0, 0).0, 0); }
     assert!(pool.ledger_matches());
     assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn cpu_b112_pool_snapshot_partitions_reserved_pending_and_free() {
+    let mut pool = TilePool::new();
+    let capacity = u64::from(HEAP_TILES) * TILE;
+    pool.heaps.push(Some(Heap { heap: 1u8, free: vec![(0, HEAP_TILES)] }));
+    assert_eq!(pool.memory_snapshot(), Some([capacity, 0, 0, capacity]));
+    let first = pool.take_runs(0, 3).unwrap();
+    let second = pool.take_runs(0, 5).unwrap();
+    assert_eq!(pool.memory_snapshot(), Some([capacity, 8*TILE, 0, capacity-8*TILE]));
+    pool.return_lease(first.clone(), 9, 0);
+    assert_eq!(pool.memory_snapshot(), Some([capacity, 5*TILE, 3*TILE, capacity-8*TILE]));
+    pool.return_lease(first, 10, 0);
+    pool.reclaim(8);
+    assert_eq!(pool.memory_snapshot(), Some([capacity, 5*TILE, 3*TILE, capacity-8*TILE]));
+    pool.reclaim(9);
+    assert_eq!(pool.memory_snapshot(), Some([capacity, 5*TILE, 0, capacity-5*TILE]));
+    pool.return_lease(second, 0, 0);
+    assert_eq!(pool.memory_snapshot(), Some([capacity, 0, 0, capacity]));
+    assert_eq!(pool.trim_idle(), vec![1]);
+    assert_eq!(pool.memory_snapshot(), Some([0, 0, 0, 0]));
 }
 static TRIM_IDLE: AtomicBool = AtomicBool::new(false);
 // Active eviction is bounded per existing pressure tick, not per texture.
@@ -1172,6 +1214,9 @@ fn take(device: &ID3D12Device, count: u32, required: bool, partial: bool,
             let mut made: Option<ID3D12Heap> = None;
             // SAFETY: plain creation; the out pointer is ours.
             if let Err(e) = unsafe { device.CreateHeap::<ID3D12Heap>(&raw const desc, &raw mut made) } {
+                if virtual_streaming() {
+                    crate::residency::allocation_error(&e);
+                }
                 tracing::warn!(error = %e, "no heap for texture levels given on demand: those levels stay empty");
                 return None;
             }

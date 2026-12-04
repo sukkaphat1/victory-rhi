@@ -139,6 +139,20 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(result["private_card_cpu_compressed_bytes_max"], 128)
         self.assertEqual(result["private_card_cpu_metadata_bytes_max"], 256)
 
+    def test_tile_pool_partitions_only_coherent_valid_snapshots(self):
+        data = "\n".join([sample(i, 10_000_000) for i in range(1, 301)] + [
+            window(100) + " tile_pool_valid=true tile_pool_capacity_bytes=65536 tile_pool_live_bytes=32768 tile_pool_pending_bytes=16384 tile_pool_free_bytes=16384",
+            window(200) + " tile_pool_valid=false tile_pool_capacity_bytes=0 tile_pool_live_bytes=0 tile_pool_pending_bytes=0 tile_pool_free_bytes=0",
+            window(300) + " tile_pool_valid=true tile_pool_capacity_bytes=65536 tile_pool_live_bytes=32768 tile_pool_pending_bytes=0 tile_pool_free_bytes=32768",
+        ])
+        result = summarize(data, (1, 300))
+        self.assertEqual(result["tile_pool_samples"], 2)
+        self.assertEqual(result["tile_pool_capacity_bytes_mean"], 65536)
+        self.assertEqual(result["tile_pool_pending_bytes_mean"], 8192)
+        self.assertEqual(result["tile_pool_free_bytes_mean"], 24576)
+        with self.assertRaises(ValueError):
+            summarize(data.replace("tile_pool_free_bytes=32768", "tile_pool_free_bytes=1"), (1, 300))
+
 
 if __name__ == "__main__":
     unittest.main()

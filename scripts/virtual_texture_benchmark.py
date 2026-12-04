@@ -117,6 +117,19 @@ def summarize(text, bounds):
         result["sparse_coverage_windows"] = sum(
             w["sparse_live_textures"] > 0 and w["sparse_leased_bytes"] > 0
             and w["sparse_sampleable_pins_total"] > 0 for w in rows)
+    tile_fields = ("tile_pool_capacity_bytes", "tile_pool_live_bytes",
+                   "tile_pool_pending_bytes", "tile_pool_free_bytes")
+    tile_samples = [w for w in rows if w.get("tile_pool_valid") is True]
+    for w in tile_samples:
+        if not all(field in w for field in tile_fields):
+            raise ValueError("incomplete tile pool snapshot")
+        if sum(w[field] for field in tile_fields[1:]) != w[tile_fields[0]]:
+            raise ValueError("inconsistent tile pool snapshot")
+    if tile_samples:
+        result["tile_pool_samples"] = len(tile_samples)
+        for field in tile_fields:
+            result[field + "_max"] = max(w[field] for w in tile_samples)
+            result[field + "_mean"] = statistics.mean(w[field] for w in tile_samples)
     valid = [w for w in rows if w.get("dxgi_valid")]
     if valid:
         result["dxgi_samples"] = len(valid)

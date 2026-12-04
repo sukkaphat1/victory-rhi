@@ -242,3 +242,13 @@ ordinary fallback and descriptor promotion checks remain. No proof
 is cached across separate validation stages or submissions. CPU
 coverage verifies per-mip digest equivalence, shared-tail coalescing,
 changed source and refusal on a missing array slice.
+
+B112 reports the tile-pool partition as one coherent diagnostic sample:
+owned heap capacity equals live reservations plus fence-pending returns
+plus free reusable bytes. Mapping-flight leases remain live until their
+return is accepted. Busy locks or inconsistent totals produce an invalid
+sample, not a zero-memory sample. The benchmark rejects malformed valid
+partitions and keeps these logical allocator totals separate from DXGI
+residency and process commitment. Native tile-heap E_OUTOFMEMORY failures
+under the virtual policy now feed the existing speculative upload-growth
+cooldown; required recovery still uses its separate admission checks.

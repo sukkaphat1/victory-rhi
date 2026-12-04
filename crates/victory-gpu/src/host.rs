@@ -12154,6 +12154,9 @@ impl Meter {
             let [private_card_cpu_reclaimed_bytes_total, private_card_cpu_restored_bytes_total, private_card_cpu_metadata_bytes] = crate::shadow::private_card_cpu_reclaim_stats();
             let [logical_send_live_bytes, logical_send_spare_bytes, send_spare_limit_bytes] = send::memory_stats();
             let [texture_pool_mib, staging_pool_mib] = crate::pool::memory();
+            let tile_pool = crate::tiles::pool_memory_snapshot();
+            let [tile_pool_capacity_bytes, tile_pool_live_bytes, tile_pool_pending_bytes, tile_pool_free_bytes] =
+                tile_pool.unwrap_or_default();
             tracing::info!(
                 target: "victory_gpu::virtual_texture_benchmark",
                 present_end = count.saturating_sub(1),
@@ -12176,6 +12179,8 @@ impl Meter {
                 sparse_live_textures = crate::tiles::STATS[0].load(Ordering::Relaxed),
                 sparse_leased_bytes = crate::tiles::STATS[2].load(Ordering::Relaxed),
                 sparse_heap_bytes = crate::tiles::STATS[3].load(Ordering::Relaxed),
+                tile_pool_valid = tile_pool.is_some(),
+                tile_pool_capacity_bytes, tile_pool_live_bytes, tile_pool_pending_bytes, tile_pool_free_bytes,
                 sparse_sampleable_pins_total = crate::tiles::SAMPLEABLE_PINS.load(Ordering::Relaxed),
                 process_memory_valid = process.is_some(),
                 process_commit_bytes, process_working_set_bytes,

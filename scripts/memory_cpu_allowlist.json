@@ -254,6 +254,7 @@
                       "texture::prelude_upload_tests::first_upload_clean_skip_and_immediate_same_frame_reupload",
                       "texture::prelude_upload_tests::three_buffer_ring_never_displays_stale_frame",
                       "tiles::cpu_b109_initial_required_group_rollback_preserves_reusable_heaps",
+                      "tiles::cpu_b112_pool_snapshot_partitions_reserved_pending_and_free",
                       "tiles::cpu_b81_private_mip_plan_keeps_packed_siblings_and_all_slices",
                       "tiles::cpu_b82_private_candidates_preserve_required_budget_at_all_card_sizes",
                       "tiles::cpu_b83_restore_only_charges_new_groups_and_preserves_packed_tail",
