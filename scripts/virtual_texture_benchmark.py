@@ -101,7 +101,11 @@ def summarize(text, bounds):
             result[flag] = rows[0][flag]
             if any(w[flag] != result[flag] for w in rows):
                 raise ValueError("admission state changed: " + flag)
-    for field in ("sparse_live_textures", "sparse_leased_bytes", "sparse_heap_bytes"):
+    # Keep renderer logical spans, retained block capacity, process commit,
+    # and DXGI usage separate: these accounting domains overlap.
+    for field in ("sparse_live_textures", "sparse_leased_bytes", "sparse_heap_bytes",
+                  "logical_staging_bytes", "logical_mirrorless_bytes",
+                  "mirrorless_entries", "texture_pool_block_bytes", "staging_pool_block_bytes"):
         if all(field in w for w in rows):
             result[field + "_max"] = max(w[field] for w in rows)
             result[field + "_mean"] = statistics.mean(w[field] for w in rows)
@@ -116,12 +120,20 @@ def summarize(text, bounds):
         for field in ("local_used", "nonlocal_used", "local_budget", "nonlocal_budget"):
             result[field + "_mean_MiB"] = statistics.mean(w[field] for w in valid) / (1 << 20)
             result[field + "_max_MiB"] = max(w[field] for w in valid) / (1 << 20)
+    process = [w for w in rows if w.get("process_memory_valid") is True
+               and all(field in w for field in ("process_commit_bytes", "process_working_set_bytes"))]
+    if process:
+        result["process_memory_samples"] = len(process)
+        for field in ("process_commit_bytes", "process_working_set_bytes"):
+            result[field + "_mean_MiB"] = statistics.mean(w[field] for w in process) / (1 << 20)
+            result[field + "_max_MiB"] = max(w[field] for w in process) / (1 << 20)
     # Cumulative counters are differenced against the preceding window,
     # not the beginning of the process. Never infer a missing baseline.
     for field in (
         "reserved_submitted_bytes_total", "ahead_completed_bytes_total",
         "ordinary_submitted_payload_total", "reserved_submitted_payload_total",
         "ahead_completed_payload_total", "unmeasured_copy_boxes_total",
+        "mirrorless_prepared_bytes_total",
     ):
         deltas, elapsed_ns = [], 0
         for i, w in selected:

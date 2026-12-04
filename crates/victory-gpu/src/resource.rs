@@ -6034,6 +6034,10 @@ impl HostTexture {
         self.flags
     }
 
+    pub(crate) fn single_native_recovery(&self) -> bool {
+        self.single_native_recovery
+    }
+
     /// Raw borrowers have no immutable ownership token. Exclude these
     /// identities permanently from future one-native migration, and never
     /// let a lazy recovery's uninitialized native copy escape this way.

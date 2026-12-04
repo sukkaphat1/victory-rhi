@@ -866,6 +866,13 @@ pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync:
 /// The process's private bytes (diagnostics: around the making of lists).
 #[cfg(feature = "diagnostics")]
 fn private_bytes() -> u64 {
+    process_memory_sample().map_or(0, |sample| sample[0])
+}
+
+/// OS process commit and working set. These overlap other accounting
+/// domains and must not be added to DXGI usage or logical pool sizes.
+#[cfg(feature = "diagnostics")]
+fn process_memory_sample() -> Option<[u64; 2]> {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS {
@@ -873,8 +880,8 @@ fn private_bytes() -> u64 {
         ..Default::default()
     };
     // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    c.PagefileUsage as u64
+    (unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } != 0)
+        .then_some([c.PagefileUsage as u64, c.WorkingSetSize as u64])
 }
 
 /// What the runtime does when the host GPU fails for good: report it like a
@@ -12036,6 +12043,10 @@ impl Meter {
             let [ordinary_submitted_payload_total, ordinary_unknown] = crate::texture::ordinary_submitted_upload_payload();
             let [reserved_submitted_payload_total, reserved_unknown] = crate::texture::reserved_submitted_upload_payload();
             let [ahead_completed_payload_total, ahead_unknown] = crate::texture::ahead::completed_upload_payload();
+            let process = process_memory_sample();
+            let [process_commit_bytes, process_working_set_bytes] = process.unwrap_or_default();
+            let [logical_mirrorless_bytes, mirrorless_entries, mirrorless_prepared_bytes_total] = crate::texture::mirrorless_stats();
+            let [texture_pool_mib, staging_pool_mib] = crate::pool::memory();
             tracing::info!(
                 target: "victory_gpu::virtual_texture_benchmark",
                 present_end = count.saturating_sub(1),
@@ -12059,6 +12070,12 @@ impl Meter {
                 sparse_leased_bytes = crate::tiles::STATS[2].load(Ordering::Relaxed),
                 sparse_heap_bytes = crate::tiles::STATS[3].load(Ordering::Relaxed),
                 sparse_sampleable_pins_total = crate::tiles::SAMPLEABLE_PINS.load(Ordering::Relaxed),
+                process_memory_valid = process.is_some(),
+                process_commit_bytes, process_working_set_bytes,
+                logical_staging_bytes = crate::texture::live_staging_bytes(),
+                logical_mirrorless_bytes, mirrorless_entries, mirrorless_prepared_bytes_total,
+                texture_pool_block_bytes = texture_pool_mib << 20,
+                staging_pool_block_bytes = staging_pool_mib << 20,
                 dxgi_valid = memory.is_some(),
                 local_budget, local_used, nonlocal_budget, nonlocal_used,
                 "presentation window"

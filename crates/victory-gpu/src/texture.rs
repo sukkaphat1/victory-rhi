@@ -140,6 +140,42 @@ unsafe impl Sync for Staging {}
 
 static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 
+/// Hydra-inspired removal of redundant active texture upload mirrors.
+/// Keep the title's authoritative pages and the immutable submission
+/// upload; geometry-only cache entries have no persistent mapped buffer.
+fn strict_mirrorless_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HYDRA_STRICT_MIRRORLESS").is_some_and(|v| v == "1"))
+}
+
+static MIRRORLESS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Logical mirror footprint avoided, active geometry entries, and
+/// direct immutable upload bytes prepared (not completed GPU traffic).
+pub(crate) fn mirrorless_stats() -> [u64; 3] {
+    MIRRORLESS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn strict_mirrorless_eligible(enabled: bool, strict: bool, reserved: bool,
+    required_recovery: bool, state: u8) -> bool {
+    enabled && strict && !reserved && !required_recovery
+        && matches!(state, ahead::DONE | ahead::RECOVERED)
+}
+
+#[test]
+fn cpu_b98_mirrorless_only_admits_completed_strict_nonfallback_identity() {
+    assert!(strict_mirrorless_eligible(true, true, false, false, ahead::DONE));
+    assert!(strict_mirrorless_eligible(true, true, false, false, ahead::RECOVERED));
+    for state in [ahead::PENDING, ahead::REFUSED, ahead::RECOVERY_NEEDED, ahead::NONE] {
+        assert!(!strict_mirrorless_eligible(true, true, false, false, state));
+    }
+    assert!(!strict_mirrorless_eligible(false, true, false, false, ahead::DONE));
+    assert!(!strict_mirrorless_eligible(true, false, false, false, ahead::DONE));
+    assert!(!strict_mirrorless_eligible(true, true, true, false, ahead::DONE));
+    assert!(!strict_mirrorless_eligible(true, true, false, true, ahead::DONE));
+}
+
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
 /// ([`alias`]): every level of every layer as each of the two formats lays
@@ -621,6 +657,9 @@ impl Drop for Staging {
         if self.buffer.is_some() {
             STAGED[0].fetch_sub(1, Relaxed);
             STAGED[1].fetch_sub(self.bytes, Relaxed);
+        } else if self.strict_snapshot && !self.on_demand {
+            MIRRORLESS[0].fetch_sub(self.bytes, Relaxed);
+            MIRRORLESS[1].fetch_sub(1, Relaxed);
         }
     }
 }
@@ -2318,7 +2357,22 @@ impl PreludeUpload {
             }
             let submitted = *self.copy.holds.lock().unwrap_or_else(|e| e.into_inner());
             let prior = snapshots.prior(self.copy.serial, submitted);
-            let decision = self.staging.refresh_ahead_for_list(prior);
+            let direct = self.staging.strict_snapshot && self.staging.buffer.is_none();
+            let decision = if direct {
+                let current = || self._identity.as_ref().is_some_and(|identity| {
+                    let resource = identity.resource();
+                    crate::resource::is_current_copy(resource, &self.copy)
+                        && self.staging.initial_source_current(resource)
+                        && ahead_snapshot_covers(resource, &self.copy, &self.staging, 0)
+                });
+                if !current() { return PreludeRefresh::Refused; }
+                let Some((decision, frozen)) = self.staging.freeze_strict_direct(list, prior) else {
+                    return PreludeRefresh::Refused;
+                };
+                if !current() { return PreludeRefresh::Refused; }
+                self.strict_source = frozen;
+                decision
+            } else { self.staging.refresh_ahead_for_list(prior) };
             if !self.fallback_replay_current() { return PreludeRefresh::Refused; }
             match decision {
                 SnapshotDecision::Reuse(_) => {
@@ -2330,15 +2384,16 @@ impl PreludeUpload {
                     return PreludeRefresh::Reuse;
                 }
                 SnapshotDecision::Copy(held) => {
-                    let host = host().unwrap_or_else(|| crate::host::fail(format_args!("no host for texture recovery")));
-                    let (buffer, base, data) = list.copy_upload(host, self.staging.bytes)
-                        .unwrap_or_else(|| crate::host::fail(format_args!("no immutable texture recovery upload")));
-                    // SAFETY: each allocation covers staging.bytes and is
-                    // distinct. Only this submission thread detiles strict
-                    // staging; the list keeps the frozen range to its fence.
-                    unsafe { std::ptr::copy_nonoverlapping(self.staging.data, data, self.staging.bytes as usize) };
+                    if !direct {
+                        let host = host().unwrap_or_else(|| crate::host::fail(format_args!("no host for texture recovery")));
+                        let (buffer, base, data) = list.copy_upload(host, self.staging.bytes)
+                            .unwrap_or_else(|| crate::host::fail(format_args!("no immutable texture recovery upload")));
+                        // SAFETY: the retained immutable allocation is distinct.
+                        unsafe { std::ptr::copy_nonoverlapping(self.staging.data, data, self.staging.bytes as usize) };
+                        self.strict_source = Some((buffer, base));
+                    }
+                    if self.strict_source.is_none() { return PreludeRefresh::Refused; }
                     if !self.fallback_replay_current() { return PreludeRefresh::Refused; }
-                    self.strict_source = Some((buffer, base));
                     snapshots.copied(self.copy.serial, held);
                     let copy = self.copy.clone();
                     list.defer_after_submit(move |submission| commit_snapshot(&copy, submission, held));
@@ -3126,13 +3181,6 @@ impl Staging {
         (self.memory as usize, self.read)
     }
 
-    /// The title's level and the array slice of the staging buffer's part
-    /// `i`.
-    fn part(&self, i: usize) -> (u32, u32) {
-        let mips = self.mips - self.first;
-        (self.first + i as u32 % mips, i as u32 / mips)
-    }
-
     /// The host copy holds what the staging buffer was filled from
     /// ([`unchanged`]).
     fn note_held(&self) {
@@ -3209,6 +3257,38 @@ impl Staging {
             // A sparse fallback is fully initialized but is not evidence
             // of unchanged title content; leave it eligible for a retry.
             decision
+        })
+    }
+
+    /// Capture once, compare against the exact native proof, and detile
+    /// straight into the immutable list-owned upload only if required.
+    /// Partial reads keep the existing zero-fill policy but never prove
+    /// digest reuse. No source mapping lock spans GPU allocation.
+    fn freeze_strict_direct(&self, list: &HostList, prior: SnapshotProof)
+        -> Option<(SnapshotDecision, Option<(ID3D12Resource, u64)>)> {
+        if !self.strict_snapshot || self.on_demand || self.buffer.is_some() { return None; }
+        let bytes = usize::try_from(self.bytes).ok()?;
+        with_reserved_read(self.read, |read| {
+            let got = {
+                let _mapped = crate::watch::title_memory_reading();
+                read.fill(0);
+                crate::host::read_there(self.memory, read)
+            };
+            let hash = digest(read);
+            let current = (got == read.len()).then_some((self.first, hash));
+            let decision = snapshot_decision(prior, current);
+            if matches!(decision, SnapshotDecision::Reuse(_)) {
+                return Some((decision, None));
+            }
+            if !crate::residency::required_staging_room(self.bytes) { return None; }
+            let (buffer, base, data) = list.copy_upload(host()?, self.bytes)?;
+            if data.is_null() { return None; }
+            // SAFETY: the list retains an exclusive range of this size.
+            let dest = unsafe { std::slice::from_raw_parts_mut(data, bytes) };
+            dest.fill(0);
+            if !self.detile_into(read, dest) { return None; }
+            MIRRORLESS[2].fetch_add(self.bytes, std::sync::atomic::Ordering::Relaxed);
+            Some((decision, Some((buffer, base))))
         })
     }
 
@@ -3530,6 +3610,12 @@ impl Staging {
             return false;
         }
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the staging owner retains the entire mapped range.
+        let dest = unsafe { std::slice::from_raw_parts_mut(self.data, self.bytes as usize) };
+        self.detile_into(tiled, dest)
+    }
+
+    fn detile_into(&self, tiled: &[u8], dest: &mut [u8]) -> bool {
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
@@ -3538,29 +3624,36 @@ impl Staging {
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
         }
-        for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
-            let (mip, slice) = self.part(i);
+        detile_into_footprints(&self.layout, self.first, self.mips, &self.footprints, &self.rows, tiled, dest)
+    }
+}
+
+fn detile_into_footprints(layout: &victory_formats::texture::Layout, first: u32, mips: u32,
+    footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT], rows: &[u32], tiled: &[u8], dest: &mut [u8]) -> bool {
+        let Some(levels) = mips.checked_sub(first).filter(|&n| n != 0) else { return false; };
+        if footprints.is_empty() || footprints.len() != rows.len() { return false; }
+        for (i, (footprint, &rows)) in footprints.iter().zip(rows).enumerate() {
+            let (mip, slice) = (first + i as u32 % levels, i as u32 / levels);
             let f = footprint.Footprint;
             let pitch = f.RowPitch as usize;
             // The last row of the last subresource is not padded to its pitch
             // (VIctory 4fc9d70): to the end of the buffer at most, where a
             // block of the pool goes on with another texture's.
-            let len = (pitch * rows as usize * f.Depth as usize)
-                .min(self.bytes.saturating_sub(footprint.Offset) as usize);
-            // SAFETY: the subresource's part of the mapped staging buffer.
-            let linear = unsafe {
-                std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
-            };
+            let Some(slice_pitch) = pitch.checked_mul(rows as usize) else { return false; };
+            let Some(span) = slice_pitch.checked_mul(f.Depth as usize) else { return false; };
+            let Ok(offset) = usize::try_from(footprint.Offset) else { return false; };
+            let Some(tail) = dest.get_mut(offset..) else { return false; };
+            let len = span.min(tail.len());
+            let linear = &mut tail[..len];
             if let Err(e) =
-                self.layout
-                    .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
+                layout
+                    .detile(tiled, mip, slice, linear, pitch, slice_pitch)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
                 return false;
             }
         }
         true
-    }
 }
 
 /// Lets go of a title texture's staging buffer (lists that recorded an
@@ -4311,7 +4404,10 @@ fn make_staging_bounded_inner(resource: This, copy: &crate::resource::HostTextur
             return None;
         }
     }
-    let (piece, buffer, base, data) = if on_demand {
+    let mirrorless = strict_mirrorless_eligible(strict_mirrorless_on(), strict, on_demand,
+        copy.single_native_recovery(), copy.ahead.load(std::sync::atomic::Ordering::Acquire))
+        && total <= 64 << 20 && read as u64 <= 64 << 20;
+    let (piece, buffer, base, data) = if on_demand || mirrorless {
         // Cache geometry, not a second full upload allocation.
         (None, None, 0, std::ptr::null_mut())
     } else { match if settled.is_some() { crate::pool::staging_reuse_only(host, total) }
@@ -4351,6 +4447,9 @@ fn make_staging_bounded_inner(resource: This, copy: &crate::resource::HostTextur
     if buffer.is_some() {
         STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+    } else if mirrorless {
+        MIRRORLESS[0].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+        MIRRORLESS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let s = Arc::new(Staging {
         buffer,
@@ -4697,10 +4796,43 @@ pub(crate) fn cache_ahead_staging(resource: usize, serial: u64, staging: Arc<Sta
         return false;
     }
     staging.used.store(crate::host::moment(), Release);
+    // The worker's exact fence and source have already been validated by
+    // the publisher. Its job still owns the original until it finishes.
+    // Publish geometry instead of extending the lifetime of its upload.
+    let staging = if strict_mirrorless_on() && !staging.on_demand
+        && staging.buffer.is_some() && staging.bytes <= 64 << 20
+        && staging.read as u64 <= 64 << 20 {
+        staging.mirrorless_geometry()
+    } else { staging };
     STAGING.lock().unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(HashMap::new)
         .insert(resource, staging);
     true
+}
+
+impl Staging {
+    fn mirrorless_geometry(&self) -> Arc<Self> {
+        use std::sync::atomic::Ordering::Relaxed;
+        debug_assert!(self.strict_snapshot && !self.on_demand && self.buffer.is_some());
+        MIRRORLESS[0].fetch_add(self.bytes, Relaxed);
+        MIRRORLESS[1].fetch_add(1, Relaxed);
+        Arc::new(Self {
+            buffer: None, base: 0, _piece: None,
+            #[cfg(feature = "diagnostics")]
+            size: self.bytes,
+            data: std::ptr::null_mut(),
+            footprints: self.footprints.clone(), rows: self.rows.clone(), row_bytes: self.row_bytes.clone(),
+            layout: self.layout.clone(), mips: self.mips, first: self.first, level0: self.level0,
+            read: self.read, serial: self.serial, holds: self.holds.clone(),
+            once: std::sync::atomic::AtomicBool::new(false),
+            bytes: self.bytes, memory: self.memory, _heap_backing: self._heap_backing.clone(),
+            last: Mutex::default(), dirty: std::sync::atomic::AtomicBool::new(false),
+            uploaded: std::sync::atomic::AtomicBool::new(true), strict_snapshot: true,
+            used: std::sync::atomic::AtomicU64::new(self.used.load(Relaxed)),
+            expected: std::sync::atomic::AtomicU64::new(0), on_demand: false,
+            exact: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
 }
 
 fn ahead_staging_cacheable(
@@ -4792,6 +4924,30 @@ mod ahead_staging_reuse_tests {
     fn reserved_fixture() -> (victory_formats::texture::Layout, Vec<u8>,
         Vec<super::D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, Vec<u32>, usize) {
         reserved_array_fixture(1, 1, 4)
+    }
+
+    #[test]
+    fn cpu_b98_direct_mirrorless_detile_preserves_every_bc_array_mip() {
+        use super::{detile_into_footprints, detile_reserved, mip_mask, digest, snapshot_decision, SnapshotDecision};
+        for element_bytes in [8, 16] {
+            let (layout, mut source, footprints, rows, total) = reserved_array_fixture(4, 4, element_bytes);
+            let mut old = vec![0; total];
+            let mut direct = vec![0; total];
+            let all = mip_mask(layout.mips.len()).unwrap();
+            assert_eq!(detile_reserved(&layout, &source, all, &footprints, &rows, &mut old), Some(all));
+            assert!(detile_into_footprints(&layout, 0, 10, &footprints, &rows, &source, &mut direct));
+            assert_eq!(old, direct);
+            let previous = Some((0, digest(&source)));
+            assert_eq!(snapshot_decision(previous, previous), SnapshotDecision::Reuse(previous.unwrap()));
+            source.fill(0);
+            let mut changed = vec![0; total];
+            assert!(detile_into_footprints(&layout, 0, 10, &footprints, &rows, &source, &mut changed));
+            assert!(changed.iter().all(|&b| b == 0));
+            assert_ne!(old, changed);
+            assert_eq!(old, direct); // later captures never modify prior frozen bytes
+            assert!(!detile_into_footprints(&layout, 0, 10, &footprints, &rows[..rows.len()-1], &source, &mut changed));
+            assert!(!detile_into_footprints(&layout, 0, 10, &footprints, &rows, &source, &mut changed[..total-1]));
+        }
     }
 
     fn reserved_array_fixture(layers: u32, block: u32, element_bytes: u32)

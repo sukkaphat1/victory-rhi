@@ -9,8 +9,9 @@
 //! An execution that asks for a record already in the table (the title's
 //! tile classes) reads the same clamped one.
 //!
-//! What the records charge the list's budget is as for records clamped
-//! alone, times the executions that read them.
+//! The cost of each job is the record's clamped cost times the number of
+//! executions that read it. The whole job must fit: under REST=0 a rejected
+//! job charges nothing, and under REST=1 it consumes the remaining budget.
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -254,6 +255,44 @@ impl Table {
             table.write_volatile(i + 1);
         }
         Some(place(i))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cpu_b98_batch_shared_record_is_charged_as_indivisible_job() {
+    const BUDGET: u32 = 1 << 27;
+    const COST: u32 = 1 << 26;
+    for (times, records, accepted, spent) in [
+        (1u32, 3u32, 2usize, BUDGET),
+        (2, 1, 1, BUDGET),
+        (1, 1, 1, COST),
+        (3, 1, 0, 0),
+    ] {
+        // Ordinary aligned CPU memory only: no GPU harness or device.
+        let mut storage = vec![0u32; TABLE as usize / 4];
+        let mut table = unsafe { Table::new(storage.as_mut_ptr().cast(), 0, [1, 0, 0, 0]) };
+        for _ in 0..times {
+            for r in 0..records {
+                assert_eq!(table.place(1, u64::from(r) * 16, 0), Some(u64::from(r * SLOT)));
+            }
+        }
+        drop(table);
+        assert_eq!(storage[0], records);
+        let costs = (0..records as usize).map(|i| {
+            let count = storage[4 + 4 * i] >> 16;
+            assert_eq!(count, times);
+            COST.checked_mul(count).unwrap()
+        }).collect::<Vec<_>>();
+        let (charged, fits) = super::reference_budget_charge(0, &costs, false);
+        assert_eq!(charged, spent);
+        assert_eq!(fits.iter().filter(|&&fit| fit).count(), accepted);
+        if times == 3 {
+            assert_eq!(super::reference_budget_charge(0, &costs, true),
+                (BUDGET, vec![false]));
+            assert_eq!(super::reference_budget_charge(0, &[costs[0], COST], false),
+                (COST, vec![false, true]));
+        }
     }
 }
 

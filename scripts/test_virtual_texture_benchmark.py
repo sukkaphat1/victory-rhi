@@ -81,6 +81,22 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(result["sparse_live_textures_max"], 2)
         self.assertEqual(result["sparse_heap_bytes_max"], 67108864)
 
+    def test_memory_domains_are_independent_and_missing_samples_are_not_zero(self):
+        mib = 1 << 20
+        data = "\n".join([sample(i, 10_000_000) for i in range(1, 301)] + [
+            window(100) + f" process_memory_valid=true process_commit_bytes={900*mib} process_working_set_bytes={500*mib} logical_mirrorless_bytes={20*mib} logical_staging_bytes={60*mib} staging_pool_block_bytes={64*mib} mirrorless_prepared_bytes_total=0",
+            window(200) + f" process_memory_valid=false process_commit_bytes=0 process_working_set_bytes=0 logical_mirrorless_bytes={40*mib} logical_staging_bytes={30*mib} staging_pool_block_bytes={64*mib} mirrorless_prepared_bytes_total={5*mib}",
+            window(300) + f" process_memory_valid=true process_commit_bytes={700*mib} process_working_set_bytes={400*mib} logical_mirrorless_bytes={40*mib} logical_staging_bytes={30*mib} staging_pool_block_bytes={64*mib} mirrorless_prepared_bytes_total={9*mib}",
+        ])
+        result = summarize(data, (1, 300))
+        self.assertEqual(result["process_memory_samples"], 2)
+        self.assertEqual(result["process_commit_bytes_mean_MiB"], 800)
+        self.assertEqual(result["process_working_set_bytes_mean_MiB"], 450)
+        self.assertEqual(result["logical_mirrorless_bytes_max"], 40*mib)
+        self.assertEqual(result["staging_pool_block_bytes_max"], 64*mib)
+        self.assertEqual(result["mirrorless_prepared_bytes"], 9*mib)
+        self.assertNotIn("total_memory_bytes", result)
+
 
 if __name__ == "__main__":
     unittest.main()
