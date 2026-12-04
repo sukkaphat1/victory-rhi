@@ -1583,7 +1583,7 @@ fn group_parts<T>(
     while left != 0 {
         let request = left.min(HEAP_TILES);
         let partial = split && parts.len() + 1 < MAX_GROUP_PARTS;
-        if !partial && left > request {
+        if (!partial && left > request) || parts.try_reserve(1).is_err() {
             for part in parts { rollback(part); }
             return None;
         }
@@ -1615,7 +1615,8 @@ fn reserve_slices<T>(
     mut rollback: impl FnMut(T),
 ) -> Option<Vec<Vec<T>>> {
     if layers == 0 || layers > 64 { return None; }
-    let mut groups = Vec::with_capacity(layers as usize);
+    let mut groups = Vec::new();
+    groups.try_reserve_exact(layers as usize).ok()?;
     for slice in 0..layers {
         match allocate(slice) {
             Some(parts) if !parts.is_empty() => groups.push(parts),
@@ -1649,6 +1650,7 @@ fn required_groups(standard: &[u32], packed: u32, levels: u32, mapped: u32,
         return None;
     }
     let mut groups = Vec::new();
+    groups.try_reserve_exact(levels as usize).ok()?;
     let mut add = |mip, mask, tiles| {
         // Reject malformed partial packed coverage even when it was not requested.
         if mapped & mask != 0 && mapped & mask != mask { return None; }
@@ -1665,7 +1667,7 @@ fn required_groups(standard: &[u32], packed: u32, levels: u32, mapped: u32,
         add(standard.len() as u32, all & !((1u32 << standard.len()) - 1), packed)?;
     }
     // Preserve required-first / coarse-first allocation policy.
-    groups.sort_by_key(|g| (!g.required, std::cmp::Reverse(g.mip)));
+    groups.sort_unstable_by_key(|g| (!g.required, std::cmp::Reverse(g.mip)));
     Some(groups)
 }
 
@@ -1760,7 +1762,8 @@ fn reserve_required_groups<T>(
     mut allocate: impl FnMut(RequiredGroup) -> Option<Vec<Vec<T>>>,
     mut rollback: impl FnMut(T),
 ) -> Option<Vec<(RequiredGroup, Vec<Vec<T>>)>> {
-    let mut reserved = Vec::with_capacity(wanted.len());
+    let mut reserved = Vec::new();
+    reserved.try_reserve_exact(wanted.len()).ok()?;
     for &group in wanted {
         match allocate(group) {
             Some(parts) => reserved.push((group, parts)),
@@ -1776,6 +1779,70 @@ fn reserve_required_groups<T>(
 }
 
 type RequiredReservations<T> = Vec<(RequiredGroup, Vec<Vec<T>>)>;
+
+// The native identity must be able to retain every issued lease, even
+// when Signal fails. Reserve the complete count before queue mutation.
+fn reserve_mapping_owners<T>(owners: &mut Vec<T>, counts: impl IntoIterator<Item = usize>) -> bool {
+    let Some(count) = counts.into_iter().try_fold(0usize, usize::checked_add) else { return false; };
+    owners.try_reserve(count).is_ok()
+}
+
+#[test]
+fn cpu_b133_mapping_owner_capacity_precedes_issue_and_covers_all_parts() {
+    let mut owners = vec![17u64];
+    let old = owners.clone();
+    assert!(!reserve_mapping_owners(&mut owners, [usize::MAX, 1]));
+    assert_eq!(owners, old);
+    assert!(!reserve_mapping_owners(&mut owners, [usize::MAX]));
+    assert_eq!(owners, old);
+    assert!(reserve_mapping_owners(&mut owners, [2, 3, 1]));
+    let capacity = owners.capacity();
+    owners.extend(1..=6);
+    assert_eq!(owners.capacity(), capacity);
+    assert_eq!(owners, [17, 1, 2, 3, 4, 5, 6]);
+}
+
+// Each lease belongs to one 1024-tile heap. Even alternating free bits
+// cannot create more than 512 runs; the full tile count is a safe bound.
+// Keep reusable scratch on the recording stack, not the process heap.
+struct MappingRanges {
+    flags: [D3D12_TILE_RANGE_FLAGS; HEAP_TILES as usize],
+    starts: [u32; HEAP_TILES as usize],
+    counts: [u32; HEAP_TILES as usize],
+}
+
+impl MappingRanges {
+    fn new() -> Self {
+        Self {
+            flags: [D3D12_TILE_RANGE_FLAG_NONE; HEAP_TILES as usize],
+            starts: [0; HEAP_TILES as usize],
+            counts: [0; HEAP_TILES as usize],
+        }
+    }
+
+    fn prepare(&mut self, runs: &[(u32, u32)]) {
+        for (i, &(start, count)) in runs.iter().enumerate() {
+            self.starts[i] = start;
+            self.counts[i] = count;
+        }
+    }
+}
+
+#[test]
+fn cpu_b133_mapping_ranges_preserve_fragmented_order_and_reuse_prefix() {
+    let mut bits = FreeTiles::full();
+    for i in (1..HEAP_TILES).step_by(2) { bits.set(i, 1, false); }
+    let runs: Vec<_> = bits.runs().collect();
+    let mut scratch = MappingRanges::new();
+    scratch.prepare(&runs);
+    for (i, &(start, count)) in runs.iter().enumerate() {
+        assert_eq!(scratch.starts[i], start);
+        assert_eq!(scratch.counts[i], count);
+        assert_eq!(scratch.flags[i], D3D12_TILE_RANGE_FLAG_NONE);
+    }
+    scratch.prepare(&[(63, 66)]);
+    assert_eq!((scratch.starts[0], scratch.counts[0]), (63, 66));
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReservationRefusal {
@@ -2995,6 +3062,10 @@ impl Tiled {
             |group| self.reserve_group(device, group, recovery, mandatory_restore), return_part, |reserved| {
             // A single mapping flight covers the entire batch. The queue's
             // preflight (fence creation, available value) precedes every call.
+            if !reserve_mapping_owners(&mut given.leases,
+                reserved.iter().flat_map(|(_, slices)| slices.iter().map(Vec::len))) {
+                return MappingResult::NotSubmitted;
+            }
             queue_mapping(device, queue, texture, &mut Vec::new(), None, || {
                 for (group, slices) in reserved {
                     self.record_required_group(queue, texture, *group, slices);
@@ -3032,6 +3103,10 @@ impl Tiled {
             return RequiredMapping::Ready { mapped: before, changed: false };
         }
         let Some((result, reserved)) = submit_required_transaction(reserved, return_part, |reserved| {
+            if !reserve_mapping_owners(&mut given.leases,
+                reserved.iter().flat_map(|(_, slices)| slices.iter().map(Vec::len))) {
+                return MappingResult::NotSubmitted;
+            }
             queue_mapping(device, queue, texture, &mut Vec::new(), None, || {
                 for (group, slices) in reserved {
                     self.record_required_group(queue, texture, *group, slices);
@@ -3080,6 +3155,7 @@ impl Tiled {
     fn record_required_group(&self, queue: &ID3D12CommandQueue, texture: &ID3D12Resource,
         group: RequiredGroup, slices: &[Vec<(ID3D12Heap, TileLease)>]) {
         let width = self.standard_widths.get(group.mip as usize).copied();
+        let mut ranges = MappingRanges::new();
         for (slice, parts) in slices.iter().enumerate() {
             let subresource = group.mip + slice as u32 * self.levels;
             let mut linear = 0;
@@ -3088,17 +3164,15 @@ impl Tiled {
                 let at = group_coordinate(subresource, linear, width);
                 let n = runs.iter().map(|run| run.1).sum::<u32>();
                 let size = D3D12_TILE_REGION_SIZE { NumTiles: n, ..Default::default() };
-                let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; runs.len()];
-                let starts: Vec<u32> = runs.iter().map(|run| run.0).collect();
-                let counts: Vec<u32> = runs.iter().map(|run| run.1).collect();
+                ranges.prepare(runs);
                 let began = std::time::Instant::now();
                 // SAFETY: every exact physical lease is reserved before
                 // the transaction's first queue operation. The mapping
                 // flight owns the resource until its exact fence lands.
                 unsafe {
                     queue.UpdateTileMappings(texture, 1, Some(&raw const at), Some(&raw const size),
-                        heap, runs.len() as u32, Some(flags.as_ptr()), Some(starts.as_ptr()),
-                        Some(counts.as_ptr()), D3D12_TILE_MAPPING_FLAG_NONE);
+                        heap, runs.len() as u32, Some(ranges.flags.as_ptr()), Some(ranges.starts.as_ptr()),
+                        Some(ranges.counts.as_ptr()), D3D12_TILE_MAPPING_FLAG_NONE);
                 }
                 STATS[6].fetch_add(1, Ordering::Relaxed);
                 STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -3831,6 +3905,7 @@ impl Tiled {
         let first_packed = self.standard.len() as u32;
         // (subresource, tiles, the level if it has tiles of its own) to map now.
         let mut wanted: Vec<(u32, u32, Option<usize>)> = Vec::new();
+        if wanted.try_reserve_exact(self.levels as usize).is_err() { return false; }
         for level in 0..first_packed {
             if !given.levels[level as usize] && now(level) {
                 wanted.push((level, self.standard[level as usize], Some(level as usize)));
@@ -3842,7 +3917,7 @@ impl Tiled {
         if virtual_streaming() {
             // Required GPU writes first; then coarse levels first, so new
             // detail cannot exhaust the pool before the small mip tail.
-            wanted.sort_by_key(|&(subresource, _, _)| {
+            wanted.sort_unstable_by_key(|&(subresource, _, _)| {
                 (required & self.with_level(subresource) == 0, std::cmp::Reverse(subresource))
             });
         }
@@ -3859,40 +3934,16 @@ impl Tiled {
                 continue;
             };
             let multi_heap = groups.iter().any(|parts| parts.len() > 1);
+            if !reserve_mapping_owners(&mut given.leases, groups.iter().map(Vec::len)) {
+                for part in groups.into_iter().flatten() { return_part(part); }
+                GROUP_REFUSED.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             let record = || {
-                let width = self.standard_widths.get(subresource as usize).copied();
-                for (slice, parts) in groups.iter().enumerate() {
-                    // The plane count and subresource count were verified
-                    // at creation; mip + slice * mipLevels is exact.
-                    let subresource = subresource + slice as u32 * self.levels;
-                    let mut linear = 0;
-                    for (heap, lease) in parts {
-                    let runs = &lease.runs;
-                    let at = group_coordinate(subresource, linear, width);
-                    let n = runs.iter().map(|run| run.1).sum::<u32>();
-                    let size = D3D12_TILE_REGION_SIZE { NumTiles: n, ..Default::default() };
-                    let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; runs.len()];
-                    let starts: Vec<u32> = runs.iter().map(|run| run.0).collect();
-                    let counts: Vec<u32> = runs.iter().map(|run| run.1).collect();
-                    let began = std::time::Instant::now();
-                    // SAFETY: live native texture, heap and exact leased ranges.
-                    // Every part starts where the preceding linear part ended,
-                    // and the complete group was reserved before this call.
-                    unsafe {
-                        queue.UpdateTileMappings(
-                            texture, 1, Some(&raw const at), Some(&raw const size),
-                            heap, runs.len() as u32, Some(flags.as_ptr()),
-                            Some(starts.as_ptr()), Some(counts.as_ptr()),
-                            D3D12_TILE_MAPPING_FLAG_NONE,
-                        );
-                    }
-                    STATS[6].fetch_add(1, Ordering::Relaxed);
-                    STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-                    crate::host::tiles_mapped_on(queue);
-                        linear += n;
-                    }
-                    debug_assert_eq!(linear, tiles);
-                }
+                self.record_required_group(queue, texture, RequiredGroup {
+                    mip: subresource, mask: self.with_level(subresource), tiles,
+                    required: required & self.with_level(subresource) != 0,
+                }, &groups);
             };
             let result = if virtual_streaming() {
                 queue_mapping(device, queue, texture, &mut Vec::new(), None, record)

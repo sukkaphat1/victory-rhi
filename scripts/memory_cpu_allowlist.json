@@ -277,6 +277,8 @@
                       "tiles::cpu_b88_cross_queue_mapping_requires_exact_native_predecessor_completion",
                       "tiles::cpu_b131_mapping_collection_keeps_pending_and_overflow_owners",
                       "tiles::cpu_b132_bitmap_preserves_exact_fragmented_lease_and_pending_ownership",
+                      "tiles::cpu_b133_mapping_owner_capacity_precedes_issue_and_covers_all_parts",
+                      "tiles::cpu_b133_mapping_ranges_preserve_fragmented_order_and_reuse_prefix",
                       "tiles::cpu_b91_retirement_retry_requires_actual_completed_credit",
                       "tiles::cpu_b92_recovery_preserves_landed_empty_heaps_until_retry_or_cancellation",
                       "tiles::cpu_b92_required_recovery_excludes_optional_allocators_without_bypassing_required",

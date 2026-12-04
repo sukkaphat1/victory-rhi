@@ -383,3 +383,12 @@ their ownership changes. Landed returns set bits directly without
 allocating or sorting. The CPU fixture covers cross-word ranges,
 maximum fragmentation, pending fence exclusion and complete reclamation.
 The existing GPU admission and source-retention rules are unchanged.
+
+B133 preflights storage for all newly issued native tile leases in
+both required and legacy mapping paths. Failure rolls back unissued
+reservations before queue mutation. Group/slice/part preparation uses
+fallible capacity reservation, and both paths share the same mapping
+recorder with bounded stack scratch for D3D12 range arrays. An issued
+mapping with an uncertain signal still transfers its exact leases to
+the native owner; no allocation of lease-vector capacity is required
+after issue. Native driver calls remain outside this guarantee.
