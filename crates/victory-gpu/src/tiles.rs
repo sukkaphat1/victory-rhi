@@ -924,6 +924,11 @@ fn queue_mapping(
     let index = match queues.iter().position(|owner| owner.queue.as_raw() == queue.as_raw()) {
         Some(index) => index,
         None => {
+            // Refuse before any native mapping if its ownership record
+            // cannot be retained. This path also serves memory recovery.
+            if queues.try_reserve(1).is_err() {
+                return MappingResult::NotSubmitted;
+            }
             // SAFETY: a fence of this device; no mapping has been sent yet.
             let Ok(fence) = (unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }) else {
                 return MappingResult::NotSubmitted;
@@ -934,6 +939,9 @@ fn queue_mapping(
     };
     let owner = &mut queues[index];
     if owner.failed || owner.next == u64::MAX {
+        return MappingResult::NotSubmitted;
+    }
+    if owner.flights.try_reserve(1).is_err() {
         return MappingResult::NotSubmitted;
     }
     // Keep the native resource (and thus its COM tile lease notice) before
@@ -961,30 +969,75 @@ fn queue_mapping(
     }
 }
 
+/// Detach completed owners into bounded stack storage. Pending and
+/// overflow owners remain in the queue, including their exact receipts.
+/// The caller releases detached owners outside the mapping mutex.
+fn take_landed_flights<T, const N: usize>(
+    flights: &mut Vec<T>, slots: &mut [Option<T>; N], count: &mut usize,
+    mut landed: impl FnMut(&T) -> bool, mut pending: impl FnMut(&T),
+) {
+    let mut at = 0;
+    while at < flights.len() {
+        if landed(&flights[at]) {
+            if *count < N {
+                slots[*count] = Some(flights.swap_remove(at));
+                *count += 1;
+                continue;
+            }
+        } else {
+            pending(&flights[at]);
+        }
+        at += 1;
+    }
+}
+
+#[test]
+fn cpu_b131_mapping_collection_keeps_pending_and_overflow_owners() {
+    let mut flights = vec![1u64, 5, 2, 7, 3];
+    let mut slots = [None; 2];
+    let mut count = 0;
+    let mut pending = 0;
+    take_landed_flights(&mut flights, &mut slots, &mut count,
+        |&fence| mapping_landed(3, fence), |_| pending += 1);
+    assert_eq!(count, 2);
+    assert_eq!(pending, 2);
+    assert_eq!(flights.len(), 3);
+    assert!(flights.contains(&5) && flights.contains(&7));
+    assert_eq!(slots.iter().flatten().filter(|&&fence| fence <= 3).count(), 2);
+    slots = [None; 2];
+    count = 0;
+    pending = 0;
+    take_landed_flights(&mut flights, &mut slots, &mut count,
+        |&fence| mapping_landed(3, fence), |_| pending += 1);
+    assert_eq!(count, 1);
+    assert_eq!(pending, 2);
+    assert_eq!(flights.len(), 2);
+    assert!(flights.contains(&5) && flights.contains(&7));
+}
+
 fn collect_mapping_flights() {
     if !MAPPING_PENDING.load(Ordering::Acquire) { return; }
     let Ok(mut queues) = MAPPING_QUEUES.try_lock() else { return; };
-    let mut landed = Vec::new();
+    const BATCH: usize = 32;
+    let mut landed: [Option<MappingFlight>; BATCH] = std::array::from_fn(|_| None);
+    let mut count = 0;
     for owner in queues.iter_mut() {
         // SAFETY: live fence belonging to the mapping queue.
         let seen = unsafe { owner.fence.GetCompletedValue() };
         if seen == u64::MAX { owner.failed = true; }
-        let mut at = 0;
-        while at < owner.flights.len() {
-            if mapping_landed(seen, owner.flights[at].after) {
-                landed.push(owner.flights.swap_remove(at));
-            } else {
-                if owner.failed {
-                    if let Some(receipt) = &owner.flights[at].retirement { receipt.fail(); }
+        let failed = owner.failed;
+        take_landed_flights(&mut owner.flights, &mut landed, &mut count,
+            |flight| mapping_landed(seen, flight.after),
+            |flight| {
+                if failed {
+                    if let Some(receipt) = &flight.retirement { receipt.fail(); }
                 }
-                at += 1;
-            }
-        }
+            });
     }
     MAPPING_PENDING.store(queues.iter().any(|owner| !owner.flights.is_empty()), Ordering::Release);
     drop(queues);
-    MAPPING_LANDED.fetch_add(landed.len() as u64, Ordering::Relaxed);
-    for mut flight in landed {
+    MAPPING_LANDED.fetch_add(count as u64, Ordering::Relaxed);
+    for mut flight in landed.into_iter().flatten() {
         if !flight.retired.is_empty() {
             let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
             let mut accepted = 0u64;

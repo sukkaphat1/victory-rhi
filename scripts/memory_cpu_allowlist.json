@@ -275,6 +275,7 @@
                       "tiles::cpu_b84_packed_heap_selection_leaves_large_free_regions_available",
                       "tiles::cpu_b85_refresh_keeps_existing_groups_without_allocating_tiles",
                       "tiles::cpu_b88_cross_queue_mapping_requires_exact_native_predecessor_completion",
+                      "tiles::cpu_b131_mapping_collection_keeps_pending_and_overflow_owners",
                       "tiles::cpu_b91_retirement_retry_requires_actual_completed_credit",
                       "tiles::cpu_b92_recovery_preserves_landed_empty_heaps_until_retry_or_cancellation",
                       "tiles::cpu_b92_required_recovery_excludes_optional_allocators_without_bypassing_required",

@@ -364,3 +364,12 @@ scan or proof limits. Every expected receipt must still complete exactly;
 a missing receipt in the populated prefix is uncertain. This is not a
 claim that source capture, tile retirement, or driver calls are entirely
 allocation-free.
+
+B131 makes mapping queue and flight-record growth fallible before any
+mapping command is issued. Completion detaches at most 32 landed
+flights per collection into stack slots, then returns their exact
+leases and releases native owners outside the mapping mutex.
+Additional landed flights remain queued with their receipts, and
+pending/failed fences retain the previous quarantine semantics.
+This avoids temporary collection growth without treating deferred
+returns as available capacity.
