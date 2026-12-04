@@ -311,9 +311,23 @@ impl<B> TilePool<B> {
     // Release only wholly free heaps, never heaps with outstanding returns.
     // Return the native owners so their destruction can run outside POOL.
     fn trim_idle(&mut self) -> Vec<B> {
+        self.trim_idle_limit(usize::MAX)
+    }
+
+    fn trim_idle_limit(&mut self, limit: usize) -> Vec<B> {
         if self.recovery_active { return Vec::new(); }
+        self.trim_idle_inner(limit)
+    }
+
+    fn trim_idle_for_recovery(&mut self, limit: usize) -> Vec<B> {
+        if !self.recovery_active { return Vec::new(); }
+        self.trim_idle_inner(limit)
+    }
+
+    fn trim_idle_inner(&mut self, limit: usize) -> Vec<B> {
         let mut released = Vec::new();
         for (index, slot) in self.heaps.iter_mut().enumerate() {
+            if released.len() == limit { break; }
             if slot.as_ref().is_some_and(|h| h.free.as_slice() == [(0, HEAP_TILES)])
                 && !self.pending.iter().any(|p| p.index == index) && !self.live.values().any(|lease| lease.index == index)
             {
@@ -982,6 +996,52 @@ pub(crate) fn completed(finished: u64) {
         drop(pool);
         drop(released);
     }
+}
+
+/// An independently committed fallback cannot consume free tile runs.
+/// Return only wholly idle native heaps, outside the pool mutex. This
+/// is an opportunity to make room, not evidence that DXGI has credited
+/// physical bytes or that a later committed allocation must succeed.
+pub(crate) fn trim_for_required_committed(max_heaps: usize,
+    proof: &crate::host::SettledPrivateSubmission<'_>, _lane: &RecoveryCapacity) -> u64 {
+    if max_heaps == 0 || !sparse_policy_enabled() { return 0; }
+    collect_mapping_flights();
+    let released = {
+        let Ok(mut pool) = POOL.try_lock() else { return 0; };
+        if !pool.recovery_active { return 0; }
+        account_return(pool.reclaim(crate::host::submissions().1));
+        let released = pool.trim_idle_for_recovery(max_heaps.min(proof.remaining_committed_heap_trim()));
+        let charged = proof.claim_committed_heap_trim(released.len());
+        debug_assert_eq!(charged, released.len());
+        account_return((0, released.len() as u64));
+        released
+    };
+    let bytes = released.len() as u64 * u64::from(HEAP_TILES) * TILE;
+    drop(released);
+    bytes
+}
+
+#[test]
+fn cpu_b96_committed_recovery_trims_only_whole_landed_heaps_and_respects_lane() {
+    let mut pool = TilePool::new();
+    for heap in 1u8..=4 {
+        pool.heaps.push(Some(Heap { heap, free: vec![(0, HEAP_TILES)] }));
+    }
+    let live = pool.take_runs(0, 1).unwrap();
+    let pending = pool.take_runs(1, 1).unwrap();
+    assert_eq!(pool.return_lease(pending, 5, 4), (0, 0));
+    assert!(pool.begin_recovery());
+    assert!(pool.trim_idle_limit(1).is_empty());
+    assert_eq!(pool.trim_idle_for_recovery(1), vec![3]);
+    pool.end_recovery();
+    assert!(pool.trim_idle_for_recovery(1).is_empty());
+    assert!(pool.heaps[0].is_some() && pool.heaps[1].is_some() && pool.heaps[3].is_some());
+    assert_eq!(pool.reclaim(4), (0, 0));
+    assert_eq!(pool.trim_idle_limit(1), vec![4]);
+    assert!(pool.heaps[1].is_some());
+    assert_eq!(pool.reclaim(5).0, TILE);
+    assert!(pool.live.contains_key(&live.id));
+    assert!(pool.ledger_matches());
 }
 
 /// `count` tiles of one heap, in as many runs as it takes, the lowest free

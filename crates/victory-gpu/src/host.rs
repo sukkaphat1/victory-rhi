@@ -7241,7 +7241,9 @@ impl Host {
                 && settled_private_predecessor(*submitted, unsafe { self.fence.GetCompletedValue() },
                     this_submission - 1, FINISHED.load(Ordering::Acquire)) {
                 Some(SettledPrivateSubmission { _locked_fence: &*submitted,
-                    pressure_relief_left: std::cell::Cell::new(64 << 20) })
+                    pressure_relief_left: std::cell::Cell::new(64 << 20),
+                    committed_heap_trim_left: std::cell::Cell::new(2),
+                    required_staging_growth_left: std::cell::Cell::new(64 << 20) })
             } else { None };
             let mut uploads = list.prelude_uploads(&mut batch, &mut snapshots, settled_private.as_ref());
             if list.prelude_refused() {
@@ -7927,12 +7929,60 @@ const FALLBACK_SRV: u32 = 0x40 | 0x80;
 pub(crate) struct SettledPrivateSubmission<'a> {
     _locked_fence: &'a u64,
     pressure_relief_left: std::cell::Cell<u64>,
+    committed_heap_trim_left: std::cell::Cell<usize>,
+    required_staging_growth_left: std::cell::Cell<u64>,
 }
 
 impl SettledPrivateSubmission<'_> {
     pub(crate) fn claim_pressure_relief(&self, bytes: u64) -> u64 {
         claim_pressure_bytes(&self.pressure_relief_left, bytes)
     }
+    pub(crate) fn claim_committed_heap_trim(&self, heaps: usize) -> usize {
+        claim_committed_heap_trim(&self.committed_heap_trim_left, heaps)
+    }
+    pub(crate) fn remaining_committed_heap_trim(&self) -> usize {
+        self.committed_heap_trim_left.get()
+    }
+    pub(crate) fn claim_required_staging_growth(&self, bytes: u64) -> bool {
+        claim_required_staging_growth(&self.required_staging_growth_left, bytes,
+            crate::residency::required_staging_room)
+    }
+}
+
+fn claim_required_staging_growth(left: &std::cell::Cell<u64>, bytes: u64,
+    room: impl FnOnce(u64) -> bool) -> bool {
+    const ALIGN: u64 = 64 << 10;
+    let Some(rounded) = bytes.checked_add(ALIGN-1).map(|n| n & !(ALIGN-1)) else { return false; };
+    if rounded == 0 || rounded > left.get() || !room(rounded) { return false; }
+    // Charge attempts, not just success; never retry unbounded growth.
+    left.set(left.get() - rounded);
+    true
+}
+
+#[test]
+fn cpu_b96_required_staging_growth_counts_aligned_attempts() {
+    let left = std::cell::Cell::new(64 << 20);
+    assert!(!claim_required_staging_growth(&left, 1, |_| false));
+    assert_eq!(left.get(), 64 << 20);
+    assert!(claim_required_staging_growth(&left, 1, |n| n == 64 << 10));
+    assert!(!claim_required_staging_growth(&left, u64::MAX, |_| true));
+    assert!(claim_required_staging_growth(&left, (64 << 20)-(64 << 10), |_| true));
+    assert!(!claim_required_staging_growth(&left, 1, |_| true));
+}
+
+fn claim_committed_heap_trim(left: &std::cell::Cell<usize>, heaps: usize) -> usize {
+    let grant = heaps.min(left.get());
+    left.set(left.get() - grant);
+    grant
+}
+
+#[test]
+fn cpu_b96_committed_trim_is_bounded_across_every_fallback_in_occurrence() {
+    let left = std::cell::Cell::new(2);
+    assert_eq!(claim_committed_heap_trim(&left, 0), 0);
+    assert_eq!(claim_committed_heap_trim(&left, 1), 1);
+    assert_eq!(claim_committed_heap_trim(&left, usize::MAX), 1);
+    assert_eq!(claim_committed_heap_trim(&left, 2), 0);
 }
 
 fn claim_pressure_bytes(left: &std::cell::Cell<u64>, bytes: u64) -> u64 {
@@ -9939,7 +9989,8 @@ impl HostList {
     /// host copy. Their staging buffers are refreshed first (those the
     /// submission's steps left pending). Ported from
     /// Belobug/VIctory-Belobug-AMD 5d6bd84.
-    fn prepare_sparse_fallback(&self, serial: u64) -> Option<PreparedSparseFallback> {
+    fn prepare_sparse_fallback(&self, serial: u64,
+        settled: Option<&SettledPrivateSubmission<'_>>) -> Option<PreparedSparseFallback> {
         // Discover every exact slot, check geometry and ordinary state,
         // and arrange the required ordinary upload BEFORE touching any
         // immutable descriptor. The paired native copy is already owned;
@@ -9968,7 +10019,7 @@ impl HostList {
                 // Exact private generation only; this may allocate a
                 // committed ordinary owner but cannot retire the private
                 // owner while any sealed consumer still holds it.
-                let copy = crate::resource::materialize_single_native_ordinary(resource, &sparse)?;
+                let copy = crate::resource::materialize_single_native_ordinary(resource, &sparse, settled)?;
                 let identity = Arc::new(crate::resource::pin_texture_identity(resource, &copy)?);
                 SparseFallbackState { resource: resource as usize, copy, _identity: identity }
             }
@@ -9994,7 +10045,8 @@ impl HostList {
         // A single full-chain upload serves every view of this exact
         // paired native identity (including repeated SRVs).
         if !crate::texture::upload_from_copy_required(self,
-            pair.resource as crate::object::This, 0, pair.copy.clone(), pair._identity.clone())
+            pair.resource as crate::object::This, 0, pair.copy.clone(), pair._identity.clone(),
+            if first.single_native() { settled } else { None })
             || !crate::resource::is_current_copy(pair.resource as crate::object::This, &pair.copy) {
             return None;
         }
@@ -10269,7 +10321,7 @@ impl HostList {
                 if let Some(checkpoint) = checkpoints.remove(&serial) {
                     snapshots.rollback_reserved(checkpoint);
                 }
-                let Some(prepared) = self.prepare_sparse_fallback(serial) else {
+                let Some(prepared) = self.prepare_sparse_fallback(serial, settled_private) else {
                     self.deferred().prelude_refused = true;
                     return ready;
                 };
@@ -11795,6 +11847,14 @@ impl Host {
     }
 
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.upload_buffer_impl(size, true)
+    }
+
+    pub(crate) fn upload_buffer_committed(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.upload_buffer_impl(size, false)
+    }
+
+    fn upload_buffer_impl(&self, size: u64, pooled: bool) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -11814,7 +11874,7 @@ impl Host {
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             ..Default::default()
         };
-        if let Some(buffer) = crate::pool::native_upload(&self.device, &desc) {
+        if pooled && let Some(buffer) = crate::pool::native_upload(&self.device, &desc) {
             return Some(buffer);
         }
         let mut buffer: Option<ID3D12Resource> = None;

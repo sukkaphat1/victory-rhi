@@ -324,6 +324,23 @@ impl<B: Clone> Pool<B> {
         self.take_ripe(len, align, now, Ripe::ALL, make)
     }
 
+    /// Reuse only a fence/age-qualified existing block. An intentional
+    /// refusal to grow must not start the ordinary pool's OOM cooldown.
+    fn take_existing(&mut self, len: u64, align: u64, now: u64) -> Option<(Piece, B, bool)> {
+        if len == 0 || len > BLOCK / 2 || !align.is_power_of_two() || align > BLOCK {
+            return None;
+        }
+        self.rested(now);
+        for (i, slot) in self.blocks.iter_mut().enumerate() {
+            let Some(block) = slot else { continue; };
+            let Some(start) = block.free.take(len, align) else { continue; };
+            let again = start < block.used_to;
+            block.used_to = block.used_to.max(start + len);
+            return Some((Piece { block: i, start, len }, block.memory.clone(), again));
+        }
+        None
+    }
+
     /// Placed buffers must not alias an older resource without a barrier.
     /// Use only never-issued bytes, and retire whole empty blocks.
     fn take_fresh(&mut self, len: u64, align: u64, now: u64, limit: usize, mut make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
@@ -901,12 +918,22 @@ impl Drop for StagingPiece {
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
 /// that buffer, and its mapping. `None`: not pooled.
 pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
+    staging_inner(host, bytes, false)
+}
+
+pub(crate) fn staging_reuse_only(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
+    staging_inner(host, bytes, true)
+}
+
+fn staging_inner(host: &crate::host::Host, bytes: u64, reuse_only: bool) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
     if !on() {
         return None;
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
+    let (piece, memory, again) = if reuse_only {
+        lock(&STAGING).take_existing(bytes, 512, now())?
+    } else { lock(&STAGING).take(bytes, 512, now(), || {
         // Only gate speculative bindless prefetch on staging-pool growth
         // headroom; table-bound textures and decoration bakes are sampled
         // immediately and would otherwise read uninitialized/reused VRAM.
@@ -917,7 +944,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         let (buffer, data) = host.upload_buffer(BLOCK)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
-    })?;
+    })? };
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
@@ -928,6 +955,23 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
     }
     Some((owned, memory.0, piece.start, data))
+}
+
+#[test]
+fn cpu_b96_staging_reuse_never_grows_or_changes_backoff() {
+    let mut pool = Pool::new(2);
+    pool.retry_growth_at = 500;
+    assert!(pool.take_existing(512, 512, 1).is_none());
+    assert_eq!(pool.retry_growth_at, 500);
+    pool.add(7u8, 0);
+    let (piece, memory, again) = pool.take_existing(512, 512, 2).unwrap();
+    assert_eq!(memory, 7);
+    assert!(!again);
+    pool.give_after(piece, 2, u64::MAX);
+    let (other, _, _) = pool.take_existing(512, 512, 3).unwrap();
+    assert_eq!(other.start, 512);
+    assert_eq!(pool.retry_growth_at, 500);
+    assert_eq!(pool.blocks(), 1);
 }
 
 /// An object the host texture holds and releases when it goes: its piece

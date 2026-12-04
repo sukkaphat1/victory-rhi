@@ -1464,6 +1464,7 @@ pub(crate) fn upload_from_copy_required(
     first: u32,
     copy: Arc<crate::resource::HostTexture>,
     identity: Arc<crate::resource::TextureIdentityPin>,
+    settled: Option<&crate::host::SettledPrivateSubmission<'_>>,
 ) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     if first != 0 {
@@ -1484,7 +1485,7 @@ pub(crate) fn upload_from_copy_required(
     if list.has_required_ordinary_prelude(&copy) {
         return true;
     }
-    let Some(staging) = staging(resource, &copy, 0)
+    let Some(staging) = staging_for_recovery(resource, &copy, 0, settled)
         .filter(|staging| staging.strict_snapshot && ahead_snapshot_covers(resource, &copy, staging, 0))
     else {
         crate::residency::note_staging_deferred();
@@ -4162,6 +4163,11 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 
 /// The staging state of a title texture, made on first use.
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
+    staging_for_recovery(resource, copy, first, None)
+}
+
+fn staging_for_recovery(resource: This, copy: &crate::resource::HostTexture, first: u32,
+    settled: Option<&crate::host::SettledPrivateSubmission<'_>>) -> Option<Arc<Staging>> {
     // Derive sparse staging from the exact copy, not a second lookup.
     let on_demand = copy.tiled.is_some();
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
@@ -4172,7 +4178,10 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     {
         return Some(s.clone());
     }
-    let s = make_staging(resource, copy, first, on_demand)?;
+    let s = if let Some(proof) = settled {
+        if on_demand || first != 0 { return None; }
+        make_staging_bounded_inner(resource, copy, first, false, 64 << 20, Some(proof))?
+    } else { make_staging(resource, copy, first, on_demand)? };
     map.insert(resource as usize, s.clone());
     Some(s)
 }
@@ -4204,6 +4213,11 @@ fn make_staging(resource: This, copy: &crate::resource::HostTexture, first: u32,
 }
 
 fn make_staging_bounded(resource: This, copy: &crate::resource::HostTexture, first: u32, on_demand: bool, max_staging: u64) -> Option<Arc<Staging>> {
+    make_staging_bounded_inner(resource, copy, first, on_demand, max_staging, None)
+}
+
+fn make_staging_bounded_inner(resource: This, copy: &crate::resource::HostTexture, first: u32,
+    on_demand: bool, max_staging: u64, settled: Option<&crate::host::SettledPrivateSubmission<'_>>) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     let strict = ahead::snapshot_owned(copy.ahead.load(std::sync::atomic::Ordering::Acquire));
@@ -4300,17 +4314,30 @@ fn make_staging_bounded(resource: This, copy: &crate::resource::HostTexture, fir
     let (piece, buffer, base, data) = if on_demand {
         // Cache geometry, not a second full upload allocation.
         (None, None, 0, std::ptr::null_mut())
-    } else { match crate::pool::staging(host, total) {
+    } else { match if settled.is_some() { crate::pool::staging_reuse_only(host, total) }
+        else { crate::pool::staging(host, total) } {
         Some((piece, buffer, base, data)) => (Some(piece), Some(buffer), base, data),
         None => {
             let speculative = PICKING.get().is_some() && !BAKING.get();
-            if crate::residency::upload_refused()
-                || (speculative && !crate::residency::allow_staging_growth(false))
-            {
-                crate::residency::note_staging_deferred();
-                return None;
-            }
-            let (buffer, data) = host.upload_buffer(total)?;
+            let (buffer, data) = if let Some(proof) = settled {
+                // A recovered committed texture needs its source upload
+                // even if the previous GPU allocation set global backoff.
+                // Reuse comes first; any new exact committed upload must
+                // leave real OS commit reserve and spend bounded capacity.
+                if !proof.claim_required_staging_growth(total) {
+                    crate::residency::note_staging_deferred();
+                    return None;
+                }
+                host.upload_buffer_committed(total)?
+            } else {
+                if crate::residency::upload_refused()
+                    || (speculative && !crate::residency::allow_staging_growth(false))
+                {
+                    crate::residency::note_staging_deferred();
+                    return None;
+                }
+                host.upload_buffer(total)?
+            };
             crate::host::name(&buffer, || {
                 format!(
                     "staging of {resource:?} {}x{}x{} f{}",

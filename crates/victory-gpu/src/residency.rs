@@ -69,6 +69,28 @@ fn has_growth_reserve(commit: u64, bake: bool) -> bool {
     commit >= if bake { 256 * MIB } else { 1024 * MIB }
 }
 
+/// Required, exact submission recovery is not speculative growth.
+/// Sample real available commit afresh, leaving the full growth reserve
+/// after the requested allocation. Do not clear the global OOM cooldown.
+pub(crate) fn required_staging_room(bytes: u64) -> bool {
+    memory_status().is_some_and(|status|
+        required_staging_commit_room(status.ullAvailPageFile, bytes))
+}
+
+fn required_staging_commit_room(commit: u64, bytes: u64) -> bool {
+    bytes != 0 && bytes <= 64 * MIB
+        && commit.checked_sub(bytes).is_some_and(|left| has_growth_reserve(left, false))
+}
+
+#[test]
+fn cpu_b96_required_staging_preserves_real_commit_reserve() {
+    assert!(required_staging_commit_room(GIB+64*MIB, 64*MIB));
+    assert!(!required_staging_commit_room(GIB+64*MIB-1, 64*MIB));
+    assert!(!required_staging_commit_room(u64::MAX, 64*MIB+1));
+    assert!(!required_staging_commit_room(u64::MAX, 0));
+    assert!(!required_staging_commit_room(0, MIB));
+}
+
 /// Leave commit for game allocations and submissions already in flight while
 /// still letting bindless textures and one-shot material bakes upload.
 pub(crate) fn admit_texture_pass(bake: bool) -> bool {

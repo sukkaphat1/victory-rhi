@@ -2905,13 +2905,37 @@ fn sparse_prefetch_eligible(this: This, r: &Resource, clear: *const c_void) -> b
 
 #[cfg(windows)]
 fn make_ordinary_fallback(r: &Resource, single_native: bool) -> Option<Made> {
+    make_ordinary_fallback_attempt(r, single_native, None).ok()
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OrdinaryFallbackFailure {
+    Refused,
+    Memory { retry_at: u64 },
+}
+
+/// Only the exact failed allocation's owner may retry inside its local
+/// cooldown, after releasing additional idle physical heap owners.
+#[cfg(windows)]
+fn ordinary_fallback_attempt_allowed(now: u64, deadline: u64, retry: Option<u64>) -> bool {
+    match retry {
+        None => now >= deadline,
+        Some(exact) => exact != 0 && exact == deadline,
+    }
+}
+
+#[cfg(windows)]
+fn make_ordinary_fallback_attempt(r: &Resource, single_native: bool,
+    retry: Option<u64>) -> Result<Made, OrdinaryFallbackFailure> {
+    use OrdinaryFallbackFailure::*;
     use std::sync::atomic::Ordering::Relaxed;
     if r.host.refused.load(Relaxed) {
-        return None;
+        return Err(Refused);
     }
-    if crate::host::coarse_ms() < r.host.retry_at.load(Relaxed) {
+    if !ordinary_fallback_attempt_allowed(crate::host::coarse_ms(), r.host.retry_at.load(Relaxed), retry) {
         crate::residency::note_staging_deferred();
-        return None;
+        return Err(Refused);
     }
     let clear = r.host.clear.as_ref().map_or(std::ptr::null(), |clear| std::ptr::from_ref(clear).cast::<c_void>());
     let (texture, committed, pooled) = match host_texture(&r.desc, r.host.state, clear, true) {
@@ -2920,6 +2944,9 @@ fn make_ordinary_fallback(r: &Resource, single_native: bool) -> Option<Made> {
             if let Some(retry_at) = failure.retry_at(crate::host::coarse_ms(), true) {
                 r.host.retry_at.store(retry_at, Relaxed);
                 crate::residency::note_staging_deferred();
+                if failure == TextureAllocationFailure::Memory {
+                    return Err(Memory { retry_at });
+                }
             } else if single_native {
                 // The old private owner is still intact. This previously
                 // supported shape must remain retryable on a late miss.
@@ -2928,11 +2955,11 @@ fn make_ordinary_fallback(r: &Resource, single_native: bool) -> Option<Made> {
             } else {
                 r.host.refused.store(true, Relaxed);
             }
-            return None;
+            return Err(Refused);
         }
     };
     if !committed || pooled {
-        return None;
+        return Err(Refused);
     }
     let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
     let mut copy = HostTexture::new(texture, state, false);
@@ -2957,7 +2984,18 @@ fn make_ordinary_fallback(r: &Resource, single_native: bool) -> Option<Made> {
     KINDS[6].fetch_add(1, Relaxed);
     r.host.retry_at.store(0, Relaxed);
     r.host.used.store(crate::host::moment(), Relaxed);
-    Some((std::sync::Arc::new(copy), None))
+    Ok((std::sync::Arc::new(copy), None))
+}
+
+#[cfg(windows)]
+#[test]
+fn cpu_b96_exact_ordinary_retry_does_not_override_another_deadline() {
+    assert!(ordinary_fallback_attempt_allowed(0, 0, None));
+    assert!(!ordinary_fallback_attempt_allowed(10, 500, None));
+    assert!(ordinary_fallback_attempt_allowed(10, 500, Some(500)));
+    assert!(!ordinary_fallback_attempt_allowed(10, 501, Some(500)));
+    assert!(!ordinary_fallback_attempt_allowed(10, 0, Some(500)));
+    assert!(!ordinary_fallback_attempt_allowed(10, 0, Some(0)));
 }
 
 // No environment option can open the incomplete sparse-only recording
@@ -4243,7 +4281,8 @@ pub(crate) fn single_native_source_current(this: This, copy: &std::sync::Arc<Hos
 /// owner and all recorded pins. A changed source is a reason to call this,
 /// so do not require the private source to still match.
 #[cfg(windows)]
-pub(crate) fn materialize_single_native_ordinary(this: This, expected: &std::sync::Arc<HostTexture>)
+pub(crate) fn materialize_single_native_ordinary(this: This, expected: &std::sync::Arc<HostTexture>,
+    settled: Option<&crate::host::SettledPrivateSubmission<'_>>)
     -> Option<std::sync::Arc<HostTexture>> {
     use std::sync::atomic::Ordering::{Acquire, Relaxed};
     if !SINGLE_NATIVE_ADMISSION || this.is_null() || !expected.single_native_private
@@ -4251,25 +4290,105 @@ pub(crate) fn materialize_single_native_ordinary(this: This, expected: &std::syn
         || expected.host_written.load(Acquire) || has_alias_target(this) { return None; }
     let _identity = pin_texture_identity_live(this)?;
     let r = resource(this);
-    let made = r.host.made.try_lock().ok()?;
-    let mut ordinary = r.host.ordinary.try_lock().ok()?;
-    if !made.as_ref().is_some_and(|(copy, twin)| twin.is_none()
-        && std::sync::Arc::ptr_eq(copy, expected)) { return None; }
-    let new = ordinary.is_none();
-    let (copy, twin) = install_single_native_fallback(&mut ordinary,
-        &expected.single_native_fallback_requested, || make_ordinary_fallback(r, true))?;
-    let state = copy.ahead.load(Acquire);
-    if twin.is_some() || !copy.single_native_recovery || copy.tiled.is_some()
-        || copy.base != 0 || copy.pooled || !copy.ahead_committed || copy.host_written.load(Acquire)
-        || !crate::texture::ahead::snapshot_owned(state)
-        || !crate::texture::ahead::ordinary_upload_allowed(&copy.ahead) || has_alias_target(this) {
-        return None;
+    // Before requesting independently committed backing, make room
+    // from already empty tile heaps, not from still-mapped or pending
+    // groups. Do not hold resource identity locks while collecting.
+    let mut lane = None;
+    if let Some(proof) = settled {
+        let eligible = {
+            let made = r.host.made.try_lock().ok()?;
+            let ordinary = r.host.ordinary.try_lock().ok()?;
+            ordinary.is_none() && made.as_ref().is_some_and(|(copy, twin)|
+                twin.is_none() && std::sync::Arc::ptr_eq(copy, expected))
+                && crate::host::coarse_ms() >= r.host.retry_at.load(Relaxed)
+        };
+        if eligible {
+            lane = crate::tiles::RecoveryCapacity::begin(proof);
+        }
+        if let Some(lane) = lane.as_ref() && let Some(host) = crate::host::host_made() {
+            use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            // The reserved resource has the exact host format, dimensions
+            // and flags. Query the equivalent ordinary layout, not the
+            // current number of mapped sparse tiles.
+            let mut desc = unsafe { expected.texture.GetDesc() };
+            desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            desc.Alignment = 0;
+            let need = unsafe { host.device.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes;
+            if let Some([budget, used, ..]) = host.video_memory() {
+                let reserve = crate::shadow::card_room_kept().saturating_add(targets_room_kept(budget));
+                let heaps = committed_recovery_trim_count(budget, used, room_line(budget), reserve, need);
+                let bytes = crate::tiles::trim_for_required_committed(heaps, proof, lane);
+                if bytes != 0 {
+                    tracing::debug!(retired_heap_bytes = bytes, requested_bytes = need,
+                        "released idle sparse heaps before committed texture recovery");
+                }
+            }
+        }
     }
-    r.host.used.store(crate::host::moment(), Relaxed);
-    drop(ordinary);
-    drop(made);
-    if new { crate::descriptor::texture_made(this as usize); }
-    Some(copy)
+    let attempt = |retry| -> Result<std::sync::Arc<HostTexture>, OrdinaryFallbackFailure> {
+        use OrdinaryFallbackFailure::Refused;
+        let made = r.host.made.try_lock().map_err(|_| Refused)?;
+        let mut ordinary = r.host.ordinary.try_lock().map_err(|_| Refused)?;
+        if !made.as_ref().is_some_and(|(copy, twin)| twin.is_none()
+            && std::sync::Arc::ptr_eq(copy, expected)) || has_alias_target(this)
+            || expected.host_written.load(Acquire) { return Err(Refused); }
+        let new = ordinary.is_none();
+        let (copy, twin) = if let Some(owner) = ordinary.as_ref() {
+            owner.clone()
+        } else {
+            let candidate = make_ordinary_fallback_attempt(r, true, retry)?;
+            *ordinary = Some(candidate.clone());
+            expected.single_native_fallback_requested.store(true, std::sync::atomic::Ordering::Release);
+            candidate
+        };
+        let state = copy.ahead.load(Acquire);
+        if twin.is_some() || !copy.single_native_recovery || copy.tiled.is_some()
+            || copy.base != 0 || copy.pooled || !copy.ahead_committed || copy.host_written.load(Acquire)
+            || !crate::texture::ahead::snapshot_owned(state)
+            || !crate::texture::ahead::ordinary_upload_allowed(&copy.ahead) || has_alias_target(this) {
+            return Err(Refused);
+        }
+        r.host.used.store(crate::host::moment(), Relaxed);
+        drop(ordinary);
+        drop(made);
+        if new { crate::descriptor::texture_made(this as usize); }
+        Ok(copy)
+    };
+    match attempt(None) {
+        Ok(copy) => Some(copy),
+        Err(OrdinaryFallbackFailure::Memory { retry_at }) => {
+            let (Some(proof), Some(lane)) = (settled, lane.as_ref()) else { return None; };
+            // A native allocation really failed. Retry only after more
+            // wholly idle heaps were actually removed from pool ownership.
+            // No resource locks span collection; recheck exact identity
+            // and local cooldown on retry. Global upload cooldown remains.
+            let bytes = crate::tiles::trim_for_required_committed(2, proof, lane);
+            if bytes == 0 { return None; }
+            tracing::debug!(retired_heap_bytes = bytes, "retrying exact committed fallback allocation");
+            attempt(Some(retry_at)).ok()
+        }
+        Err(OrdinaryFallbackFailure::Refused) => None,
+    }
+}
+
+#[cfg(windows)]
+fn committed_recovery_trim_count(budget: u64, used: u64, line: u64, reserve: u64, need: u64) -> usize {
+    if budget == 0 || line == 0 || need == 0 || need == u64::MAX { return 0; }
+    const HEAP: u64 = 64 << 20;
+    used.saturating_add(reserve).saturating_add(need)
+        .saturating_sub(line.min(budget)).div_ceil(HEAP).min(2) as usize
+}
+
+#[cfg(windows)]
+#[test]
+fn cpu_b96_committed_recovery_uses_native_size_and_bounded_real_deficit() {
+    const MIB: u64 = 1 << 20;
+    assert_eq!(committed_recovery_trim_count(12<<30, 8000*MIB, 9000*MIB, 500*MIB, 100*MIB), 0);
+    assert_eq!(committed_recovery_trim_count(12<<30, 8400*MIB, 9000*MIB, 500*MIB, 101*MIB), 1);
+    assert_eq!(committed_recovery_trim_count(12<<30, 8500*MIB, 9000*MIB, 500*MIB, 100*MIB), 2);
+    assert_eq!(committed_recovery_trim_count(12<<30, 8500*MIB, 9000*MIB, 500*MIB, u64::MAX), 0);
+    assert_eq!(committed_recovery_trim_count(0, 1, 1, 1, 1), 0);
+    assert_eq!(committed_recovery_trim_count(12<<30, u64::MAX, 9000*MIB, 500*MIB, 100*MIB), 2);
 }
 
 #[cfg(windows)]
