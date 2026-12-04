@@ -195,6 +195,9 @@ pub(super) fn sample() -> Option<Sample> {
     ledger().try_lock().ok()?.sample()
 }
 
+mod misc;
+pub(super) use misc::{com_exports, global_sample, local_sample, task_sample, win32_exports};
+
 extern "system" fn create(flags: u32, initial: usize, maximum: usize) -> *mut c_void {
     book(Ledger::begin_create);
     let heap = unsafe { HeapCreate(flags, initial, maximum) };

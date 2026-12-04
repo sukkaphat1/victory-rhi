@@ -434,8 +434,15 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
+    /// Unique tracked section backing plus private virtual commitment.
+    /// Neither issued page numbers nor logical heap requests are backing
+    /// charges. This remains a partial commitment sample, not residency.
+    pub(super) fn committed_backing_bytes(&self) -> Option<usize> {
+        self.section_committed.checked_add(self.private_committed)
+    }
+
     pub(super) fn tracked_bytes(&self) -> Option<usize> {
-        self.section_committed.checked_add(self.private_committed)?.checked_add(self.default_heap_bytes)
+        self.committed_backing_bytes()?.checked_add(self.default_heap_bytes)
     }
 }
 
@@ -573,6 +580,7 @@ fn cpu_b121_sample_requires_both_ledgers_and_keeps_domains_separate() {
     assert_eq!(snapshot.section_capacity, 2 * PAGE);
     assert_eq!(snapshot.section_committed, PAGE);
     assert_eq!(snapshot.default_heap_bytes, 512);
+    assert_eq!(snapshot.committed_backing_bytes(), Some(PAGE));
     assert_eq!(snapshot.tracked_bytes(), Some(PAGE + 512));
     {
         let _writer = private.lock().unwrap();

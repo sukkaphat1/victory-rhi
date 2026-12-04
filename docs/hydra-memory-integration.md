@@ -293,3 +293,32 @@ static CRTs, direct native virtual allocation and heap commitment remain
 coverage gaps. Guest budget reporting and native sparse admission are
 unchanged. The current Hydra source's sum of physical, virtual and
 default XMem heap bytes does not establish these missing identities.
+
+B145 adds an optional native `NtAllocateVirtualMemoryEx` provider to the
+same guarded in/out-pointer transaction and private reservation ledger as
+the B144 NT and Win32 virtual allocation paths. The extended parameters
+are passed through untouched, with native status, thread error values and
+successful kernel-rounded outputs retained. LocalAlloc/ReAlloc/Free,
+GlobalAlloc/ReAlloc/Free and CoTaskMemAlloc/Realloc/Free use three separate
+logical-request ledgers: movable handles remain handles, flag-only resize
+preserves known size, discarded movable storage retains its handle, COM
+zero-size reallocation retires the old pointer, and failed mutations
+retain the old identity. These overrides remain opt-in and do not affect
+Wine. Their native Windows entrypoints and contracts are verified by CPU
+tests; retained textual evidence does not establish the title's actual
+import or call coverage for the newly added APIs.
+
+The benchmark now separates tracked backing commitment (the checked sum
+of unique section commitment and observed private virtual commitment)
+from the existing mixed logical subtotal. The new logical allocation
+domains are reported independently and never added to that backing or
+each other. The pinned public Hydra source at
+60d36c72792e60643b6905947444af4ea98c0c58 was inspected directly from the
+local Git reference, including its GPLv3 LICENSE, GPL-3.0-or-later Cargo
+license and xmem.rs implementation of title_memory and
+GlobalMemoryStatusEx. Its clamped physical/virtual/heap sum cannot prove
+complete disjoint guest ownership or residency. This independent
+implementation does not adopt that budget rewrite, a limit override,
+or executable patching. DXGI and OS pressure decisions are unchanged.
+Actual coverage, native heap commitment, overlapping logical domains,
+bandwidth-class assignment and runtime budget behavior remain open.

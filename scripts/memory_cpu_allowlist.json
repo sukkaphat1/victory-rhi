@@ -466,6 +466,7 @@
                       "modules::xmem::title_memory::cpu_b144_native_private_scope_never_guesses_remote_or_unknown_ownership",
                       "modules::xmem::title_memory::nt::cpu_b144_nt_private_roundtrip_preserves_native_outputs_and_errors",
                       "modules::xmem::title_memory::nt::cpu_b144_nt_private_invalid_pointers_fail_without_ledger_guesses",
+                      "modules::xmem::title_memory::nt::cpu_b145_nt_extended_private_reservation_and_cross_api_release",
                       "modules::xmem::title_memory::cpu_b129_issued_pages_are_distinct_from_retained_section_backing",
                       "modules::xmem::native_heap::tests::cpu_b139_realloc_failure_and_address_reuse",
                       "modules::xmem::native_heap::tests::cpu_b139_destroy_failure_and_generation",
@@ -474,7 +475,10 @@
                       "modules::xmem::native_heap::tests::cpu_b140_win32_and_rtl_share_exact_heap_ownership",
                       "modules::xmem::native_heap::crt::cpu_b140_crt_zero_resize_and_aligned_roundtrip",
                       "modules::xmem::native_heap::crt::cpu_b140_crt_failed_resize_preserves_ownership",
-                      "modules::xmem::native_heap::crt::cpu_b144_crt_duplicate_strings_share_normal_heap_lifetime"
+                      "modules::xmem::native_heap::crt::cpu_b144_crt_duplicate_strings_share_normal_heap_lifetime",
+                      "modules::xmem::native_heap::misc::cpu_b145_local_global_movable_handles_reallocate_and_discard",
+                      "modules::xmem::native_heap::misc::cpu_b145_task_allocator_resize_zero_and_independent_logical_domains",
+                      "modules::xmem::native_heap::misc::cpu_b145_misc_failed_mutations_keep_identity_and_last_error"
                   ]
     }
 ]

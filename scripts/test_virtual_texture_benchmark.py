@@ -183,6 +183,27 @@ class BenchmarkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             summarize(data + "\nvictory_hle::crt_heap_accounting: sample_valid=true present_sample=4 crt_heap_logical_bytes=64 crt_heap_blocks=0 crt_heap_unknown_successes=0", (1, 4))
 
+    def test_misc_heap_domains_and_backing_commitment_remain_independent(self):
+        data = "\n".join([sample(i, 10_000_000) for i in range(1, 5)] + [
+            f"{GUEST_TARGET}: sample_valid=true present_sample=2 owned_section_capacity=8000 owned_section_committed=4000 owned_private_capacity=6000 owned_private_committed=2000 default_heap_logical_bytes=512 tracked_subtotal=6512 owned_backing_committed_bytes=6000",
+            "victory_hle::local_heap_accounting: sample_valid=true present_sample=2 logical_bytes=64 blocks=1 unknown_successes=0",
+            "victory_hle::global_heap_accounting: sample_valid=true present_sample=2 logical_bytes=32 blocks=1 unknown_successes=0",
+            "victory_hle::task_heap_accounting: sample_valid=true present_sample=2 logical_bytes=96 blocks=1 unknown_successes=1",
+            "victory_hle::task_heap_accounting: sample_valid=false present_sample=3",
+        ])
+        result = summarize(data, (1, 4))
+        self.assertEqual(result["guest_owned_backing_committed_bytes_max"], 6000)
+        self.assertEqual(result["guest_tracked_subtotal_max"], 6512)
+        self.assertEqual(result["local_heap_logical_bytes_max"], 64)
+        self.assertEqual(result["global_heap_logical_bytes_max"], 32)
+        self.assertEqual(result["task_heap_logical_bytes_max"], 96)
+        self.assertEqual(result["task_heap_unknown_successes_max"], 1)
+        self.assertNotIn("task_heap_samples", summarize(data, (3, 4)))
+        with self.assertRaises(ValueError):
+            summarize(data.replace("owned_backing_committed_bytes=6000", "owned_backing_committed_bytes=6512"), (1, 4))
+        with self.assertRaises(ValueError):
+            summarize(data.replace("logical_bytes=96 blocks=1", "logical_bytes=96 blocks=0"), (1, 4))
+
     def test_private_reclaim_does_not_confuse_reservation_and_commit(self):
         data = "\n".join([sample(i, 10_000_000) for i in range(1, 201)] + [
             window(100) + " private_card_cpu_reserved_bytes=65536 private_card_cpu_commit_bytes=16384 private_card_cpu_metadata_bytes=128 private_card_cpu_reclaimed_bytes_total=4096 private_card_cpu_restored_bytes_total=0",

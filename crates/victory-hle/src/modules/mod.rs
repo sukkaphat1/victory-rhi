@@ -77,6 +77,8 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     all.extend(xmem::crt_heap_module());
     #[cfg(windows)]
+    all.extend(xmem::task_heap_module());
+    #[cfg(windows)]
     all.push(xsystem::module());
     all
 }

@@ -3112,6 +3112,9 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             let owned = title_memory::sample();
             let native_owned = native_heap::sample();
             let crt_owned = if on_wine() { None } else { native_heap::crt_sample() };
+            let local_owned = if on_wine() { None } else { native_heap::local_sample() };
+            let global_owned = if on_wine() { None } else { native_heap::global_sample() };
+            let task_owned = if on_wine() { None } else { native_heap::task_sample() };
             #[cfg(feature = "diagnostics")]
             let present_sample = if interval_before != 0
                 && interval_before == victory_gpu::benchmark_present_sample() {
@@ -3150,6 +3153,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
                     owned_private_capacity = owned.private_capacity,
                     owned_private_committed = owned.private_committed,
                     default_heap_logical_bytes = owned.default_heap_bytes,
+                    owned_backing_committed_bytes = owned.committed_backing_bytes(),
                     tracked_subtotal = owned.tracked_bytes(),
                     process_pagefile_bytes = counters.PagefileUsage,
                     "tracked guest memory subtotal; guest budget reporting unchanged");
@@ -3157,6 +3161,24 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
                 tracing::info!(target: "victory_hle::title_memory_accounting",
                     sample_valid = false, present_sample, "guest ownership sample unavailable");
             }
+            // These observation boundaries can overlap one another and
+            // native heap/CRT ownership. Never sum them into a budget.
+            macro_rules! logical_sample {
+                ($target:literal, $sample:expr) => {
+                    if let Some(sample) = $sample {
+                        tracing::info!(target: $target, sample_valid = true, present_sample,
+                            logical_bytes = sample.logical_bytes, blocks = sample.blocks,
+                            unknown_successes = sample.unknown_successes,
+                            "observed guest logical allocation requests; not backing commitment");
+                    } else {
+                        tracing::info!(target: $target, sample_valid = false, present_sample,
+                            "logical ownership sample unavailable");
+                    }
+                }
+            }
+            logical_sample!("victory_hle::local_heap_accounting", local_owned);
+            logical_sample!("victory_hle::global_heap_accounting", global_owned);
+            logical_sample!("victory_hle::task_heap_accounting", task_owned);
         }
     }
     // SAFETY: checked non-null; the title passes room for the structure.
@@ -3243,6 +3265,7 @@ pub(crate) fn module() -> HleModule {
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*", "api-ms-win-core-heap-*"],
         exports: soft.then_some(asks).into_iter().flatten().chain(track_native)
             .chain(title_memory::enabled().then(title_memory::native_exports).into_iter().flatten())
+            .chain((title_memory::enabled() && !on_wine()).then(native_heap::win32_exports).into_iter().flatten())
             .chain(title_memory::enabled().then(native_heap::exports).into_iter().flatten()).chain([
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
             hle_export!(XMemAlloc),
@@ -3279,6 +3302,15 @@ pub(crate) fn crt_heap_module() -> Option<HleModule> {
         name: "crt_heap",
         dlls: &["ucrtbase.dll", "api-ms-win-crt-heap-*", "api-ms-win-crt-string-*"],
         exports: native_heap::crt_exports()?,
+    })
+}
+
+pub(crate) fn task_heap_module() -> Option<HleModule> {
+    if !title_memory::enabled() || on_wine() { return None; }
+    Some(HleModule {
+        name: "task_heap",
+        dlls: &["ole32.dll", "combase.dll", "api-ms-win-core-com-*"],
+        exports: native_heap::com_exports()?.into(),
     })
 }
 

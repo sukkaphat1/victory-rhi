@@ -5,10 +5,12 @@ use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, PAGE_GUARD, PAGE_NOACCESS};
 
 type Allocate = unsafe extern "system" fn(HANDLE, *mut *mut c_void, usize, *mut usize, u32, u32) -> i32;
+type AllocateEx = unsafe extern "system" fn(HANDLE, *mut *mut c_void, *mut usize, u32, u32, *mut MEM_EXTENDED_PARAMETER, u32) -> i32;
 type Free = unsafe extern "system" fn(HANDLE, *mut *mut c_void, *mut usize, u32) -> i32;
 
 struct Api {
     allocate: Allocate,
+    allocate_ex: Option<AllocateEx>,
     free: Free,
     get_status: unsafe extern "system" fn() -> i32,
     set_status: unsafe extern "system" fn(i32),
@@ -24,6 +26,8 @@ fn api() -> Option<&'static Api> {
         }
         Some(Api {
             allocate: host!("NtAllocateVirtualMemory"),
+            allocate_ex: crate::host::function("ntdll.dll", "NtAllocateVirtualMemoryEx")
+                .map(|address| unsafe { std::mem::transmute::<usize, AllocateEx>(address) }),
             free: host!("NtFreeVirtualMemory"),
             get_status: host!("RtlGetLastNtStatus"),
             set_status: host!("RtlSetLastWin32ErrorAndNtStatusFromNtStatus"),
@@ -178,12 +182,73 @@ extern "system" fn free(process: HANDLE, base: *mut *mut c_void, size: *mut usiz
         || unsafe { (api.free)(process, base, size, kind) })
 }
 
-pub(in super::super) fn exports() -> Option<[crate::HleExport; 2]> {
-    api()?;
-    Some([
+extern "system" fn allocate_ex(process: HANDLE, base: *mut *mut c_void, size: *mut usize,
+    kind: u32, protect: u32, parameters: *mut MEM_EXTENDED_PARAMETER, count: u32) -> i32 {
+    let api = api().expect("registered native VM provider");
+    let native = api.allocate_ex.expect("registered extended native VM provider");
+    transaction(api, &PRIVATE, process, base, size, Operation::Allocate(kind),
+        || unsafe { native(process, base, size, kind, protect, parameters, count) })
+}
+
+pub(in super::super) fn exports() -> Option<Vec<crate::HleExport>> {
+    let api = api()?;
+    let mut exports = vec![
         crate::HleExport { name: "NtAllocateVirtualMemory", address: allocate as *const () as usize },
         crate::HleExport { name: "NtFreeVirtualMemory", address: free as *const () as usize },
-    ])
+    ];
+    if api.allocate_ex.is_some() {
+        exports.push(crate::HleExport { name: "NtAllocateVirtualMemoryEx", address: allocate_ex as *const () as usize });
+    }
+    Some(exports)
+}
+
+#[test]
+fn cpu_b145_nt_extended_private_reservation_and_cross_api_release() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_ADDRESS_REQUIREMENTS, MemExtendedParameterAddressRequirements, PAGE_READWRITE,
+    };
+    let api = api().unwrap();
+    let native = api.allocate_ex.unwrap();
+    let ledger = Mutex::new(PrivateLedger::default());
+    let process = unsafe { GetCurrentProcess() };
+    let mut base: *mut c_void = std::ptr::null_mut();
+    let mut size = PAGE - 1;
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS { Alignment: 2 * PAGE, ..Default::default() };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&mut requirements as *mut MEM_ADDRESS_REQUIREMENTS).cast();
+    let b = &raw mut base;
+    let s = &raw mut size;
+    let errors = ThreadErrors { win32: 1234, nt: 0xc000000du32 as i32 };
+    errors.restore(api);
+    assert!(transaction(api, &ledger, process, b, s, Operation::Allocate(MEM_RESERVE | MEM_COMMIT), || {
+        assert_eq!(ThreadErrors::capture(api), errors);
+        unsafe { native(process, b, s, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, &mut parameter, 1) }
+    }) >= 0);
+    assert_eq!(ThreadErrors::capture(api), errors);
+    assert_ne!(base as usize, 0);
+    assert_eq!(base as usize % (2 * PAGE), 0);
+    assert_eq!(size, PAGE);
+    assert_eq!(ledger.lock().unwrap().sample(), Some((PAGE, PAGE)));
+    // A Win32 release retires the very same private identity.
+    assert_ne!(private_free_in(&ledger, ProcessScope::Current, base as usize, 0, MEM_RELEASE,
+        || unsafe { VirtualFreeEx(process, base, 0, MEM_RELEASE) }), 0);
+    assert_eq!(ledger.lock().unwrap().sample(), Some((0, 0)));
+
+    // Exercise the production entrypoint, including its shared static
+    // owner ledger and the export's exact native signature.
+    let before = PRIVATE.lock().unwrap().sample().unwrap();
+    let address = exports().unwrap().into_iter()
+        .find(|export| export.name == "NtAllocateVirtualMemoryEx").unwrap().address;
+    let entry: AllocateEx = unsafe { std::mem::transmute(address) };
+    base = std::ptr::null_mut();
+    size = PAGE;
+    let b = &raw mut base;
+    let s = &raw mut size;
+    assert!(unsafe { entry(process, b, s, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, std::ptr::null_mut(), 0) } >= 0);
+    assert_eq!(PRIVATE.lock().unwrap().sample(), Some((before.0 + PAGE, before.1 + PAGE)));
+    assert_ne!(super::free_ex(process, base, 0, MEM_RELEASE), 0);
+    assert_eq!(PRIVATE.lock().unwrap().sample(), Some(before));
 }
 
 #[test]
