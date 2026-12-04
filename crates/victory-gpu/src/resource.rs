@@ -5497,15 +5497,14 @@ pub(crate) fn relieve_required_pressure(resource: This, target: &std::sync::Arc<
     // Prefer reclaiming unneeded groups of the target itself, rather
     // than sacrificing another texture. Issued bytes are only a work
     // cap. Wait for this exact target's mapping to land before retry.
-    let self_since = tiled.native_retirement_credit();
     let mut self_reclaimed = false;
     let mut wait_spent = std::time::Duration::ZERO;
     match issue_required_self_relief(resource, target, requested, remaining, proof) {
-        crate::tiles::ActiveEviction::Queued { bytes, .. } => {
+        crate::tiles::ActiveEviction::Queued { bytes, receipt, .. } => {
             remaining = remaining.saturating_sub(bytes);
             let Some(tiled) = &target.tiled else { return Uncertain; };
             let began = std::time::Instant::now();
-            match tiled.reclaim_required_self(self_since, std::time::Duration::from_millis(16)) {
+            match tiled.reclaim_required_self(&receipt, std::time::Duration::from_millis(16)) {
                 Reclaimed => self_reclaimed = true,
                 // Never substitute unrelated reclaimed bytes for the
                 // exact target's missing mapping completion proof.
@@ -5545,7 +5544,7 @@ pub(crate) fn relieve_required_pressure(resource: This, target: &std::sync::Arc<
     if next == 0 || next == from || all.range(next..).next().is_none() { next = 0; }
     FROM.store(next, Relaxed);
     drop(all);
-    let paired_since = crate::tiles::retirement_credit();
+    let mut paired_receipts = Vec::new();
     for pin in candidates {
         if remaining == 0 { break; }
         let this = pin.resource();
@@ -5577,22 +5576,21 @@ pub(crate) fn relieve_required_pressure(resource: This, target: &std::sync::Arc<
             tiled.evict_required_pressure(&sparse.0.texture, recoverable, remaining, proof)
         };
         match result {
-            crate::tiles::ActiveEviction::Queued { bytes, .. } => {
+            crate::tiles::ActiveEviction::Queued { bytes, receipt, .. } => {
                 // Issued bytes limit work only, never grant allocation credit.
                 remaining = remaining.saturating_sub(bytes);
+                paired_receipts.push(receipt);
             }
             crate::tiles::ActiveEviction::Refused => {}
             crate::tiles::ActiveEviction::Uncertain => return Uncertain,
         }
     }
     // No registry, resource, claim or tile lock spans the bounded wait.
-    let paired_reclaimed = crate::tiles::reclaim_required_retirements(paired_since,
-        std::time::Duration::from_millis(16).saturating_sub(wait_spent));
-    if self_reclaimed || paired_reclaimed {
-        Reclaimed
-    } else {
-        Refused
+    if paired_receipts.is_empty() {
+        return if self_reclaimed { Reclaimed } else { Refused };
     }
+    crate::tiles::reclaim_required_receipts(&paired_receipts,
+        std::time::Duration::from_millis(16).saturating_sub(wait_spent))
 }
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
