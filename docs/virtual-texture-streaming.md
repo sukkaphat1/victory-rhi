@@ -392,3 +392,12 @@ recorder with bounded stack scratch for D3D12 range arrays. An issued
 mapping with an uncertain signal still transfers its exact leases to
 the native owner; no allocation of lease-vector capacity is required
 after issue. Native driver calls remain outside this guarantee.
+
+B134 reserves retirement destination storage before queue admission,
+then transfers the original lease records and run buffers to the
+mapping flight only after its fence/owner preflight succeeds. Refusal
+does not change the native owner's lease vector; an uncertain signal
+retains the transferred leases in quarantine. Group selection and
+duplicate/whole-heap validation use fallible scratch reservation,
+with deterministic heap selection on equal costs. Retirement receipt
+creation and native driver calls still have allocation dependencies.

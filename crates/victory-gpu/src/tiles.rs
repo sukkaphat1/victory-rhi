@@ -1026,8 +1026,8 @@ fn queue_mapping(
     device: &ID3D12Device,
     queue: &ID3D12CommandQueue,
     texture: &ID3D12Resource,
-    retired: &mut Vec<(u32, TileLease)>,
     retirement: Option<Arc<RetirementReceipt>>,
+    take_retired: impl FnOnce() -> Vec<(u32, TileLease)>,
     record: impl FnOnce(),
 ) -> MappingResult {
     let mut queues = MAPPING_QUEUES.lock().unwrap_or_else(|e| e.into_inner());
@@ -1062,7 +1062,7 @@ fn queue_mapping(
     let after = owner.next;
     owner.next += 1;
     owner.flights.push(MappingFlight { after, _texture: texture.clone(),
-        retired: std::mem::take(retired), retirement });
+        retired: take_retired(), retirement });
     MAPPING_ISSUED.fetch_add(1, Ordering::Relaxed);
     MAPPING_PENDING.store(true, Ordering::Release);
     record();
@@ -1900,6 +1900,7 @@ fn group_coordinate(subresource: u32, linear: u32, width: Option<u32>) -> D3D12_
 fn idle_unused_groups(levels: u32, standard: u32, mapped: u32, needed: u32) -> Vec<(u32, u32)> {
     if levels == 0 || levels > 16 || standard > levels { return Vec::new(); }
     let mut groups = Vec::new();
+    if groups.try_reserve_exact(levels as usize).is_err() { return groups; }
     for mip in 0..standard {
         let mask = 1 << mip;
         if mapped & mask == mask && needed & mask == 0 { groups.push((mip, mask)); }
@@ -1925,6 +1926,7 @@ fn active_groups(standard: &[u32], packed: u32, levels: u32, layers: u32,
         || sampleable & !(mapped & initialized) != 0 { return Vec::new(); }
     let coarsest = 31 - sampleable.leading_zeros();
     let mut result = Vec::new();
+    if result.try_reserve_exact(levels as usize).is_err() { return result; }
     let mut left = max_bytes;
     for (mip, mask) in idle_unused_groups(levels, standard.len() as u32, mapped, protected) {
         if mask & (1 << coarsest) != 0 || mask & !(sampleable & initialized & recoverable) != 0 {
@@ -1942,7 +1944,8 @@ fn active_groups(standard: &[u32], packed: u32, levels: u32, layers: u32,
 fn retirement_tiles(leases: &[(u32, TileLease)], groups: &[(u32, u32)],
     mut tiles: impl FnMut(u32) -> u64) -> Option<u64> {
     let mut total = 0u64;
-    let mut ids = std::collections::BTreeSet::new();
+    let mut ids = std::collections::HashSet::new();
+    ids.try_reserve(leases.len()).ok()?;
     for &(mip, _) in groups {
         let expected = tiles(mip);
         let mut actual = 0u64;
@@ -1964,8 +1967,11 @@ fn retirement_tiles(leases: &[(u32, TileLease)], groups: &[(u32, u32)],
 fn heap_release_groups<B>(pool: &TilePool<B>, leases: &[(u32, TileLease)],
     eligible: &[(u32, u32)], limit: u64) -> Vec<(u32, u32)> {
     let mut costs = [0u64; 16];
-    let mut heaps = std::collections::BTreeMap::<usize, (u64, u32)>::new();
-    let mut ids = std::collections::BTreeSet::new();
+    let mut heaps = std::collections::HashMap::<usize, (u64, u32)>::new();
+    let mut ids = std::collections::HashSet::new();
+    if heaps.try_reserve(leases.len()).is_err() || ids.try_reserve(leases.len()).is_err() {
+        return Vec::new();
+    }
     for (group, lease) in leases {
         if *group >= 16 || !eligible.iter().any(|(mip, _)| mip == group) { continue; }
         if !ids.insert(lease.id) || pool.live.get(&lease.id) != Some(lease) {
@@ -1984,12 +1990,55 @@ fn heap_release_groups<B>(pool: &TilePool<B>, leases: &[(u32, TileLease)],
             || pool.pending.iter().any(|p| p.index == index) { continue; }
         let cost = costs.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0)
             .fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
-        if cost != 0 && cost <= limit && best.is_none_or(|(prior, _)| cost < prior) {
-            best = Some((cost, mask));
+        if cost != 0 && cost <= limit && best.is_none_or(|(prior, prior_index, _)| (cost, index) < (prior, prior_index)) {
+            best = Some((cost, index, mask));
         }
     }
-    let Some((_, mask)) = best else { return Vec::new(); };
-    eligible.iter().copied().filter(|(mip, _)| *mip < 16 && mask & (1 << mip) != 0).collect()
+    let Some((_, _, mask)) = best else { return Vec::new(); };
+    let mut groups = Vec::new();
+    if groups.try_reserve_exact(eligible.len()).is_err() { return groups; }
+    groups.extend(eligible.iter().copied().filter(|(mip, _)| *mip < 16 && mask & (1 << mip) != 0));
+    groups
+}
+
+// Separate fallible preparation from the irreversible queue boundary.
+// No clones of the per-lease run buffers are needed.
+fn prepare_retired<T>(owners: &[T], selected: impl Fn(&T) -> bool) -> Option<Vec<T>> {
+    let count = owners.iter().filter(|owner| selected(owner)).count();
+    let mut retired = Vec::new();
+    retired.try_reserve_exact(count).ok()?;
+    Some(retired)
+}
+
+fn transfer_retired<T>(owners: &mut Vec<T>, mut retired: Vec<T>,
+    selected: impl Fn(&T) -> bool) -> Vec<T> {
+    retired.extend(owners.extract_if(.., |owner| selected(owner)));
+    retired
+}
+
+#[test]
+fn cpu_b134_retirement_preparation_preserves_owner_and_moves_exact_runs() {
+    let mut owners = vec![
+        (0, TileLease { id: 1, index: 0, runs: vec![(1, 2)] }),
+        (1, TileLease { id: 2, index: 0, runs: vec![(3, 2)] }),
+        (0, TileLease { id: 3, index: 1, runs: vec![(7, 1)] }),
+        (2, TileLease { id: 4, index: 0, runs: vec![(5, 1)] }),
+    ];
+    let selected = |owner: &(u32, TileLease)| owner.0 == 0;
+    let expected = owners.clone();
+    let first = owners[0].1.runs.as_ptr();
+    let last = owners[2].1.runs.as_ptr();
+    let refused = prepare_retired(&owners, selected).unwrap();
+    drop(refused); // no queue admission
+    assert_eq!(owners, expected);
+    let prepared = prepare_retired(&owners, selected).unwrap();
+    let capacity = prepared.capacity();
+    let retired = transfer_retired(&mut owners, prepared, selected);
+    assert_eq!(retired.capacity(), capacity);
+    assert_eq!(retired.iter().map(|(_, lease)| lease.id).collect::<Vec<_>>(), [1, 3]);
+    assert_eq!(owners.iter().map(|(_, lease)| lease.id).collect::<Vec<_>>(), [2, 4]);
+    assert_eq!(retired[0].1.runs.as_ptr(), first);
+    assert_eq!(retired[1].1.runs.as_ptr(), last);
 }
 
 #[test]
@@ -3066,7 +3115,7 @@ impl Tiled {
                 reserved.iter().flat_map(|(_, slices)| slices.iter().map(Vec::len))) {
                 return MappingResult::NotSubmitted;
             }
-            queue_mapping(device, queue, texture, &mut Vec::new(), None, || {
+            queue_mapping(device, queue, texture, None, Vec::new, || {
                 for (group, slices) in reserved {
                     self.record_required_group(queue, texture, *group, slices);
                 }
@@ -3107,7 +3156,7 @@ impl Tiled {
                 reserved.iter().flat_map(|(_, slices)| slices.iter().map(Vec::len))) {
                 return MappingResult::NotSubmitted;
             }
-            queue_mapping(device, queue, texture, &mut Vec::new(), None, || {
+            queue_mapping(device, queue, texture, None, Vec::new, || {
                 for (group, slices) in reserved {
                     self.record_required_group(queue, texture, *group, slices);
                 }
@@ -3806,11 +3855,12 @@ impl Tiled {
             |mip| u64::from(group_tiles(mip)) * u64::from(self.layers)) else {
             return ActiveEviction::Refused;
         };
-        let mut retired: Vec<_> = given.leases.iter()
-            .filter(|(mip, _)| groups.iter().any(|(group, _)| group == mip)).cloned().collect();
+        let selected = |(mip, _): &(u32, TileLease)| groups.iter().any(|(group, _)| group == mip);
+        let Some(retired) = prepare_retired(&given.leases, selected) else { return ActiveEviction::Refused; };
         {
             let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-            if retired.iter().any(|(_, lease)| pool.live.get(&lease.id) != Some(lease)) {
+            if given.leases.iter().filter(|owner| selected(owner))
+                .any(|(_, lease)| pool.live.get(&lease.id) != Some(lease)) {
                 return ActiveEviction::Refused;
             }
         }
@@ -3818,7 +3868,8 @@ impl Tiled {
         // lease vector and all logical coverage remain untouched.
         let bytes = actual * TILE;
         let receipt = Arc::new(RetirementReceipt::new(self.native, bytes));
-        let result = queue_mapping(device, queue, texture, &mut retired, Some(receipt.clone()), || {
+        let result = queue_mapping(device, queue, texture, Some(receipt.clone()),
+            || transfer_retired(&mut given.leases, retired, selected), || {
             for &(mip, _) in groups {
                 let count = group_tiles(mip);
                 for slice in 0..self.layers {
@@ -3842,7 +3893,6 @@ impl Tiled {
         if result == MappingResult::NotSubmitted {
             return ActiveEviction::Refused;
         }
-        given.leases.retain(|(mip, _)| !groups.iter().any(|(group, _)| group == mip));
         let mut removed = 0;
         for &(mip, mask) in groups {
             if let Some(level) = given.levels.get_mut(mip as usize) { *level = false; }
@@ -3946,7 +3996,7 @@ impl Tiled {
                 }, &groups);
             };
             let result = if virtual_streaming() {
-                queue_mapping(device, queue, texture, &mut Vec::new(), None, record)
+                queue_mapping(device, queue, texture, None, Vec::new, record)
             } else {
                 record();
                 MappingResult::Queued
