@@ -149,3 +149,14 @@ issued same-native restore still completes its exact ownership proof.
 Required source freshness checks remain intact. The native admission
 gates remain closed; this is CPU-validated scheduling, not measured
 streaming performance.
+
+B104 allows mandatory same-native restoration to reuse a fence/age-qualified
+staging slice even during speculative allocation cooldown. The independent
+64 MiB in-flight charge remains; fresh committed upload attempts require
+real OS commit headroom and spend the settled occurrence staging allowance.
+Compact copy footprints are rebased to the exact 512-byte-aligned slice
+offset and validated against native resource width before any mapping.
+The private flight (including quarantine) retains the slice until exact
+private completion, not merely ordinary submission completion. New sole
+owner eviction still requires current ordinary growth headroom. Both
+DIRECT and hard-closed COPY paths use the same source lifetime.

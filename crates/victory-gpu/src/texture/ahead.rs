@@ -729,6 +729,10 @@ struct RestoreFlight {
     resource: usize,
     _charge: InitialCharge,
     _source: ID3D12Resource,
+    // An independent private queue may outlive ordinary submission
+    // retirement. Keep the exact pool slice until its own fence lands,
+    // including uncertain transfers held by quarantine.
+    _source_piece: Option<crate::pool::StagingPiece>,
     _command: ClosedTransferList,
     _queue: ID3D12CommandQueue,
     handoff: Option<RestoreCopyHandoff>,
@@ -803,8 +807,9 @@ fn restore_charge_limit(required: bool) -> u64 {
         // Required restoration does not compete for the speculative
         // flight charge. Its separate bounded charge includes new tiles
         // and staging; native pool cap/growth checks still apply.
-        // Preserve the host commit reserve.
-        if crate::residency::allow_staging_growth(false) { INITIAL_LIMIT } else { 0 }
+        // Reusing already committed storage needs no new OS commitment.
+        // Any fresh allocation separately checks real commit headroom.
+        INITIAL_LIMIT
     } else {
         INITIAL_LIMIT.min(crate::tiles::private_candidate_limit())
     }
@@ -814,7 +819,7 @@ fn restore_charge_limit(required: bool) -> u64 {
 /// reconstruction fits the existing mandatory transfer contract.
 /// This proves the geometry and bounded work, not future availability.
 pub(crate) fn sole_victim_reconstruction_bounded(copy: &HostTexture) -> bool {
-    if INITIAL_DISABLED.load(Acquire) { return false; }
+    if INITIAL_DISABLED.load(Acquire) || !crate::residency::allow_staging_growth(false) { return false; }
     let (Some(tiled), Some(staging)) = (&copy.tiled, &copy.sparse_source) else { return false; };
     let all = tiled.every_level();
     let Some((coverage, native)) = tiled.private_coverage(all) else { return false; };
@@ -862,6 +867,22 @@ fn restore_state(state: u32) -> Option<D3D12_RESOURCE_STATES> {
         .then_some(D3D12_RESOURCE_STATES(state as i32))
 }
 
+fn required_upload_source<T>(reuse: impl FnOnce() -> Option<T>,
+    allow_growth: impl FnOnce() -> bool, allocate: impl FnOnce() -> Option<T>) -> Option<T> {
+    if let Some(source) = reuse() { return Some(source); }
+    if !allow_growth() { return None; }
+    allocate()
+}
+
+#[test]
+fn cpu_b104_required_restore_reuses_committed_source_before_growth() {
+    assert_eq!(required_upload_source(|| Some(7), || panic!("reuse needs no growth"),
+        || panic!("reuse needs no allocation")), Some(7));
+    assert_eq!(required_upload_source(|| None, || false, || panic!("reserve refused")), None::<u32>);
+    assert_eq!(required_upload_source(|| None, || true, || Some(9)), Some(9));
+    assert_eq!(required_upload_source(|| None, || true, || None), None::<u32>);
+}
+
 impl InPlaceRestore {
     pub(crate) fn matches_copy(&self, copy: &Arc<HostTexture>) -> bool {
         self.flight.as_ref().is_some_and(|flight| Arc::ptr_eq(&flight.copy, copy))
@@ -872,13 +893,14 @@ impl InPlaceRestore {
     /// must acquire a range pin; ordinary consumers use the other copy.
     pub(crate) fn start(resource: This, copy: Arc<HostTexture>,
         permit: crate::tiles::RestorePermit) -> Option<Self> {
-        Self::start_inner(resource, copy, permit, &mut false, &mut false, None)
+        Self::start_inner(resource, copy, permit, &mut false, &mut false, None, None)
     }
 
     fn start_inner(resource: This, copy: Arc<HostTexture>,
         mut permit: crate::tiles::RestorePermit, uncertain: &mut bool,
         allocation_refused: &mut bool,
-        recovery: Option<&crate::tiles::RecoveryCapacity>) -> Option<Self> {
+        recovery: Option<&crate::tiles::RecoveryCapacity>,
+        settled: Option<&crate::host::SettledPrivateSubmission<'_>>) -> Option<Self> {
         let submission = permit.submission_refresh();
         let required = permit.required_restore();
         if INITIAL_DISABLED.load(Acquire)
@@ -908,11 +930,31 @@ impl InPlaceRestore {
             let ledger = if required { &REQUIRED_RESTORE_BYTES } else { &INITIAL_BYTES };
             if !charge_bytes(ledger, bytes, restore_charge_limit(required)) { return None; }
             let charge = InitialCharge(bytes, ledger);
-            let (buffer, data) = host.upload_buffer(plan.bytes)?;
-            if data.is_null() { return None; }
+            let (piece, buffer, base, data) = if required {
+                required_upload_source(
+                    || crate::pool::staging_reuse_only(host, plan.bytes)
+                        .map(|(piece, buffer, base, data)| (Some(piece), buffer, base, data)),
+                    || {
+                        if let Some(proof) = settled {
+                            proof.claim_required_staging_growth(plan.bytes)
+                        } else {
+                            let Some(bytes) = plan.bytes.checked_add(65535).map(|n| n & !65535) else { return false; };
+                            crate::residency::required_staging_room(bytes)
+                        }
+                    },
+                    || host.upload_buffer_committed(plan.bytes).map(|(buffer, data)| (None, buffer, 0, data)),
+                )?
+            } else {
+                let (buffer, data) = host.upload_buffer(plan.bytes)?;
+                (None, buffer, 0, data)
+            };
+            // Exact resource-relative footprint bounds, before mapping
+            // or executing either queue. The slice pointer is already
+            // biased to base, whereas copy locations must be rebased.
+            if data.is_null() || !plan.source_base_valid(base, unsafe { buffer.GetDesc() }.Width) { return None; }
             let dest = unsafe { std::slice::from_raw_parts_mut(data, usize::try_from(plan.bytes).ok()?) };
             plan.detile(&staging.layout, read, dest)?;
-            Some((Some(buffer), digest, levels, copied, Some(plan), Some(charge)))
+            Some((Some((piece, buffer, base)), digest, levels, copied, Some(plan), Some(charge)))
         })?;
         if copied == 0 {
             if !copy.host_written.load(Acquire) && staging.initial_source_current(resource)
@@ -924,7 +966,7 @@ impl InPlaceRestore {
             // can use the newly validated proof immediately.
             return None;
         }
-        let (source, plan, charge) = (source?, plan?, charge?);
+        let ((source_piece, source, source_base), plan, charge) = (source?, plan?, charge?);
         struct Queue(Mutex<ID3D12CommandQueue>);
         unsafe impl Send for Queue {}
         unsafe impl Sync for Queue {}
@@ -961,7 +1003,7 @@ impl InPlaceRestore {
                 let transfer = ClosedTransferList::record(&host.device, D3D12_COMMAND_LIST_TYPE_COPY, |list| {
                     // COPY queue promotion from COMMON and decay on
                     // completion. No shader-state barrier on COPY.
-                    plan.record(list, &copy.texture, &source);
+                    plan.record_at(list, &copy.texture, &source, source_base);
                 }).ok()?;
                 let restore = ClosedTransferList::record(&host.device, D3D12_COMMAND_LIST_TYPE_DIRECT, |list| {
                     if state != D3D12_RESOURCE_STATE_COMMON {
@@ -987,7 +1029,7 @@ impl InPlaceRestore {
                 list.ResourceBarrier(&[crate::host::transition(&copy.texture,
                     state, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
-            plan.record(list, &copy.texture, &source);
+            plan.record_at(list, &copy.texture, &source, source_base);
             unsafe { list.ResourceBarrier(&[crate::host::transition(&copy.texture,
                 D3D12_RESOURCE_STATE_COPY_DEST, state)]) };
             }).ok()?, None)
@@ -1012,7 +1054,8 @@ impl InPlaceRestore {
             }
         }
         let mut flight = RestoreFlight { copy, permit, plan, digest, levels, copied, resource: resource as usize,
-            _charge: charge, _source: source, _command: command, _queue: queue.clone(), handoff, fence,
+            _charge: charge, _source: source, _source_piece: source_piece,
+            _command: command, _queue: queue.clone(), handoff, fence,
             signalled: false, began: std::time::Instant::now() };
         flight.signalled = if let Some(handoff) = &flight.handoff {
             send_restore_copy(|step| unsafe {
@@ -1054,7 +1097,7 @@ impl InPlaceRestore {
         if tiled.restore_uncertain() { return Uncertain; }
         let Some(permit) = tiled.begin_submission_refresh(requested, proof) else { return Refused; };
         let bytes = permit.extra_bytes();
-        let (result, allocation_refused) = Self::restore_required_inner(resource, copy.clone(), requested, permit, None);
+        let (result, allocation_refused) = Self::restore_required_inner(resource, copy.clone(), requested, permit, None, Some(proof));
         if result != Refused || !allocation_refused || bytes == 0 { return result; }
         // The failed reservation rolled back every unsent tile, and the
         // target permit/transfer/queue lock have all been dropped. Only
@@ -1073,7 +1116,7 @@ impl InPlaceRestore {
                 let Some(permit) = tiled.begin_submission_refresh(requested, proof) else { return Refused; };
                 // A fresh source capture and real allocation, not a
                 // promise that another allocation left bytes free.
-                Self::restore_required_inner(resource, copy, requested, permit, Some(recovery)).0
+                Self::restore_required_inner(resource, copy, requested, permit, Some(recovery), Some(proof)).0
             }
         }
     }
@@ -1082,12 +1125,13 @@ impl InPlaceRestore {
     /// settled occurrence's permit. No resource lock may span the wait.
     pub(crate) fn restore_required(resource: This, copy: Arc<HostTexture>,
         requested: u32, permit: crate::tiles::RestorePermit) -> SubmissionRefresh {
-        Self::restore_required_inner(resource, copy, requested, permit, None).0
+        Self::restore_required_inner(resource, copy, requested, permit, None, None).0
     }
 
     fn restore_required_inner(resource: This, copy: Arc<HostTexture>,
         requested: u32, permit: crate::tiles::RestorePermit,
-        recovery: Option<crate::tiles::RecoveryCapacity>) -> (SubmissionRefresh, bool) {
+        recovery: Option<crate::tiles::RecoveryCapacity>,
+        settled: Option<&crate::host::SettledPrivateSubmission<'_>>) -> (SubmissionRefresh, bool) {
         use SubmissionRefresh::*;
         if !permit.required_restore() { return (Refused, false); }
         // Collect completed retirements before the new transaction; no
@@ -1097,7 +1141,7 @@ impl InPlaceRestore {
         let mut uncertain = false;
         let mut allocation_refused = false;
         let flight = Self::start_inner(resource, copy.clone(), permit, &mut uncertain,
-            &mut allocation_refused, recovery.as_ref());
+            &mut allocation_refused, recovery.as_ref(), settled);
         // The retry has either acquired exact leases or refused. Do not
         // block optional allocation during the potentially long copy wait.
         drop(recovery);

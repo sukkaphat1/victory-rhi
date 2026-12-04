@@ -2595,6 +2595,16 @@ impl PrivateMipUpload {
     }
 
     fn record(&self, list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource, buffer: &ID3D12Resource) {
+        self.record_at(list, texture, buffer, 0);
+    }
+
+    /// The compact plan is relative to its own CPU-visible slice. A
+    /// reused staging block can place it at a nonzero resource offset.
+    fn source_base_valid(&self, base: u64, width: u64) -> bool {
+        base % 512 == 0 && base.checked_add(self.bytes).is_some_and(|end| end <= width)
+    }
+
+    fn record_at(&self, list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource, buffer: &ID3D12Resource, base: u64) {
         for &(subresource, footprint, _, _) in &self.entries {
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -2604,7 +2614,9 @@ impl PrivateMipUpload {
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: unsafe { std::mem::transmute_copy(buffer) },
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: base + footprint.Offset, ..footprint
+                } },
             };
             // SAFETY: caller owns the compact initialized source and the
             // private native texture, and maps every selected group first.
@@ -4995,6 +5007,10 @@ mod ahead_staging_reuse_tests {
             let plan = super::PrivateMipUpload::new(10, 4, mask, &footprints, &rows, &row_bytes).unwrap();
             assert_eq!(plan.entries.len(), 12);
             assert!(plan.bytes < total as u64);
+            assert!(plan.source_base_valid(512, 512 + plan.bytes));
+            assert!(!plan.source_base_valid(512, 511 + plan.bytes));
+            assert!(!plan.source_base_valid(1, u64::MAX));
+            assert!(!plan.source_base_valid(u64::MAX & !511, u64::MAX));
             let mut compact = vec![0x77; plan.bytes as usize];
             plan.detile(&layout, &source, &mut compact).unwrap();
             let mut expected_bytes = 0;
