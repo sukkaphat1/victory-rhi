@@ -157,6 +157,9 @@ struct TilePool<B> {
     // walk every texture's leases on every new tile request.
     live_bytes: u64,
     pending_bytes: u64,
+    // A settled required recovery owns the optional allocation lane
+    // until its retry has reserved or refused real physical tiles.
+    recovery_active: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,7 +178,25 @@ struct PendingRuns {
 impl<B> TilePool<B> {
     const fn new() -> Self {
         Self { heaps: Vec::new(), pending: Vec::new(), next_lease: 1,
-            live: std::collections::BTreeMap::new(), live_bytes: 0, pending_bytes: 0 }
+            live: std::collections::BTreeMap::new(), live_bytes: 0, pending_bytes: 0,
+            recovery_active: false }
+    }
+
+    fn begin_recovery(&mut self) -> bool {
+        if self.recovery_active { return false; }
+        self.recovery_active = true;
+        true
+    }
+
+    fn end_recovery(&mut self) {
+        self.recovery_active = false;
+    }
+
+    fn admits_recovery_lane(&self, required: bool, recovery_owner: bool) -> bool {
+        // Legacy required GPU writes must not be starved. They retain
+        // their existing priority; optional work cannot steal the retry.
+        if recovery_owner { self.recovery_active }
+        else { required || !self.recovery_active }
     }
 
     fn space(&self, count: u32, partial: bool) -> Option<(usize, u32)> {
@@ -273,6 +294,7 @@ impl<B> TilePool<B> {
     // Release only wholly free heaps, never heaps with outstanding returns.
     // Return the native owners so their destruction can run outside POOL.
     fn trim_idle(&mut self) -> Vec<B> {
+        if self.recovery_active { return Vec::new(); }
         let mut released = Vec::new();
         for (index, slot) in self.heaps.iter_mut().enumerate() {
             if slot.as_ref().is_some_and(|h| h.free.as_slice() == [(0, HEAP_TILES)])
@@ -334,7 +356,7 @@ impl<B> TilePool<B> {
         }
         h.free = joined;
         let all_free = h.free_tiles() == HEAP_TILES;
-        if all_free && self.heaps.iter().flatten().count() > 1 {
+        if all_free && !self.recovery_active && self.heaps.iter().flatten().count() > 1 {
             self.heaps[index] = None;
             true
         } else {
@@ -344,6 +366,77 @@ impl<B> TilePool<B> {
 }
 
 static POOL: Mutex<TilePool<ID3D12Heap>> = Mutex::new(TilePool::new());
+
+/// Exclusive optional-allocation priority, not a budget bypass or a
+/// promise of available memory. No pool lock survives acquisition.
+/// Only settled mandatory recovery may construct this token.
+pub(crate) struct RecoveryCapacity {
+    _private: (),
+}
+
+impl RecoveryCapacity {
+    pub(crate) fn begin(_proof: &crate::host::SettledPrivateSubmission<'_>) -> Option<Self> {
+        if !virtual_streaming() || !crate::descriptor::host::reserved_view_admission() {
+            return None;
+        }
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if !pool.begin_recovery() { return None; }
+        Some(Self { _private: () })
+    }
+}
+
+impl Drop for RecoveryCapacity {
+    fn drop(&mut self) {
+        POOL.lock().unwrap_or_else(|e| e.into_inner()).end_recovery();
+    }
+}
+
+#[test]
+fn cpu_b92_required_recovery_excludes_optional_allocators_without_bypassing_required() {
+    let mut pool = TilePool::<u8>::new();
+    assert!(pool.admits_recovery_lane(false, false));
+    assert!(!pool.admits_recovery_lane(false, true));
+    assert!(pool.begin_recovery());
+    assert!(!pool.begin_recovery());
+    assert!(!pool.admits_recovery_lane(false, false));
+    assert!(pool.admits_recovery_lane(true, false));
+    assert!(pool.admits_recovery_lane(false, true));
+    // Ownership does not change the normal private texture cap.
+    assert!(!within_texture_cap(Some(2*TILE), TILE, TILE, 1));
+    pool.end_recovery();
+    assert!(pool.admits_recovery_lane(false, false));
+    assert!(!pool.admits_recovery_lane(false, true));
+    assert!(pool.begin_recovery());
+    pool.end_recovery();
+}
+
+#[test]
+fn cpu_b92_recovery_preserves_landed_empty_heaps_until_retry_or_cancellation() {
+    let mut pool = TilePool::new();
+    for heap in [1u8, 2] {
+        pool.heaps.push(Some(Heap { heap, free: vec![(0, HEAP_TILES)] }));
+    }
+    let keep = pool.take_runs(0, HEAP_TILES).unwrap();
+    let retired = pool.take_runs(1, HEAP_TILES).unwrap();
+    assert!(pool.begin_recovery());
+    assert_eq!(pool.return_lease(retired, 9, 8), (0, 0));
+    assert_eq!(pool.space(1, false), None);
+    assert!(pool.trim_idle().is_empty());
+    assert_eq!(pool.reclaim(8), (0, 0));
+    assert_eq!(pool.reclaim(9), (u64::from(HEAP_TILES)*TILE, 0));
+    assert_eq!(pool.space(HEAP_TILES, false), Some((1, HEAP_TILES)));
+    assert!(pool.trim_idle().is_empty());
+    assert!(!pool.admits_recovery_lane(false, false));
+    let retry = pool.take_runs(1, 8).unwrap();
+    assert!(pool.ledger_matches());
+    pool.end_recovery();
+    assert!(pool.admits_recovery_lane(false, false));
+    assert!(pool.trim_idle().is_empty());
+    assert_eq!(pool.return_lease(retry, 0, 0), (8*TILE, 1));
+    assert!(pool.heaps[1].is_none());
+    assert!(pool.live.contains_key(&keep.id));
+    assert!(pool.ledger_matches());
+}
 
 #[test]
 fn cpu_b84_packed_heap_selection_leaves_large_free_regions_available() {
@@ -780,14 +873,15 @@ pub(crate) fn completed(finished: u64) {
 /// tiles first (single free tiles are used up before a long run is cut):
 /// the heap, its place in the pool and the runs (first tile, tiles). A new
 /// heap is made when no heap has that many free.
-fn take(device: &ID3D12Device, count: u32, required: bool, partial: bool) -> Option<(ID3D12Heap, TileLease)> {
+fn take(device: &ID3D12Device, count: u32, required: bool, partial: bool,
+    recovery: Option<&RecoveryCapacity>) -> Option<(ID3D12Heap, TileLease)> {
     if count == 0 || count > HEAP_TILES {
         return None;
     }
     // Fast path: reuse already committed tiles without another DXGI query.
     let mut held = POOL.lock().unwrap_or_else(|e| e.into_inner());
     account_return(held.reclaim(crate::host::submissions().1));
-    if !cap_allows(&held, count, required) {
+    if !held.admits_recovery_lane(required, recovery.is_some()) || !cap_allows(&held, count, required) {
         GROWTH_REFUSED.fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -808,7 +902,7 @@ fn take(device: &ID3D12Device, count: u32, required: bool, partial: bool) -> Opt
         });
         held = POOL.lock().unwrap_or_else(|e| e.into_inner());
         account_return(held.reclaim(crate::host::submissions().1));
-        if !cap_allows(&held, count, required) {
+        if !held.admits_recovery_lane(required, recovery.is_some()) || !cap_allows(&held, count, required) {
             GROWTH_REFUSED.fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -1535,9 +1629,11 @@ impl RestorePermit {
     }
 
     pub(crate) fn map(&mut self, queue: &ID3D12CommandQueue, device: &ID3D12Device,
-        texture: &ID3D12Resource, allocation_refused: &mut bool) -> RequiredMapping {
+        texture: &ID3D12Resource, allocation_refused: &mut bool,
+        recovery: Option<&RecoveryCapacity>) -> RequiredMapping {
         let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
-        if self.mapped || !given.restoring || given.refreshing != 1 || !self.pins_allowed(given.pins.mask(), given.pending_pins.mask())
+        if (recovery.is_some() && (!self.required || !self.submission))
+            || self.mapped || !given.restoring || given.refreshing != 1 || !self.pins_allowed(given.pins.mask(), given.pending_pins.mask())
             || given.gpu_written || given.failed || given.reservation.active.is_some()
             || !self.owner.matches_native(texture)
             || self.owner.sampleable_locked(&given) != self.before {
@@ -1545,7 +1641,7 @@ impl RestorePermit {
         }
         let result = if self.changes_mapping() {
             self.owner.map_required_locked_report(&mut given, queue, device, texture,
-                self.coverage, 0, true, allocation_refused)
+                self.coverage, 0, true, allocation_refused, recovery)
         } else {
             RequiredMapping::Ready { mapped: self.before, changed: false }
         };
@@ -2092,7 +2188,7 @@ impl Tiled {
         // Do not make the claim visible until every allocation succeeded.
         // Given serializes competing mappings throughout the allocation.
         let reserved = reserve_required_groups(&wanted,
-            |group| self.reserve_group(&host.device, group), return_part)
+            |group| self.reserve_group(&host.device, group, None), return_part)
             .ok_or_else(|| {
                 GROUP_REFUSED.fetch_add(1, Ordering::Relaxed);
                 RequiredMapping::Refused
@@ -2148,12 +2244,13 @@ impl Tiled {
     fn map_required_locked(&self, given: &mut Given, queue: &ID3D12CommandQueue,
         device: &ID3D12Device, texture: &ID3D12Resource,
         requested: u32, required: u32, room: bool) -> RequiredMapping {
-        self.map_required_locked_report(given, queue, device, texture, requested, required, room, &mut false)
+        self.map_required_locked_report(given, queue, device, texture, requested, required, room, &mut false, None)
     }
 
     fn map_required_locked_report(&self, given: &mut Given, queue: &ID3D12CommandQueue,
         device: &ID3D12Device, texture: &ID3D12Resource,
-        requested: u32, required: u32, room: bool, allocation_refused: &mut bool) -> RequiredMapping {
+        requested: u32, required: u32, room: bool, allocation_refused: &mut bool,
+        recovery: Option<&RecoveryCapacity>) -> RequiredMapping {
         *allocation_refused = false;
         if given.failed { return RequiredMapping::Uncertain; }
         if given.reservation.active.is_some() || !self.matches_native(texture) {
@@ -2168,7 +2265,7 @@ impl Tiled {
         // Reserve every group and every slice first. The same pool and
         // required/optional budget decisions as give_locked are used.
         let (result, reserved) = match required_transaction_report(&wanted,
-            |group| self.reserve_group(device, group), return_part, |reserved| {
+            |group| self.reserve_group(device, group, recovery), return_part, |reserved| {
             // A single mapping flight covers the entire batch. The queue's
             // preflight (fence creation, available value) precedes every call.
             queue_mapping(device, queue, texture, &mut Vec::new(), None, || {
@@ -2189,11 +2286,12 @@ impl Tiled {
         self.commit_required_leases(given, result, before, requested, reserved)
     }
 
-    fn reserve_group(&self, device: &ID3D12Device, group: RequiredGroup)
+    fn reserve_group(&self, device: &ID3D12Device, group: RequiredGroup,
+        recovery: Option<&RecoveryCapacity>)
         -> Option<Vec<Vec<(ID3D12Heap, TileLease)>>> {
         reserve_slices(self.layers, |_| {
             group_parts(group.tiles, virtual_streaming(), |left, partial| {
-                let part = take(device, left, group.required, partial)?;
+                let part = take(device, left, group.required, partial, recovery)?;
                 let n = part.1.runs.iter().map(|run| run.1).sum();
                 Some((part, n))
             }, return_part)
@@ -2980,7 +3078,7 @@ impl Tiled {
             let split = virtual_streaming();
             let Some(groups) = reserve_slices(self.layers, |_| {
                 group_parts(tiles, split, |left, partial| {
-                    let part = take(device, left, required & self.with_level(subresource) != 0, partial)?;
+                    let part = take(device, left, required & self.with_level(subresource) != 0, partial, None)?;
                     let n = part.1.runs.iter().map(|run| run.1).sum();
                     Some((part, n))
                 }, return_part)
@@ -3855,7 +3953,7 @@ void look() {
         rig.step = "step 4, a level on several ranges of the heap";
         // Three single tiles; the first and the last go back, the middle
         // one stays taken.
-        let singles: Vec<_> = (0..3).map(|_| take(&rig.device, 1, true, false).expect("a tile")).collect();
+        let singles: Vec<_> = (0..3).map(|_| take(&rig.device, 1, true, false, None).expect("a tile")).collect();
         give_back(singles[0].1.clone());
         give_back(singles[2].1.clone());
         let desc = Rig::desc(DXGI_FORMAT_BC7_UNORM, SIDE, LEVELS, true);
