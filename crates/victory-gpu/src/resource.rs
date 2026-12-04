@@ -2098,7 +2098,7 @@ struct Hosted {
     /// for the exact pair of generations, never across a replacement.
     sparse_demand: std::sync::Mutex<Option<SparseDemand>>,
     /// Recent actual private SRV demand, not a guessed sweep request.
-    qualified_sparse: std::sync::Mutex<Option<(SparseDemand, u64)>>,
+    qualified_sparse: std::sync::Mutex<Option<SparseHistory>>,
     /// The state and clear value the title created the texture with.
     state: u32,
     clear: Option<[u32; 5]>,
@@ -2185,9 +2185,51 @@ impl SparseDemand {
             || other.requested == 0 {
             return false;
         }
-        self.requested |= other.requested;
+        // A speculative mask must never become mandatory merely because
+        // a draw arrives while the same worker claim is queued.
+        if other.required && !self.required {
+            self.requested = other.requested;
+        } else if other.required == self.required {
+            self.requested |= other.requested;
+        }
         self.required |= other.required;
         true
+    }
+}
+
+/// Per-mip recency, allocated only after a qualified paired SRV demand.
+/// A continuing coarse-mip request must not extend the lifetime of an
+/// old high-detail request. Allocation refusal disables prediction only.
+#[cfg(windows)]
+struct SparseHistory {
+    generations: SparseGenerations,
+    observed: u32,
+    seen: Vec<u64>,
+}
+
+#[cfg(windows)]
+impl SparseHistory {
+    fn observe(slot: &mut Option<Self>, demand: SparseDemand, now: u64) {
+        if !demand.required || demand.single_native || demand.requested == 0 || demand.requested >> 16 != 0 {
+            return;
+        }
+        if slot.is_none() {
+            let mut seen = Vec::new();
+            if seen.try_reserve_exact(16).is_err() { return; }
+            seen.resize(16, 0);
+            *slot = Some(Self { generations: demand.generations, observed: 0, seen });
+        }
+        let history = slot.as_mut().expect("allocated history");
+        if history.generations != demand.generations {
+            history.generations = demand.generations;
+            history.observed = 0;
+        }
+        for mip in 0..16 {
+            if demand.requested & (1 << mip) != 0 {
+                history.seen[mip] = now;
+            }
+        }
+        history.observed |= demand.requested;
     }
 }
 
@@ -3095,9 +3137,7 @@ fn prepare_sparse_range(this: This, requested: u32, required: bool) -> bool {
     let demand = if required {
         let demand = SparseDemand { generations, requested, required: true, single_native: false };
         if let Ok(mut observed) = r.host.qualified_sparse.try_lock() {
-            let mut recent = qualified_prediction(*observed, generations, now).unwrap_or(demand);
-            recent.merge(demand);
-            *observed = Some((recent, now));
+            SparseHistory::observe(&mut observed, demand, now);
         }
         demand
     } else {
@@ -3105,10 +3145,15 @@ fn prepare_sparse_range(this: This, requested: u32, required: bool) -> bool {
             return false;
         }
         let observed = r.host.qualified_sparse.try_lock().ok();
-        let Some(mut demand) = observed.and_then(|observed| qualified_prediction(*observed, generations, now)) else {
+        let Some(demand) = observed.and_then(|observed| qualified_prediction(observed.as_ref(), generations, now)) else {
             return false;
         };
-        demand.required = false;
+        // Prediction is a residency optimization, not speculative
+        // source refresh for already covered mips. Required consumers
+        // still validate exact content, including changed source.
+        if current.0.tiled.as_ref().is_some_and(|tiled| demand.requested & !tiled.completed_sampleable_mask() == 0) {
+            return false;
+        }
         demand
     };
     if demand.requested == (1u32 << levels) - 1 { return false; }
@@ -3213,11 +3258,54 @@ pub(crate) fn single_native_refresh_owner(this: This, expected: &std::sync::Arc<
 }
 
 #[cfg(windows)]
-fn qualified_prediction(observed: Option<(SparseDemand, u64)>, generations: SparseGenerations,
+fn qualified_prediction(observed: Option<&SparseHistory>, generations: SparseGenerations,
     now: u64) -> Option<SparseDemand> {
-    let (demand, at) = observed?;
-    (demand.required && !demand.single_native && demand.generations == generations && demand.requested != 0
-        && now.checked_sub(at).is_some_and(|age| age <= 5000)).then_some(demand)
+    let history = observed?;
+    if history.generations != generations { return None; }
+    let mut requested = 0;
+    for (mip, &at) in history.seen.iter().enumerate() {
+        if history.observed & (1 << mip) != 0 && now.checked_sub(at).is_some_and(|age| age <= 5000) {
+            requested |= 1 << mip;
+        }
+    }
+    (requested != 0).then_some(SparseDemand { generations, requested, required: false, single_native: false })
+}
+
+#[cfg(windows)]
+fn prediction_adds_coverage(queued: u32, recent: u32, resident: u32, levels: u16) -> Option<u32> {
+    if !(2..=16).contains(&levels) { return None; }
+    let all = (1u32 << levels) - 1;
+    let requested = queued & recent;
+    (requested & !all == 0 && requested != all && requested & !resident != 0).then_some(requested)
+}
+
+#[cfg(windows)]
+#[test]
+fn cpu_b102_prediction_expires_individual_mips_and_never_promotes_speculation() {
+    let generations = SparseGenerations { current: 11, ordinary: 9 };
+    let required = |requested| SparseDemand { generations, requested, required: true, single_native: false };
+    let mut history = None;
+    SparseHistory::observe(&mut history, required(1), 100);
+    SparseHistory::observe(&mut history, required(4), 4000);
+    assert_eq!(qualified_prediction(history.as_ref(), generations, 5100).unwrap().requested, 5);
+    assert_eq!(qualified_prediction(history.as_ref(), generations, 5101).unwrap().requested, 4);
+    assert!(qualified_prediction(history.as_ref(), generations, 9001).is_none());
+    let next = SparseGenerations { current: 12, ordinary: 9 };
+    SparseHistory::observe(&mut history, SparseDemand { generations: next, ..required(2) }, 5102);
+    assert!(qualified_prediction(history.as_ref(), generations, 5102).is_none());
+    assert_eq!(qualified_prediction(history.as_ref(), next, 5102).unwrap().requested, 2);
+    let mut claim = SparseDemand { required: false, ..required(1) };
+    assert!(claim.merge(required(4)));
+    assert_eq!(claim, required(4));
+    assert!(claim.merge(SparseDemand { required: false, ..required(2) }));
+    assert_eq!(claim, required(4));
+    assert!(claim.merge(required(8)));
+    assert_eq!(claim, required(12));
+    assert_eq!(prediction_adds_coverage(5, 4, 0, 4), Some(4));
+    assert_eq!(prediction_adds_coverage(5, 4, 4, 4), None);
+    assert_eq!(prediction_adds_coverage(15, 15, 0, 4), None);
+    assert_eq!(prediction_adds_coverage(16, 16, 0, 4), None);
+    assert_eq!(prediction_adds_coverage(1, 1, 0, 32), None);
 }
 
 #[cfg(windows)]
@@ -3427,16 +3515,20 @@ fn cpu_b87_single_native_migration_is_exact_and_failure_preserves_owner() {
 fn cpu_b84_duplicate_admission_requires_qualified_partial_exclusive_demand() {
     let generations = SparseGenerations { current: 11, ordinary: 9 };
     let mut demand = SparseDemand { generations, requested: 2, required: false, single_native: false };
-    assert!(qualified_prediction(Some((demand, 100)), generations, 100).is_none());
+    let mut history = None;
+    SparseHistory::observe(&mut history, demand, 100);
+    assert!(qualified_prediction(history.as_ref(), generations, 100).is_none());
     assert!(demand.merge(SparseDemand { generations, requested: 4, required: true, single_native: false }));
     assert!(demand.required);
-    assert_eq!(demand.requested, 6);
-    assert_eq!(qualified_prediction(Some((demand, 100)), generations, 5100), Some(demand));
-    assert!(qualified_prediction(Some((demand, 100)), generations, 5101).is_none());
-    assert!(qualified_prediction(Some((demand, 100)), generations, 99).is_none());
-    assert!(qualified_prediction(Some((demand, 100)), SparseGenerations {
+    assert_eq!(demand.requested, 4);
+    SparseHistory::observe(&mut history, demand, 100);
+    assert_eq!(qualified_prediction(history.as_ref(), generations, 5100),
+        Some(SparseDemand { required: false, ..demand }));
+    assert!(qualified_prediction(history.as_ref(), generations, 5101).is_none());
+    assert!(qualified_prediction(history.as_ref(), generations, 99).is_none());
+    assert!(qualified_prediction(history.as_ref(), SparseGenerations {
         current: 12, ordinary: 9 }, 100).is_none());
-    assert!(qualified_prediction(Some((demand, 100)), SparseGenerations {
+    assert!(qualified_prediction(history.as_ref(), SparseGenerations {
         current: 11, ordinary: 10 }, 100).is_none());
     assert!(ordinary_duplicate_eligible(true, 3, 1));
     assert!(!ordinary_duplicate_eligible(true, 4, 1));
@@ -3456,7 +3548,7 @@ fn sparse_work_start(work: &SparseWork) -> Option<PendingResidency> {
     let this = work.identity.resource();
     let r = resource(this);
     let request = work.demand()?;
-    let requested = request.requested;
+    let mut requested = request.requested;
     if request.single_native && work.generations.current == 0 && work.generations.ordinary == 0 {
         let made = r.host.made.try_lock().ok()?;
         let ordinary = r.host.ordinary.try_lock().ok()?;
@@ -3499,17 +3591,18 @@ fn sparse_work_start(work: &SparseWork) -> Option<PendingResidency> {
     }
     let (current, fallback) = sparse_work_generations(r)?;
     if !sparse_work_matches(work, &current, &fallback)
-        || (current.0.tiled.is_some() && sparse_source_current(this, &current.0, requested))
         || !sparse_replaceable(&current.0) {
         return None;
     }
     if !request.required {
-        let observed = *r.host.qualified_sparse.try_lock().ok()?;
-        if !crate::host::long_ago(r.host.used.load(std::sync::atomic::Ordering::Relaxed), 500, 2)
-            || !qualified_prediction(observed, work.generations, crate::host::coarse_ms())
-                .is_some_and(|demand| demand.requested & requested == requested) {
-            return None;
-        }
+        if !crate::host::long_ago(r.host.used.load(std::sync::atomic::Ordering::Relaxed), 500, 2) { return None; }
+        let observed = r.host.qualified_sparse.try_lock().ok()?;
+        let recent = qualified_prediction(observed.as_ref(), work.generations, crate::host::coarse_ms())?;
+        drop(observed);
+        let resident = current.0.tiled.as_ref().map_or(0, |tiled| tiled.completed_sampleable_mask());
+        requested = prediction_adds_coverage(requested, recent.requested, resident, r.desc.mip_levels)?;
+    } else if current.0.tiled.is_some() && sparse_source_current(this, &current.0, requested) {
+        return None;
     }
     let retained = current.0.tiled.as_ref().map_or(0, |tiled| tiled.completed_sampleable_mask());
     let demand = sparse_replacement_demand(requested, retained, false);
@@ -3639,6 +3732,17 @@ fn sparse_work_publish(work: &SparseWork, candidate: PendingResidency) -> Option
         }
         ResidencyFlight::Replacement(flight) => flight,
     };
+    // A speculative replacement may finish after the mip observations
+    // expire. Its completed flight can be safely retired instead of
+    // publishing an unnecessary second native allocation. Never reject
+    // an already-applied same-native restore on this policy.
+    let live_demand = work.demand()?;
+    if !live_demand.required {
+        let observed = r.host.qualified_sparse.try_lock().ok()?;
+        let recent = qualified_prediction(observed.as_ref(), work.generations, crate::host::coarse_ms())?;
+        let resident = current.0.tiled.as_ref().map_or(0, |tiled| tiled.completed_sampleable_mask());
+        prediction_adds_coverage(requested & live_demand.requested, recent.requested, resident, r.desc.mip_levels)?;
+    }
     if !sparse_replaceable(&current.0) || !ordinary_duplicate_allowed(&current, &fallback)
         || !crate::tiles::private_candidate_room() {
         return None;

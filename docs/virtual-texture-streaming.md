@@ -134,3 +134,18 @@ B95 integrates a bounded cold sole-native eviction/recovery lifecycle. Optional 
 B96 coordinates late ordinary committed fallback allocation and source staging at the settled private occurrence. A known DXGI deficit and the native ordinary allocation footprint determine how many wholly idle 64 MiB sparse heaps to release before allocation. A shared two-heap (128 MiB logical) occurrence cap and optional-tile recovery lane prevent repeated speculative allocation during the trim/attempt. Actual E_OUTOFMEMORY may trigger one exact identity/cooldown retry only after more idle heap owners were released. No newly queued mappings, live leases, pending returns or source bytes are sacrificed; heap removal is not proof of available physical VRAM. Required sole fallback upload first reuses age/fence-qualified staging without growing the pool or changing its cooldown. Otherwise it may attempt an exact committed upload, charged in 64 KiB units against a separate 64 MiB occurrence cap and a fresh OS commit sample preserving at least 1 GiB after allocation. Global OOM backoff is not cleared and optional work cannot use this permission. Descriptor/source proof and fallback admission gates remain unchanged. Exhaustion or invalid source may still refuse the draw safely. Physical memory progress and performance remain unvalidated.
 
 B99 adds a separately hard-closed same-native restoration COPY path (IN_PLACE_COPY_QUEUE = false). All objects and transfer lists are prepared before mapping. The serialized private DIRECT queue maps exact groups, activates aliases where necessary and transitions the destination to COMMON. The dedicated COPY queue waits for that exact signal, copies using COMMON promotion/decay, and signals the DIRECT queue to restore the original tracked state. All three exact fence observations and successful signals are required for completion. Source, destination, permits, tile ownership, lists, queues and fences survive uncertain issuance; no post-issue fallback is allowed. The mandatory consumer still waits for completed initialization and fresh source validation before descriptor publication. Nonblocking mandatory submission needs additional retained cross-queue publication/state contracts. The new gate and all prior admission gates remain closed.
+
+B102 replaces the paired prediction mask's shared timestamp with exact
+per-mip recency for the current generation pair. History allocation is
+fallible and needed only after real qualified demand; prediction expires
+each mip independently after five seconds. A coarse request cannot
+extend an old fine mip's speculative lifetime. Required demand replaces
+a queued speculative mask; later speculation cannot widen mandatory
+work. Before optional native work, intersect the claim with current
+history and require actual missing residency, skipping already covered
+requests without a redundant source capture. Completed optional
+replacement publication rechecks recent missing coverage; an already
+issued same-native restore still completes its exact ownership proof.
+Required source freshness checks remain intact. The native admission
+gates remain closed; this is CPU-validated scheduling, not measured
+streaming performance.
