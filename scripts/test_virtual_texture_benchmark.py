@@ -107,6 +107,18 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(result["private_card_cpu_commit_bytes_mean"], 8192)
         self.assertEqual(result["logical_staging_bytes_max"], 8192)
 
+    def test_private_reclaim_does_not_confuse_reservation_and_commit(self):
+        data = "\n".join([sample(i, 10_000_000) for i in range(1, 201)] + [
+            window(100) + " private_card_cpu_reserved_bytes=65536 private_card_cpu_commit_bytes=16384 private_card_cpu_metadata_bytes=128 private_card_cpu_reclaimed_bytes_total=4096 private_card_cpu_restored_bytes_total=0",
+            window(200) + " private_card_cpu_reserved_bytes=65536 private_card_cpu_commit_bytes=12288 private_card_cpu_metadata_bytes=128 private_card_cpu_reclaimed_bytes_total=12288 private_card_cpu_restored_bytes_total=4096",
+        ])
+        result = summarize(data, (1, 200))
+        self.assertEqual(result["private_card_cpu_reserved_bytes_max"], 65536)
+        self.assertEqual(result["private_card_cpu_commit_bytes_mean"], 14336)
+        self.assertEqual(result["private_card_cpu_metadata_bytes_max"], 128)
+        self.assertEqual(result["private_card_cpu_reclaimed_bytes"], 8192)
+        self.assertEqual(result["private_card_cpu_restored_bytes"], 4096)
+
 
 if __name__ == "__main__":
     unittest.main()

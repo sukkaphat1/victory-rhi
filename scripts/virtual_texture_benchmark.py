@@ -106,7 +106,8 @@ def summarize(text, bounds):
     for field in ("sparse_live_textures", "sparse_leased_bytes", "sparse_heap_bytes",
                   "logical_staging_bytes", "logical_mirrorless_bytes",
                   "mirrorless_entries", "texture_pool_block_bytes", "staging_pool_block_bytes",
-                  "private_card_cpu_commit_bytes", "private_card_cpu_reserved_bytes"):
+                  "private_card_cpu_commit_bytes", "private_card_cpu_reserved_bytes",
+                  "private_card_cpu_metadata_bytes"):
         if all(field in w for w in rows):
             result[field + "_max"] = max(w[field] for w in rows)
             result[field + "_mean"] = statistics.mean(w[field] for w in rows)
@@ -135,6 +136,7 @@ def summarize(text, bounds):
         "ordinary_submitted_payload_total", "reserved_submitted_payload_total",
         "ahead_completed_payload_total", "unmeasured_copy_boxes_total",
         "mirrorless_prepared_bytes_total",
+        "private_card_cpu_reclaimed_bytes_total", "private_card_cpu_restored_bytes_total",
     ):
         deltas, elapsed_ns = [], 0
         for i, w in selected:

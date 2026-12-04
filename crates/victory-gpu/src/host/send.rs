@@ -317,8 +317,12 @@ fn take_inner(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>
     };
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
+    // Keep every CPU access pin alive through both joined worker passes.
+    let mut pins = Vec::with_capacity(dirty.len());
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
-        let from = shadow.card_data(ranges) as usize;
+        let access = shadow.card_data(ranges);
+        let from = access.ptr() as usize;
+        pins.push(access);
         moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
         // (80,000 runs of some words a frame: in pieces of work.)
         let mut to = memory.data + copy.pairs.0 as usize;
@@ -352,6 +356,7 @@ fn take_inner(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
     crate::shadow::copy_all(moves);
+    drop(pins);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies })
 }

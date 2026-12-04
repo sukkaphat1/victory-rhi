@@ -95,3 +95,29 @@ regression covers page-boundary and bitmap-boundary accesses, overlap,
 repeated commitment, bounds, retained historical contents and release.
 Previously committed pages are not reclaimed by this policy. No hardware
 tests or measured memory savings have been performed.
+
+## B101: lossless cold private-page reclamation
+
+The separate default-off VICTORY_HYDRA_COLD_CPU_RECLAIM=1 policy requires
+private CPU backing and demand commitment. It reclaims a committed page
+only if every aligned 32-bit word is exactly equal, preserving the word
+and a presence marker in preallocated per-page metadata. Arbitrary
+nonuniform bytes stay committed. Recommit restores the entire historical
+pattern before exposing any pointer, without reading or changing guest
+texture data. CPU access guards cover refresh, diagnostics, dirty sends
+through their joined workers, and card writeback. The reclamation sweep
+uses nonblocking exclusive guards; known shader-write, pending-write and
+unknown-store owners are excluded from new reclamation.
+
+The pressure-only sweep visits at most 64 registry entries, scans at
+most 32 MiB and decommits at most 16 MiB per sweep; per-owner work is
+limited to 1024 scanned and 128 released pages, with rotating cursors.
+A five-second CPU-access idle threshold avoids immediate cycling. The
+benchmark reports live reserved and committed bytes, logical metadata
+capacity, and separate cumulative successful decommit/recommit bytes.
+The counters do not claim a physical working-set or DXGI reduction.
+The CPU regression verifies real Windows page state via VirtualQuery,
+exact nonzero and zero reconstruction, preservation of a nonuniform
+page, access-pin exclusion and lifetime accounting. General nonuniform
+baseline elimination and guaranteed recovery from OS commit exhaustion
+remain unresolved. The experimental policy is not hardware validated.

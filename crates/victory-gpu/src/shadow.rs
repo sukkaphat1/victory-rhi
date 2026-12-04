@@ -156,12 +156,38 @@ struct PrivateCardCpu {
     address: usize,
     size: usize,
     committed: AtomicUsize,
+    pages: Mutex<PrivatePages>,
+    /// A CPU access pins the address range while raw pointers are in use.
+    /// A pressure sweep may only try (never wait for) the exclusive pin.
+    access: RwLock<()>,
+    reclaimable: bool,
+    last_access: AtomicU64,
+}
+
+#[derive(Default)]
+struct PrivatePages {
     /// One bit per allocation-relative OS page, only for demand backing.
-    pages: Mutex<Vec<u64>>,
+    committed: Vec<u64>,
+    /// Lossless representation of a decommitted repeated-u32 page.
+    /// 0 means untouched; bit 32 marks a preserved historical pattern.
+    patterns: Vec<u64>,
+    cursor: usize,
+}
+
+pub(crate) struct CpuAccess<'a> {
+    ptr: *mut u8,
+    _pin: Option<std::sync::RwLockReadGuard<'a, ()>>,
+}
+
+impl CpuAccess<'_> {
+    pub(crate) fn ptr(&self) -> *mut u8 { self.ptr }
 }
 
 static PRIVATE_CARD_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
 static PRIVATE_CARD_CPU_RESERVED: AtomicU64 = AtomicU64::new(0);
+static PRIVATE_CARD_CPU_RECLAIMED: AtomicU64 = AtomicU64::new(0);
+static PRIVATE_CARD_CPU_RESTORED: AtomicU64 = AtomicU64::new(0);
+static PRIVATE_CARD_CPU_METADATA: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn private_card_cpu_bytes() -> u64 {
     PRIVATE_CARD_CPU_BYTES.load(Ordering::Relaxed)
@@ -171,16 +197,36 @@ pub(crate) fn private_card_cpu_reserved() -> u64 {
     PRIVATE_CARD_CPU_RESERVED.load(Ordering::Relaxed)
 }
 
+pub(crate) fn private_card_cpu_reclaim_stats() -> [u64; 3] {
+    [PRIVATE_CARD_CPU_RECLAIMED.load(Ordering::Relaxed),
+     PRIVATE_CARD_CPU_RESTORED.load(Ordering::Relaxed),
+     PRIVATE_CARD_CPU_METADATA.load(Ordering::Relaxed)]
+}
+
+fn repeated_page_pattern(words: &[u32]) -> Option<u32> {
+    let &first = words.first()?;
+    words.iter().all(|&word| word == first).then_some(first)
+}
+
 impl PrivateCardCpu {
     fn allocate(size: u64, demand: bool) -> Option<Self> {
+        Self::allocate_with_reclaim(size, demand, demand && cold_card_cpu_on())
+    }
+
+    fn allocate_with_reclaim(size: u64, demand: bool, reclaimable: bool) -> Option<Self> {
         use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
         let size = usize::try_from(size).ok()?.checked_add(KERNEL_PAGE - 1)? & !(KERNEL_PAGE - 1);
-        if size == 0 || size > isize::MAX as usize { return None; }
-        let mut pages = Vec::new();
+        if size == 0 || size > isize::MAX as usize || reclaimable && !demand { return None; }
+        let mut pages = PrivatePages::default();
         if demand {
             let words = (size / KERNEL_PAGE).div_ceil(64);
-            pages.try_reserve_exact(words).ok()?;
-            pages.resize(words, 0);
+            pages.committed.try_reserve_exact(words).ok()?;
+            pages.committed.resize(words, 0);
+        }
+        if reclaimable {
+            let n = size / KERNEL_PAGE;
+            pages.patterns.try_reserve_exact(n).ok()?;
+            pages.patterns.resize(n, 0);
         }
         // SAFETY: fresh private zero-initialized allocation owned by Self.
         let flags = MEM_RESERVE | if demand { 0 } else { MEM_COMMIT };
@@ -189,14 +235,24 @@ impl PrivateCardCpu {
         let committed = if demand { 0 } else { size };
         PRIVATE_CARD_CPU_RESERVED.fetch_add(size as u64, Ordering::Relaxed);
         PRIVATE_CARD_CPU_BYTES.fetch_add(committed as u64, Ordering::Relaxed);
-        Some(Self { address, size, committed: AtomicUsize::new(committed), pages: Mutex::new(pages) })
+        PRIVATE_CARD_CPU_METADATA.fetch_add(((pages.committed.capacity() + pages.patterns.capacity()) * 8) as u64, Ordering::Relaxed);
+        Some(Self { address, size, committed: AtomicUsize::new(committed), pages: Mutex::new(pages),
+            access: RwLock::new(()), reclaimable, last_access: AtomicU64::new(crate::host::coarse_ms()) })
     }
 
     fn data(&self) -> *mut u8 { self.address as *mut u8 }
 
-    /// Commit each previously untouched page exactly once, before anyone
-    /// forms a slice or dereferences it. Committed pages are never discarded:
-    /// they can contain GPU-written history unavailable in guest memory.
+    fn pin(&self) -> Option<std::sync::RwLockReadGuard<'_, ()>> {
+        self.reclaimable.then(|| {
+            let pin = self.access.read().unwrap_or_else(|e| e.into_inner());
+            self.last_access.store(crate::host::coarse_ms(), Ordering::Relaxed);
+            pin
+        })
+    }
+
+    /// Commit missing pages before any slice is formed. A preserved page
+    /// is restored from its exact pattern, never from current guest bytes.
+    /// Callers of reclaimable mirrors hold an access pin throughout.
     fn ensure(&self, at: usize, len: usize) -> bool {
         use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, PAGE_READWRITE};
         let Some(end) = at.checked_add(len).filter(|&end| end <= self.size) else { return false; };
@@ -205,12 +261,12 @@ impl PrivateCardCpu {
         let last = end.div_ceil(KERNEL_PAGE);
         let mut page = at / KERNEL_PAGE;
         while page < last {
-            if pages[page / 64] & (1 << (page % 64)) != 0 {
+            if pages.committed[page / 64] & (1 << (page % 64)) != 0 {
                 page += 1;
                 continue;
             }
             let first = page;
-            while page < last && pages[page / 64] & (1 << (page % 64)) == 0 {
+            while page < last && pages.committed[page / 64] & (1 << (page % 64)) == 0 {
                 page += 1;
             }
             let bytes = (page - first) * KERNEL_PAGE;
@@ -222,12 +278,60 @@ impl PrivateCardCpu {
                 return false;
             }
             for i in first..page {
-                pages[i / 64] |= 1 << (i % 64);
+                if let Some(pattern) = pages.patterns.get_mut(i) {
+                    if *pattern != 0 {
+                        let word = *pattern as u32;
+                        if word != 0 {
+                            // SAFETY: freshly committed aligned private page;
+                            // no other caller can expose it until this ledger
+                            // records its reconstructed contents.
+                            unsafe { std::slice::from_raw_parts_mut((self.address + i * KERNEL_PAGE) as *mut u32, KERNEL_PAGE / 4) }.fill(word);
+                        }
+                        *pattern = 0;
+                        PRIVATE_CARD_CPU_RESTORED.fetch_add(KERNEL_PAGE as u64, Ordering::Relaxed);
+                    }
+                }
+                pages.committed[i / 64] |= 1 << (i % 64);
             }
             self.committed.fetch_add(bytes, Ordering::Release);
             PRIVATE_CARD_CPU_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
         }
         true
+    }
+
+    /// Release only exactly representable pages; do not hash or approximate
+    /// arbitrary contents. Both scan work and successful release are capped.
+    fn reclaim_cold(&self, now: u64, scan: usize, release: usize) -> (usize, usize) {
+        use windows_sys::Win32::System::Memory::{VirtualFree, MEM_DECOMMIT};
+        if !self.reclaimable || scan == 0 || release == 0
+            || now.saturating_sub(self.last_access.load(Ordering::Relaxed)) < 5000 {
+            return (0, 0);
+        }
+        let Ok(_exclusive) = self.access.try_write() else { return (0, 0); };
+        if now.saturating_sub(self.last_access.load(Ordering::Relaxed)) < 5000 { return (0, 0); }
+        let Ok(mut pages) = self.pages.try_lock() else { return (0, 0); };
+        let count = self.size / KERNEL_PAGE;
+        let mut scanned = 0;
+        let mut released = 0;
+        while scanned < scan.min(count) && released < release {
+            let page = pages.cursor;
+            pages.cursor = (page + 1) % count;
+            scanned += 1;
+            if pages.committed[page / 64] & (1 << (page % 64)) == 0 { continue; }
+            let address = self.address + page * KERNEL_PAGE;
+            // SAFETY: committed page, exclusive access pin and ledger lock.
+            let words = unsafe { std::slice::from_raw_parts(address as *const u32, KERNEL_PAGE / 4) };
+            let Some(pattern) = repeated_page_pattern(words) else { continue; };
+            // SAFETY: exact private page with no outstanding CPU pointers.
+            if unsafe { VirtualFree(address as *mut _, KERNEL_PAGE, MEM_DECOMMIT) } == 0 { continue; }
+            pages.patterns[page] = (1u64 << 32) | u64::from(pattern);
+            pages.committed[page / 64] &= !(1 << (page % 64));
+            self.committed.fetch_sub(KERNEL_PAGE, Ordering::Release);
+            PRIVATE_CARD_CPU_BYTES.fetch_sub(KERNEL_PAGE as u64, Ordering::Relaxed);
+            PRIVATE_CARD_CPU_RECLAIMED.fetch_add(KERNEL_PAGE as u64, Ordering::Relaxed);
+            released += 1;
+        }
+        (scanned, released)
     }
 }
 
@@ -239,6 +343,8 @@ impl Drop for PrivateCardCpu {
             PRIVATE_CARD_CPU_BYTES.fetch_sub(*self.committed.get_mut() as u64, Ordering::Relaxed);
             PRIVATE_CARD_CPU_RESERVED.fetch_sub(self.size as u64, Ordering::Relaxed);
         }
+        let pages = self.pages.get_mut().unwrap_or_else(|e| e.into_inner());
+        PRIVATE_CARD_CPU_METADATA.fetch_sub(((pages.committed.capacity() + pages.patterns.capacity()) * 8) as u64, Ordering::Relaxed);
     }
 }
 
@@ -265,6 +371,11 @@ fn private_card_cpu_on() -> bool {
 fn demand_card_cpu_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HYDRA_DEMAND_CPU_COMMIT").is_some_and(|v| v == "1"))
+}
+
+fn cold_card_cpu_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HYDRA_COLD_CPU_RECLAIM").is_some_and(|v| v == "1"))
 }
 
 /// Select only a real local card allocation. The shared-card fallback,
@@ -351,6 +462,54 @@ fn cpu_b100_demand_private_pages_commit_once_and_preserve_history() {
     }
     assert_eq!(private_card_cpu_bytes(), before);
     assert_eq!(private_card_cpu_reserved(), reserved);
+}
+
+#[test]
+fn cpu_b101_cold_private_reclaim_restores_exact_patterns_and_excludes_access_pins() {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_RESERVE};
+    let before = private_card_cpu_bytes();
+    let reserved = private_card_cpu_reserved();
+    let stats = private_card_cpu_reclaim_stats();
+    {
+        let cpu = PrivateCardCpu::allocate_with_reclaim(4 * 4096, true, true).unwrap();
+        let pin = cpu.pin().unwrap();
+        assert!(cpu.ensure(0, 3 * 4096));
+        // SAFETY: all three pages were committed above, and pin excludes
+        // reclamation for the entire duration of these accesses.
+        unsafe {
+            std::slice::from_raw_parts_mut(cpu.data().add(4096).cast::<u32>(), 1024).fill(0x12345678);
+            cpu.data().add(8192 + 17).write(99);
+        }
+        let now = cpu.last_access.load(Ordering::Relaxed) + 6000;
+        assert_eq!(cpu.reclaim_cold(now, 4, 4), (0, 0));
+        drop(pin);
+        assert_eq!(cpu.reclaim_cold(now - 2000, 4, 4), (0, 0));
+        assert_eq!(cpu.reclaim_cold(now, 4, 4), (4, 2));
+        assert_eq!(private_card_cpu_bytes() - before, 4096);
+        // The zero page and repeated nonzero pattern are actually reserved,
+        // not just marked reclaimed in our logical ledger.
+        for (offset, state) in [(0, MEM_RESERVE), (4096, MEM_RESERVE), (8192, MEM_COMMIT), (12288, MEM_RESERVE)] {
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            assert_ne!(unsafe { VirtualQuery(cpu.data().add(offset).cast(), &mut info, std::mem::size_of_val(&info)) }, 0);
+            assert_eq!(info.State, state);
+        }
+        let pin = cpu.pin().unwrap();
+        assert!(cpu.ensure(4095, 4098));
+        assert_eq!(private_card_cpu_bytes() - before, 3 * 4096);
+        unsafe {
+            assert!(std::slice::from_raw_parts(cpu.data(), 4096).iter().all(|&b| b == 0));
+            assert!(std::slice::from_raw_parts(cpu.data().add(4096).cast::<u32>(), 1024).iter().all(|&w| w == 0x12345678));
+            assert_eq!(cpu.data().add(8192 + 17).read(), 99);
+        }
+        drop(pin);
+        let current = private_card_cpu_reclaim_stats();
+        assert_eq!(current[0] - stats[0], 8192);
+        assert_eq!(current[1] - stats[1], 8192);
+        assert!(current[2] > stats[2]);
+    }
+    assert_eq!(private_card_cpu_bytes(), before);
+    assert_eq!(private_card_cpu_reserved(), reserved);
+    assert_eq!(private_card_cpu_reclaim_stats()[2], stats[2]);
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -560,6 +719,43 @@ fn carded(shadow: &Arc<Shadow>) {
     if carded.len() >= 2 * KEPT.load(Ordering::Relaxed).max(1024) {
         carded.retain(|weak| weak.strong_count() > 0);
         KEPT.store(carded.len(), Ordering::Relaxed);
+    }
+}
+
+/// Bounded pressure-only work on the existing weak registry. Never hold
+/// the registry while scanning or changing OS page commitments.
+pub(crate) fn reclaim_cold_private_cpu() {
+    if !cold_card_cpu_on() || !crate::residency::pressured() { return; }
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    const CANDIDATES: usize = 64;
+    const SCAN_PAGES: usize = (32 << 20) / KERNEL_PAGE;
+    const RELEASE_PAGES: usize = (16 << 20) / KERNEL_PAGE;
+    let owners = {
+        let Ok(carded) = CARDED.try_lock() else { return; };
+        if carded.is_empty() { return; }
+        // Rotate even if an earlier owner consumes the entire scan budget.
+        let first = NEXT.fetch_add(1, Ordering::Relaxed) % carded.len();
+        let count = CANDIDATES.min(carded.len());
+        (0..count).map(|i| carded[(first + i) % carded.len()].clone()).collect::<Vec<_>>()
+    };
+    let now = crate::host::coarse_ms();
+    let mut scan = SCAN_PAGES;
+    let mut release = RELEASE_PAGES;
+    for weak in owners {
+        if scan == 0 || release == 0 { break; }
+        let Some(shadow) = weak.upgrade() else { continue; };
+        let Some(Card { staging: CardCpu::Private(cpu), .. }) = &shadow.card else { continue; };
+        // Do not create new recommit requirements on a known writeback
+        // or unknown-store owner. The historical pattern is exact even
+        // if a later recording changes the access contract.
+        let Ok(pending) = shadow.pending.try_lock() else { continue; };
+        if !pending.is_empty() || shadow.written.load(Ordering::Acquire)
+            || shadow.changes_only.load(Ordering::Acquire) { continue; }
+        // Bound lock hold time and OS decommit calls per owner; the
+        // per-mirror cursor resumes at the next page on later sweeps.
+        let (scanned, released) = cpu.reclaim_cold(now, scan.min(1024), release.min(128));
+        scan -= scanned;
+        release -= released;
     }
 }
 
@@ -964,7 +1160,8 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
             done += hi - lo;
             // SAFETY: inside the mapping; nothing is in the air and the
             // submission lock is held.
-            let held = unsafe { std::slice::from_raw_parts(shadow.data_range(lo - start, hi - lo).cast_const(), hi - lo) };
+            let access = shadow.data_range(lo - start, hi - lo);
+            let held = unsafe { std::slice::from_raw_parts(access.ptr().cast_const(), hi - lo) };
             if held == title {
                 continue;
             }
@@ -1963,6 +2160,8 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
     let scans = work
         .iter()
         .map(|(shadow, address, end)| {
+            // Card mirrors have a separate pinned readback path.
+            if shadow.card.is_some() { return (0, 0, 0, 0, 0); }
             let (from, to) = shadow.inside(*address, end.saturating_sub(*address));
             // The snapshot's memory stays until the range is done with
             // (`copy_back_done`), which comes after this.
@@ -3432,13 +3631,15 @@ impl Shadow {
     /// cannot expose an uncommitted pointer. Preserve existing failure
     /// semantics on real commit exhaustion instead of skipping bytes or
     /// recording stale data. No committed range is ever decommitted.
-    fn data_range(&self, at: usize, len: usize) -> *mut u8 {
-        if let Some(Card { staging: CardCpu::Private(cpu), .. }) = &self.card {
+    fn data_range(&self, at: usize, len: usize) -> CpuAccess<'_> {
+        let pin = if let Some(Card { staging: CardCpu::Private(cpu), .. }) = &self.card {
+            let pin = cpu.pin();
             if !cpu.ensure(at, len) {
                 crate::host::fail(format_args!("required CPU mirror commitment failed at {at:#x}+{len:#x}"));
             }
-        }
-        self.data.wrapping_add(at)
+            pin
+        } else { None };
+        CpuAccess { ptr: self.data.wrapping_add(at), _pin: pin }
     }
 
     /// The title memory the copy is of: its start and length.
@@ -3817,7 +4018,7 @@ impl Shadow {
     /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
-        if self.place.is_some() || self.direct {
+        if self.place.is_some() || self.direct || self.card.is_some() {
             return 0;
         }
         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -4307,8 +4508,9 @@ impl Shadow {
             MERGED[0].fetch_add(1, Ordering::Relaxed);
             let at = lo - self.start as usize;
             // SAFETY: the caller's.
-            let held = if self.card.is_some() { self.data_range(at, n) } else { unsafe { held.add(at) } };
-            let held = unsafe { std::slice::from_raw_parts_mut(held, n) };
+            let access = self.card.is_some().then(|| self.data_range(at, n));
+            let ptr = access.as_ref().map_or_else(|| unsafe { held.add(at) }, CpuAccess::ptr);
+            let held = unsafe { std::slice::from_raw_parts_mut(ptr, n) };
             if self.card.is_some() {
                 // Whole words go up as pairs, all of them in one
                 // dispatch: only what is a copy of its own counts.
@@ -4473,7 +4675,8 @@ impl Shadow {
             if crate::host::read_into(at as *const u8, &mut title[..n]) {
                 // SAFETY: `[from, to)` lies inside the buffer (`update`),
                 // so these bytes are inside the copy's mapping.
-                let copy = unsafe { std::slice::from_raw_parts(self.data_range(at - start, n).cast_const(), n) };
+                let access = self.data_range(at - start, n);
+                let copy = unsafe { std::slice::from_raw_parts(access.ptr().cast_const(), n) };
                 let mut map = DIFFERING.lock().unwrap_or_else(|e| e.into_inner());
                 let map = map.get_or_insert_with(Default::default);
                 if copy == &title[..n] {
@@ -4666,7 +4869,8 @@ impl Shadow {
                     // SAFETY: inside the mapping of the copy's CPU side, which
                     // nothing else reads or writes there: no shader's range
                     // holds it, and the parts of a refresh lie apart.
-                    let held = unsafe { std::slice::from_raw_parts_mut(self.data_range(at - start, next - at), next - at) };
+                    let access = self.data_range(at - start, next - at);
+                    let held = unsafe { std::slice::from_raw_parts_mut(access.ptr(), next - at) };
                     if title == held {
                         ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
                     } else {
@@ -4709,7 +4913,8 @@ impl Shadow {
                 // nothing else reads or writes there (the card copies from
                 // it): no shader's range holds it, and the parts of a
                 // refresh lie apart.
-                let held = unsafe { std::slice::from_raw_parts_mut(self.data_range(at - start, n), n) };
+                let access = self.data_range(at - start, n);
+                let held = unsafe { std::slice::from_raw_parts_mut(access.ptr(), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
                 let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
                 for &(a, len) in &runs {
@@ -4738,12 +4943,14 @@ impl Shadow {
         let (from, to) = (from.max(start), to.min(end));
         if from >= to { return 0; }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
-        let at = self.data_range(from - start, to - from);
+        let access = self.data_range(from - start, to - from);
+        let at = access.ptr();
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
             for_pieces_of(from - start, to - start, |a, b| {
                 let was = self.card_held(a, b - a);
                 // SAFETY: inside the mapping, as above.
-                crate::host::copy_mapped(self.data_range(a, b - a), (start + a) as *const u8, b - a, false);
+                let access = self.data_range(a, b - a);
+                crate::host::copy_mapped(access.ptr(), (start + a) as *const u8, b - a, false);
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
         } else {
@@ -4823,7 +5030,8 @@ impl Shadow {
         if self.card.is_some() {
             // SAFETY: inside the mapping of the CPU's side, in a range no
             // refresh writes; the lock keeps the landing out.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data_range(from, bytes.len()), bytes.len()) };
+            let access = self.data_range(from, bytes.len());
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), access.ptr(), bytes.len()) };
         } else if let Some(snapshot) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // SAFETY: the snapshot's allocation holds the copy's length.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), snapshot.as_mut_ptr().add(from), bytes.len()) };
@@ -4832,11 +5040,17 @@ impl Shadow {
     }
 
     /// Of a copy in the card's memory: where its CPU side is.
-    pub(crate) fn card_data(&self, ranges: &[(usize, usize)]) -> *const u8 {
-        for &(a, b) in ranges {
-            self.data_range(a, b - a);
-        }
-        self.data
+    pub(crate) fn card_data(&self, ranges: &[(usize, usize)]) -> CpuAccess<'_> {
+        let pin = if let Some(Card { staging: CardCpu::Private(cpu), .. }) = &self.card {
+            let pin = cpu.pin();
+            for &(a, b) in ranges {
+                if !cpu.ensure(a, b - a) {
+                    crate::host::fail(format_args!("required CPU mirror send commitment failed at {a:#x}..{b:#x}"));
+                }
+            }
+            pin
+        } else { None };
+        CpuAccess { ptr: self.data, _pin: pin }
     }
 
     /// Diagnostics: of a copy in the card's memory, what its CPU side holds
@@ -4848,7 +5062,8 @@ impl Shadow {
         }
         // SAFETY: inside the mapping; the caller holds the submission lock,
         // under which it is written but for what is being landed.
-        unsafe { std::slice::from_raw_parts(self.data_range(at, to - at).cast_const(), to - at) }.to_vec()
+        let access = self.data_range(at, to - at);
+        unsafe { std::slice::from_raw_parts(access.ptr().cast_const(), to - at) }.to_vec()
     }
 
     /// Diagnostics: the offsets whose bytes have not gone to the card's side
@@ -4987,7 +5202,8 @@ impl Shadow {
         }
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
-        let old = unsafe { std::slice::from_raw_parts_mut(self.data_range(at, gpu.len()), gpu.len()) };
+        let access = self.data_range(at, gpu.len());
+        let old = unsafe { std::slice::from_raw_parts_mut(access.ptr(), gpu.len()) };
         let Some(first) = first_difference(gpu, old) else {
             return 0;
         };
@@ -5055,7 +5271,8 @@ impl Shadow {
         // range declared and not done with, which no refresh writes; what
         // does write it (the title's bytes put in under shader writes)
         // holds the lock held here.
-        let held = unsafe { std::slice::from_raw_parts_mut(self.data_range(at, gpu.len()), gpu.len()) };
+        let access = self.data_range(at, gpu.len());
+        let held = unsafe { std::slice::from_raw_parts_mut(access.ptr(), gpu.len()) };
         let Some(first) = first_difference(gpu, held) else {
             return 0;
         };
@@ -5177,8 +5394,9 @@ impl Shadow {
             // title's bytes are kept out by the lock; the caller's.
             // Where title memory is not mapped the CPU's side keeps what
             // the card wrote, as before.
+            let access = self.data_range(lo, hi - lo);
             let merged =
-                unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data_range(lo, hi - lo), &parts, true, notes, self) };
+                unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, access.ptr(), &parts, true, notes, self) };
             self.walls_merged(hi - lo, merged as usize);
             if merged > 0 {
                 self.note_landing(lo, hi);
