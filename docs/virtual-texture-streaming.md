@@ -373,3 +373,13 @@ Additional landed flights remain queued with their receipts, and
 pending/failed fences retain the previous quarantine semantics.
 This avoids temporary collection growth without treating deferred
 returns as available capacity.
+
+B132 replaces the allocation-heavy sorted free-run list of each 64 MiB
+tile heap with a fixed 128-byte bitmap. It retains ordered first-fit
+tile runs, exact lease IDs, pending fence returns and whole-heap
+eligibility. Live ledger storage, future pending slots, both immutable
+run records and new heap slots are reserved fallibly before committing
+their ownership changes. Landed returns set bits directly without
+allocating or sorting. The CPU fixture covers cross-word ranges,
+maximum fragmentation, pending fence exclusion and complete reclamation.
+The existing GPU admission and source-retention rules are unchanged.
