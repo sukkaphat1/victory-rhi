@@ -2,7 +2,7 @@
 //! No alias view creates a second section commitment. Private allocation
 //! samples follow allocation identities, not a sum of commit requests.
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_PRIVATE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery,
@@ -19,69 +19,86 @@ pub(super) fn enabled() -> bool {
 }
 
 #[derive(Default)]
-struct SectionTotals {
-    capacity: AtomicUsize,
-    committed: AtomicUsize,
+struct TrackedTotals {
+    section_capacity: usize,
+    section_committed: usize,
+    default_heap_bytes: usize,
+    invalid: bool,
 }
 
-static SECTIONS: SectionTotals = SectionTotals {
-    capacity: AtomicUsize::new(0), committed: AtomicUsize::new(0),
-};
+static TOTALS: Mutex<TrackedTotals> = Mutex::new(TrackedTotals {
+    section_capacity: 0, section_committed: 0, default_heap_bytes: 0, invalid: false,
+});
 
 /// Lives through the last Section Arc, not the first guest free or unmap.
 /// The existing page bitmap is authoritative for first successful commit.
 pub(super) struct SectionCharge<'a> {
-    totals: &'a SectionTotals,
+    totals: &'a Mutex<TrackedTotals>,
     capacity: usize,
     committed: AtomicUsize,
     eager: bool,
 }
 
 impl<'a> SectionCharge<'a> {
-    fn new(totals: &'a SectionTotals, capacity: usize, eager: bool) -> Self {
+    fn new(totals: &'a Mutex<TrackedTotals>, capacity: usize, eager: bool) -> Self {
         let committed = if eager { capacity } else { 0 };
-        totals.capacity.fetch_add(capacity, Ordering::AcqRel);
-        totals.committed.fetch_add(committed, Ordering::AcqRel);
+        {
+            let mut totals = totals.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(bytes) = totals.section_capacity.checked_add(capacity) {
+                totals.section_capacity = bytes;
+                totals.section_committed += committed;
+            } else {
+                totals.invalid = true;
+            }
+        }
         Self { totals, capacity, committed: AtomicUsize::new(committed), eager }
     }
 
     pub(super) fn newly_committed(&self, pages: usize) {
         if self.eager || pages == 0 { return; }
         let bytes = pages.checked_mul(PAGE).expect("section page extent");
-        let prior = self.committed.fetch_add(bytes, Ordering::AcqRel);
+        let mut totals = self.totals.lock().unwrap_or_else(|e| e.into_inner());
+        let prior = self.committed.load(Ordering::Relaxed);
         assert!(prior <= self.capacity && bytes <= self.capacity - prior);
-        self.totals.committed.fetch_add(bytes, Ordering::AcqRel);
+        self.committed.store(prior + bytes, Ordering::Relaxed);
+        if !totals.invalid {
+            totals.section_committed += bytes;
+        }
     }
 }
 
 impl Drop for SectionCharge<'_> {
     fn drop(&mut self) {
-        self.totals.committed.fetch_sub(*self.committed.get_mut(), Ordering::AcqRel);
-        self.totals.capacity.fetch_sub(self.capacity, Ordering::AcqRel);
+        let mut totals = self.totals.lock().unwrap_or_else(|e| e.into_inner());
+        if !totals.invalid {
+            totals.section_committed -= *self.committed.get_mut();
+            totals.section_capacity -= self.capacity;
+        }
     }
 }
 
 pub(super) fn section_charge(capacity: usize, eager: bool) -> Option<SectionCharge<'static>> {
-    enabled().then(|| SectionCharge::new(&SECTIONS, capacity, eager))
+    enabled().then(|| SectionCharge::new(&TOTALS, capacity, eager))
 }
 
 // The heap subtotal counts only the default allocator's non-virtual host
 // allocations. A custom title allocator can suballocate tracked XMem
 // spans; counting its requests again would double count the backing.
-static HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
-static HEAP_VALID: AtomicBool = AtomicBool::new(true);
-
 pub(super) fn heap_alloc(bytes: usize) {
-    if enabled() && HEAP_BYTES.fetch_update(Ordering::AcqRel, Ordering::Acquire,
-        |n| n.checked_add(bytes)).is_err() {
-        HEAP_VALID.store(false, Ordering::Release);
-    }
+    update_heap(|n| n.checked_add(bytes));
 }
 
 pub(super) fn heap_free(bytes: usize) {
-    if enabled() && HEAP_BYTES.fetch_update(Ordering::AcqRel, Ordering::Acquire,
-        |n| n.checked_sub(bytes)).is_err() {
-        HEAP_VALID.store(false, Ordering::Release);
+    update_heap(|n| n.checked_sub(bytes));
+}
+
+fn update_heap(update: impl FnOnce(usize) -> Option<usize>) {
+    if !enabled() { return; }
+    let mut totals = TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(bytes) = update(totals.default_heap_bytes) {
+        totals.default_heap_bytes = bytes;
+    } else {
+        totals.invalid = true;
     }
 }
 
@@ -98,6 +115,20 @@ struct PrivateLedger {
 }
 
 impl PrivateLedger {
+    fn allocate(&mut self, new_owner: bool, make: impl FnOnce() -> *mut c_void) -> *mut c_void {
+        let at = make();
+        // A commit into an existing address is not ownership of its
+        // reservation. Known owners pick up changed commitment at sampling.
+        if new_owner && !at.is_null() {
+            let mut budget = MAX_REGIONS;
+            match private_extent(at as usize, &mut budget) {
+                Some((owner, _)) if owner.base == at as usize => self.remember(owner),
+                _ => self.invalid = true,
+            }
+        }
+        at
+    }
+
     fn remember(&mut self, owner: PrivateOwner) {
         if self.invalid { return; }
         match self.owners.binary_search_by_key(&owner.base, |prior| prior.base) {
@@ -176,18 +207,9 @@ fn private_extent(at: usize, budget: &mut usize) -> Option<(PrivateOwner, usize)
 
 /// Serialize bookkeeping with the actual OS operation. Failure never
 /// changes the ledger, and no GPU or title-memory callbacks run under it.
-pub(super) fn private_alloc(eligible: bool, make: impl FnOnce() -> *mut c_void) -> *mut c_void {
+pub(super) fn private_alloc(eligible: bool, new_owner: bool, make: impl FnOnce() -> *mut c_void) -> *mut c_void {
     if !eligible || !enabled() { return make(); }
-    let mut ledger = PRIVATE.lock().unwrap_or_else(|e| e.into_inner());
-    let at = make();
-    if !at.is_null() {
-        let mut budget = MAX_REGIONS;
-        match private_extent(at as usize, &mut budget) {
-            Some((owner, _)) => ledger.remember(owner),
-            None => ledger.invalid = true,
-        }
-    }
-    at
+    PRIVATE.lock().unwrap_or_else(|e| e.into_inner()).allocate(new_owner, make)
 }
 
 pub(super) fn private_free(base: usize, release: bool, free: impl FnOnce() -> i32) -> i32 {
@@ -217,36 +239,49 @@ impl Snapshot {
 }
 
 pub(super) fn sample() -> Option<Snapshot> {
-    if !enabled() || !HEAP_VALID.load(Ordering::Acquire) { return None; }
-    let (private_capacity, private_committed) = PRIVATE.try_lock().ok()?.sample()?;
-    let section_capacity = SECTIONS.capacity.load(Ordering::Acquire);
-    let section_committed = SECTIONS.committed.load(Ordering::Acquire);
-    if section_committed > section_capacity { return None; }
-    Some(Snapshot { section_capacity, section_committed, private_capacity, private_committed,
-        default_heap_bytes: HEAP_BYTES.load(Ordering::Acquire) })
+    if !enabled() { return None; }
+    sample_ledgers(&PRIVATE, &TOTALS)
+}
+
+fn sample_ledgers(private: &Mutex<PrivateLedger>, totals: &Mutex<TrackedTotals>) -> Option<Snapshot> {
+    // Keep the private owner set stable through the section and heap
+    // snapshot. Writers only acquire one of these locks.
+    let private = private.try_lock().ok()?;
+    let (private_capacity, private_committed) = private.sample()?;
+    let totals = totals.try_lock().ok()?;
+    if totals.invalid { return None; }
+    let snapshot = Snapshot {
+        section_capacity: totals.section_capacity,
+        section_committed: totals.section_committed,
+        private_capacity,
+        private_committed,
+        default_heap_bytes: totals.default_heap_bytes,
+    };
+    snapshot.tracked_bytes()?;
+    Some(snapshot)
 }
 
 #[test]
 fn cpu_b116_owned_sections_count_commit_once_and_retain_until_last_owner() {
     use std::sync::Arc;
-    let totals = SectionTotals::default();
+    let totals = Mutex::new(TrackedTotals::default());
     let section = Arc::new(SectionCharge::new(&totals, 4 * PAGE, false));
     let alias = section.clone();
     section.newly_committed(2);
     alias.newly_committed(0); // repeated commitment of the same pages
-    assert_eq!(totals.capacity.load(Ordering::Acquire), 4 * PAGE);
-    assert_eq!(totals.committed.load(Ordering::Acquire), 2 * PAGE);
+    assert_eq!(totals.lock().unwrap().section_capacity, 4 * PAGE);
+    assert_eq!(totals.lock().unwrap().section_committed, 2 * PAGE);
     drop(section);
-    assert_eq!(totals.committed.load(Ordering::Acquire), 2 * PAGE);
+    assert_eq!(totals.lock().unwrap().section_committed, 2 * PAGE);
     alias.newly_committed(1);
     let eager = SectionCharge::new(&totals, PAGE, true);
     eager.newly_committed(1); // SEC_COMMIT already charged at creation
-    assert_eq!(totals.committed.load(Ordering::Acquire), 4 * PAGE);
+    assert_eq!(totals.lock().unwrap().section_committed, 4 * PAGE);
     drop(alias);
-    assert_eq!(totals.committed.load(Ordering::Acquire), PAGE);
+    assert_eq!(totals.lock().unwrap().section_committed, PAGE);
     drop(eager);
-    assert_eq!(totals.committed.load(Ordering::Acquire), 0);
-    assert_eq!(totals.capacity.load(Ordering::Acquire), 0);
+    assert_eq!(totals.lock().unwrap().section_committed, 0);
+    assert_eq!(totals.lock().unwrap().section_capacity, 0);
 }
 
 #[test]
@@ -275,4 +310,46 @@ fn cpu_b116_private_extent_counts_real_commit_not_repeated_requests() {
     assert!(ledger.sample().is_none()); // no invented zero from stale identity
     ledger.forget(base as usize);
     assert_eq!(ledger.sample(), Some((0, 0)));
+}
+
+#[test]
+fn cpu_b121_existing_commit_never_claims_untracked_reservation() {
+    use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_RELEASE, PAGE_READWRITE};
+    let mut ledger = PrivateLedger::default();
+    let untracked = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_READWRITE) };
+    assert!(!untracked.is_null());
+    assert!(!ledger.allocate(false, || unsafe { VirtualAlloc(untracked, 4096, MEM_COMMIT, PAGE_READWRITE) }).is_null());
+    assert_eq!(ledger.sample(), Some((0, 0)));
+    let tracked = ledger.allocate(true, || unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_READWRITE) });
+    assert!(!tracked.is_null());
+    assert!(!ledger.allocate(false, || unsafe { VirtualAlloc(tracked, 4096, MEM_COMMIT, PAGE_READWRITE) }).is_null());
+    assert!(ledger.allocate(true, std::ptr::null_mut).is_null());
+    assert_eq!(ledger.sample(), Some((PAGE, 4096)));
+    assert_ne!(unsafe { VirtualFree(tracked, 0, MEM_RELEASE) }, 0);
+    assert_ne!(unsafe { VirtualFree(untracked, 0, MEM_RELEASE) }, 0);
+}
+
+#[test]
+fn cpu_b121_sample_requires_both_ledgers_and_keeps_domains_separate() {
+    let private = Mutex::new(PrivateLedger::default());
+    let totals = Mutex::new(TrackedTotals { default_heap_bytes: 512, ..Default::default() });
+    let section = SectionCharge::new(&totals, 2 * PAGE, false);
+    section.newly_committed(1);
+    let snapshot = sample_ledgers(&private, &totals).unwrap();
+    assert_eq!(snapshot.section_capacity, 2 * PAGE);
+    assert_eq!(snapshot.section_committed, PAGE);
+    assert_eq!(snapshot.default_heap_bytes, 512);
+    assert_eq!(snapshot.tracked_bytes(), Some(PAGE + 512));
+    {
+        let _writer = private.lock().unwrap();
+        assert!(sample_ledgers(&private, &totals).is_none());
+    }
+    {
+        let _writer = totals.lock().unwrap();
+        assert!(sample_ledgers(&private, &totals).is_none());
+    }
+    drop(section);
+    assert_eq!(sample_ledgers(&private, &totals).unwrap().tracked_bytes(), Some(512));
+    totals.lock().unwrap().invalid = true;
+    assert!(sample_ledgers(&private, &totals).is_none());
 }

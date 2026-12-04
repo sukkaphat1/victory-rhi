@@ -217,3 +217,10 @@ Host commit, process memory and DXGI budgets remain independent.
 The pinned Hydra GPLv3 reference reports a clamped title-only subtotal;
 this adaptation deliberately does not silently replace the title's
 budget with an incomplete or inferred measurement.
+
+B121 snapshots the tracked private, section and default heap ledgers
+at one accounting boundary. A busy or invalid ledger makes the sample
+unavailable. A commit into an existing address changes the sampled
+commitment of a known private reservation but cannot add ownership of
+an untracked reservation. Section totals still describe recorded
+successful commitments, and process/DXGI sampling remains independent.
