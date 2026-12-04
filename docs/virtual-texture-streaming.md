@@ -349,3 +349,10 @@ reusing its copy list. Failed signal and device-removed states retain
 the probe objects. A late exact completion after a wait failure permits
 reuse. Probe OOM stays separate from a failed texture allocation when
 deciding whether to retire sparse mips for an ordinary fallback.
+
+B128 limits the residency probe's explicit wait for a mandatory
+ordinary fallback to one two-second budget and refuses a busy probe
+without waiting on its mutex. Timeout defers the texture without
+retiring extra mips. The issued list and its resources remain with the
+probe until exact completion. Native driver calls retain their own
+timing, and other probe callers retain the existing wait policy.

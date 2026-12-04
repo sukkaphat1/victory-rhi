@@ -382,6 +382,29 @@ fn cpu_b127_residency_probe_reuses_only_a_completed_signalled_list() {
     assert_eq!(ResidencyProbe::Ready(u64::MAX - 1).begin(0), None);
 }
 
+// Standard COM E_PENDING; not exported by the pinned windows bindings.
+pub(crate) const RESIDENCY_PROBE_PENDING: windows::core::HRESULT =
+    windows::core::HRESULT(0x8000_000a_u32 as i32);
+
+fn residency_probe_wait_ms(deadline: Option<std::time::Instant>, now: std::time::Instant) -> Option<u32> {
+    let Some(deadline) = deadline else { return Some(INFINITE); };
+    let ms = deadline.checked_duration_since(now)?.as_nanos().div_ceil(1_000_000);
+    (ms != 0).then(|| ms.min(u128::from(INFINITE - 1)) as u32)
+}
+
+#[test]
+fn cpu_b128_required_residency_probe_keeps_one_wait_deadline() {
+    use std::time::{Duration, Instant};
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(2);
+    assert_eq!(residency_probe_wait_ms(None, deadline), Some(INFINITE));
+    assert_eq!(residency_probe_wait_ms(Some(deadline), started), Some(2000));
+    assert_eq!(residency_probe_wait_ms(Some(deadline), started + Duration::from_millis(1500)), Some(500));
+    assert_eq!(residency_probe_wait_ms(Some(deadline), deadline - Duration::from_nanos(1)), Some(1));
+    assert_eq!(residency_probe_wait_ms(Some(deadline), deadline), None);
+    assert_eq!(residency_probe_wait_ms(Some(deadline), deadline + Duration::from_secs(1)), None);
+}
+
 /// New memory of the card is mapped into its address space when this
 /// returns: a copy of a few bytes is sent to a queue of ours after the
 /// memory was made, which the system starts only when all mappings asked
@@ -389,12 +412,33 @@ fn cpu_b127_residency_probe_reuses_only_a_completed_signalled_list() {
 /// that: run n11 was lost as n08 was with it alone.) Best done off a hot
 /// path: a tenth of a millisecond to some.
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
+    mapped_with_budget(device, None)
+}
+
+/// Mandatory ordinary texture recovery may refuse a busy or still
+/// pending probe instead of blocking the settled renderer submission.
+pub(crate) fn mapped_for_required_texture(device: &ID3D12Device) -> windows::core::Result<()> {
+    mapped_with_budget(device, Some(std::time::Duration::from_secs(2)))
+}
+
+fn mapped_with_budget(device: &ID3D12Device, wait_budget: Option<std::time::Duration>) -> windows::core::Result<()> {
+    use windows::Win32::Foundation::WAIT_TIMEOUT;
     static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
     if !wait_resident() {
         return Ok(());
     }
     let started = std::time::Instant::now();
-    let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = wait_budget.map(|budget| started + budget);
+    let pending = || windows::core::Error::from_hresult(RESIDENCY_PROBE_PENDING);
+    let mut aside = if deadline.is_some() {
+        match ASIDE.try_lock() {
+            Ok(aside) => aside,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Err(pending()),
+        }
+    } else {
+        ASIDE.lock().unwrap_or_else(|e| e.into_inner())
+    };
     // SAFETY: plain object creation; the objects the list names are kept.
     unsafe {
         if aside.is_none() {
@@ -439,12 +483,21 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             });
         }
         let Some(a) = aside.as_mut() else { return Ok(()) };
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return Err(pending());
+        }
         let previous = if matches!(a.progress, ResidencyProbe::Signalled(_)) {
             a.fence.GetCompletedValue()
         } else {
             0
         };
-        let value = a.progress.begin(previous).ok_or_else(|| residency_probe_error(previous))?;
+        let Some(value) = a.progress.begin(previous) else {
+            if deadline.is_some()
+                && matches!(a.progress, ResidencyProbe::Signalled(value) if previous < value) {
+                return Err(pending());
+            }
+            return Err(residency_probe_error(previous));
+        };
         a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
         a.queue.Signal(&a.fence, value)?;
         a.progress = ResidencyProbe::Signalled(value);
@@ -452,10 +505,12 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         if seen < value {
             a.fence.SetEventOnCompletion(value, a.event)?;
             while seen < value {
-                if WaitForSingleObject(a.event, INFINITE) != WAIT_OBJECT_0 {
-                    return Err(residency_probe_error(seen));
+                let wait = residency_probe_wait_ms(deadline, std::time::Instant::now()).ok_or_else(pending)?;
+                match WaitForSingleObject(a.event, wait) {
+                    WAIT_OBJECT_0 => seen = a.fence.GetCompletedValue(),
+                    WAIT_TIMEOUT => return Err(pending()),
+                    _ => return Err(residency_probe_error(seen)),
                 }
-                seen = a.fence.GetCompletedValue();
             }
         }
         if !a.progress.complete(seen) {

@@ -2869,6 +2869,9 @@ impl TextureAllocationFailure {
     }
 
     fn from_probe_error(error: &windows::core::Error) -> Self {
+        if error.code() == crate::host::RESIDENCY_PROBE_PENDING {
+            return Self::Unavailable;
+        }
         match Self::from_error(error) {
             Self::Memory => Self::ResidencyProbeMemory,
             failure => failure,
@@ -2888,6 +2891,8 @@ fn cpu_virtual_fallback_allocation_failure_is_local_and_retryable() {
     let unsupported = windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG);
     assert_eq!(TextureAllocationFailure::from_error(&oom), Memory);
     assert_eq!(TextureAllocationFailure::from_probe_error(&oom), ResidencyProbeMemory);
+    let pending = windows::core::Error::from_hresult(crate::host::RESIDENCY_PROBE_PENDING);
+    assert_eq!(TextureAllocationFailure::from_probe_error(&pending), Unavailable);
     assert_eq!(TextureAllocationFailure::from_error(&unsupported), Unsupported);
     let lost = windows::core::Error::from_hresult(windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED);
     assert_eq!(TextureAllocationFailure::from_error(&lost), DeviceLost);
@@ -2996,7 +3001,9 @@ fn make_ordinary_fallback_attempt(r: &Resource, single_native: bool,
         return Err(Refused);
     }
     let clear = r.host.clear.as_ref().map_or(std::ptr::null(), |clear| std::ptr::from_ref(clear).cast::<c_void>());
-    let (texture, committed, pooled) = match host_texture(&r.desc, r.host.state, clear, true) {
+    let backing = if single_native { TextureBacking::RequiredFallback }
+        else { TextureBacking::Ordinary { independent: true } };
+    let (texture, committed, pooled) = match host_texture(&r.desc, r.host.state, clear, backing) {
         Ok(texture) => texture,
         Err(failure) => {
             if let Some(retry_at) = failure.retry_at(crate::host::coarse_ms(), true) {
@@ -3077,7 +3084,7 @@ fn start_sparse_candidate(this: This, r: &Resource, ordinary: Option<&Made>,
         crate::residency::note_staging_deferred();
         return None;
     }
-    let (texture, _, _) = host_texture_as(&r.desc, 0, clear, true, false).ok()?;
+    let (texture, _, _) = host_texture(&r.desc, 0, clear, TextureBacking::Reserved).ok()?;
     let host = crate::host::host_made()?;
     let tiled = crate::tiles::Tiled::make(&host.device, &texture, u32::from(r.desc.mip_levels))?;
     let (coverage, mapped_bytes) = tiled.private_coverage(requested)?;
@@ -4096,7 +4103,8 @@ fn hosted_candidate_mode(this: This, make: bool, access: TextureAccess) -> Optio
             }
         }
         let (mut host, twin) = {
-            let (texture, committed, pooled) = match host_texture(&r.desc.from_level(base), r.host.state, clear, recovering || sparse_fallback) {
+            let backing = TextureBacking::Ordinary { independent: recovering || sparse_fallback };
+            let (texture, committed, pooled) = match host_texture(&r.desc.from_level(base), r.host.state, clear, backing) {
             Ok(texture) => texture,
             Err(failure) => {
                 // An abandoned copy requires a different identity, but a
@@ -6545,29 +6553,25 @@ pub(crate) fn descriptor_ordinary_status(this: This) -> (bool, bool, Option<u32>
     }).unwrap_or((false, false, None))
 }
 
-/// A host texture like the title's: same description, in GPU memory,
-/// without the console's layout and flags.
+#[cfg(windows)]
+enum TextureBacking {
+    Ordinary { independent: bool },
+    RequiredFallback,
+    Reserved,
+}
+
+/// A host texture with native layout and flags. Reserved textures
+/// acquire backing tiles separately.
 #[cfg(windows)]
 fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
-    independent: bool,
-) -> TextureAllocation {
-    host_texture_as(desc, state, clear, false, independent)
-}
-
-/// [`host_texture`]; `reserved`: without memory of its own, to be given
-/// tiles level by level (`crate::tiles`).
-#[cfg(windows)]
-fn host_texture_as(
-    desc: &ResourceDesc,
-    state: u32,
-    clear: *const c_void,
-    reserved: bool,
-    independent: bool,
+    backing: TextureBacking,
 ) -> TextureAllocation {
     use windows::Win32::Graphics::Direct3D12::*;
+    let reserved = matches!(backing, TextureBacking::Reserved);
+    let pooled = matches!(backing, TextureBacking::Ordinary { independent: false });
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
         return Err(TextureAllocationFailure::Unsupported);
@@ -6623,7 +6627,7 @@ fn host_texture_as(
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel).
-    if !reserved && !independent && fills(desc)
+    if pooled && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
@@ -6684,10 +6688,16 @@ fn host_texture_as(
         && let Some(t) = &texture
         && let Err((failure, e)) = crate::host::resident(&host.device, t)
             .map_err(|e| (TextureAllocationFailure::from_error(&e), e))
-            .and_then(|()| crate::host::mapped(&host.device)
-                .map_err(|e| (TextureAllocationFailure::from_probe_error(&e), e)))
+            .and_then(|()| {
+                let result = if matches!(backing, TextureBacking::RequiredFallback) {
+                    crate::host::mapped_for_required_texture(&host.device)
+                } else {
+                    crate::host::mapped(&host.device)
+                };
+                result.map_err(|e| (TextureAllocationFailure::from_probe_error(&e), e))
+            })
     {
-        if independent || crate::tiles::virtual_streaming() {
+        if !pooled || crate::tiles::virtual_streaming() {
             crate::residency::allocation_error(&e);
         }
         tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
