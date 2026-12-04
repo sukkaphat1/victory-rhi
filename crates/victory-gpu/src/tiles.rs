@@ -432,6 +432,16 @@ pub(crate) struct RecoveryCapacity {
     _private: (),
 }
 
+// Mirror the authoritative pool lane for admission checks that must not
+// acquire POOL while holding an unrelated staging/queue mutex. Already
+// admitted optional work can finish; no new speculative allocation
+// should be admitted while this occurrence prepares its required copy.
+static RECOVERY_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn optional_allocation_paused() -> bool {
+    RECOVERY_ACTIVE.load(Ordering::Acquire)
+}
+
 impl RecoveryCapacity {
     pub(crate) fn begin(_proof: &crate::host::SettledPrivateSubmission<'_>) -> Option<Self> {
         if !virtual_streaming() || !crate::descriptor::host::reserved_view_admission() {
@@ -439,13 +449,16 @@ impl RecoveryCapacity {
         }
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         if !pool.begin_recovery() { return None; }
+        RECOVERY_ACTIVE.store(true, Ordering::Release);
         Some(Self { _private: () })
     }
 }
 
 impl Drop for RecoveryCapacity {
     fn drop(&mut self) {
-        POOL.lock().unwrap_or_else(|e| e.into_inner()).end_recovery();
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.end_recovery();
+        RECOVERY_ACTIVE.store(false, Ordering::Release);
     }
 }
 
@@ -466,6 +479,31 @@ fn cpu_b92_required_recovery_excludes_optional_allocators_without_bypassing_requ
     assert!(!pool.admits_recovery_lane(false, true));
     assert!(pool.begin_recovery());
     pool.end_recovery();
+}
+
+#[test]
+fn cpu_b109_initial_required_group_rollback_preserves_reusable_heaps() {
+    let mut pool = TilePool::new();
+    for heap in [1u8, 2] {
+        pool.heaps.push(Some(Heap { heap, free: vec![(0, HEAP_TILES)] }));
+    }
+    let prior = pool.take_runs(0, HEAP_TILES).unwrap();
+    assert!(pool.begin_recovery());
+    // Initial required preparation reserves real storage, then a later
+    // group refuses. All unissued reservations roll back in the lane.
+    let first = pool.take_runs(1, HEAP_TILES / 2).unwrap();
+    let second = pool.take_runs(1, HEAP_TILES / 2).unwrap();
+    assert!(pool.space(1, false).is_none());
+    assert!(!pool.admits_recovery_lane(false, false));
+    assert!(pool.admits_recovery_lane(false, true));
+    assert_eq!(pool.return_lease(first, 0, 0), (32 << 20, 0));
+    assert_eq!(pool.return_lease(second, 0, 0), (32 << 20, 0));
+    assert_eq!(pool.space(HEAP_TILES, false), Some((1, HEAP_TILES)));
+    assert!(pool.trim_idle().is_empty());
+    pool.end_recovery();
+    assert_eq!(pool.trim_idle(), vec![2]);
+    assert!(pool.live.contains_key(&prior.id));
+    assert!(pool.ledger_matches());
 }
 
 #[test]
@@ -902,13 +940,14 @@ fn private_budget_headroom(memory: Option<[u64; 4]>, line: u64, reserve: u64,
 }
 
 pub(crate) fn private_candidate_limit() -> u64 {
-    if !sparse_policy_enabled() || active_pressure()
+    if !sparse_policy_enabled() || optional_allocation_paused() || active_pressure()
         || !crate::residency::allow_staging_growth(false) { return 0; }
     let memory = crate::host::host_made().and_then(|host| host.video_memory());
     let (line, reserve) = memory.map_or((0, 0), |[budget, ..]| {
         (crate::resource::room_line(budget), crate::shadow::card_room_kept()
             .saturating_add(crate::resource::targets_room_kept(budget)))
     });
+    if optional_allocation_paused() { return 0; }
     private_budget_headroom(memory, line, reserve,
         crate::resource::KINDS[1].load(Ordering::Relaxed).saturating_add(given_total()),
         crate::resource::texture_budget_limit(), active_pressure()).saturating_sub(RECOVERY_BYTES)

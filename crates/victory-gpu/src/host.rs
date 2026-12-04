@@ -539,6 +539,7 @@ fn sweep() {
     if crate::residency::pressured() {
         trim_spare_chunks();
         crate::shadow::reclaim_cold_private_cpu();
+        crate::texture::trim_capture_scratch(false);
     }
     let memory = host().and_then(|h| h.video_memory());
     send::budget_tick(memory);
@@ -8003,9 +8004,10 @@ fn recover_required_host_memory() -> u64 {
     let sends = send::trim_for_recovery();
     let blocks = crate::pool::trim_idle_upload_for_recovery();
     let pages = crate::shadow::sweep_cold_private_cpu() as u64 * 4096;
+    let capture = crate::texture::trim_capture_scratch(true);
     tracing::debug!(retired_send_bytes = sends, retired_block_bytes = blocks,
-        decommitted_cpu_bytes = pages, "bounded required host memory recovery");
-    sends.saturating_add(blocks).saturating_add(pages)
+        decommitted_cpu_bytes = pages, retired_capture_capacity = capture, "bounded required host memory recovery");
+    sends.saturating_add(blocks).saturating_add(pages).saturating_add(capture)
 }
 
 #[test]
@@ -12169,6 +12171,7 @@ impl Meter {
                 process_memory_valid = process.is_some(),
                 process_commit_bytes, process_working_set_bytes,
                 logical_staging_bytes = crate::texture::live_staging_bytes(),
+                logical_capture_capacity_bytes = crate::texture::capture_capacity(),
                 private_card_cpu_commit_bytes = crate::shadow::private_card_cpu_bytes(),
                 private_card_cpu_reserved_bytes = crate::shadow::private_card_cpu_reserved(),
                 private_card_cpu_reclaimed_bytes_total, private_card_cpu_restored_bytes_total,

@@ -104,7 +104,7 @@ def summarize(text, bounds):
     # Keep renderer logical spans, retained block capacity, process commit,
     # and DXGI usage separate: these accounting domains overlap.
     for field in ("sparse_live_textures", "sparse_leased_bytes", "sparse_heap_bytes",
-                  "logical_staging_bytes", "logical_mirrorless_bytes",
+                  "logical_staging_bytes", "logical_capture_capacity_bytes", "logical_mirrorless_bytes",
                   "mirrorless_entries", "texture_pool_block_bytes", "staging_pool_block_bytes",
                   "private_card_cpu_commit_bytes", "private_card_cpu_reserved_bytes",
                   "private_card_cpu_metadata_bytes", "private_card_cpu_compressed_bytes", "logical_send_live_bytes",

@@ -170,3 +170,13 @@ This independently implements lossless history preservation rather than
 Hydra's read-only whole-mirror discard, which cannot be assumed safe for
 unknown-write or recoverable source consumers. Runtime savings remain
 unmeasured.
+
+B109 optional VICTORY_HYDRA_CAPTURE_TRIM=1 releases oversized idle
+thread-local transient capture storage during host pressure or a bounded
+required recovery sweep. A live borrowed source is never trimmed.
+Retain capacity during consecutive large captures, but release a large
+high-water mark after a small capture or at a pressure-idle worker
+boundary. Logical capture capacity includes live retained scratch
+allocations, not physical committed pages or resident working set;
+it is reported independently of GPU staging and private mirror backing.
+A removed scratch owner is not an OS headroom guarantee.

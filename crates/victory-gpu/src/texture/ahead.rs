@@ -1358,6 +1358,19 @@ impl InPlaceRestore {
         let mut attempt = RequiredRestoreAttempt { flight: None, uncertain: false,
             allocation_refused: false, charge_refused: false };
         if !permit.required_restore() { return attempt; }
+        // Acquire the same lane on the first settled attempt, not only
+        // after allocation failure. This preserves reusable empty heaps
+        // during collection and prevents new speculative admission
+        // during capture, staging and exact tile reservation. Release
+        // before waiting for the private queue to finish.
+        let recovery = match (recovery, settled) {
+            (Some(lane), _) => Some(lane),
+            (None, Some(proof)) => {
+                let Some(lane) = crate::tiles::RecoveryCapacity::begin(proof) else { return attempt; };
+                Some(lane)
+            }
+            (None, None) => None,
+        };
         // Collect completed retirements before the new transaction; no
         // resource, tile or queue lock is held by this caller.
         crate::tiles::reclaim_required_retirements(crate::tiles::retirement_credit(),

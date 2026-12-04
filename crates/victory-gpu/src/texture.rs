@@ -527,11 +527,68 @@ fn waited<T>(slot: usize, f: impl FnOnce() -> T) -> T {
     out
 }
 
+const CAPTURE_KEEP: usize = 4 << 20;
+static CAPTURE_CAPACITY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// This scratch is never a texture's authoritative backing. Its bytes
+/// are consumed only inside a capture callback. Track retained allocator
+/// capacity rather than pretending every byte is physical process RAM.
+struct CaptureScratch {
+    bytes: Vec<u8>,
+    accounted: usize,
+}
+
+impl CaptureScratch {
+    const fn new() -> Self { Self { bytes: Vec::new(), accounted: 0 } }
+
+    fn account(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let next = self.bytes.capacity();
+        if next > self.accounted {
+            CAPTURE_CAPACITY.fetch_add((next - self.accounted) as u64, Relaxed);
+        } else if next < self.accounted {
+            CAPTURE_CAPACITY.fetch_sub((self.accounted - next) as u64, Relaxed);
+        }
+        self.accounted = next;
+    }
+
+    fn trim(&mut self, keep: usize) -> u64 {
+        if self.bytes.capacity() <= keep { return 0; }
+        let before = self.bytes.capacity() as u64;
+        self.bytes = Vec::new();
+        self.account();
+        before
+    }
+}
+
+impl Drop for CaptureScratch {
+    fn drop(&mut self) {
+        CAPTURE_CAPACITY.fetch_sub(self.accounted as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn capture_trim_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HYDRA_CAPTURE_TRIM").is_some_and(|v| v == "1"))
+}
+
+pub(crate) fn capture_capacity() -> u64 {
+    CAPTURE_CAPACITY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Only the current thread's idle buffer can be retired. In particular
+/// emergency recovery inside a live capture must never clear its source.
+pub(crate) fn trim_capture_scratch(required_relief: bool) -> u64 {
+    if !capture_trim_on() || (!required_relief && !crate::residency::pressured()) { return 0; }
+    READ.try_with(|read| read.try_borrow_mut().ok().map_or(0, |mut read| read.trim(CAPTURE_KEEP)))
+        .unwrap_or(0)
+}
+
 thread_local! {
     /// Room to read a texture's memory into: one buffer per submitting
     /// thread. Each texture kept its own, a second copy in memory of every
     /// write-watched or partly mapped texture ever sampled, for the run.
-    static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static READ: std::cell::RefCell<CaptureScratch> = const { std::cell::RefCell::new(CaptureScratch::new()) };
 }
 
 /// Calls `f` with `size` bytes of this thread's read buffer (their
@@ -539,10 +596,18 @@ thread_local! {
 fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
     READ.with(|read| {
         let mut read = read.borrow_mut();
-        if read.len() < size {
-            read.resize(size, 0);
+        if read.bytes.len() < size {
+            read.bytes.resize(size, 0);
         }
-        f(&mut read[..size])
+        read.account();
+        let result = f(&mut read.bytes[..size]);
+        // Avoid retaining a large historical high-water mark when the
+        // current workload uses much smaller captures. Do not churn
+        // equally large consecutive captures under sustained pressure.
+        if capture_trim_on() && crate::residency::pressured() && size <= CAPTURE_KEEP {
+            read.trim(CAPTURE_KEEP);
+        }
+        result
     })
 }
 
@@ -560,7 +625,13 @@ fn reserve_read(read: &mut Vec<u8>, size: usize) -> Option<&mut [u8]> {
 fn with_reserved_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> Option<R>) -> Option<R> {
     READ.with(|read| {
         let mut read = read.try_borrow_mut().ok()?;
-        f(reserve_read(&mut read, size)?)
+        reserve_read(&mut read.bytes, size)?;
+        read.account();
+        let result = f(&mut read.bytes[..size]);
+        if capture_trim_on() && crate::residency::pressured() && size <= CAPTURE_KEEP {
+            read.trim(CAPTURE_KEEP);
+        }
+        result
     })
 }
 
@@ -588,6 +659,31 @@ fn cpu_b78_predictive_scratch_refusal_does_not_corrupt_outer_capture() {
     assert_eq!(result, Some(digest(&[0x5a; 32])));
     assert!(with_reserved_read(usize::MAX, |_| Some(())).is_none());
     assert_eq!(with_reserved_read(32, |read| Some(digest(read))), result);
+}
+
+#[test]
+fn cpu_b109_capture_capacity_retires_only_idle_owned_scratch() {
+    let before = capture_capacity();
+    {
+        let mut scratch = CaptureScratch::new();
+        scratch.bytes.resize(8192, 0x5a);
+        scratch.account();
+        let bytes = scratch.bytes.capacity() as u64;
+        assert_eq!(capture_capacity() - before, bytes);
+        assert_eq!(scratch.trim(usize::MAX), 0);
+        assert!(scratch.bytes.iter().all(|&b| b == 0x5a));
+        assert_eq!(scratch.trim(4096), bytes);
+        assert_eq!(capture_capacity(), before);
+        scratch.bytes.resize(4096, 7);
+        scratch.account();
+        assert!(capture_capacity() > before);
+    }
+    assert_eq!(capture_capacity(), before);
+    READ.with(|read| {
+        let _pin = read.borrow_mut();
+        assert!(read.try_borrow_mut().is_err());
+        assert_eq!(trim_capture_scratch(true), 0);
+    });
 }
 
 /// A kernel copy can succeed while a physical view is being replaced, or
@@ -4439,7 +4535,8 @@ fn make_staging_bounded_inner(resource: This, copy: &crate::resource::HostTextur
                 upload
             } else {
                 if crate::residency::upload_refused()
-                    || (speculative && !crate::residency::allow_staging_growth(false))
+                    || (speculative && (crate::tiles::optional_allocation_paused()
+                        || !crate::residency::allow_staging_growth(false)))
                 {
                     crate::residency::note_staging_deferred();
                     return None;

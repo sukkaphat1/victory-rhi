@@ -990,20 +990,25 @@ fn staging_inner(host: &crate::host::Host, bytes: u64, reuse_only: bool) -> Opti
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
+    let speculative = !reuse_only && crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
     let (piece, memory, again) = if reuse_only {
         lock(&STAGING).take_existing(bytes, 512, now())?
-    } else { lock(&STAGING).take(bytes, 512, now(), || {
-        // Only gate speculative bindless prefetch on staging-pool growth
-        // headroom; table-bound textures and decoration bakes are sampled
-        // immediately and would otherwise read uninitialized/reused VRAM.
-        let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
-        if speculative && !crate::residency::allow_staging_growth(false) {
-            return None;
-        }
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
-        crate::host::name(&buffer, || "staging of textures (a block)".into());
-        Some(Upload(buffer, data))
-    })? };
+    } else {
+        let mut staging = lock(&STAGING);
+        if speculative && crate::tiles::optional_allocation_paused() { return None; }
+        staging.take(bytes, 512, now(), || {
+            // Only gate speculative bindless prefetch on staging-pool growth
+            // headroom; table-bound textures and decoration bakes are sampled
+            // immediately and would otherwise read uninitialized/reused VRAM.
+            if speculative && (crate::tiles::optional_allocation_paused()
+                || !crate::residency::allow_staging_growth(false)) {
+                return None;
+            }
+            let (buffer, data) = host.upload_buffer(BLOCK)?;
+            crate::host::name(&buffer, || "staging of textures (a block)".into());
+            Some(Upload(buffer, data))
+        })?
+    };
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };

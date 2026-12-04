@@ -205,3 +205,13 @@ before mapping; DIRECT fallback remains pre-issue only. The existing
 exclusive native permits prohibit overlap on the same owner. The
 grouped and COPY admission constants remain hard false; CPU coverage
 checks issue ordering and queue routing, not actual hardware overlap.
+B109 holds the settled mandatory tile recovery lane during the initial
+required capture, staging allocation and exact reservation/issue, rather
+than only the pressure retry. Newly admitted private candidates and
+speculative bindless staging defer while the lane is observed; the
+authoritative tile-pool admission checks remain under the pool lock.
+Previously admitted work may finish, and legacy required writers remain
+eligible. Exact unissued rollback preserves reusable empty heaps while
+the lane is held. It is released before GPU completion waits. This is
+priority for required work, not a physical capacity reservation or a
+guarantee against other required allocations.

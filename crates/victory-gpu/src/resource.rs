@@ -3875,6 +3875,9 @@ fn sparse_worker(receiver: std::sync::mpsc::Receiver<SparseWork>) {
             continue;
         }
         let work = if active.is_empty() {
+            // No capture or pending private operation borrows this
+            // thread's transient source buffer while it waits for work.
+            crate::texture::trim_capture_scratch(false);
             match receiver.recv() { Ok(work) => work, Err(_) => break }
         } else {
             match receiver.recv_timeout(interval) {
