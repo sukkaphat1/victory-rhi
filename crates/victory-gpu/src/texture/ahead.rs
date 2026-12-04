@@ -1067,14 +1067,19 @@ impl InPlaceRestore {
                     || crate::pool::staging_reuse_only(host, plan.bytes)
                         .map(|(piece, buffer, base, data)| (Some(piece), buffer, base, data)),
                     || {
-                        if let Some(proof) = settled {
-                            proof.claim_required_staging_growth(plan.bytes)
+                        if settled.is_some() {
+                            true // exact claim and retry are in the allocation below
                         } else {
                             let Some(bytes) = plan.bytes.checked_add(65535).map(|n| n & !65535) else { return false; };
                             crate::residency::required_staging_room(bytes)
                         }
                     },
-                    || host.upload_buffer_committed(plan.bytes).map(|(buffer, data)| (None, buffer, 0, data)),
+                    || {
+                        let upload = if let Some(proof) = settled {
+                            proof.allocate_required_upload(host, plan.bytes)
+                        } else { host.upload_buffer_committed(plan.bytes) };
+                        upload.map(|(buffer, data)| (None, buffer, 0, data))
+                    },
                 )?
             } else {
                 let (buffer, data) = host.upload_buffer(plan.bytes)?;

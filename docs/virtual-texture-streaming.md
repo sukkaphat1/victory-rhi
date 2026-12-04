@@ -177,3 +177,20 @@ serve a quiescent exclusive restore permit; DIRECT remains the
 pre-issue fallback. Final source and descriptor checks still precede
 rendering. This overlaps CPU preparation with private transfers, not
 unproved drawing with unfinished texture initialization.
+
+B107 coordinates required host commitment recovery across both compact
+same-native restoration and ordinary fallback staging. One settled
+occurrence can spend a single emergency sweep: release completed send
+owners, at most one wholly idle staging block and one native upload
+heap, and eligible cold private CPU pages. Pool returns must satisfy
+their existing rest and completion watermarks. The emergency pool
+scan is bounded to 256 return records per pool and does not allocate a
+temporary pending list. Native owners are released outside pool locks.
+Required growth still spends the existing 64 MiB aligned occurrence
+allowance and must preserve the fresh 1 GiB OS commit floor. A genuine
+native E_OUTOFMEMORY may use the unused sweep and retry exactly once
+before GPU issue; both allocation attempts spend the same allowance.
+The removed logical owners are not a physical memory receipt. A new
+OS sample, successful allocation and existing exact source/descriptor
+proofs are required. Failed recovery remains fail-closed, and the
+global speculative upload cooldown is never cleared.

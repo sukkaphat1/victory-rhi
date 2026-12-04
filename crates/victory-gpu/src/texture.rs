@@ -4432,11 +4432,11 @@ fn make_staging_bounded_inner(resource: This, copy: &crate::resource::HostTextur
                 // even if the previous GPU allocation set global backoff.
                 // Reuse comes first; any new exact committed upload must
                 // leave real OS commit reserve and spend bounded capacity.
-                if !proof.claim_required_staging_growth(total) {
+                let Some(upload) = proof.allocate_required_upload(host, total) else {
                     crate::residency::note_staging_deferred();
                     return None;
-                }
-                host.upload_buffer_committed(total)?
+                };
+                upload
             } else {
                 if crate::residency::upload_refused()
                     || (speculative && !crate::residency::allow_staging_growth(false))

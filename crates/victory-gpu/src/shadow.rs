@@ -902,7 +902,7 @@ pub(crate) fn reclaim_cold_private_cpu() {
 
 /// Used once after a real required page commitment failure as well as
 /// by the ordinary pressure tick. All cross-owner locks are try-only.
-fn sweep_cold_private_cpu() -> usize {
+pub(crate) fn sweep_cold_private_cpu() -> usize {
     if !cold_card_cpu_on() { return 0; }
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     const CANDIDATES: usize = 64;

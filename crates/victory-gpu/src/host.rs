@@ -7267,7 +7267,8 @@ impl Host {
                 Some(SettledPrivateSubmission { _locked_fence: &*submitted,
                     pressure_relief_left: std::cell::Cell::new(64 << 20),
                     committed_heap_trim_left: std::cell::Cell::new(2),
-                    required_staging_growth_left: std::cell::Cell::new(64 << 20) })
+                    required_staging_growth_left: std::cell::Cell::new(64 << 20),
+                    host_recovery_used: std::cell::Cell::new(false) })
             } else { None };
             let mut uploads = list.prelude_uploads(&mut batch, &mut snapshots, settled_private.as_ref());
             if list.prelude_refused() {
@@ -7955,6 +7956,7 @@ pub(crate) struct SettledPrivateSubmission<'a> {
     pressure_relief_left: std::cell::Cell<u64>,
     committed_heap_trim_left: std::cell::Cell<usize>,
     required_staging_growth_left: std::cell::Cell<u64>,
+    host_recovery_used: std::cell::Cell<bool>,
 }
 
 impl SettledPrivateSubmission<'_> {
@@ -7969,8 +7971,58 @@ impl SettledPrivateSubmission<'_> {
     }
     pub(crate) fn claim_required_staging_growth(&self, bytes: u64) -> bool {
         claim_required_staging_growth(&self.required_staging_growth_left, bytes,
-            crate::residency::required_staging_room)
+            |rounded| required_room_after_relief(rounded, &self.host_recovery_used,
+                crate::residency::required_staging_room, recover_required_host_memory))
     }
+
+    /// Both allocations spend the same occurrence-wide growth budget.
+    /// Retry only an actual E_OUTOFMEMORY, before any command is issued.
+    pub(crate) fn allocate_required_upload(&self, host: &Host, bytes: u64)
+        -> Option<(ID3D12Resource, *mut u8)> {
+        if !self.claim_required_staging_growth(bytes) { return None; }
+        let mut oom = false;
+        if let Some(source) = host.upload_buffer_impl(bytes, false, &mut oom) {
+            return Some(source);
+        }
+        if !oom || self.host_recovery_used.replace(true) { return None; }
+        if recover_required_host_memory() == 0 || !self.claim_required_staging_growth(bytes) { return None; }
+        host.upload_buffer_impl(bytes, false, &mut false)
+    }
+}
+
+fn required_room_after_relief(bytes: u64, used: &std::cell::Cell<bool>,
+    mut room: impl FnMut(u64) -> bool, relief: impl FnOnce() -> u64) -> bool {
+    if room(bytes) { return true; }
+    if used.replace(true) { return false; }
+    // Removed logical owners are not OS headroom. Resample even after
+    // a nonzero receipt; never clear a speculative OOM cooldown.
+    relief() != 0 && room(bytes)
+}
+
+fn recover_required_host_memory() -> u64 {
+    let sends = send::trim_for_recovery();
+    let blocks = crate::pool::trim_idle_upload_for_recovery();
+    let pages = crate::shadow::sweep_cold_private_cpu() as u64 * 4096;
+    tracing::debug!(retired_send_bytes = sends, retired_block_bytes = blocks,
+        decommitted_cpu_bytes = pages, "bounded required host memory recovery");
+    sends.saturating_add(blocks).saturating_add(pages)
+}
+
+#[test]
+fn cpu_b107_required_host_relief_resamples_and_is_once_per_occurrence() {
+    use std::cell::Cell;
+    let used = Cell::new(false);
+    let calls = Cell::new(0);
+    assert!(required_room_after_relief(65536, &used, |_| {
+        calls.set(calls.get()+1); calls.get() == 2
+    }, || 4096));
+    assert_eq!(calls.get(), 2);
+    assert!(!required_room_after_relief(65536, &used, |_| false, || panic!("second relief")));
+    assert!(required_room_after_relief(65536, &used, |_| true, || panic!("room already available")));
+    used.set(false);
+    assert!(!required_room_after_relief(65536, &used, |_| false, || 4096));
+    used.set(false);
+    assert!(!required_room_after_relief(65536, &used, |_| false, || 0));
 }
 
 fn claim_required_staging_growth(left: &std::cell::Cell<u64>, bytes: u64,
@@ -11894,14 +11946,15 @@ impl Host {
     }
 
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        self.upload_buffer_impl(size, true)
+        self.upload_buffer_impl(size, true, &mut false)
     }
 
     pub(crate) fn upload_buffer_committed(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        self.upload_buffer_impl(size, false)
+        self.upload_buffer_impl(size, false, &mut false)
     }
 
-    fn upload_buffer_impl(&self, size: u64, pooled: bool) -> Option<(ID3D12Resource, *mut u8)> {
+    fn upload_buffer_impl(&self, size: u64, pooled: bool, oom: &mut bool) -> Option<(ID3D12Resource, *mut u8)> {
+        *oom = false;
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -11953,6 +12006,7 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
+                *oom = e.code() == windows::Win32::Foundation::E_OUTOFMEMORY;
                 crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no upload buffer");
                 None

@@ -188,6 +188,18 @@ fn trim_completed(cap: u64) {
     drop(retired);
 }
 
+/// Required recovery may release already completed snapshot storage
+/// without waiting behind a concurrent send allocator.
+pub(super) fn trim_for_recovery() -> u64 {
+    let (bytes, retired) = {
+        let Ok(mut spare) = SPARE.try_lock() else { return 0; };
+        let bytes = SPARE_BYTES.swap(0, Ordering::Relaxed);
+        (bytes, std::mem::take(&mut *spare))
+    };
+    drop(retired);
+    bytes
+}
+
 fn trim_spare_locked(spare: &mut Vec<Memory>, cap: u64) -> Vec<Memory> {
     let mut bytes = SPARE_BYTES.load(Ordering::Relaxed);
     if bytes <= cap { return Vec::new(); }

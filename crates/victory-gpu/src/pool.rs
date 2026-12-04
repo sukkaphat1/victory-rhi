@@ -497,6 +497,24 @@ impl<B: Clone> Pool<B> {
     }
 
     fn reclaim_at(&mut self, now: u64, finished: u64, limit: usize, sweep: bool) {
+        let any = self.mature_returns(now, finished);
+        // (Without a piece given back too, once there is less room.)
+        let most = limit.min(self.most);
+        let previous = std::mem::replace(&mut self.spare, most);
+        if sweep || any || most < previous {
+            let mut spare = 0;
+            for block in &mut self.blocks {
+                if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
+                    spare += 1;
+                    if spare > most {
+                        *block = None;
+                    }
+                }
+            }
+        }
+    }
+
+    fn mature_returns(&mut self, now: u64, finished: u64) -> bool {
         let mut any = false;
         // Returns can have different submission watermarks. A not-yet-safe
         // older range must not prevent an independent ready range being used.
@@ -517,20 +535,30 @@ impl<B: Clone> Pool<B> {
         for entry in pending.into_iter().rev() {
             self.resting.push_front(entry);
         }
-        // (Without a piece given back too, once there is less room.)
-        let most = limit.min(self.most);
-        let previous = std::mem::replace(&mut self.spare, most);
-        if sweep || any || most < previous {
-            let mut spare = 0;
-            for block in &mut self.blocks {
-                if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
-                    spare += 1;
-                    if spare > most {
-                        *block = None;
-                    }
-                }
+        any
+    }
+
+    // No forced fence progress or growth. Return one exact whole owner
+    // to be destroyed outside the allocator mutex.
+    fn take_idle_for_recovery(&mut self, now: u64, finished: u64) -> Option<B> {
+        // Avoid allocating a temporary pending vector while recovering
+        // from commitment exhaustion. Preserve the order of unlanded
+        // returns, and bound the number of entries examined per attempt.
+        let mut index = 0;
+        for _ in 0..256 {
+            let Some(&(ready, submission, _)) = self.resting.get(index) else { break; };
+            if ready > now { break; }
+            if submission > finished {
+                index += 1;
+                continue;
+            }
+            let (_, _, piece) = self.resting.remove(index).expect("examined return");
+            if let Some(block) = self.blocks[piece.block].as_mut() {
+                block.free.give(piece.start, piece.len);
             }
         }
+        let slot = self.blocks.iter_mut().find(|b| b.as_ref().is_some_and(|b| b.free.whole(BLOCK)))?;
+        Some(slot.take()?.memory)
     }
 
     fn blocks(&self) -> usize {
@@ -553,6 +581,37 @@ static NATIVE_TITLE: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(0));
 // Unregistered windows and exact views must not starve registered buffers.
 static NATIVE_WINDOWS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(0));
 const NATIVE_BUFFER_BLOCKS: usize = 2;
+
+/// Bounded host commitment relief; never trim a partial block or an
+/// allocation whose last reference is still in a private transfer.
+pub(crate) fn trim_idle_upload_for_recovery() -> u64 {
+    let tick = now();
+    let finished = crate::host::submissions().1;
+    let staging = STAGING.try_lock().ok().and_then(|mut p| p.take_idle_for_recovery(tick, finished));
+    let native = NATIVE_UPLOADS.try_lock().ok().and_then(|mut p| p.take_idle_for_recovery(tick, finished));
+    let bytes = (u64::from(staging.is_some()) + u64::from(native.is_some())) * BLOCK;
+    drop(staging);
+    drop(native);
+    bytes
+}
+
+#[test]
+fn cpu_b107_emergency_trim_never_takes_live_or_unlanded_blocks() {
+    let mut p = Pool::new(8);
+    for n in 1u8..=3 { p.add(n, 0); }
+    let (live, _, _) = p.take_existing(BLOCK/2, 512, 0).unwrap();
+    let (returned, _, _) = p.take_existing(BLOCK/2, 512, 0).unwrap();
+    let (pending, _, _) = p.take_existing(BLOCK/2, 512, 0).unwrap();
+    p.give_after(returned, 0, 7);
+    p.give_after(pending, 0, 9);
+    assert_eq!(p.take_idle_for_recovery(REST, 8), Some(3));
+    assert_eq!(p.take_idle_for_recovery(REST-1, 9), None);
+    assert_eq!(p.take_idle_for_recovery(REST, 8), None);
+    assert_eq!(p.take_idle_for_recovery(REST, 9), Some(2));
+    assert_eq!(p.blocks(), 1);
+    p.give_after(live, REST, 10);
+    assert_eq!(p.take_idle_for_recovery(2*REST, 10), Some(1));
+}
 
 fn native_uploads_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
