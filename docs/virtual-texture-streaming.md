@@ -160,3 +160,20 @@ The private flight (including quarantine) retains the slice until exact
 private completion, not merely ordinary submission completion. New sole
 owner eviction still requires current ordinary growth headroom. Both
 DIRECT and hard-closed COPY paths use the same source lifetime.
+
+B106 separates required restore issuance from exact completion. A
+settled private occurrence can prepare up to four independent serials
+while earlier private queue transfers run, only when both
+BATCH_SUBMISSION_RESTORE and IN_PLACE_COPY_QUEUE are explicitly admitted
+(both remain hard false). The normal path uses groups of one. Pending
+attempts and outcomes borrow the exact settled submission proof and
+retain the guest identity. No ordinary consumer sees an uncompleted
+native mutation. After all first attempts in a group settle, a charge
+refusal can retry once, or a real tile allocation refusal can use the
+existing bounded pressure recovery. Any uncertain issue or completion
+refuses submission; dropping issued attempts preserves their exact
+owners in quarantine. The same three-fence COPY protocol may also
+serve a quiescent exclusive restore permit; DIRECT remains the
+pre-issue fallback. Final source and descriptor checks still precede
+rendering. This overlaps CPU preparation with private transfers, not
+unproved drawing with unfinished texture initialization.

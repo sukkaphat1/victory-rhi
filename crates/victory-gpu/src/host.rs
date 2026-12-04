@@ -10119,37 +10119,34 @@ impl HostList {
         true
     }
 
-    fn refresh_private_serial(&self, serial: u64, proof: &SettledPrivateSubmission<'_>)
-        -> crate::texture::ahead::SubmissionRefresh {
+    fn begin_private_serial<'p, 's>(&self, serial: u64, proof: &'p SettledPrivateSubmission<'s>)
+        -> Result<(crate::texture::ahead::SubmissionRestore<'p, 's>,
+            Vec<Arc<crate::descriptor::host::TextureDescriptorPin>>), crate::texture::ahead::SubmissionRefresh> {
         use crate::texture::ahead::{InPlaceRestore, SubmissionRefresh::*};
-        if !self.can_release_sparse_descriptor_pins(serial) { return Refused; }
+        if !self.can_release_sparse_descriptor_pins(serial) { return Err(Refused); }
         let pins = {
             let deferred = self.deferred();
             if deferred.sparse_fallback_states.contains_key(&serial)
                 || deferred.prelude_uploads.iter().any(|upload| upload.copy.serial == serial) {
-                return Refused;
+                return Err(Refused);
             }
             deferred.sparse_descriptor_pins.values().filter(|pin| pin.serial() == serial)
                 .cloned().collect::<Vec<_>>()
         };
-        let Some(first) = pins.first() else { return Refused; };
+        let Some(first) = pins.first() else { return Err(Refused); };
         let copy = first.copy();
         let resource = first.resource();
         let mut requested = 0;
         for pin in &pins {
             if !pin.single_native() || pin.resource() != resource || !Arc::ptr_eq(&pin.copy(), &copy)
                 || pin.range_mask() == 0 {
-                return Refused;
+                return Err(Refused);
             }
             requested |= pin.range_mask();
         }
         // Only the same exact, exclusively private read-only owner may be
         // refreshed. All views of it in this occurrence contribute demand.
-        match InPlaceRestore::refresh_submission(resource, copy, requested, proof) {
-            Ready if pins.iter().all(|pin| pin.source_current()) => Ready,
-            Ready | Refused => Refused,
-            Uncertain => Uncertain,
-        }
+        InPlaceRestore::begin_submission(resource, copy, requested, proof).map(|attempt| (attempt, pins))
     }
 
     /// All pending null slots are promoted only after exact completion
@@ -10278,15 +10275,41 @@ impl HostList {
         if let Some(proof) = settled_private {
             use crate::texture::ahead::SubmissionRefresh::*;
             let candidates: Vec<_> = failed.iter().copied().collect();
-            for serial in candidates {
-                match self.refresh_private_serial(serial, proof) {
-                    Ready => { failed.remove(&serial); }
-                    Refused => {}
-                    Uncertain => {
-                        // A possibly issued private queue flight is not
-                        // ordinary fallback evidence. Stop this submission.
+            for group in candidates.chunks(crate::texture::ahead::submission_restore_width()) {
+                let mut issued = Vec::new();
+                for &serial in group {
+                    match self.begin_private_serial(serial, proof) {
+                        Ok((attempt, pins)) => issued.push((serial, attempt, pins)),
+                        Err(Refused) => {}
+                        Err(Ready) => unreachable!("begin never returns ready as an error"),
+                        Err(Uncertain) => {
+                            self.deferred().prelude_refused = true;
+                            return ready;
+                        }
+                    }
+                }
+                let grouped = issued.len() > 1;
+                let mut outcomes = Vec::new();
+                for (serial, attempt, pins) in issued {
+                    let outcome = attempt.finish_first();
+                    if outcome.result() == Uncertain {
+                        // Remaining attempts retain their exact owners
+                        // through Drop/quarantine. No fallback or list issue.
                         self.deferred().prelude_refused = true;
                         return ready;
+                    }
+                    outcomes.push((serial, outcome, pins));
+                }
+                // Reclaim/retry only after this group's earlier flight
+                // charges have landed and their sources can be retired.
+                for (serial, outcome, pins) in outcomes {
+                    match outcome.recover(grouped) {
+                        Ready if pins.iter().all(|pin| pin.source_current()) => { failed.remove(&serial); }
+                        Ready | Refused => {}
+                        Uncertain => {
+                            self.deferred().prelude_refused = true;
+                            return ready;
+                        }
                     }
                 }
             }

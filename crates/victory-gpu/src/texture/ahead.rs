@@ -29,6 +29,14 @@ pub(crate) const RESERVED_COPY_QUEUE: bool = false;
 // Separately qualified same-native restoration. No environment switch
 // may open this path until the native cross-queue lifecycle is validated.
 const IN_PLACE_COPY_QUEUE: bool = false;
+// Multiple required preparations may overlap private queue execution.
+// Keep the independent native admission closed until the full chain is
+// validated on the actual adapter, including pressure and failure cases.
+const BATCH_SUBMISSION_RESTORE: bool = false;
+
+pub(crate) fn submission_restore_width() -> usize {
+    if BATCH_SUBMISSION_RESTORE && IN_PLACE_COPY_QUEUE && private_copy_requested() { 4 } else { 1 }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReservedSend {
@@ -802,6 +810,126 @@ pub(crate) enum SubmissionRefresh {
     Uncertain,
 }
 
+/// Split issue from completion so a settled occurrence can prepare
+/// independent native owners while earlier private transfers execute.
+/// Dropping an issued attempt still quarantines all exact flight owners.
+struct RequiredRestoreAttempt {
+    flight: Option<InPlaceRestore>,
+    uncertain: bool,
+    allocation_refused: bool,
+    charge_refused: bool,
+}
+
+pub(crate) struct SubmissionRestore<'p, 's> {
+    proof: &'p crate::host::SettledPrivateSubmission<'s>,
+    identity: crate::resource::TextureIdentityPin,
+    resource: This,
+    copy: Arc<HostTexture>,
+    requested: u32,
+    bytes: u64,
+    attempt: RequiredRestoreAttempt,
+}
+
+pub(crate) struct SubmissionRestoreOutcome<'p, 's> {
+    proof: &'p crate::host::SettledPrivateSubmission<'s>,
+    _identity: crate::resource::TextureIdentityPin,
+    resource: This,
+    copy: Arc<HostTexture>,
+    requested: u32,
+    bytes: u64,
+    result: SubmissionRefresh,
+    allocation_refused: bool,
+    charge_refused: bool,
+}
+
+impl RequiredRestoreAttempt {
+    fn uncertain(&self) -> bool {
+        self.uncertain || self.flight.as_ref().is_some_and(|flight| flight.status() == InitialStatus::Failed)
+    }
+
+    fn finish(self, resource: This, copy: &Arc<HostTexture>, requested: u32)
+        -> (SubmissionRefresh, bool, bool) {
+        use SubmissionRefresh::*;
+        if self.uncertain() { return (Uncertain, false, false); }
+        if let Some(flight) = self.flight {
+            loop {
+                match flight.status() {
+                    InitialStatus::Complete => break,
+                    InitialStatus::Failed => return (Uncertain, false, false),
+                    InitialStatus::Pending => std::thread::sleep(std::time::Duration::from_millis(1)),
+                }
+            }
+            let _ = flight.finish(resource);
+        }
+        if copy.tiled.as_ref().is_some_and(|tiled| tiled.restore_uncertain()) {
+            return (Uncertain, false, false);
+        }
+        if crate::resource::single_native_source_current(resource, copy, requested) {
+            (Ready, false, false)
+        } else {
+            (Refused, self.allocation_refused, self.charge_refused)
+        }
+    }
+}
+
+impl<'p, 's> SubmissionRestore<'p, 's> {
+    pub(crate) fn finish_first(self) -> SubmissionRestoreOutcome<'p, 's> {
+        let (result, allocation_refused, charge_refused) =
+            self.attempt.finish(self.resource, &self.copy, self.requested);
+        SubmissionRestoreOutcome { proof: self.proof, _identity: self.identity,
+            resource: self.resource, copy: self.copy, requested: self.requested,
+            bytes: self.bytes, result, allocation_refused, charge_refused }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestoreRetry {
+    None,
+    GroupCharge,
+    TileRelief,
+}
+
+fn restore_retry(result: SubmissionRefresh, allocation_refused: bool, charge_refused: bool,
+    bytes: u64, grouped: bool) -> RestoreRetry {
+    if result != SubmissionRefresh::Refused { return RestoreRetry::None; }
+    if charge_refused && grouped { return RestoreRetry::GroupCharge; }
+    if allocation_refused && bytes != 0 { return RestoreRetry::TileRelief; }
+    RestoreRetry::None
+}
+
+#[test]
+fn cpu_b106_group_restore_never_retries_uncertain_or_unissued_charge_without_group() {
+    use SubmissionRefresh::*;
+    use RestoreRetry::*;
+    for result in [Ready, Uncertain] {
+        assert_eq!(restore_retry(result, true, true, 65536, true), None);
+    }
+    assert_eq!(restore_retry(Refused, false, true, 65536, false), None);
+    assert_eq!(restore_retry(Refused, false, true, 65536, true), GroupCharge);
+    assert_eq!(restore_retry(Refused, true, false, 65536, true), TileRelief);
+    assert_eq!(restore_retry(Refused, true, false, 0, true), None);
+    assert_eq!(restore_retry(Refused, false, false, 65536, true), None);
+    assert_eq!(submission_restore_width(), 1);
+}
+
+impl SubmissionRestoreOutcome<'_, '_> {
+    pub(crate) fn result(&self) -> SubmissionRefresh { self.result }
+
+    /// Called only after all first-attempt transfers of this group have
+    /// been settled. Failed allocation may reclaim once. A charge-only
+    /// refusal caused by other group flights gets one fresh attempt.
+    pub(crate) fn recover(self, retry_group_charge: bool) -> SubmissionRefresh {
+        match restore_retry(self.result, self.allocation_refused, self.charge_refused,
+            self.bytes, retry_group_charge) {
+            RestoreRetry::None => self.result,
+            RestoreRetry::GroupCharge => InPlaceRestore::refresh_submission(self.resource,
+                self.copy, self.requested, self.proof),
+            RestoreRetry::TileRelief => InPlaceRestore::recover_submission(self.resource,
+                self.copy, self.requested, self.bytes, self.proof),
+        }
+    }
+}
+
 fn restore_charge_limit(required: bool) -> u64 {
     if required {
         // Required restoration does not compete for the speculative
@@ -893,12 +1021,13 @@ impl InPlaceRestore {
     /// must acquire a range pin; ordinary consumers use the other copy.
     pub(crate) fn start(resource: This, copy: Arc<HostTexture>,
         permit: crate::tiles::RestorePermit) -> Option<Self> {
-        Self::start_inner(resource, copy, permit, &mut false, &mut false, None, None)
+        Self::start_inner(resource, copy, permit, &mut false, &mut false, &mut false, None, None)
     }
 
     fn start_inner(resource: This, copy: Arc<HostTexture>,
         mut permit: crate::tiles::RestorePermit, uncertain: &mut bool,
         allocation_refused: &mut bool,
+        charge_refused: &mut bool,
         recovery: Option<&crate::tiles::RecoveryCapacity>,
         settled: Option<&crate::host::SettledPrivateSubmission<'_>>) -> Option<Self> {
         let submission = permit.submission_refresh();
@@ -928,7 +1057,10 @@ impl InPlaceRestore {
             let plan = staging.private_mip_upload(copied)?;
             let bytes = permit.extra_bytes().checked_add(plan.bytes)?;
             let ledger = if required { &REQUIRED_RESTORE_BYTES } else { &INITIAL_BYTES };
-            if !charge_bytes(ledger, bytes, restore_charge_limit(required)) { return None; }
+            if !charge_bytes(ledger, bytes, restore_charge_limit(required)) {
+                *charge_refused = true;
+                return None;
+            }
             let charge = InitialCharge(bytes, ledger);
             let (piece, buffer, base, data) = if required {
                 required_upload_source(
@@ -977,11 +1109,11 @@ impl InPlaceRestore {
             }).ok().map(|queue| Queue(Mutex::new(queue)))
         }).as_ref()?.0.lock().unwrap_or_else(|e| e.into_inner());
         // All cross-queue objects are created before mapping or any
-        // execution. Only a settled mandatory occurrence may use this
-        // path; the existing private DIRECT path remains the fallback
+        // execution. A settled mandatory occurrence or an exclusive
+        // quiescent restore permit may use this path. The existing private DIRECT path remains the fallback
         // if this preflight fails. The queue lock serializes the entire
         // mapping/prepare/COPY/restore chain.
-        let private_transfer = if IN_PLACE_COPY_QUEUE && submission && required && private_copy_requested() {
+        let private_transfer = if IN_PLACE_COPY_QUEUE && private_copy_requested() {
             (|| {
                 static COPY: OnceLock<Option<Queue>> = OnceLock::new();
                 let copy_queue = COPY.get_or_init(|| unsafe {
@@ -1091,14 +1223,30 @@ impl InPlaceRestore {
     /// keep its recorded range pins. All prior mapped groups survive.
     pub(crate) fn refresh_submission(resource: This, copy: Arc<HostTexture>,
         requested: u32, proof: &crate::host::SettledPrivateSubmission<'_>) -> SubmissionRefresh {
+        match Self::begin_submission(resource, copy, requested, proof) {
+            Ok(attempt) => attempt.finish_first().recover(false),
+            Err(result) => result,
+        }
+    }
+
+    pub(crate) fn begin_submission<'p, 's>(resource: This, copy: Arc<HostTexture>,
+        requested: u32, proof: &'p crate::host::SettledPrivateSubmission<'s>) -> Result<SubmissionRestore<'p, 's>, SubmissionRefresh> {
         use SubmissionRefresh::*;
-        if !crate::resource::single_native_refresh_owner(resource, &copy) { return Refused; }
-        let Some(tiled) = copy.tiled.as_ref() else { return Refused; };
-        if tiled.restore_uncertain() { return Uncertain; }
-        let Some(permit) = tiled.begin_submission_refresh(requested, proof) else { return Refused; };
+        let identity = crate::resource::pin_texture_identity_live(resource).ok_or(Refused)?;
+        if !crate::resource::single_native_refresh_owner(resource, &copy) { return Err(Refused); }
+        let Some(tiled) = copy.tiled.as_ref() else { return Err(Refused); };
+        if tiled.restore_uncertain() { return Err(Uncertain); }
+        let Some(permit) = tiled.begin_submission_refresh(requested, proof) else { return Err(Refused); };
         let bytes = permit.extra_bytes();
-        let (result, allocation_refused) = Self::restore_required_inner(resource, copy.clone(), requested, permit, None, Some(proof));
-        if result != Refused || !allocation_refused || bytes == 0 { return result; }
+        let attempt = Self::begin_required_inner(resource, &copy, permit, None, Some(proof));
+        if attempt.uncertain() || tiled.restore_uncertain() { return Err(Uncertain); }
+        Ok(SubmissionRestore { proof, identity, resource, copy, requested, bytes, attempt })
+    }
+
+    fn recover_submission(resource: This, copy: Arc<HostTexture>, requested: u32, bytes: u64,
+        proof: &crate::host::SettledPrivateSubmission<'_>) -> SubmissionRefresh {
+        use SubmissionRefresh::*;
+        let Some(tiled) = copy.tiled.as_ref() else { return Refused; };
         // The failed reservation rolled back every unsent tile, and the
         // target permit/transfer/queue lock have all been dropped. Only
         // the settled occurrence may retire other exact recoverable owners.
@@ -1132,42 +1280,28 @@ impl InPlaceRestore {
         requested: u32, permit: crate::tiles::RestorePermit,
         recovery: Option<crate::tiles::RecoveryCapacity>,
         settled: Option<&crate::host::SettledPrivateSubmission<'_>>) -> (SubmissionRefresh, bool) {
-        use SubmissionRefresh::*;
-        if !permit.required_restore() { return (Refused, false); }
+        if !permit.required_restore() { return (SubmissionRefresh::Refused, false); }
+        let (result, allocation_refused, _) = Self::begin_required_inner(resource, &copy, permit, recovery, settled)
+            .finish(resource, &copy, requested);
+        (result, allocation_refused)
+    }
+
+    fn begin_required_inner(resource: This, copy: &Arc<HostTexture>, permit: crate::tiles::RestorePermit,
+        recovery: Option<crate::tiles::RecoveryCapacity>,
+        settled: Option<&crate::host::SettledPrivateSubmission<'_>>) -> RequiredRestoreAttempt {
+        let mut attempt = RequiredRestoreAttempt { flight: None, uncertain: false,
+            allocation_refused: false, charge_refused: false };
+        if !permit.required_restore() { return attempt; }
         // Collect completed retirements before the new transaction; no
         // resource, tile or queue lock is held by this caller.
         crate::tiles::reclaim_required_retirements(crate::tiles::retirement_credit(),
             std::time::Duration::ZERO);
-        let mut uncertain = false;
-        let mut allocation_refused = false;
-        let flight = Self::start_inner(resource, copy.clone(), permit, &mut uncertain,
-            &mut allocation_refused, recovery.as_ref(), settled);
+        attempt.flight = Self::start_inner(resource, copy.clone(), permit, &mut attempt.uncertain,
+            &mut attempt.allocation_refused, &mut attempt.charge_refused, recovery.as_ref(), settled);
         // The retry has either acquired exact leases or refused. Do not
         // block optional allocation during the potentially long copy wait.
         drop(recovery);
-        if let Some(flight) = flight {
-            // Only this exact private queue fence can establish safety.
-            // Timeout/failure retains all flight owners in quarantine.
-            loop {
-                match flight.status() {
-                    InitialStatus::Complete => break,
-                    InitialStatus::Failed => return (Uncertain, false),
-                    InitialStatus::Pending => std::thread::sleep(std::time::Duration::from_millis(1)),
-                }
-            }
-            // Full source may have changed in an unrequested mip. The
-            // completed physical proof and fresh range check below are
-            // authoritative, never the mere fact that a copy was sent.
-            let _ = flight.finish(resource);
-        }
-        if uncertain || copy.tiled.as_ref().is_some_and(|tiled| tiled.restore_uncertain()) {
-            return (Uncertain, false);
-        }
-        if crate::resource::single_native_source_current(resource, &copy, requested) {
-            (Ready, false)
-        } else {
-            (Refused, allocation_refused)
-        }
+        attempt
     }
 
     pub(crate) fn status(&self) -> InitialStatus {
