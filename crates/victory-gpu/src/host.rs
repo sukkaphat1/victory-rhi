@@ -7269,8 +7269,7 @@ impl Host {
                     pressure_relief_left: std::cell::Cell::new(64 << 20),
                     pressure_attempts_left: std::cell::Cell::new(16),
                     committed_heap_trim_left: std::cell::Cell::new(2),
-                    required_staging_growth_left: std::cell::Cell::new(64 << 20),
-                    host_recovery_used: std::cell::Cell::new(false) })
+                    required_uploads: RequiredUploadBudget::new() })
             } else { None };
             let mut uploads = list.prelude_uploads(&mut batch, &mut snapshots, settled_private.as_ref());
             if list.prelude_refused() {
@@ -7958,8 +7957,7 @@ pub(crate) struct SettledPrivateSubmission<'a> {
     pressure_relief_left: std::cell::Cell<u64>,
     pressure_attempts_left: std::cell::Cell<u8>,
     committed_heap_trim_left: std::cell::Cell<usize>,
-    required_staging_growth_left: std::cell::Cell<u64>,
-    host_recovery_used: std::cell::Cell<bool>,
+    required_uploads: RequiredUploadBudget,
 }
 
 impl SettledPrivateSubmission<'_> {
@@ -7972,25 +7970,87 @@ impl SettledPrivateSubmission<'_> {
     pub(crate) fn remaining_committed_heap_trim(&self) -> usize {
         self.committed_heap_trim_left.get()
     }
-    pub(crate) fn claim_required_staging_growth(&self, bytes: u64) -> bool {
-        claim_required_staging_growth(&self.required_staging_growth_left, bytes,
-            |rounded| required_room_after_relief(rounded, &self.host_recovery_used,
-                crate::residency::required_staging_room, recover_required_host_memory))
-    }
-
-    /// Both allocations spend the same occurrence-wide growth budget.
-    /// Retry only an actual E_OUTOFMEMORY, before any command is issued.
     pub(crate) fn allocate_required_upload(&self, host: &Host, bytes: u64)
         -> Option<(ID3D12Resource, *mut u8)> {
-        if !self.claim_required_staging_growth(bytes) { return None; }
+        self.required_uploads.allocate(host, bytes, || true)
+    }
+}
+
+/// One allowance per settled submission or exclusive recording-time
+/// restore. All native allocation attempts spend the aligned budget.
+pub(crate) struct RequiredUploadBudget {
+    growth_left: std::cell::Cell<u64>,
+    recovery_used: std::cell::Cell<bool>,
+}
+
+impl RequiredUploadBudget {
+    pub(crate) fn new() -> Self {
+        Self { growth_left: std::cell::Cell::new(64 << 20),
+            recovery_used: std::cell::Cell::new(false) }
+    }
+
+    pub(crate) fn allocate(&self, host: &Host, bytes: u64, admitted: impl Fn() -> bool)
+        -> Option<(ID3D12Resource, *mut u8)> {
+        self.allocate_with(bytes, admitted, crate::residency::required_staging_room,
+            recover_required_host_memory, |oom| host.upload_buffer_impl(bytes, false, oom))
+    }
+
+    fn claim(&self, bytes: u64, admitted: &impl Fn() -> bool,
+        room: &mut impl FnMut(u64) -> bool, relief: &mut impl FnMut() -> u64) -> bool {
+        claim_required_staging_growth(&self.growth_left, bytes, |rounded| {
+            admitted() && required_room_after_relief(rounded, &self.recovery_used,
+                |bytes| admitted() && room(bytes) && admitted(),
+                || if admitted() { relief() } else { 0 })
+        })
+    }
+
+    fn allocate_with<T>(&self, bytes: u64, admitted: impl Fn() -> bool,
+        mut room: impl FnMut(u64) -> bool, mut relief: impl FnMut() -> u64,
+        mut allocate: impl FnMut(&mut bool) -> Option<T>) -> Option<T> {
+        if !self.claim(bytes, &admitted, &mut room, &mut relief) { return None; }
         let mut oom = false;
-        if let Some(source) = host.upload_buffer_impl(bytes, false, &mut oom) {
+        if let Some(source) = allocate(&mut oom) {
             return Some(source);
         }
-        if !oom || self.host_recovery_used.replace(true) { return None; }
-        if recover_required_host_memory() == 0 || !self.claim_required_staging_growth(bytes) { return None; }
-        host.upload_buffer_impl(bytes, false, &mut false)
+        if !oom || !admitted() || self.recovery_used.replace(true) { return None; }
+        if relief() == 0 || !self.claim(bytes, &admitted, &mut room, &mut relief) { return None; }
+        allocate(&mut false)
     }
+}
+
+#[test]
+fn cpu_b123_required_upload_rechecks_admission_and_charges_both_attempts() {
+    use std::cell::Cell;
+    let budget = RequiredUploadBudget::new();
+    let admitted = Cell::new(true);
+    assert_eq!(budget.allocate_with(32 << 20, || admitted.get(), |_| true,
+        || panic!("relief after lost admission"), |oom| {
+            *oom = true;
+            admitted.set(false);
+            None::<u8>
+        }), None);
+    assert_eq!(budget.growth_left.get(), 32 << 20);
+    assert!(!budget.recovery_used.get());
+
+    admitted.set(true);
+    let attempts = Cell::new(0);
+    let reliefs = Cell::new(0);
+    let samples = Cell::new(0);
+    assert_eq!(budget.allocate_with(16 << 20, || admitted.get(), |bytes| {
+        assert_eq!(bytes, 16 << 20);
+        samples.set(samples.get() + 1);
+        true
+    }, || {
+        reliefs.set(reliefs.get() + 1);
+        4096
+    }, |oom| {
+        attempts.set(attempts.get() + 1);
+        *oom = attempts.get() == 1;
+        (!*oom).then_some(7)
+    }), Some(7));
+    assert_eq!((attempts.get(), reliefs.get(), samples.get()), (2, 1, 2));
+    assert_eq!(budget.growth_left.get(), 0);
+    assert!(budget.recovery_used.get());
 }
 
 fn required_room_after_relief(bytes: u64, used: &std::cell::Cell<bool>,

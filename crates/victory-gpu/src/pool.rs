@@ -524,13 +524,17 @@ impl<B: Clone> Pool<B> {
         let mut any = false;
         // Returns can have different submission watermarks. A not-yet-safe
         // older range must not prevent an independent ready range being used.
-        let mut pending = Vec::new();
         // Time is sampled under the pool lock on return, so the unaged
-        // suffix is ordered. Keep the default timer-only path's early stop.
-        while self.resting.front().is_some_and(|&(ready, _, _)| ready <= now) {
-            let (ready, submission, piece) = self.resting.pop_front().unwrap();
+        // suffix is ordered. Move pending returns behind the original
+        // entries without a temporary allocation, then restore their order.
+        let mut pending = 0;
+        for _ in 0..self.resting.len() {
+            let Some(&(ready, _, _)) = self.resting.front() else { break; };
+            if ready > now { break; }
+            let (ready, submission, piece) = self.resting.pop_front().expect("examined return");
             if submission > finished {
-                pending.push((ready, submission, piece));
+                self.resting.push_back((ready, submission, piece));
+                pending += 1;
                 continue;
             }
             if let Some(block) = self.blocks[piece.block].as_mut() {
@@ -538,9 +542,7 @@ impl<B: Clone> Pool<B> {
                 any |= block.free.whole(BLOCK);
             }
         }
-        for entry in pending.into_iter().rev() {
-            self.resting.push_front(entry);
-        }
+        self.resting.rotate_right(pending);
         any
     }
 
@@ -642,6 +644,25 @@ fn cpu_b120_emergency_trim_resumes_past_a_long_unlanded_prefix() {
     assert_eq!(pool.resting.len(), 256);
     assert_eq!(pool.take_idle_for_recovery(REST, 9), Some(1));
     assert!(pool.resting.is_empty());
+}
+
+#[test]
+fn cpu_b123_return_collection_preserves_pending_order_and_age() {
+    let mut pool = Pool::new(1);
+    pool.add(3u8, 0);
+    let size = BLOCK / 4;
+    let [first, ready, last, young] =
+        std::array::from_fn(|_| pool.take_existing(size, 512, 0, 0).unwrap().0);
+    pool.give_after(first, 0, 8);
+    pool.give_after(ready, 0, 2);
+    pool.give_after(last, 0, 7);
+    pool.give_after(young, 1, 1);
+    let capacity = pool.resting.capacity();
+    assert!(!pool.mature_returns(REST, 2));
+    assert!(pool.resting.iter().map(|&(_, _, piece)| piece).eq([first, last, young]));
+    assert_eq!(pool.resting.capacity(), capacity);
+    assert_eq!(pool.take_existing(size, 512, REST, 2).unwrap().0, ready);
+    assert_eq!(pool.take_existing(size, 512, REST + 1, 2).unwrap().0, young);
 }
 
 fn native_uploads_on() -> bool {

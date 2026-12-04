@@ -1085,19 +1085,15 @@ fn restore_state(state: u32) -> Option<D3D12_RESOURCE_STATES> {
 }
 
 fn required_upload_source<T>(reuse: impl FnOnce() -> Option<T>,
-    allow_growth: impl FnOnce() -> bool, allocate: impl FnOnce() -> Option<T>) -> Option<T> {
-    if let Some(source) = reuse() { return Some(source); }
-    if !allow_growth() { return None; }
-    allocate()
+    allocate: impl FnOnce() -> Option<T>) -> Option<T> {
+    reuse().or_else(allocate)
 }
 
 #[test]
 fn cpu_b104_required_restore_reuses_committed_source_before_growth() {
-    assert_eq!(required_upload_source(|| Some(7), || panic!("reuse needs no growth"),
-        || panic!("reuse needs no allocation")), Some(7));
-    assert_eq!(required_upload_source(|| None, || false, || panic!("reserve refused")), None::<u32>);
-    assert_eq!(required_upload_source(|| None, || true, || Some(9)), Some(9));
-    assert_eq!(required_upload_source(|| None, || true, || None), None::<u32>);
+    assert_eq!(required_upload_source(|| Some(7), || panic!("reuse needs no allocation")), Some(7));
+    assert_eq!(required_upload_source(|| None, || Some(9)), Some(9));
+    assert_eq!(required_upload_source(|| None, || None), None::<u32>);
 }
 
 impl InPlaceRestore {
@@ -1157,17 +1153,13 @@ impl InPlaceRestore {
                     || crate::pool::staging_reuse_only(host, plan.bytes)
                         .map(|(piece, buffer, base, data)| (Some(piece), buffer, base, data)),
                     || {
-                        if settled.is_some() {
-                            true // exact claim and retry are in the allocation below
-                        } else {
-                            let Some(bytes) = plan.bytes.checked_add(65535).map(|n| n & !65535) else { return false; };
-                            crate::residency::required_staging_room(bytes)
-                        }
-                    },
-                    || {
                         let upload = if let Some(proof) = settled {
                             proof.allocate_required_upload(host, plan.bytes)
-                        } else { host.upload_buffer_committed(plan.bytes) };
+                        } else {
+                            let lane = recovery?;
+                            crate::host::RequiredUploadBudget::new()
+                                .allocate(host, plan.bytes, || lane.still_admitted())
+                        };
                         upload.map(|(buffer, data)| (None, buffer, 0, data))
                     },
                 )?

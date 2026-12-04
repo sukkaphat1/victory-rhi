@@ -327,3 +327,12 @@ A failed signal or observed device removal permanently invalidates the
 affected restore owner on both the DIRECT-only and COPY handoff paths.
 The quarantine collector retains the exact transfer objects and can
 record late completed contents only for a successfully signalled flight.
+
+B123 gives a required recording-time restore the same bounded host
+commitment recovery as a settled restore. Committed staging growth
+and any pre-issue out-of-memory retry spend one aligned 64 MiB
+allowance for that exclusive preparation, with one relief sweep and
+a fresh OS headroom check after release. A higher-priority settled
+restore can stop new recording-time growth. Staging reuse still comes
+first, and return collection no longer builds a temporary list of
+pending staging and pool returns.
