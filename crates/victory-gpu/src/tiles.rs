@@ -940,17 +940,30 @@ fn private_budget_headroom(memory: Option<[u64; 4]>, line: u64, reserve: u64,
 }
 
 pub(crate) fn private_candidate_limit() -> u64 {
-    if !sparse_policy_enabled() || optional_allocation_paused() || active_pressure()
+    if optional_allocation_paused() { return 0; }
+    let limit = private_candidate_budget();
+    if optional_allocation_paused() { 0 } else { limit }
+}
+
+fn private_candidate_budget() -> u64 {
+    if !sparse_policy_enabled() || active_pressure()
         || !crate::residency::allow_staging_growth(false) { return 0; }
     let memory = crate::host::host_made().and_then(|host| host.video_memory());
     let (line, reserve) = memory.map_or((0, 0), |[budget, ..]| {
         (crate::resource::room_line(budget), crate::shadow::card_room_kept()
             .saturating_add(crate::resource::targets_room_kept(budget)))
     });
-    if optional_allocation_paused() { return 0; }
     private_budget_headroom(memory, line, reserve,
         crate::resource::KINDS[1].load(Ordering::Relaxed).saturating_add(given_total()),
         crate::resource::texture_budget_limit(), active_pressure()).saturating_sub(RECOVERY_BYTES)
+}
+
+/// Publication of a completed, already charged allocation does not
+/// consume a new tile or staging slice. Keep the existing pressure and
+/// budget checks, but do not discard a completed upload just because
+/// another thread is preparing a mandatory restore.
+pub(crate) fn private_candidate_publication_room() -> bool {
+    private_candidate_budget() >= TILE
 }
 
 pub(crate) fn private_candidate_room() -> bool {

@@ -215,3 +215,17 @@ eligible. Exact unissued rollback preserves reusable empty heaps while
 the lane is held. It is released before GPU completion waits. This is
 priority for required work, not a physical capacity reservation or a
 guarantee against other required allocations.
+B110 replaces the FIFO sparse worker channel with a bounded priority
+queue retaining the existing eight queued and four active flight limits,
+and the two predictive claim cap. Required claims (including upgraded
+queued predictions) are selected before purely predictive claims when
+their live priority can be observed without blocking a producer. Native
+flights already issued are never interrupted. The worker defers new
+preparation while the mandatory lane is active. Completed replacement
+publication keeps the existing pressure/budget/source/owner checks but
+does not treat the transient allocation pause as proof of insufficient
+capacity. Queue closure drops queued identity claims outside the queue
+lock, and a closed or full queue rolls back an unissued claim. CPU tests
+exercise real guest identity retention, upgrade, dequeue and cancellation
+without a native device. Physical timing and starvation under sustained
+required workloads still require validation.

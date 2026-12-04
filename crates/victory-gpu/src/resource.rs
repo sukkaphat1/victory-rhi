@@ -3312,9 +3312,8 @@ fn cpu_b102_prediction_expires_individual_mips_and_never_promotes_speculation() 
 static PREDICTIVE_SPARSE_WORK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(windows)]
-fn offer_sparse_work(identity: TextureIdentityPin, demand: SparseDemand,
-    sender: impl FnOnce() -> Option<std::sync::mpsc::SyncSender<SparseWork>>) -> bool {
-    use std::sync::mpsc::TrySendError;
+fn offer_sparse_work<S: SparseOffer>(identity: TextureIdentityPin, demand: SparseDemand,
+    sender: impl FnOnce() -> Option<S>) -> bool {
     let r = resource(identity.resource());
     if demand.requested == 0 { return false; }
     let Ok(mut claim) = r.host.sparse_demand.try_lock() else { return false; };
@@ -3331,9 +3330,9 @@ fn offer_sparse_work(identity: TextureIdentityPin, demand: SparseDemand,
     }
     *claim = Some(demand);
     let work = SparseWork { identity, generations: demand.generations, claimed: true, predictive };
-    match sender.try_send(work) {
+    match sender.try_offer(work) {
         Ok(()) => true,
-        Err(TrySendError::Full(mut work) | TrySendError::Disconnected(mut work)) => {
+        Err(mut work) => {
             *claim = None;
             work.claimed = false;
             drop(claim);
@@ -3653,7 +3652,7 @@ fn publish_first_private(work: &SparseWork, candidate: PendingResidency) -> Opti
     if !candidate.single_native || candidate.replaces.is_some() || candidate.ordinary_serial != 0
         || work.generations != (SparseGenerations { current: 0, ordinary: 0 })
         || !work.demand().is_some_and(|demand| demand.single_native && demand.required)
-        || !crate::tiles::private_candidate_room() { return None; }
+        || !crate::tiles::private_candidate_publication_room() { return None; }
     let this = work.identity.resource();
     let r = resource(this);
     let ResidencyFlight::Replacement(flight) = candidate.flight else { return None; };
@@ -3744,7 +3743,7 @@ fn sparse_work_publish(work: &SparseWork, candidate: PendingResidency) -> Option
         prediction_adds_coverage(requested & live_demand.requested, recent.requested, resident, r.desc.mip_levels)?;
     }
     if !sparse_replaceable(&current.0) || !ordinary_duplicate_allowed(&current, &fallback)
-        || !crate::tiles::private_candidate_room() {
+        || !crate::tiles::private_candidate_publication_room() {
         return None;
     }
     // Exact source digest capture and native fence proof outside locks.
@@ -3804,23 +3803,98 @@ const SPARSE_QUEUE_LIMIT: usize = 8;
 const SPARSE_FLIGHT_LIMIT: usize = 4;
 
 #[cfg(windows)]
-fn sparse_worker_sender() -> Option<std::sync::mpsc::SyncSender<SparseWork>> {
-    static SENDER: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<SparseWork>>> =
+trait SparseOffer {
+    fn try_offer(self, work: SparseWork) -> Result<(), SparseWork>;
+}
+
+#[cfg(all(windows, test))]
+impl SparseOffer for std::sync::mpsc::SyncSender<SparseWork> {
+    fn try_offer(self, work: SparseWork) -> Result<(), SparseWork> {
+        use std::sync::mpsc::TrySendError::*;
+        self.try_send(work).map_err(|error| match error { Full(work) | Disconnected(work) => work })
+    }
+}
+
+#[cfg(windows)]
+struct SparseQueue {
+    state: std::sync::Mutex<(bool, std::collections::VecDeque<SparseWork>)>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(windows)]
+impl SparseQueue {
+    fn new() -> Self {
+        Self { state: std::sync::Mutex::new((true, std::collections::VecDeque::new())),
+            changed: std::sync::Condvar::new() }
+    }
+
+    fn next(&self, interval: std::time::Duration) -> Option<SparseWork> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = if state.0 && state.1.is_empty() {
+            self.changed.wait_timeout(state, interval).unwrap_or_else(|e| e.into_inner()).0
+        } else { state };
+        // Producers hold their claim mutex while offering work. Never
+        // block on a claim while holding this queue; inspect coalesced
+        // demand using try_lock so an upgraded prediction gets priority.
+        let index = state.1.iter().position(|work| {
+            if !work.predictive { return true; }
+            resource(work.identity.resource()).host.sparse_demand.try_lock().ok()
+                .is_some_and(|claim| claim.as_ref().is_some_and(|demand|
+                    demand.generations == work.generations && demand.required))
+        }).unwrap_or(0);
+        state.1.remove(index)
+    }
+
+    fn close(&self) {
+        let work = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.0 = false;
+            std::mem::take(&mut state.1)
+        };
+        // Drop claims outside the queue mutex, including during unwind.
+        drop(work);
+        self.changed.notify_all();
+    }
+}
+
+#[cfg(windows)]
+impl SparseOffer for std::sync::Arc<SparseQueue> {
+    fn try_offer(self, work: SparseWork) -> Result<(), SparseWork> {
+        let Ok(mut state) = self.state.try_lock() else { return Err(work); };
+        if !state.0 || state.1.len() == SPARSE_QUEUE_LIMIT
+            || state.1.try_reserve(1).is_err() { return Err(work); }
+        state.1.push_back(work);
+        self.changed.notify_one();
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+struct SparseQueueOwner(std::sync::Arc<SparseQueue>);
+
+#[cfg(windows)]
+impl Drop for SparseQueueOwner {
+    fn drop(&mut self) { self.0.close(); }
+}
+
+#[cfg(windows)]
+fn sparse_worker_sender() -> Option<std::sync::Arc<SparseQueue>> {
+    static SENDER: std::sync::Mutex<Option<std::sync::Arc<SparseQueue>>> =
         std::sync::Mutex::new(None);
     let mut sender = SENDER.try_lock().ok()?;
     if sender.is_none() {
-        let (tx, rx) = std::sync::mpsc::sync_channel(SPARSE_QUEUE_LIMIT);
+        let tx = std::sync::Arc::new(SparseQueue::new());
+        let owner = SparseQueueOwner(tx.clone());
         std::thread::Builder::new().name("private texture preparation".into())
-            .spawn(move || sparse_worker(rx)).ok()?;
+            .spawn(move || sparse_worker(owner)).ok()?;
         *sender = Some(tx);
     }
     sender.clone()
 }
 
 #[cfg(windows)]
-fn sparse_worker(receiver: std::sync::mpsc::Receiver<SparseWork>) {
+fn sparse_worker(receiver: SparseQueueOwner) {
     use crate::texture::ahead::InitialStatus;
-    use std::sync::mpsc::RecvTimeoutError;
     let mut active: Vec<(SparseWork, PendingResidency)> = Vec::with_capacity(SPARSE_FLIGHT_LIMIT);
     let interval = std::time::Duration::from_millis(4);
     loop {
@@ -3870,22 +3944,18 @@ fn sparse_worker(receiver: std::sync::mpsc::Receiver<SparseWork>) {
                 }
             }
         }
-        if active.len() == SPARSE_FLIGHT_LIMIT {
+        if active.len() == SPARSE_FLIGHT_LIMIT || crate::tiles::optional_allocation_paused() {
             std::thread::sleep(interval);
             continue;
         }
-        let work = if active.is_empty() {
+        if active.is_empty() {
             // No capture or pending private operation borrows this
             // thread's transient source buffer while it waits for work.
             crate::texture::trim_capture_scratch(false);
-            match receiver.recv() { Ok(work) => work, Err(_) => break }
-        } else {
-            match receiver.recv_timeout(interval) {
-                Ok(work) => work,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-        };
+        }
+        let Some(work) = receiver.0.next(if active.is_empty() {
+            std::time::Duration::from_millis(250)
+        } else { interval }) else { continue; };
         if let Some(candidate) = sparse_work_start(&work) {
             active.push((work, candidate));
         }
@@ -8312,6 +8382,55 @@ mod tests {
         drop(work);
         assert!(!exact_single_native_pending(resource(b), 19), "canceled flight clears claim");
         assert_eq!(resource_release(b), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cpu_b110_sparse_queue_prefers_live_required_claims_and_cleans_up_on_close() {
+        use std::sync::atomic::Ordering::Acquire;
+        let prior = PREDICTIVE_SPARSE_WORK.load(Acquire);
+        let desc = texture(64, 64, 28, 2);
+        let size = footprint(&desc).unwrap().size as usize;
+        let memory = [vec![0u8; size], vec![0u8; size], vec![0u8; size]];
+        let null = std::ptr::null();
+        let mut guests = [null; 3];
+        for (out, bytes) in guests.iter_mut().zip(&memory) {
+            assert_eq!(create_at_address(null, bytes.as_ptr() as u64, &desc, 0,
+                null.cast(), &RESOURCE_IIDS[0], out), S_OK);
+        }
+        let [a, b, c] = guests;
+        let queue = std::sync::Arc::new(SparseQueue::new());
+        let generations = SparseGenerations { current: 11, ordinary: 9 };
+        let offer = |guest, required, requested| offer_sparse_work(
+            try_pin_sparse_work(guest).expect("live guest"),
+            SparseDemand { generations, requested, required, single_native: false },
+            || Some(queue.clone()));
+        assert!(offer(a, false, 1));
+        assert!(offer(b, true, 2));
+        assert!(offer(c, false, 1));
+        // Upgrade the existing queued claim rather than adding another
+        // guest pin, and replace its speculative mip mask.
+        assert!(offer(c, true, 2));
+        assert_eq!(PREDICTIVE_SPARSE_WORK.load(Acquire), prior + 2);
+        let first = queue.next(std::time::Duration::ZERO).unwrap();
+        assert_eq!(first.identity.resource(), b);
+        drop(first);
+        let second = queue.next(std::time::Duration::ZERO).unwrap();
+        assert_eq!(second.identity.resource(), c);
+        assert_eq!(second.demand().unwrap().requested, 2);
+        drop(second);
+        assert!(resource(b).host.sparse_demand.lock().unwrap().is_none());
+        assert!(resource(c).host.sparse_demand.lock().unwrap().is_none());
+        // The queue owns the last reference of A until closure.
+        assert_eq!(resource_release(a), 1);
+        queue.close();
+        assert!(!is_live_texture(a));
+        assert_eq!(PREDICTIVE_SPARSE_WORK.load(Acquire), prior);
+        assert!(!offer(b, true, 1));
+        assert!(resource(b).host.sparse_demand.lock().unwrap().is_none());
+        assert!(queue.next(std::time::Duration::ZERO).is_none());
+        assert_eq!(resource_release(b), 0);
+        assert_eq!(resource_release(c), 0);
     }
 
     fn heap(size: u64) -> This {
