@@ -2139,14 +2139,8 @@ impl RestorePermit {
         } else {
             RequiredMapping::Ready { mapped: self.before, changed: false }
         };
-        if matches!(result, RequiredMapping::Ready { mapped, changed } if mapped == self.coverage && changed == self.changes_mapping()) {
-            self.mapped = true;
-            // The old proof cannot authorize any read after the alias
-            // activation. All mapped groups will be initialized anew.
-            given.snapshot = None;
-            given.private_levels = None;
-            given.initialized = MipInitialization::default();
-        }
+        let result = observe_restore_mapping(&mut given, self.coverage, self.changes_mapping(), result);
+        self.mapped = matches!(result, RequiredMapping::Ready { .. });
         result
     }
 
@@ -2187,6 +2181,21 @@ impl Drop for RestorePermit {
         given.restore_quarantined = false;
         given.refreshing = given.refreshing.checked_sub(1).expect("restore permit");
     }
+}
+
+fn observe_restore_mapping(given: &mut Given, coverage: u32, changes_mapping: bool,
+    result: RequiredMapping) -> RequiredMapping {
+    let RequiredMapping::Ready { mapped, changed } = result else { return result; };
+    // A ready result has reached the transfer boundary. Invalidate the
+    // previous contents before accepting or rejecting its exact geometry.
+    given.snapshot = None;
+    given.private_levels = None;
+    given.initialized = MipInitialization::default();
+    if mapped != coverage || changed != changes_mapping {
+        given.failed = true;
+        return RequiredMapping::Uncertain;
+    }
+    result
 }
 
 #[derive(Clone, Copy)]
@@ -4874,6 +4883,24 @@ void look() {
         assert!(!owner.restore_uncertain());
         assert!(owner.permits_ordinary_recovery());
         assert_eq!(owner.completed_sampleable_mask(), 0);
+    }
+
+    #[test]
+    fn cpu_b125_mismatched_restore_mapping_invalidates_previous_contents() {
+        let owner = ownership_fixture();
+        {
+            let mut given = owner.given.lock().unwrap();
+            given.initialized.note(1, 1);
+            let refused = observe_restore_mapping(&mut given, 1, false, RequiredMapping::Refused);
+            assert!(matches!(refused, RequiredMapping::Refused));
+            assert_eq!(given.initialized.ordered(), 1);
+            let mismatch = observe_restore_mapping(&mut given, 1, false,
+                RequiredMapping::Ready { mapped: 1, changed: true });
+            assert!(matches!(mismatch, RequiredMapping::Uncertain));
+            assert_eq!(given.initialized.ordered(), 0);
+        }
+        assert!(owner.restore_uncertain());
+        assert!(!owner.permits_ordinary_recovery());
     }
 
     #[test]

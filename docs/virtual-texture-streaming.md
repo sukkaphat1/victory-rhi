@@ -336,3 +336,9 @@ a fresh OS headroom check after release. A higher-priority settled
 restore can stop new recording-time growth. Staging reuse still comes
 first, and return collection no longer builds a temporary list of
 pending staging and pool returns.
+
+B125 applies the same sole-native recovery exclusion to generic
+texture lookup and submission-time descriptor recovery. If an issued
+mapping reports unexpected coverage or a wrong mapping-change status,
+the restore invalidates the prior contents and retains failed ownership
+instead of making the discrepancy eligible for ordinary fallback.
