@@ -61,3 +61,27 @@ Caches     %LOCALAPPDATA%\victory\cache   (shaders and pipelines; safe to delete
 Saves      %LOCALAPPDATA%\victory\data
 
 Known problems are listed in the release notes and the repository's README.
+
+Integrated renderer candidates
+------------------------------
+Developers can use scripts\stage-renderer.ps1 from the source checkout to
+build an isolated, versioned candidate. It archives an exact git revision,
+checks the source asset policy, builds the release and diagnostics renderer
+from that same archive, compiles Foxhound, and hashes the staged package.
+The package contains source.zip, LICENSE, manifest.json and the offline
+verify-renderer-package.ps1 verifier. No title files or SDKs are copied.
+Use a new build root outside the title and source directories; existing
+candidate folders are never overwritten. Keep previous installations intact.
+
+Verify the extracted package before use:
+  powershell -NoProfile -File .\verify-renderer-package.ps1
+
+These are development candidates, not native-tested releases. Do not launch
+one on physical GPU hardware until separately authorized. The original
+renderer and all guarded native texture/ring paths retain their fallback
+behavior; packaging does not enable experimental paths.
+For matched benchmarks, use the diagnostics executable for BOTH runs,
+set VICTORY_VIRTUAL_TEXTURE_BENCHMARK=1 in both, disable frame generation,
+and keep scene, save, resolution, graphics settings, cache warm-up, driver,
+and all non-tested switches identical. The included Python parser consumes
+existing logs only; consult its --help for comparison arguments.
