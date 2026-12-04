@@ -452,7 +452,7 @@ enum Job {
     Run(WaitingPin, Vec<crate::list::Detached>, Vec<usize>),
     /// A submission whose lists are being translated ([`crate::list::thin`]):
     /// the parts of it are known when they are.
-    Lists(WaitingPin, Recordings),
+    Lists(WaitingPin, Recordings, Vec<Option<crate::list::AllocatorTicket>>),
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
     /// begin in the order, and the signals given behind them.
     Joined(WaitingPin, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(crate::fence::FenceRef, u64)>),
@@ -486,7 +486,7 @@ impl Work for Job {
         match self {
             Job::Wait(queue, fence, value) => Some(Ask::Wait(queue.clone(),fence.clone(), *value)),
             Job::Value(queue, wait) => Some(Ask::Value(queue.clone(),*wait)),
-            Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
+            Job::Lists(_, lists, _) => Some(Ask::Lists(lists.clone())),
             Job::Present(queue,..) if super::strict_wait_evidence()=>Some(Ask::Landing(queue.clone())),
             _ => None,
         }
@@ -497,11 +497,17 @@ impl Work for Job {
     }
 
     fn unfold(self) -> Vec<Self> {
-        let Job::Lists(queue, recordings) = self else {
+        let Job::Lists(queue, recordings, tickets) = self else {
             return vec![self];
         };
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
+        for (&list, ticket) in lists.iter().zip(tickets) {
+            crate::list::transfer_allocator_ticket(list, ticket);
+        }
         let mut jobs = jobs_of(&queue, &lists);
+        for &list in &lists {
+            crate::list::clear_allocator_transfer(list);
+        }
         // The front may reset as soon as the recording is submitted. Keep
         // resource owners in each detached part, not in the reusable wrapper.
         let resources = crate::list::thin::submission_resources(&recordings);
@@ -638,6 +644,9 @@ impl Work for Job {
     }
 
     fn go(self, forced: bool) {
+        if forced && crate::list::allocator_tracking() {
+            crate::list::allocator_fault("tracked queue attempted to force an unmet dependency");
+        }
         let began = Instant::now();
         let _doing = crate::timeline::span(match self {
             Job::Run(..) => "the line: a submission",
@@ -870,14 +879,14 @@ pub(super) fn drain() {
 pub(super) fn submit(this: This, lists: &[This]) {
     let queue = WaitingPin::new(this);
     if crate::list::thin::on() {
-        let recordings = crate::list::thin::submitted(lists);
+        let (recordings, tickets) = crate::list::thin::submitted(lists);
         if recordings.is_empty() {
             return;
         }
         let before = QUEUED.fetch_add(1, Relaxed);
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
-        LANE.push(queue.key(), [Job::Lists(queue, recordings)]);
+        LANE.push(queue.key(), [Job::Lists(queue, recordings, tickets)]);
         room(before + 1);
         return;
     }

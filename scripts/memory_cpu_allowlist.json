@@ -342,7 +342,36 @@
                       "tiles::tests::virtual_tile_return_refuses_overlapping_or_invalid_runs",
                       "tiles::tests::virtual_tile_snapshot_reuse_requires_same_content_and_completed_residency",
                       "tiles::tests::virtual_tile_trim_keeps_pending_and_live_heaps",
-                      "tiles::tests::virtual_tile_write_groups_preserve_array_mip_and_packed_siblings"
+                      "tiles::tests::virtual_tile_write_groups_preserve_array_mip_and_packed_siblings",
+                      "list::allocator_completion::tests::pressure51_completion_before_sleep_cannot_lose_wakeup",
+                      "list::allocator_completion::tests::pressure51_exact_owner_waits_until_all_its_landing_parts_finish",
+                      "list::allocator_completion::tests::pressure51_lost_flight_and_new_held_work_refuse_wait",
+                      "list::allocator_completion::tests::pressure51_old_wait_does_not_name_reused_allocator_address",
+                      "list::allocator_completion::tests::serial40_retirement_needs_exact_current_epoch_and_real_completion",
+                      "list::allocator_completion::tests::serial40_old_abandonment_cannot_debit_new_epoch",
+                      "list::allocator_completion::tests::serial38_epoch_requires_exact_live_list_and_completed_reset",
+                      "list::allocator_completion::tests::serial38_lost_work_and_contended_owner_never_retired",
+                      "list::allocator_completion::tests::allocator34_abandon_and_epoch_invalidate",
+                      "list::allocator_completion::tests::allocator34_cut_and_repeated_submissions",
+                      "list::allocator_completion::tests::allocator34_independent_owner_and_address_reuse",
+                      "list::allocator_completion::tests::allocator34_abandoned_translation_retains_old_epoch",
+                      "list::allocator_completion::tests::allocator34_held_cut_refuses_wait_even_with_landing_part",
+                      "list::allocator_completion::tests::allocator34_reset_waits_for_only_its_independent_landing",
+                      "list::allocator_completion::tests::allocator34_lost_submitted_ticket_is_not_completion",
+                      "list::allocator_completion::tests::allocator34_nonrelay_completion_never_waits_or_fakes_success",
+                      "list::allocator_completion::tests::allocator37_move_only_recording_cannot_claim_empty_replay",
+                      "list::allocator_completion::tests::allocator37_lost_accepted_queued_work_is_not_cancellation",
+                      "list::allocator_completion::tests::allocator37_thin_delegation_keeps_all_accepted_children",
+                      "list::allocator_completion::tests::allocator37_delegated_child_loss_poisoned",
+                      "list::allocator_completion::tests::allocator38_sync_reexecution_requires_exact_previous_completion",
+                      "list::allocator_completion::tests::allocator38_replay_refuses_one_shot_moved_and_lost_work",
+                      "host::allocator38_replay_checks_actual_deferred_steps",
+                      "list::allocator37_distinct_list_admission",
+                      "list::serial41_detached_replay_retains_exact_body_and_distinct_execution",
+                      "list::serial41_detached_replay_refuses_one_shot_and_lost_admission",
+                      "list::serial42_cut_group_retains_all_pieces_and_shared_owners",
+                      "list::serial42_abandoned_tail_cannot_release_earlier_inflight_scratch",
+                      "list::thin::tests::allocator34_thin_submit_and_cut_transfer_are_exact"
                   ]
     },
     {
@@ -363,7 +392,27 @@
                       "layer_descriptors::tests::scratch_srv15_fallback_notification_requires_32_byte_stride_and_alignment",
                       "layer_descriptors::tests::scratch_srv15_wrapper_bypasses_original_using_a_pre_call_snapshot",
                       "layer_descriptors::tests::scratch_srv15_wrapper_falls_back_for_first_use_bad_selector_raw_copy_and_missing_tls",
-                      "layer_descriptors::tests::scratch_srv53_transaction_refusal_calls_original_before_any_write"
+                      "layer_descriptors::tests::scratch_srv53_transaction_refusal_calls_original_before_any_write",
+                      "ring_provenance::ring_lazy::tests::acquire46_two_threads_cannot_reserve_same_slot",
+                      "ring_provenance::ring_lazy::tests::acquire46_count_sentinel_and_bad_next_never_claim",
+                      "ring_provenance::ring_lazy::tests::acquire46_stale_observation_rechecks_head_and_tag_wrap",
+                      "ring_provenance::ring_lazy::tests::acquire46_real_slot_requires_serial_class_and_idle_owner",
+                      "ring_provenance::ring_lazy::tests::classes50_compute_pop_never_uses_graphics_class",
+                      "ring_provenance::tests::pressure51_all_checked_sites_cannot_admit_incomplete_progress",
+                      "ring_provenance::tests::serial43_pool_generation_and_exact_bounds",
+                      "ring_provenance::tests::pressure44_class_zero_head_uses_real_count_sentinel",
+                      "ring_provenance::tests::pressure44_completed_slot_returns_while_other_serial_is_busy",
+                      "ring_provenance::tests::pressure44_unknown_head_never_attempts_reset",
+                      "ring_provenance::tests::serial43_invalid_head_never_resets_or_publishes",
+                      "ring_provenance::tests::serial40_failed_reset_preserves_serials_and_pool",
+                      "ring_provenance::tests::serial40_success_publishes_exact_once_and_wraps",
+                      "ring_provenance::tests::serial40_publisher_trampolines_are_whole_instructions",
+                      "ring_provenance::tests::classes50_distinct_original_pool_calls_and_generations",
+                      "ring_provenance::tests::classes50_retirement_publishes_only_exact_class_head",
+                      "ring_handout::tests::serial40_failed_retirement_never_unlinks_or_updates_node",
+                      "ring_handout::tests::serial40_successful_retirement_precedes_unlink",
+                      "ring_handout::tests::pressure44_reclaims_slot_from_reserve_without_unlink",
+                      "ring_handout::tests::pressure44_skips_busy_unknown_and_failed_completion"
                   ]
     },
     {
@@ -381,16 +430,18 @@
                   ]
     },
     {
-        "package": "victory-hle",
-        "target": "victory_hle",
-        "features": [],
-        "tests": [
-            "modules::xmem::title_memory::cpu_b116_owned_sections_count_commit_once_and_retain_until_last_owner",
-            "modules::xmem::title_memory::cpu_b116_private_extent_counts_real_commit_not_repeated_requests",
-            "modules::xmem::title_memory::cpu_b121_existing_commit_never_claims_untracked_reservation",
-            "modules::xmem::title_memory::cpu_b121_sample_requires_both_ledgers_and_keeps_domains_separate",
-            "modules::xmem::title_memory::cpu_b124_placeholder_replacement_releases_exact_private_owner",
-            "modules::xmem::title_memory::cpu_b129_issued_pages_are_distinct_from_retained_section_backing"
-        ]
+        "package":  "victory-hle",
+        "target":  "victory_hle",
+        "features":  [
+
+                     ],
+        "tests":  [
+                      "modules::xmem::title_memory::cpu_b116_owned_sections_count_commit_once_and_retain_until_last_owner",
+                      "modules::xmem::title_memory::cpu_b116_private_extent_counts_real_commit_not_repeated_requests",
+                      "modules::xmem::title_memory::cpu_b121_existing_commit_never_claims_untracked_reservation",
+                      "modules::xmem::title_memory::cpu_b121_sample_requires_both_ledgers_and_keeps_domains_separate",
+                      "modules::xmem::title_memory::cpu_b124_placeholder_replacement_releases_exact_private_owner",
+                      "modules::xmem::title_memory::cpu_b129_issued_pages_are_distinct_from_retained_section_backing"
+                  ]
     }
 ]

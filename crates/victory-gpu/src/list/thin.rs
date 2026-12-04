@@ -102,6 +102,12 @@ impl Front {
         self.put(RESET, &[pipeline as u64]);
     }
 
+    pub(super) fn retain_translation(&self, lease: super::allocator_completion::Translation) {
+        if let Some(recording) = &self.recording {
+            *held(&recording.allocator_translation) = Some(lease);
+        }
+    }
+
     #[inline]
     fn put(&mut self, op: u64, args: &[u64]) {
         if self.closed || self.recording.is_none() {
@@ -236,6 +242,7 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    allocator_translation: Mutex<Option<super::allocator_completion::Translation>>,
 }
 
 type ReleaseObject = extern "system" fn(This) -> u32;
@@ -312,6 +319,7 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            allocator_translation: Mutex::default(),
         }
     }
 
@@ -355,6 +363,10 @@ impl Recording {
             if closed {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
+                // No translation can touch the old recording after CLOSE.
+                // Submitted GPU work has its own ticket; abandoned work
+                // retains the lease until the recording itself is dropped.
+                drop(held(&self.allocator_translation).take());
                 self.done.store(true, Release);
                 self.moved.notify_all();
                 drop(inner);
@@ -455,18 +467,29 @@ fn start() {
 
 /// The recordings of submitted lists, in order (one that was not begun is left
 /// out).
-pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
-    lists
-        .iter()
-        .filter(|l| !l.is_null())
-        .filter_map(|&l| {
-            // SAFETY: the title passes its lists, which nobody records into now.
-            let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
-            front.close();
-            front.submitted = true;
-            front.recording.clone()
-        })
-        .collect()
+pub(crate) fn submitted(lists: &[This]) -> (Arc<[Arc<Recording>]>, Vec<Option<super::AllocatorTicket>>) {
+    super::require_distinct_lists(lists);
+    let mut recordings = Vec::new();
+    let mut tickets = Vec::new();
+    for &this in lists {
+        if this.is_null() { continue; }
+        // SAFETY: the title passes its lists, which nobody records into now.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        if super::allocator_tracking() && (!list.thin.closed || list.thin.submitted) {
+            super::allocator_fault("thin submission is open or has already been submitted");
+        }
+        list.thin.close();
+        super::close_allocator(list);
+        if let Some(recording) = list.thin.recording.clone() {
+            let Ok(ticket) = super::submission_ticket(list) else { continue };
+            list.thin.submitted = true;
+            recordings.push(recording);
+            tickets.push(ticket);
+        } else if super::allocator_tracking() {
+            super::allocator_fault("thin submission has no recording");
+        }
+    }
+    (recordings.into(), tickets)
 }
 
 /// For the frame-rate line.
@@ -713,15 +736,24 @@ fn view_resource(words: &[u64], depth: bool) -> Option<This> {
 
 extern "system" fn list_close(this: This) -> HRESULT {
     front(this).close();
+    super::close_allocator(unsafe { &*this.cast::<List>() });
     S_OK
 }
 extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    let Ok(recording) = super::allocator_recording(allocator) else { return E_INVALIDARG };
+    let list = unsafe { &*this.cast::<List>() };
+    let translation = recording.as_ref().map(|r| r.translating());
+    let old = std::mem::replace(&mut *list.allocator_recording.lock().unwrap_or_else(|e| e.into_inner()), recording);
     // SAFETY: the title passes one of our lists.
     let kind = unsafe { (*this.cast::<List>()).kind };
     front(this).begin(kind, pipeline);
+    if let Some(translation) = translation {
+        front(this).retain_translation(translation);
+    }
+    drop(old);
     S_OK
 }
 extern "system" fn list_reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
@@ -1009,9 +1041,9 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
             RESET => {
-                // (Only whether there is an allocator is looked at.)
-                let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
-                super::reset(list, allocator, w[0] as This);
+                // This private translation list has no title allocator;
+                // the front's submission ticket is transferred at unfold.
+                super::reset_recording(list, None, w[0] as This);
             }
             CLOSE => {
                 super::close(list);
@@ -1178,6 +1210,9 @@ mod tests {
             pipeline_shadow: [0; 8],
             newer: [0; 256],
             uploads: Default::default(),
+            allocator_recording: Default::default(),
+            allocator_transfer: Default::default(),
+            detached_replay: None,
             host: None,
             state: Default::default(),
             earlier: Vec::new(),
@@ -1237,7 +1272,7 @@ mod tests {
         assert_eq!(held(&old.inner).chunks.front().unwrap(), &expected);
         // The group's temporary address was not retained. The supported
         // host operation is the existing count-only ordering barrier.
-        let queued = submitted(&[this]);
+        let (queued, _tickets) = submitted(&[this]);
         assert!(Arc::ptr_eq(&queued[0], &old));
         assert_eq!(reset(this, allocator, null), S_OK);
         assert!(!old.abandoned.load(Acquire));
@@ -1560,6 +1595,9 @@ mod tests {
             pipeline_shadow: [0; 8],
             newer: [0; 256],
             uploads: Default::default(),
+            allocator_recording: Default::default(),
+            allocator_transfer: Default::default(),
+            detached_replay: None,
             host: None,
             state: Default::default(),
             earlier: Vec::new(),
@@ -1731,6 +1769,9 @@ mod tests {
             pipeline_shadow: [0; 8],
             newer: [0; 256],
             uploads: Default::default(),
+            allocator_recording: Default::default(),
+            allocator_transfer: Default::default(),
+            detached_replay: None,
             host: None,
             state: Default::default(),
             earlier: Vec::new(),
@@ -1739,6 +1780,53 @@ mod tests {
             degraded_cut: false,
             thin: Front::default(),
         }
+    }
+
+    #[test]
+    fn allocator34_thin_submit_and_cut_transfer_are_exact() {
+        let owner = Arc::new(super::super::allocator_completion::Owner::default());
+        let recording = owner.begin();
+        let mut list = cpu_front_list();
+        list.thin.begin(0, std::ptr::null());
+        list.thin.retain_translation(recording.translating());
+        *held(&list.allocator_recording) = Some(recording);
+        let stream = list.thin.recording.clone().unwrap();
+        // Keep this CPU fixture from scheduling a translator/host adapter.
+        held(&stream.inner).scheduled = true;
+        let this = (&mut list as *mut List).cast::<Object>().cast_const();
+        let (queued, mut tickets) = submitted(&[this, this]);
+        assert_eq!(queued.len(), 2);
+        assert!(Arc::ptr_eq(&queued[0], &stream));
+        assert!(Arc::ptr_eq(&queued[1], &stream));
+        assert_eq!(tickets.len(), 2);
+        assert!(tickets.iter().all(Option::is_some));
+        assert!(!owner.reset());
+        // The front is reusable, but its queued submissions own the old
+        // allocator. Simulate the translator's CLOSE without a host GPU.
+        list.thin.leave();
+        drop(held(&stream.allocator_translation).take());
+        drop(held(&list.allocator_recording).take());
+        assert!(!owner.reset());
+
+        let mut back = cpu_front_list();
+        let back_this = (&mut back as *mut List).cast::<Object>().cast_const();
+        super::super::transfer_allocator_ticket(back_this, tickets[0].take());
+        let first = super::super::submission_ticket(&back).unwrap().unwrap();
+        let second = super::super::submission_ticket(&back).unwrap().unwrap();
+        super::super::clear_allocator_transfer(back_this);
+        drop(tickets);
+        first.started();
+        first.sent_to_relay();
+        // A later held cut still prevents Reset, even though the first
+        // cut is on an independently landing queue.
+        assert!(!owner.reset());
+        first.completed();
+        drop(first);
+        assert!(!owner.reset());
+        second.started();
+        second.completed();
+        drop(second);
+        assert!(owner.reset());
     }
 
     #[test]
@@ -2012,7 +2100,7 @@ mod tests {
         // Prevent the CPU fixture from starting a translator. Submission
         // still closes the actual front, hands off its stream and owners.
         held(&old.inner).scheduled = true;
-        let queued = submitted(&[this]);
+        let (queued, _tickets) = submitted(&[this]);
         assert!(Arc::ptr_eq(&queued[0], &old));
         assert_eq!(held(&old.inner).chunks.front().unwrap().last(), Some(&CLOSE));
         let first = submission_resources(&queued);

@@ -797,3 +797,24 @@ The uncut path and switch-off path preserve their original ownership
 and recycling policy. This is a host correctness dependency, not an
 additional original renderer entrypoint replacement or a native ring
 relocation. Keep the switch off pending runtime verification.
+
+### B138: original allocator epoch and ring-pool integration
+
+The original allocator/ring candidate at 9934e24 is reconciled with the
+B137 texture and memory branch, including exact allocator epochs through
+recording, reset, queue transfer, cut pieces, thin translation and actual
+completion. Allocator tickets retain the original owner; a dropped or
+unproved submission does not manufacture a completion. Synchronous and
+detached submission paths retain the existing sparse-recording and
+texture-source ownership and distinguish a confirmed synchronous return
+from a sent flight. Replay rejects private texture state and one-shot
+callbacks rather than losing their ownership.
+
+The ring-pool candidate includes tagged allocation slots, per-class
+ownership, node provenance and exact deferred-signal observation. Its
+strict pressure admission remains hard-disabled: empty-pool progress
+and original backing relocation are not established. The original
+allocator/ring fallback remains in place. The opt-in allocator
+completion path requires strict wait evidence and refuses unsupported
+recording replay. The merged implementation passes the selected CPU
+suite; title equivalence and GPU execution remain unverified.

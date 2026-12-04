@@ -24,6 +24,70 @@ pub(crate) mod thin;
 pub mod fixed;
 #[cfg(windows)]
 mod enhanced;
+mod allocator_completion;
+pub use allocator_completion::{AllocatorEpoch, AllocatorLandingWait};
+
+/// Capture only a registered synthetic list whose actual allocator
+/// association matches the supplied COM allocator. No title-memory reads.
+pub fn capture_allocator_epoch(allocator: usize, list: usize) -> Option<AllocatorEpoch> {
+    if !allocator_completion::enabled() {
+        return None;
+    }
+    allocator_completion::capture_epoch(allocator, list)
+}
+
+pub fn allocator_completion_enabled() -> bool {
+    allocator_completion::enabled()
+}
+
+/// Observe the registered synthetic allocator before an exact title
+/// free-pool pop. The caller must still reserve the slot atomically.
+pub fn allocator_pool_idle(allocator: usize) -> bool {
+    allocator_completion::enabled() && allocator_completion::pool_idle(allocator)
+}
+
+pub(crate) type AllocatorTicket = std::sync::Arc<allocator_completion::Ticket>;
+
+pub(crate) fn allocator_tracking() -> bool {
+    allocator_completion::enabled()
+}
+
+/// A title-private reset caller can ignore a failed HRESULT. In this
+/// experimental mode a refusal must not return to that caller, nor can a
+/// dropped submission be followed by a successful title queue signal.
+pub(crate) fn allocator_fault(reason: &str) -> ! {
+    #[cfg(windows)]
+    crate::host::fail(format_args!("allocator completion contract: {reason}"));
+    #[cfg(not(windows))]
+    {
+        tracing::error!(reason, "allocator completion contract");
+        std::process::abort();
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn require_distinct_lists(lists: &[This]) {
+    if allocator_tracking() && !distinct_lists(lists) {
+        allocator_fault("null or repeated list in tracked submission; immutable replay is not implemented");
+    }
+}
+
+#[cfg(windows)]
+fn distinct_lists(lists: &[This]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    lists.iter().all(|&list| !list.is_null() && seen.insert(list as usize))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn allocator37_distinct_list_admission() {
+    let first = 0x1000usize as This;
+    let second = 0x2000usize as This;
+    assert!(distinct_lists(&[]));
+    assert!(distinct_lists(&[first, second]));
+    assert!(!distinct_lists(&[first, second, first]));
+    assert!(!distinct_lists(&[first, std::ptr::null()]));
+}
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
@@ -98,6 +162,15 @@ const LIST_IIDS: [Iid; 10] = [
 struct Allocator {
     object: Object,
     kind: u32,
+    completion: std::sync::Arc<allocator_completion::Owner>,
+}
+
+impl Drop for Allocator {
+    fn drop(&mut self) {
+        if allocator_completion::enabled() {
+            allocator_completion::forget(self as *const Self as usize);
+        }
+    }
 }
 
 /// The layout the title's inlined code reads.
@@ -150,10 +223,23 @@ struct List {
     /// ([`thin`]; then there is no `host`).
     #[cfg(windows)]
     thin: thin::Front,
+    // Drop this after the recording's host, cut parts and thin front.
+    allocator_recording: allocator_completion::RecordingCell,
+    // A thin front's submission ticket moves to its private back list only
+    // while the queue unfolds it. It is never attached to the pooled list.
+    #[cfg(windows)]
+    allocator_transfer: std::sync::Mutex<Option<AllocatorTicket>>,
+    /// Exact closed, repeatable recording detached from this title list.
+    /// Reset abandons this reference, not an in-flight submission's.
+    #[cfg(windows)]
+    detached_replay: Option<std::sync::Arc<HostCut>>,
 }
 
 impl Drop for List {
     fn drop(&mut self) {
+        if allocator_completion::enabled() {
+            allocator_completion::forget_list(self as *const Self as usize);
+        }
         let address = self as *const Self as usize;
         VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner())
             .retain(|&(list, _)| list != address);
@@ -237,6 +323,7 @@ pub(crate) fn external(this: This, work: External) -> bool {
 #[cfg(windows)]
 fn run_external(this: This, work: External) {
     with_state(this, |host, state| {
+        host.forbid_synchronous_replay();
         if work(host) {
             state.replay(host);
         }
@@ -262,7 +349,8 @@ pub(crate) fn tables_done(lists: &[This]) {
         let list = unsafe { &*this.cast::<List>() };
         // Retained draw state is owned by the recording, not the empty
         // guest placeholder. Never return its table slots at a fence.
-        if list.retained.is_some() {
+        if list.retained.is_some() || (allocator_tracking() && list.allocator_recording.lock().unwrap_or_else(|e| e.into_inner())
+            .as_ref().is_some_and(|r| r.retain_synchronous_recording())) {
             continue;
         }
         if list.earlier.is_empty() {
@@ -320,6 +408,7 @@ fn host_list_held<'a>(this: This) -> Option<&'a crate::host::HostList> {
 pub(crate) struct Detached {
     body: DetachedBody,
     thin_resources: Option<thin::SubmissionResources>,
+    allocator: Option<AllocatorTicket>,
 }
 
 #[cfg(windows)]
@@ -369,9 +458,12 @@ impl RetainedRecording {
         Self { group: CutRecording::new(hosts, uploads, state), waits }
     }
 
-    fn pieces(&self) -> Vec<(Vec<ValueWait>, Detached)> {
+    fn pieces(&self, ticket: Option<AllocatorTicket>) -> Vec<(Vec<ValueWait>, Detached)> {
         self.waits.iter().cloned().enumerate().map(|(piece, waits)| {
-            (waits, Detached::cut(self.group.clone(), piece))
+            let part_ticket = if piece + 1 == self.waits.len() {
+                ticket.clone()
+            } else { ticket.as_ref().map(|t| t.fork()) };
+            (waits, Detached::cut(self.group.clone(), piece, part_ticket))
         }).collect()
     }
 
@@ -554,12 +646,12 @@ mod cut_owner42_tests {
 
 #[cfg(windows)]
 impl Detached {
-    fn single(host: crate::host::HostList, uploads: Vec<Upload>, state: crate::draw::State) -> Self {
-        Self { body: DetachedBody::Single { host, uploads, state }, thin_resources: None }
+    fn single(host: crate::host::HostList, uploads: Vec<Upload>, state: crate::draw::State, allocator: Option<AllocatorTicket>) -> Self {
+        Self { body: DetachedBody::Single { host, uploads, state }, thin_resources: None, allocator }
     }
 
-    fn cut(group: std::sync::Arc<HostCut>, piece: usize) -> Self {
-        Self { body: DetachedBody::Cut { group, piece }, thin_resources: None }
+    fn cut(group: std::sync::Arc<HostCut>, piece: usize, allocator: Option<AllocatorTicket>) -> Self {
+        Self { body: DetachedBody::Cut { group, piece }, thin_resources: None, allocator }
     }
     pub(crate) fn keep_thin_resources(&mut self, resources: thin::SubmissionResources) {
         self.thin_resources = Some(resources);
@@ -577,6 +669,26 @@ impl Detached {
     pub(crate) fn release_tables(&mut self) {
         if let DetachedBody::Single { state, .. } = &mut self.body {
             state.tables_done();
+        }
+    }
+
+    /// Called after the exact host submission has completed and readbacks
+    /// have landed, before publishing the corresponding title signals.
+    pub(crate) fn allocator_done(&mut self) {
+        if let Some(ticket) = self.allocator.take() {
+            ticket.completed();
+        }
+    }
+
+    pub(crate) fn allocator_started(&self) {
+        if let Some(ticket) = &self.allocator {
+            ticket.started();
+        }
+    }
+
+    pub(crate) fn allocator_sent_to_relay(&self) {
+        if let Some(ticket) = &self.allocator {
+            ticket.sent_to_relay();
         }
     }
 }
@@ -641,11 +753,15 @@ fn fresh_list() -> Option<crate::host::HostList> {
 /// what they held is let go, as before, and the host lists are reset and
 /// kept for [`fresh_list`].
 #[cfg(windows)]
-pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+pub(crate) fn recycle(mut lists: Vec<Detached>, ran: &[usize]) {
+    for &i in ran {
+        lists[i].allocator_done();
+    }
     if !pools() {
         return;
     }
-    for (i, Detached { body, thin_resources }) in lists.into_iter().enumerate() {
+    for (i, Detached { body, thin_resources, allocator }) in lists.into_iter().enumerate() {
+        drop(allocator);
         match body {
             DetachedBody::Single { host, uploads, state } => {
                 drop(state);
@@ -686,6 +802,182 @@ fn recycle_host(host: crate::host::HostList) {
         idle.0.push(Idle(host, bytes));
         idle.1 += bytes;
     }
+}
+
+/// Repeated execution of a detached single-part recording uses its actual
+/// closed host list and the original resource/descriptor owners, not the
+/// empty replacement list left for Reset. Each execution claims a new
+/// allocator ticket after the previous one has completed.
+#[cfg(windows)]
+fn claim_retained_body<T>(
+    recording: &mut allocator_completion::Recording,
+    cached: Option<std::sync::Arc<T>>,
+    first: impl FnOnce() -> std::sync::Arc<T>,
+) -> Option<(std::sync::Arc<T>, AllocatorTicket)> {
+    let ticket = recording.claim_synchronous(true)?;
+    Some((cached.unwrap_or_else(first), ticket))
+}
+
+#[cfg(windows)]
+fn detached_replay(list: &mut List) -> Option<Detached> {
+    if !allocator_tracking() || !list.earlier.is_empty() || !list.gate.is_empty()
+        || list.allocator_transfer.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return None;
+    }
+    let cached = list.detached_replay.clone();
+    if cached.as_ref().is_some_and(|body| !body.hosts[0].synchronous_replayable()) {
+        allocator_fault("retained recording is no longer replayable");
+    }
+    if cached.is_none() && !list.host.as_ref().is_some_and(|h|
+        !h.needs_serial_execution() && h.synchronous_replayable()) {
+        return None;
+    }
+    let fresh = if cached.is_none() {
+        Some(fresh_list().unwrap_or_else(|| allocator_fault("no replacement list for retained recording")))
+    } else { None };
+    let cell = list.allocator_recording.clone();
+    let mut recording = cell.lock().unwrap_or_else(|e| e.into_inner());
+    let admitted = recording.as_mut().and_then(|r| claim_retained_body(r, cached, || {
+        let fresh = fresh.expect("first detached recording");
+        fresh.leave_open();
+        let host = list.host.replace(fresh).expect("checked host recording");
+        host.close_if_left_open();
+        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+        let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+        CutRecording::new(vec![host], uploads, state)
+    }));
+    drop(recording);
+    let Some((body, ticket)) = admitted else {
+        allocator_fault("repeated detached recording is open, stale or still in flight");
+    };
+    list.detached_replay = Some(body.clone());
+    Some(Detached::cut(body, 0, Some(ticket)))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn serial41_detached_replay_retains_exact_body_and_distinct_execution() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    struct Body(Arc<AtomicUsize>);
+    impl Drop for Body {
+        fn drop(&mut self) { self.0.fetch_add(1, Ordering::Relaxed); }
+    }
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let owner = Arc::new(allocator_completion::Owner::default());
+    let mut recording = owner.begin();
+    recording.close();
+    let (mut first, a) = claim_retained_body(&mut recording, None,
+        || Arc::new(Body(dropped.clone()))).unwrap();
+    let cache = first.clone();
+    assert!(Arc::get_mut(&mut first).is_none());
+    assert!(claim_retained_body(&mut recording, Some(cache.clone()), || panic!("rebuild")).is_none());
+    a.started();
+    a.sent_to_relay();
+    assert!(claim_retained_body(&mut recording, Some(cache.clone()), || panic!("rebuild")).is_none());
+    a.completed();
+    let (second, b) = claim_retained_body(&mut recording, Some(cache.clone()),
+        || panic!("rebuild")).unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert!(!Arc::ptr_eq(&a, &b));
+    // Simulate reset of the title list while the next flight is held.
+    drop(cache);
+    assert!(Arc::try_unwrap(first).is_err());
+    assert_eq!(dropped.load(Ordering::Relaxed), 0);
+    a.completed();
+    assert!(!owner.reset());
+    b.started();
+    b.completed();
+    assert!(owner.reset());
+    assert!(claim_retained_body(&mut recording, Some(second.clone()), || panic!("stale rebuild")).is_none());
+    drop(second);
+    assert_eq!(dropped.load(Ordering::Relaxed), 1);
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn serial41_detached_replay_refuses_one_shot_and_lost_admission() {
+    use std::sync::Arc;
+    for lost in [false, true] {
+        let owner = Arc::new(allocator_completion::Owner::default());
+        let mut recording = owner.begin();
+        recording.close();
+        let body = Arc::new(17u32);
+        let ticket = if lost {
+            claim_retained_body(&mut recording, Some(body.clone()), || panic!("rebuild")).unwrap().1
+        } else {
+            recording.claim_submission().unwrap()
+        };
+        if !lost {
+            ticket.started();
+            ticket.completed();
+        }
+        drop(ticket);
+        assert!(claim_retained_body(&mut recording, Some(body), || panic!("rebuild")).is_none());
+        assert_eq!(owner.reset(), !lost);
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn serial42_cut_group_retains_all_pieces_and_shared_owners() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    struct Held(Arc<AtomicUsize>, usize);
+    impl Drop for Held {
+        fn drop(&mut self) { self.0.fetch_or(self.1, Ordering::Relaxed); }
+    }
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let group = CutRecording::new(
+        vec![Held(dropped.clone(), 1), Held(dropped.clone(), 2)],
+        Held(dropped.clone(), 4), Held(dropped.clone(), 8));
+    let owner = Arc::new(allocator_completion::Owner::default());
+    let mut recording = owner.begin();
+    recording.close();
+    let tail_ticket = recording.claim_submission().unwrap();
+    let head_ticket = tail_ticket.fork();
+    let head = group.clone();
+    let tail = group;
+    // Earlier piece lands; the tail remains held at a queue wait.
+    head_ticket.started();
+    head_ticket.completed();
+    drop(head);
+    drop(head_ticket);
+    assert_eq!(dropped.load(Ordering::Relaxed), 0);
+    assert_eq!(tail.hosts.len(), 2);
+    assert!(!owner.reset());
+    tail_ticket.started();
+    tail_ticket.completed();
+    drop(tail);
+    assert_eq!(dropped.load(Ordering::Relaxed), 15);
+    assert!(owner.reset());
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn serial42_abandoned_tail_cannot_release_earlier_inflight_scratch() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    struct Held(Arc<AtomicUsize>);
+    impl Drop for Held {
+        fn drop(&mut self) { self.0.fetch_add(1, Ordering::Relaxed); }
+    }
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let group = CutRecording::new(vec![Held(dropped.clone()), Held(dropped.clone())],
+        Held(dropped.clone()), Held(dropped.clone()));
+    let head = group.clone();
+    let owner = Arc::new(allocator_completion::Owner::default());
+    let mut recording = owner.begin();
+    recording.close();
+    let tail = recording.claim_submission().unwrap();
+    let first = tail.fork();
+    first.started();
+    first.sent_to_relay();
+    drop(group);
+    drop(tail); // admitted tail lost, not completion
+    assert_eq!(dropped.load(Ordering::Relaxed), 0);
+    assert!(!owner.reset());
+    first.completed();
+    drop(head);
+    assert_eq!(dropped.load(Ordering::Relaxed), 4);
+    assert!(!owner.reset()); // loss of the tail still poisons this epoch
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut
@@ -802,6 +1094,7 @@ fn private_detach_problem(private: bool, degraded_cut: bool, cut_path: bool,
 /// the second naming is dropped (logged once).
 #[cfg(windows)]
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+    require_distinct_lists(lists);
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
     // The lists taken: where its one host list is (entry, place), or none
     // for a list of several parts.
@@ -826,7 +1119,19 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         // Unlike ordinary detached lists, every naming has a live owner.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         if let Some(retained) = &list.retained {
-            append_retained_pieces(&mut parts, retained.pieces());
+            // A tracked move-only private recording cannot be replayed by
+            // borrowing a completed ticket from its earlier occurrence.
+            let Ok(ticket) = submission_ticket(list) else { continue };
+            append_retained_pieces(&mut parts, retained.pieces(ticket));
+            continue;
+        }
+        if let Some(detached) = detached_replay(list) {
+            let entry = parts.len() - 1;
+            let (_, taken, order) = &mut parts[entry];
+            let place = taken.len();
+            order.push(place);
+            taken.push(detached);
+            seen.push((this, Some((entry, place))));
             continue;
         }
         let private = has_private_recording(list);
@@ -835,13 +1140,20 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             !list.earlier.is_empty() || !list.gate.is_empty(), fresh.is_some()) {
             crate::host::fail(format_args!("{problem}"));
         }
-        let Some(fresh) = fresh else { continue; };
+        let Some(fresh) = fresh else {
+            if allocator_tracking() { allocator_fault("could not allocate replacement for cut list"); }
+            continue;
+        };
         // A new host list is open; the title's next call on its list is a
         // reset, which finds it so (or wants it closed).
         fresh.leave_open();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
+        let Ok(ticket) = submission_ticket(list) else { continue };
         let Some(host) = list.host.replace(fresh) else {
+            if allocator_tracking() {
+                allocator_fault("cut recording had no actual host list");
+            }
             continue;
         };
         // (Submitted again without a reset: it runs closed, empty.)
@@ -856,7 +1168,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             waits.push(gate);
             hosts.push(host);
             let retained = RetainedRecording::new(hosts, uploads, state, waits);
-            append_retained_pieces(&mut parts, retained.pieces());
+            append_retained_pieces(&mut parts, retained.pieces(ticket));
             list.retained = Some(retained);
             continue;
         }
@@ -869,13 +1181,14 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                 hosts.push(host);
                 let group = CutRecording::new(hosts, uploads, state);
                 waits.into_iter().enumerate().map(|(i, waits)| {
-                    (waits, Detached::cut(group.clone(), i))
+                    let part_ticket = if i + 1 == group.hosts.len() { ticket.clone() } else { ticket.as_ref().map(|t| t.fork()) };
+                    (waits, Detached::cut(group.clone(), i, part_ticket))
                 }).collect()
             } else {
                 let mut pieces: Vec<_> = earlier.into_iter().map(|part| {
-                    (part.waits, Detached::single(part.host, Vec::new(), Default::default()))
+                    (part.waits, Detached::single(part.host, Vec::new(), Default::default(), ticket.as_ref().map(|t| t.fork())))
                 }).collect();
-                pieces.push((gate, Detached::single(host, uploads, state)));
+                pieces.push((gate, Detached::single(host, uploads, state, ticket)));
                 pieces
             };
         let mut last = None;
@@ -917,6 +1230,7 @@ fn append_retained_pieces<W, D>(
 /// its next reset: what was taken, and which of them run in what order.
 #[cfg(windows)]
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+    require_distinct_lists(lists);
     let mut taken: Vec<(This, Detached)> = Vec::new();
     let mut order = Vec::new();
     for &this in lists {
@@ -934,8 +1248,14 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             if retained.cut() {
                 crate::host::fail(format_args!("cut private recording must execute through its retained waits"));
             }
+            let Ok(ticket) = submission_ticket(list) else { continue };
             order.push(taken.len());
-            taken.push((this, Detached::cut(retained.group.clone(), 0)));
+            taken.push((this, Detached::cut(retained.group.clone(), 0, ticket)));
+            continue;
+        }
+        if let Some(detached) = detached_replay(list) {
+            order.push(taken.len());
+            taken.push((this, detached));
             continue;
         }
         let private = has_private_recording(list);
@@ -944,14 +1264,21 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             !list.earlier.is_empty() || !list.gate.is_empty(), fresh.is_some()) {
             crate::host::fail(format_args!("{problem}"));
         }
-        let Some(fresh) = fresh else { continue; };
+        let Some(fresh) = fresh else {
+            if allocator_tracking() { allocator_fault("could not allocate replacement for detached list"); }
+            continue;
+        };
         // A new host list is open; the title's next call on its list is a
         // reset, which finds it so (or wants it closed).
         fresh.leave_open();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
-        let (host, uploads, state) = {
+        let (host, uploads, state, ticket) = {
+            let Ok(ticket) = submission_ticket(list) else { continue };
             let Some(host) = list.host.replace(fresh) else {
+                if allocator_tracking() {
+                    allocator_fault("detached recording had no actual host list");
+                }
                 continue;
             };
             // (Submitted again without a reset: it runs closed, empty.)
@@ -960,16 +1287,16 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
                 std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
             let state =
                 std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
-            (host, uploads, state)
+            (host, uploads, state, ticket)
         };
         order.push(taken.len());
         let detached = if host.needs_serial_execution() {
             let retained = RetainedRecording::new(vec![host], uploads, state, vec![Vec::new()]);
-            let detached = Detached::cut(retained.group.clone(), 0);
+            let detached = Detached::cut(retained.group.clone(), 0, ticket);
             list.retained = Some(retained);
             detached
         } else {
-            Detached::single(host, uploads, state)
+            Detached::single(host, uploads, state, ticket)
         };
         taken.push((this, detached));
     }
@@ -985,7 +1312,11 @@ pub(crate) extern "system" fn create_allocator(
     let allocator = Box::new(Allocator {
         object: Object::new(&ALLOCATOR_FUNCTIONS),
         kind,
+        completion: Default::default(),
     });
+    if allocator_completion::enabled() {
+        allocator_completion::register(std::ptr::from_ref(&*allocator) as usize, &allocator.completion);
+    }
     object::hand_out(ALLOCATOR, allocator, iid, &ALLOCATOR_IIDS, out)
 }
 
@@ -1041,19 +1372,27 @@ fn new_list(
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    let Ok(recording) = allocator_recording(allocator) else { return E_INVALIDARG };
     tracing::debug!(kind, "command list");
     #[cfg(windows)]
     let thin = thin::on();
+    #[cfg(windows)]
     let list = if thin {
         let mut list = boxed(kind, pipeline, true);
-        #[cfg(windows)]
         list.thin.begin(kind, pipeline);
+        if let Some(recording) = &recording {
+            list.thin.retain_translation(recording.translating());
+        }
         list
     } else {
         boxed(kind, pipeline, false)
     };
     #[cfg(not(windows))]
     let list = boxed(kind, pipeline, false);
+    *list.allocator_recording.lock().unwrap_or_else(|e| e.into_inner()) = recording;
+    if allocator_completion::enabled() {
+        allocator_completion::register_list(std::ptr::from_ref(&*list) as usize, &list.allocator_recording);
+    }
     let hr = object::hand_out(LIST, list, iid, &LIST_IIDS, out);
     #[cfg(all(windows, feature = "diagnostics"))]
     if hr == S_OK && !out.is_null() {
@@ -1087,6 +1426,11 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
+        allocator_recording: Default::default(),
+        #[cfg(windows)]
+        allocator_transfer: Default::default(),
+        #[cfg(windows)]
+        detached_replay: None,
         #[cfg(windows)]
         host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
             Ok(list) => Some(list),
@@ -1139,9 +1483,133 @@ extern "system" fn allocator_query(this: This, iid: *const Iid, out: *mut This) 
 extern "system" fn allocator_release(this: This) -> u32 {
     object::release_boxed::<Allocator>(this)
 }
-/// Nothing is recorded, so there is nothing to free.
-extern "system" fn allocator_reset(_: This) -> HRESULT {
-    S_OK
+/// Do not pretend a submitted or currently recording allocator is idle.
+/// This experimental contract deliberately does not wait for held queues.
+/// The title's private reset caller may advance its serial even on a failed
+/// HRESULT, so failure must be terminal rather than allowing unsafe reuse.
+extern "system" fn allocator_reset(this: This) -> HRESULT {
+    if !allocator_completion::enabled() {
+        return S_OK;
+    }
+    let Some(owner) = allocator_completion::lookup(this as usize) else {
+        allocator_fault("reset of unknown allocator");
+    };
+    if owner.reset() {
+        S_OK
+    } else {
+        allocator_fault("reset refused: recording or submission still owns the epoch; title may ignore HRESULT");
+    }
+}
+
+fn allocator_recording(allocator: This) -> Result<Option<allocator_completion::Recording>, ()> {
+    if !allocator_completion::enabled() { return Ok(None); }
+    allocator_completion::lookup(allocator as usize).map(|owner| Some(owner.begin())).ok_or(())
+}
+
+fn close_allocator(list: &List) {
+    if let Some(recording) = list.allocator_recording.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        recording.close();
+    }
+}
+
+#[cfg(windows)]
+fn submission_ticket(list: &List) -> Result<Option<AllocatorTicket>, ()> {
+    if let Some(ticket) = list.allocator_transfer.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return Ok(Some(ticket.fork()));
+    }
+    let mut recording = list.allocator_recording.lock().unwrap_or_else(|e| e.into_inner());
+    if allocator_tracking() {
+        let ticket = recording.as_mut().and_then(|r| r.claim_submission());
+        // Never call the terminal reporter with the recording lock held.
+        drop(recording);
+        return match ticket {
+            Some(ticket) => Ok(Some(ticket)),
+            None => allocator_fault("submission has no current closed allocator recording, or is a repeated recording"),
+        };
+    }
+    match recording.as_ref() {
+        Some(recording) => recording.submit().map(Some).ok_or_else(|| {
+            tracing::warn!("command list submission refused: open or stale allocator epoch");
+        }),
+        None => Ok(None),
+    }
+}
+
+/// The thin front already acquired a ticket at queue entry. Pass it to
+/// the actual translated back list for the duration of detachment.
+#[cfg(windows)]
+pub(crate) fn transfer_allocator_ticket(this: This, ticket: Option<AllocatorTicket>) {
+    if this.is_null() {
+        if allocator_tracking() { allocator_fault("thin translation yielded no back list"); }
+        return;
+    }
+    if ticket.is_none() && allocator_tracking() {
+        allocator_fault("thin translation lost the original allocator admission");
+    }
+    let list = unsafe { &*this.cast::<List>() };
+    let mut current = list.allocator_transfer.lock().unwrap_or_else(|e| e.into_inner());
+    if current.is_some() && allocator_tracking() {
+        drop(current);
+        allocator_fault("thin back list received multiple tracked recording transfers");
+    }
+    if current.is_none() { *current = ticket; }
+}
+
+#[cfg(windows)]
+pub(crate) fn clear_allocator_transfer(this: This) {
+    if this.is_null() { return; }
+    let list = unsafe { &*this.cast::<List>() };
+    let parent = list.allocator_transfer.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(parent) = parent {
+        if !parent.delegated() && allocator_tracking() {
+            allocator_fault("thin admitted recording did not transfer to a detached submission");
+        }
+    } else if allocator_tracking() {
+        allocator_fault("thin back list lost allocator transfer");
+    }
+}
+
+/// Synchronous queue entry points keep each exact recording's ticket until
+/// Host::execute has returned from its confirmed-completion path.
+#[cfg(windows)]
+pub(crate) fn execute_tracked(host: &crate::host::Host, lists: &[This]) {
+    if !allocator_completion::enabled() {
+        let runs: Vec<_> = lists.iter().filter_map(|&l| host_list(l)).collect();
+        host.execute(&runs);
+        return;
+    }
+    require_distinct_lists(lists);
+    if lists.is_empty() { return; }
+    let mut tickets = Vec::new();
+    let mut runs = Vec::new();
+    for &this in lists {
+        if this.is_null() { continue; }
+        let list = unsafe { &*this.cast::<List>() };
+        if list.retained.as_ref().is_some_and(|r| r.cut()) {
+            allocator_fault("tracked synchronous submission cannot omit retained cut waits");
+        }
+        let run = list.detached_replay.as_ref().map(|body| &body.hosts[0]).or_else(|| host_list(this));
+        let Some(run) = run else {
+            allocator_fault("tracked synchronous recording has no host list");
+        };
+        let mut recording = list.allocator_recording.lock().unwrap_or_else(|e| e.into_inner());
+        let replayable = run.synchronous_replayable() && list.earlier.is_empty() && list.gate.is_empty();
+        let ticket = recording.as_mut().and_then(|r| r.claim_synchronous(replayable));
+        drop(recording);
+        let Some(ticket) = ticket else {
+            allocator_fault("synchronous submission has no current closed allocator recording, or unsupported replay");
+        };
+        tickets.push(Some(ticket));
+        runs.push(run);
+    }
+    for ticket in tickets.iter().flatten() {
+        ticket.started();
+    }
+    host.execute(&runs);
+    for ticket in tickets.iter().flatten() {
+        ticket.completed();
+    }
+    drop(tickets);
 }
 
 extern "system" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -1160,12 +1628,20 @@ extern "system" fn close(this: This) -> HRESULT {
     if let Some(host) = host_list(this) {
         host.close();
     }
+    close_allocator(unsafe { &*this.cast::<List>() });
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    let Ok(recording) = allocator_recording(allocator) else { return E_INVALIDARG };
+    reset_recording(this, recording, pipeline)
+}
+
+fn reset_recording(this: This, recording: Option<allocator_completion::Recording>, pipeline: This) -> HRESULT {
+    let list = unsafe { &*this.cast::<List>() };
+    let old = std::mem::replace(&mut *list.allocator_recording.lock().unwrap_or_else(|e| e.into_inner()), recording);
     let _called = crate::timeline::span("the title's list Reset");
     // A wait recorded and never submitted goes with the recording.
     VALUE_WAITS
@@ -1189,6 +1665,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.degraded_cut = false;
         list.earlier.clear();
         list.gate.clear();
+        list.detached_replay = None;
     }
     #[cfg(windows)]
     with_state(this, |host, state| {
@@ -1196,6 +1673,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         state.reset(pipeline);
     });
     crate::pipeline::bound(pipeline);
+    drop(old);
     #[cfg(not(windows))]
     let _ = this;
     S_OK

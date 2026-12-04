@@ -146,6 +146,7 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Experimental policy: only observed completion can pass waits.
 /// No prediction, forced execution, or disabled wait/cut path.
 pub(crate) fn strict_wait_evidence() -> bool {
+    if crate::list::allocator_tracking() { return true; }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_STRICT_WAIT_EVIDENCE").is_some_and(|v| v == "1"))
 }
@@ -252,11 +253,7 @@ fn submit_cut(this: This, lists: &[This]) {
         let receipt=crate::host::two_queues::for_title(Some(queue(this).kind), 0, || host.execute_late(taken, order));
         queue(this).record_landing(receipt);
     } else if first > 0 {
-        let now: Vec<_> = lists[..first]
-            .iter()
-            .filter_map(|&l| crate::list::host_list(l))
-            .collect();
-        host.execute(&now);
+        crate::list::execute_tracked(host, &lists[..first]);
         // They have run: their descriptor tables' slots are free again, as
         // on the path without cuts ([`execute`]). This path replaced that
         // one without the call, so the lists that run at once kept their
@@ -327,11 +324,7 @@ fn submit_split(this: This, lists: &[This]) {
         )
     });
     if cut > 0 {
-        let now: Vec<_> = lists[..cut]
-            .iter()
-            .filter_map(|&l| crate::list::host_list(l))
-            .collect();
-        host.execute(&now);
+        crate::list::execute_tracked(host, &lists[..cut]);
     }
     if cut < lists.len() {
         static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -481,9 +474,13 @@ pub(crate) fn release_held(all: bool) {
                                     order.iter().map(|&i| lists[i].host()).collect();
                                 match crate::host::host() {
                                     Some(host) => {
+                                        for &i in &order {
+                                            lists[i].allocator_started();
+                                        }
                                         host.execute(&runs);
                                         true
                                     }
+                                    None if crate::list::allocator_tracking() => crate::list::allocator_fault("tracked held submission lost its host"),
                                     None => false,
                                 }
                             };
@@ -685,6 +682,9 @@ extern "system" fn release(this: This) -> u32 {
 /// that waits for a fence keeps them until the fence is reached.
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
+        if count != 0 && crate::list::allocator_tracking() {
+            crate::list::allocator_fault("nonempty submission has no list array");
+        }
         return;
     }
     let _called = crate::timeline::span("the title's ExecuteCommandLists");
@@ -694,6 +694,10 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        crate::list::require_distinct_lists(lists);
+        if count != 0 && crate::list::allocator_tracking() && this.is_null() {
+            crate::list::allocator_fault("tracked submission has no title queue");
+        }
         if behind::on() && !this.is_null() {
             behind::submit(this, lists);
             return;
@@ -744,16 +748,15 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         if kept {
             return;
         }
-        let host_lists: Vec<_> = lists
-            .iter()
-            .filter_map(|&l| crate::list::host_list(l))
-            .collect();
-        host.execute(&host_lists);
+        crate::list::execute_tracked(host, lists);
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.
         release_held(false);
         return;
+    }
+    if count != 0 && crate::list::allocator_tracking() {
+        crate::list::allocator_fault("tracked submission has no host GPU");
     }
     let _ = this;
     static ONCE: AtomicBool = AtomicBool::new(false);
@@ -1539,8 +1542,8 @@ mod tests {
     fn newer_queues_have_their_methods_two_slots_later() {
         let (old, new) = (queue_table(false), queue_table(true));
         assert_eq!(old[10], new[10]); // submission stays at 0x50
-        assert_eq!(old[14], new[16]); // signal 0x70 → 0x80
-        assert_eq!(old[30], new[32]); // present 0xf0 → 0x100
+        assert_eq!(old[14], new[16]); // signal 0x70 â†’ 0x80
+        assert_eq!(old[30], new[32]); // present 0xf0 â†’ 0x100
         assert_eq!(new[35], execute_x as *const ()); // 0x118
     }
 

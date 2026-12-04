@@ -119,6 +119,7 @@ unsafe fn block(
     mut wait: impl FnMut(usize, u32),
     block_size: impl FnOnce() -> u32,
     serial: impl FnOnce(usize) -> u32,
+    publish: impl FnOnce(usize, usize, usize),
     original: impl FnOnce() -> usize,
 ) -> Outcome {
     let Some(ctx) = l.checked_sub(offset).filter(|&p| p != 0) else {
@@ -168,6 +169,7 @@ unsafe fn block(
         }
         record
     };
+    publish(node, chain, allocator);
     unsafe {
         put(node + 0x48, chain);
         put(room_out, room);
@@ -189,16 +191,46 @@ fn run(p: &Path, l: usize, base_out: usize, room_out: usize) -> usize {
         let wait: Wait = std::mem::transmute(base + WAIT);
         let serial: Serial = std::mem::transmute(base + SERIAL);
         let orig: Original = std::mem::transmute(p.site.original());
+        let before = std::cell::RefCell::new(None);
         let result = block(
             l,
             p.offset,
             base_out,
             room_out,
             |ctx| select(ctx),
-            |a, s| wait(a, s),
+            |a, s| {
+                // With the separately gated selector, every old record
+                // already retired before unlink. Do not reset it again.
+                if !super::ring_provenance::active() {
+                    wait(a, s);
+                }
+            },
             || get32(base + BLOCK_SIZE),
-            |a| serial(a),
-            || orig(l, base_out, room_out),
+            |a| {
+                *before.borrow_mut() = super::ring_provenance::before_serial(l, a);
+                serial(a)
+            },
+            |node, record, allocator| {
+                if record == 0 {
+                    super::ring_provenance::initial_empty(node);
+                } else {
+                    super::ring_provenance::initial(
+                        l,
+                        node,
+                        record,
+                        allocator,
+                        get32(record + 0x10),
+                        before.borrow_mut().take(),
+                    );
+                }
+            },
+            || {
+                if super::ring_provenance::active() {
+                    0
+                } else {
+                    orig(l, base_out, room_out)
+                }
+            },
         );
         let (value, counter) = match result {
             Outcome::Selected(n) => (n, &p.selected),
@@ -208,6 +240,10 @@ fn run(p: &Path, l: usize, base_out: usize, room_out: usize) -> usize {
         counter.fetch_add(1, Relaxed);
         value
     }
+}
+
+pub(super) fn installed_both() -> bool {
+    G.stats.installed.load(Relaxed) && C.stats.installed.load(Relaxed)
 }
 extern "win64" fn graphics(l: usize, b: usize, r: usize) -> usize {
     run(&GP, l, b, r)
@@ -281,6 +317,7 @@ mod tests {
             let mut first = [last.as_mut_ptr() as usize, 0xAAAA, 5];
             node[2] = start;
             node[9] = first.as_mut_ptr() as usize;
+            let first_at = first.as_mut_ptr() as usize;
             let mut out_base = 0x11usize;
             let mut out_room = 0x22usize;
             let b = &mut out_base as *mut usize as usize;
@@ -302,7 +339,7 @@ mod tests {
                     |a, s| {
                         assert_eq!(get(b), 0x11);
                         assert_eq!(get(r), 0x22);
-                        assert_eq!(get(n + 0x48), first.as_mut_ptr() as usize);
+                        assert_eq!(get(n + 0x48), first_at);
                         match (a, s) {
                             (0xAAAA, 5) => events.borrow_mut().push("wait1"),
                             (0xBBBB, 7) => events.borrow_mut().push("wait2"),
@@ -322,13 +359,18 @@ mod tests {
                         events.borrow_mut().push("serial");
                         9
                     },
+                    |node, record, allocator| {
+                        assert_eq!((node, record, allocator), (n, start + 104, 0xCCCC));
+                        assert_eq!(get(n + 0x48), first_at);
+                        events.borrow_mut().push("publish");
+                    },
                     || panic!("original"),
                 )
             };
             assert_eq!(got, Outcome::Selected(n));
             assert_eq!(
                 *events.borrow(),
-                ["select", "wait1", "wait2", "size", "serial"]
+                ["select", "wait1", "wait2", "size", "serial", "publish"]
             );
             assert_eq!((out_base, out_room), (start, 104));
             assert_eq!(&memory[13..], &[0, 0xCCCC, 0xC5C5C5C5_00000009]);
@@ -365,6 +407,7 @@ mod tests {
                 },
                 || 128,
                 |_| panic!("no allocator"),
+                |_, _, _| {},
                 || panic!("original"),
             )
         };
@@ -394,6 +437,7 @@ mod tests {
                 |a, s| assert_eq!((a, s), (0xAAA, 13)),
                 || 128,
                 |_| panic!("no allocator"),
+                |_, record, allocator| assert_eq!((record, allocator), (0, 0)),
                 || panic!("original"),
             )
         };
@@ -418,6 +462,7 @@ mod tests {
                 |_, _| panic!("wait"),
                 || panic!("size"),
                 |_| panic!("serial"),
+                |_, _, _| panic!("publish"),
                 || panic!("original"),
             )
         };
@@ -445,6 +490,7 @@ mod tests {
                     |_, _| panic!("wait"),
                     || panic!("size"),
                     |_| panic!("serial"),
+                    |_, _, _| panic!("publish"),
                     || 0x1234,
                 )
             };

@@ -2873,6 +2873,9 @@ struct Deferred {
     /// Dedicated native CBV copies end in COMMON, including when this
     /// recording is submitted more than once in the same execute group.
     native_constants: Vec<ID3D12Resource>,
+    /// An external command producer may have one-shot side effects that
+    /// cannot be reconstructed from the recorded D3D12 commands.
+    one_shot: bool,
     uploads: Vec<ID3D12Resource>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     plane_uploads: Vec<(Chunk, u64)>,
@@ -3054,6 +3057,27 @@ impl Deferred {
         }
     }
 
+    /// A closed list can run again only if all its submission-time
+    /// effects are repeatable. Opaque callbacks, staging/placed copies
+    /// and writes back to title memory require a separate replay contract.
+    fn synchronous_replayable(&self) -> bool {
+        !self.one_shot
+            && self.copies.iter().all(|step| matches!(step,
+                Step::Fill(..) | Step::Refresh(..) | Step::GpuWrite(..)))
+            && self.prelude_uploads.is_empty()
+            && self.reserved_writes.is_empty()
+            && self.reserved_preludes.is_empty()
+            && self.private_spans.is_empty()
+            && self.sparse_descriptor_pins.is_empty()
+            && self.before_submit.is_empty()
+            && self.after_submit.is_empty()
+            && self.recorded_host_writes.is_empty()
+            && self.writes.is_empty()
+            && self.backs.is_empty()
+            && self.texture_backs.is_empty()
+            && self.back_wanted.is_empty()
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -3135,6 +3159,39 @@ impl Deferred {
     fn take_before_submit(&mut self) -> Vec<Box<dyn FnOnce() + Send>> {
         std::mem::take(&mut self.before_submit)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn allocator38_replay_checks_actual_deferred_steps() {
+    let mut deferred = Deferred::default();
+    assert!(deferred.synchronous_replayable());
+    deferred.copies.push(Step::Fill(0x1000,0x2000,16,None));
+    assert!(deferred.synchronous_replayable());
+    deferred.copies.push(Step::Copy(0x1000,0x2000,16));
+    assert!(!deferred.synchronous_replayable());
+    deferred.copies.pop();
+    deferred.copies.push(Step::Host(Box::new(|| {}),(0,0)));
+    assert!(!deferred.synchronous_replayable());
+    deferred.copies.pop();
+    deferred.copies.push(Step::Run(Box::new(|| {})));
+    assert!(!deferred.synchronous_replayable());
+    deferred.copies.pop();
+    deferred.writes.push((0x1000,crate::queue::Written::Value(1),8));
+    assert!(!deferred.synchronous_replayable());
+    deferred.writes.clear();
+    deferred.before_submit.push(Box::new(|| {}));
+    assert!(!deferred.synchronous_replayable());
+    deferred.before_submit.clear();
+    deferred.after_submit.push(Box::new(|_| {}));
+    assert!(!deferred.synchronous_replayable());
+    deferred.after_submit.clear();
+    deferred.private_spans.push(PrivateSpanToken { heap: 1, heap_id: 2, first: 0, count: 1, version: 3 });
+    assert!(!deferred.synchronous_replayable());
+    deferred.private_spans.clear();
+    deferred.one_shot = true;
+    assert!(!deferred.synchronous_replayable());
+    assert!(Deferred::default().synchronous_replayable());
 }
 
 impl Drop for Deferred {
@@ -3968,6 +4025,14 @@ struct Sent {
     texture_back_ranges: Vec<(usize, usize)>,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
+}
+
+/// Distinguish a synchronously completed submission from a successful
+/// send carrying an exact host-fence obligation. No absent return value
+/// can be mistaken for proof of completion.
+enum Submitted<'a> {
+    Completed,
+    Sent(std::sync::MutexGuard<'a, u64>, Sent),
 }
 
 /// A submission on the card that has not been waited for ([`late`]): its
@@ -6567,9 +6632,17 @@ impl Host {
         // In the order given: what tells the title the card is done.
         stage.next("landing: read-backs, telling the title");
         let mut last = 0;
-        let mut landed = Vec::new();
+        let mut landed: Vec<(Vec<crate::list::Detached>, Vec<usize>)> = Vec::new();
         let mut telling = std::time::Instant::now();
         for item in items {
+            // The Run's immediately following deferred writes may still
+            // touch title memory. Release its allocator only after those,
+            // and before the next flight or title fence signal.
+            if !matches!(&item, Late::Write(..)) {
+                if let Some((lists, _)) = landed.last_mut() {
+                    for detached in lists { detached.allocator_done(); }
+                }
+            }
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
@@ -6601,6 +6674,9 @@ impl Host {
                     telling
                 }
             };
+        }
+        if let Some((lists, _)) = landed.last_mut() {
+            for detached in lists { detached.allocator_done(); }
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
@@ -6793,11 +6869,15 @@ impl Host {
             // recording's confirmed GPU completion. In particular, repeated
             // list identities cannot share mutable upload snapshots.
             let _ = serial_occurrences(runs.iter().copied(), |run| {
-                let _ = self.submit(&[run], &[], false);
+                if !matches!(self.submit(&[run], &[], false), Submitted::Completed) {
+                    fail(format_args!("serialized host submission returned without completion"));
+                }
             });
             return;
         }
-        let _ = self.submit(runs, &[], false);
+        if !matches!(self.submit(runs, &[], false), Submitted::Completed) {
+            fail(format_args!("synchronous host submission returned without completion"));
+        }
     }
 
     /// Runs a closed internal upload-only host list synchronously without
@@ -6807,7 +6887,9 @@ impl Host {
     pub(crate) fn execute_sync_internal(&self, list: &HostList) {
         // Synchronous submission returns only after confirmed GPU completion;
         // a failed signal or wait follows the host's terminal failure path.
-        let _ = self.submit(&[list], &[], false);
+        if !matches!(self.submit(&[list], &[], false), Submitted::Completed) {
+            fail(format_args!("internal host submission returned without completion"));
+        }
     }
 
     /// A queue's submission with [`late`]: the host lists `lists`, taken
@@ -6822,7 +6904,7 @@ impl Host {
 
     /// [`Host::execute_late`] of parts of submissions in one: another begins
     /// at each place of `order` in `parts` ([`joins`]).
-    pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) -> Option<Landing> {
+    pub(crate) fn execute_parts(&self, mut lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) -> Option<Landing> {
         if order.is_empty() {
             if crate::queue::strict_wait_evidence() && !lists.is_empty() {
                 fail(format_args!("strict queue submission has owners but no actual execution order"));
@@ -6835,11 +6917,20 @@ impl Host {
             // Do not detach/recycle between repeated uses of one recording.
             // Synchronous submission settles older flights and confirms this
             // list's fence before preparing the next list's CPU reads.
-            let receipt = serial_occurrences(order.iter().map(|&i| lists[i].host()), |run| {
-                let mut receipt = None;
-                let _ = self.submit_with_landing(&[run], &[], false, Some(&mut receipt));
-                receipt
-            }).flatten();
+            let mut receipt = None;
+            // All tracked occurrences have distinct tickets. Complete each
+            // after its own synchronous fence and CPU effects, not at the
+            // start of a later occurrence or at group destruction.
+            for &i in &order {
+                lists[i].allocator_started();
+                let mut landed = None;
+                if !matches!(self.submit_with_landing(&[lists[i].host()], &[], false, Some(&mut landed)),
+                    Submitted::Completed) {
+                    fail(format_args!("serialized detached submission returned without completion"));
+                }
+                lists[i].allocator_done();
+                receipt = landed;
+            }
             crate::list::recycle(lists, &order);
             return receipt;
         }
@@ -6862,17 +6953,13 @@ impl Host {
     }
 
     fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) -> Option<Landing> {
+        for &i in &order { lists[i].allocator_started(); }
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             self.submit(&runs, parts, true)
         };
-        let Some((mut submitted, sent)) = sent else {
-            if crate::queue::strict_wait_evidence() {
-                fail(format_args!("strict queue submission has no genuine host send"));
-            }
-            // (Not reached: a submission sent ahead always comes back.)
-            crate::list::recycle(lists, &order);
-            return None;
+        let Submitted::Sent(mut submitted, sent) = sent else {
+            fail(format_args!("detached host submission returned without a fence obligation"));
         };
         let after = std::time::Instant::now();
         let told = !sent.writes.is_empty();
@@ -6890,6 +6977,15 @@ impl Host {
             );
             *flying += order.len();
             *target = *submitted;
+            // submit returned only after the host queue's Signal succeeded.
+            // The dedicated relay thread waits on that exact fence and
+            // lands the readbacks/writes without draining title queues.
+            // Other modes remain non-waitable until actual completion.
+            if relay() {
+                for &i in &order {
+                    lists[i].allocator_sent_to_relay();
+                }
+            }
             items.push(Late::Run(Flight {
                 number: sent.number,
                 fence: *target,
@@ -6932,8 +7028,8 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], &[], true) else {
-            return 0;
+        let Submitted::Sent(submitted, sent) = self.submit(&[list], &[], true) else {
+            fail(format_args!("owned host submission returned without a fence obligation"));
         };
         let number = sent.number;
         {
@@ -7089,8 +7185,13 @@ impl Host {
             }
             // In the order given: what tells the title the card is done.
             let mut last = 0;
-            let mut landed = Vec::new();
+            let mut landed: Vec<(Vec<crate::list::Detached>, Vec<usize>)> = Vec::new();
             for item in items {
+                if !matches!(&item, Late::Write(..)) {
+                    if let Some((lists, _)) = landed.last_mut() {
+                        for detached in lists { detached.allocator_done(); }
+                    }
+                }
                 match item {
                     Late::Run(mut flight) => {
                         last = flight.number;
@@ -7109,6 +7210,9 @@ impl Host {
                     Late::Signal(fence, value, receipt) => land_signal(fence, value, receipt),
                     Late::Complete(receipt) => receipt.complete(),
                 }
+            }
+            if let Some((lists, _)) = landed.last_mut() {
+                for detached in lists { detached.allocator_done(); }
             }
             if last > 0 {
                 FINISHED.store(last, Ordering::Release);
@@ -7171,11 +7275,11 @@ impl Host {
     /// `parts`: the lists of `runs` at which another part begins
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
-    fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+    fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Submitted<'a> {
         self.submit_with_landing(runs, parts, late, None)
     }
 
-    fn submit_with_landing<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool, synchronous_receipt: Option<&mut Option<Landing>>) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+    fn submit_with_landing<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool, synchronous_receipt: Option<&mut Option<Landing>>) -> Submitted<'a> {
         if crate::resource::native_title_used() {
             for (i, run) in runs.iter().enumerate() {
                 if let Some(step) = run.deferred().native_cpu_conflict() {
@@ -7570,7 +7674,7 @@ impl Host {
             };
             batch.give_back();
             working(was_working);
-            return Some((submitted, sent));
+            return Submitted::Sent(submitted, sent);
         }
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
@@ -7741,8 +7845,7 @@ impl Host {
         batch.give_back();
         working(was_working);
         // The synchronous route has confirmed its own fence and performed
-        // all CPU readbacks and bottom-of-pipe writes. Publish only that
-        // submission's receipt, never a sampled global completion counter.
+        // all CPU readbacks and bottom-of-pipe writes.
         if let Some(out) = synchronous_receipt
             && crate::queue::strict_wait_evidence()
         {
@@ -7750,7 +7853,7 @@ impl Host {
             receipt.complete();
             *out = Some(receipt);
         }
-        None
+        Submitted::Completed
     }
 
     /// With `VICTORY_D3D12_DRED`: the faulting address and the allocations
@@ -8559,6 +8662,20 @@ fn commit_aliasing_barrier(done: &std::sync::atomic::AtomicBool) {
 }
 
 impl HostList {
+    pub(crate) fn forbid_synchronous_replay(&self) {
+        if crate::list::allocator_tracking() {
+            self.deferred().one_shot = true;
+        }
+    }
+
+    /// Retain this exact recording until list Reset. A one-shot external
+    /// evaluation must never be re-executed as an ordinary command list.
+    pub(crate) fn synchronous_replayable(&self) -> bool {
+        self.upscale.load(Ordering::Relaxed) == 0
+            && self.hudless.load(Ordering::Relaxed) == 0
+            && self.deferred().synchronous_replayable()
+    }
+
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {

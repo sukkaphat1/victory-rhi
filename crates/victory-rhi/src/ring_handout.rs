@@ -36,6 +36,7 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static SELECTED: AtomicU64 = AtomicU64::new(0);
 static NO_NODE: AtomicU64 = AtomicU64::new(0);
 static FALLBACK: AtomicU64 = AtomicU64::new(0);
+static POOL_PROGRESS: AtomicU64 = AtomicU64::new(0);
 
 // These checked spans contain no image-base relocation. The original
 // lock/unlock and fence helpers remain callable.
@@ -108,6 +109,50 @@ impl Ring {
     /// index >= 2. The index counts visited nodes, not eligible nodes.
     /// The old list-serial chain at +0x48 remains for the original caller.
     unsafe fn handout(&self, ctx: usize, mut done: impl FnMut(u64) -> bool) -> usize {
+        unsafe { self.handout_guarded(ctx, |token| done(token), |_| true, |_| true) }
+    }
+    /// The two-node reserve governs node acquisition, not retirement of a
+    /// completed allocator epoch. When the class-zero pool is empty, use
+    /// the already-held original lock to return proven completed slots
+    /// from linked free nodes without acquiring or writing those nodes.
+    /// The caller must hold the original lock and validate the topology.
+    unsafe fn replenish_pool(
+        &self,
+        mut head: impl FnMut() -> super::ring_provenance::PoolHead,
+        mut done: impl FnMut(u64) -> bool,
+        mut retire: impl FnMut(usize) -> bool,
+    ) -> bool {
+        use super::ring_provenance::PoolHead;
+        if head() != PoolHead::Empty {
+            return false;
+        }
+        let mut p = unsafe { get(self.head + 8) };
+        for _ in 0..self.count {
+            if p == self.head {
+                break;
+            }
+            match head() {
+                PoolHead::Available => return true,
+                PoolHead::Unknown => return false,
+                PoolHead::Empty => {}
+            }
+            let token = unsafe { get(p + 0x18) } as u64;
+            if token != IN_USE && (token == FRESH || done(token)) {
+                // Exact retirement rechecks owner, refs, live pool,
+                // generation, complete chain and actual epoch completion.
+                let _ = retire(p);
+            }
+            p = unsafe { get(p + 8) };
+        }
+        head() == PoolHead::Available
+    }
+    unsafe fn handout_guarded(
+        &self,
+        ctx: usize,
+        mut done: impl FnMut(u64) -> bool,
+        mut eligible: impl FnMut(usize) -> bool,
+        mut retire: impl FnMut(usize) -> bool,
+    ) -> usize {
         let mut first = 0;
         let mut p = unsafe { get(self.head + 8) };
         for index in 0..self.count {
@@ -115,11 +160,24 @@ impl Ring {
                 return 0;
             }
             let token = unsafe { get(p + 0x18) } as u64;
-            if token != IN_USE && (token == FRESH || done(token)) {
+            if token != IN_USE && (token == FRESH || done(token)) && eligible(p) {
                 if first == 0 {
                     first = p;
                 }
                 if index >= 2 {
+                    // The guarded path has not unlinked or published any
+                    // node bytes. Retire the exact serial chain first.
+                    if !retire(first) {
+                        let rejected = first;
+                        first = 0;
+                        if p != rejected && retire(p) {
+                            first = p;
+                        }
+                        if first == 0 {
+                            p = unsafe { get(p + 8) };
+                            continue;
+                        }
+                    }
                     // The same original lock protects all list and node
                     // mutations. No extra reference or fence transition.
                     unsafe {
@@ -158,12 +216,119 @@ impl Drop for Locked {
     }
 }
 
+/// Independent pressure progress for a lazy publisher that had space in
+/// its current ring block but no free allocator. No pool-lifetime read
+/// guard may be held by this caller. Use the same original recursive CPU
+/// lock and checked topology as selection; never acquire or unlink a node.
+pub(super) fn replenish_for_lazy(class: super::ring_provenance::PoolClass) -> bool {
+    use super::ring_provenance::{self as provenance, PoolHead};
+    if !provenance::pressure_progress_enabled() || provenance::pool_head(class) != PoolHead::Empty {
+        return false;
+    }
+    let base = BASE.load(Relaxed);
+    if base == 0 {
+        return false;
+    }
+    unsafe {
+        let lock: Lock = std::mem::transmute(base + TAKE_LOCK);
+        let unlock: Lock = std::mem::transmute(base + DROP_LOCK);
+        let done: Done = std::mem::transmute(base + FENCE_DONE);
+        lock(base + LOCK);
+        let _guard = Locked {
+            addr: base + LOCK,
+            unlock,
+        };
+        let count = ((base + COUNT) as *const u32).read_unaligned() as usize;
+        let Some(ring) = Ring::new(base + HEAD, get(base + TABLE), count).filter(|r| r.validate())
+        else {
+            return false;
+        };
+        let progress = ring.replenish_pool(
+            || provenance::pool_head(class),
+            |token| done(token) != 0,
+            |at| provenance::retire_for_pool(at, class),
+        );
+        if progress {
+            POOL_PROGRESS.fetch_add(1, Relaxed);
+        }
+        progress
+    }
+}
+
+/// Take a snapshot of one real completion obligation while the free list
+/// is protected. Drop every original/pool/ledger lock before waiting.
+/// A recursive entry cannot release the caller's outer lock, so refuse
+/// that case rather than sleeping with the original lock still owned.
+pub(super) enum PoolLanding {
+    Allocator(victory_gpu::list::AllocatorLandingWait),
+    Fence(victory_gpu::FenceLandingWait),
+}
+impl PoolLanding {
+    pub(super) fn wait(self) -> bool {
+        match self {
+            Self::Allocator(wait) => wait.wait(),
+            Self::Fence(wait) => wait.wait(),
+        }
+    }
+}
+
+pub(super) fn landing_for_lazy(
+    class: super::ring_provenance::PoolClass,
+) -> Option<PoolLanding> {
+    use super::ring_provenance::{self as provenance, PoolHead};
+    if !provenance::pressure_progress_enabled() || provenance::pool_head(class) != PoolHead::Empty {
+        return None;
+    }
+    let base = BASE.load(Relaxed);
+    if base == 0 { return None; }
+    unsafe {
+        let lock: Lock = std::mem::transmute(base + TAKE_LOCK);
+        let unlock: Lock = std::mem::transmute(base + DROP_LOCK);
+        lock(base + LOCK);
+        let _guard = Locked { addr: base + LOCK, unlock };
+        // Original 0x4B40/0x4D9DAB0 own this recursive depth dword.
+        if ((base + LOCK + 0x10) as *const u32).read_unaligned() != 1 {
+            return None;
+        }
+        let count = ((base + COUNT) as *const u32).read_unaligned() as usize;
+        let ring = Ring::new(base + HEAD, get(base + TABLE), count).filter(|r| r.validate())?;
+        let mut p = get(ring.head + 8);
+        for _ in 0..ring.count {
+            if p == ring.head || provenance::pool_head(class) != PoolHead::Empty {
+                break;
+            }
+            // An unfinished token can become complete when this exact
+            // flight lands. Never wait on the token itself, and never
+            // use this scan to retire a node with an unfinished token.
+            let token = get(p + 0x18) as u64;
+            if token != IN_USE {
+                if let Some(wait) = provenance::landing_for_pool(p, class) {
+                    return Some(PoolLanding::Allocator(wait));
+                }
+                if token != FRESH {
+                    let done: Done = std::mem::transmute(base + FENCE_DONE);
+                    if done(token) == 0 {
+                        if let Some(wait) = provenance::fence_landing_for_pool(p, class, token) {
+                            return Some(PoolLanding::Fence(wait));
+                        }
+                    }
+                }
+            }
+            p = get(p + 8);
+        }
+        None
+    }
+}
+
 extern "win64" fn replace(ctx: usize) -> usize {
     let base = BASE.load(Relaxed);
     unsafe {
         let original: Original = std::mem::transmute(SITE.original());
         if ctx == 0 {
             FALLBACK.fetch_add(1, Relaxed);
+            if super::ring_provenance::active() {
+                return 0;
+            }
             return original(ctx);
         }
         let lock: Lock = std::mem::transmute(base + TAKE_LOCK);
@@ -179,7 +344,42 @@ extern "win64" fn replace(ctx: usize) -> usize {
         let count = ((base + COUNT) as *const u32).read_unaligned() as usize;
         let ring = Ring::new(base + HEAD, table, count);
         if let Some(ring) = ring.filter(|r| r.validate()) {
-            let node = ring.handout(ctx, |token| done(token) != 0);
+            if super::ring_provenance::pressure_progress_enabled() {
+                for class in super::ring_provenance::PoolClass::ALL {
+                    if super::ring_provenance::pool_head(class)
+                        == super::ring_provenance::PoolHead::Empty
+                        && ring.replenish_pool(
+                            || super::ring_provenance::pool_head(class),
+                            |token| done(token) != 0,
+                            |at| super::ring_provenance::retire_for_pool(at, class),
+                        )
+                        && super::ring_provenance::pool_head(class)
+                            == super::ring_provenance::PoolHead::Available
+                    {
+                        POOL_PROGRESS.fetch_add(1, Relaxed);
+                    }
+                }
+            }
+            let node = if super::ring_provenance::active() {
+                ring.handout_guarded(
+                    ctx,
+                    |token| done(token) != 0,
+                    |at| super::ring_provenance::eligible(at),
+                    |at| super::ring_provenance::retire_before_unlink(at),
+                )
+            } else if super::ring_provenance::enabled() {
+                ring.handout_guarded(
+                    ctx,
+                    |token| done(token) != 0,
+                    |at| {
+                        super::ring_provenance::observe_before_selection(at);
+                        true
+                    },
+                    |_| true,
+                )
+            } else {
+                ring.handout(ctx, |token| done(token) != 0)
+            };
             drop(guard);
             if node == 0 {
                 NO_NODE.fetch_add(1, Relaxed);
@@ -192,8 +392,16 @@ extern "win64" fn replace(ctx: usize) -> usize {
         // it acquires the same lock itself.
         drop(guard);
         FALLBACK.fetch_add(1, Relaxed);
-        original(ctx)
+        if super::ring_provenance::active() {
+            0
+        } else {
+            original(ctx)
+        }
     }
+}
+
+pub(super) fn installed() -> bool {
+    SITE.stats.installed.load(Relaxed)
 }
 
 pub(super) fn install(base: usize, size: usize) {
@@ -222,10 +430,11 @@ pub(super) fn install(base: usize, size: usize) {
 pub(super) fn summary() -> Option<String> {
     SITE.stats.installed.load(Relaxed).then(|| {
         format!(
-            "selected={} none={} original_fallback={}",
+            "selected={} none={} original_fallback={} pool_progress={}",
             SELECTED.load(Relaxed),
             NO_NODE.load(Relaxed),
-            FALLBACK.load(Relaxed)
+            FALLBACK.load(Relaxed),
+            POOL_PROGRESS.load(Relaxed)
         )
     })
 }
@@ -392,5 +601,121 @@ mod tests {
                 .unwrap();
         assert_eq!(plan.patch.len(), 5);
         assert!(plan.stub.len() >= 19);
+    }
+    #[test]
+    fn serial40_failed_retirement_never_unlinks_or_updates_node() {
+        let mut f = Fixture::new(&[FRESH, FRESH, FRESH, FRESH]);
+        let ring = f.ring();
+        let before = f.nodes.clone();
+        let head = *f.head;
+        let mut attempted = Vec::new();
+        let got = unsafe {
+            ring.handout_guarded(
+                3,
+                |_| false,
+                |_| true,
+                |at| {
+                    attempted.push(at);
+                    assert_eq!(get(at + 0x48), 0x1234);
+                    false
+                },
+            )
+        };
+        assert_eq!(got, 0);
+        assert!(!attempted.is_empty());
+        assert_eq!(f.nodes, before);
+        assert_eq!(*f.head, head);
+        assert!(unsafe { ring.validate() });
+    }
+    #[test]
+    fn serial40_successful_retirement_precedes_unlink() {
+        let mut f = Fixture::new(&[FRESH, IN_USE, FRESH, FRESH]);
+        let ring = f.ring();
+        let got = unsafe {
+            ring.handout_guarded(
+                7,
+                |_| false,
+                |_| true,
+                |at| {
+                    assert_eq!(at, ring.table);
+                    assert_eq!(get(at), ring.head);
+                    assert_eq!(get(at + 0x40), 0xEEEE);
+                    assert_eq!(get(at + 0x48), 0x1234);
+                    assert_eq!(get(at + 0x20), 0xFFFFFFFF_00000007);
+                    true
+                },
+            )
+        };
+        assert_eq!(got, ring.table);
+        assert_eq!(f.nodes[0][8], 7);
+        assert_eq!(f.nodes[0][9], 0x1234);
+        assert!(unsafe { ring.validate() });
+    }
+
+    #[test]
+    fn pressure44_reclaims_slot_from_reserve_without_unlink() {
+        use super::super::ring_provenance::PoolHead;
+        use std::cell::Cell;
+        let mut f = Fixture::new(&[9, FRESH]);
+        let ring = f.ring();
+        let before = f.nodes.clone();
+        let head = *f.head;
+        let empty = Cell::new(true);
+        assert!(unsafe {
+            ring.replenish_pool(
+                || {
+                    if empty.get() {
+                        PoolHead::Empty
+                    } else {
+                        PoolHead::Available
+                    }
+                },
+                |token| token == 9,
+                |at| {
+                    assert_eq!(at, ring.table);
+                    empty.set(false);
+                    true
+                },
+            )
+        });
+        assert_eq!(f.nodes, before);
+        assert_eq!(*f.head, head);
+        assert_eq!(unsafe { ring.handout(1, |_| true) }, 0);
+    }
+
+    #[test]
+    fn pressure44_skips_busy_unknown_and_failed_completion() {
+        use super::super::ring_provenance::PoolHead;
+        let mut f = Fixture::new(&[IN_USE, 17, 19, FRESH]);
+        let ring = f.ring();
+        let before = f.nodes.clone();
+        let mut polled = Vec::new();
+        let mut attempted = Vec::new();
+        assert!(!unsafe {
+            ring.replenish_pool(
+                || PoolHead::Empty,
+                |token| {
+                    polled.push(token);
+                    token == 19
+                },
+                |at| {
+                    attempted.push(at);
+                    false
+                },
+            )
+        });
+        assert_eq!(polled, [17, 19]);
+        assert_eq!(
+            attempted,
+            [ring.table + 2 * STRIDE, ring.table + 3 * STRIDE]
+        );
+        assert_eq!(f.nodes, before);
+        assert!(!unsafe {
+            ring.replenish_pool(
+                || PoolHead::Unknown,
+                |_| panic!("pool not empty"),
+                |_| panic!("pool not empty"),
+            )
+        });
     }
 }
