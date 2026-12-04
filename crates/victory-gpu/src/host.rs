@@ -7267,6 +7267,7 @@ impl Host {
                     this_submission - 1, FINISHED.load(Ordering::Acquire)) {
                 Some(SettledPrivateSubmission { _locked_fence: &*submitted,
                     pressure_relief_left: std::cell::Cell::new(64 << 20),
+                    pressure_attempts_left: std::cell::Cell::new(16),
                     committed_heap_trim_left: std::cell::Cell::new(2),
                     required_staging_growth_left: std::cell::Cell::new(64 << 20),
                     host_recovery_used: std::cell::Cell::new(false) })
@@ -7955,14 +7956,15 @@ const FALLBACK_SRV: u32 = 0x40 | 0x80;
 pub(crate) struct SettledPrivateSubmission<'a> {
     _locked_fence: &'a u64,
     pressure_relief_left: std::cell::Cell<u64>,
+    pressure_attempts_left: std::cell::Cell<u8>,
     committed_heap_trim_left: std::cell::Cell<usize>,
     required_staging_growth_left: std::cell::Cell<u64>,
     host_recovery_used: std::cell::Cell<bool>,
 }
 
 impl SettledPrivateSubmission<'_> {
-    pub(crate) fn claim_pressure_relief(&self, bytes: u64) -> u64 {
-        claim_pressure_bytes(&self.pressure_relief_left, bytes)
+    pub(crate) fn claim_pressure_relief(&self, bytes: u64) -> Option<PressureReliefAllowance<'_>> {
+        PressureReliefAllowance::claim(&self.pressure_relief_left, &self.pressure_attempts_left, bytes)
     }
     pub(crate) fn claim_committed_heap_trim(&self, heaps: usize) -> usize {
         claim_committed_heap_trim(&self.committed_heap_trim_left, heaps)
@@ -8073,6 +8075,74 @@ fn claim_pressure_bytes(left: &std::cell::Cell<u64>, bytes: u64) -> u64 {
     let grant = wanted.min(left.get());
     left.set(left.get() - grant);
     grant
+}
+
+/// Reserve bounded issuance capacity for one recovery scan. Return
+/// unused allowance on every exit, but never refund issued operations,
+/// including timeout and uncertain submission. An independent attempt
+/// counter bounds scans even when no candidate can be issued.
+pub(crate) struct PressureReliefAllowance<'a> {
+    left: &'a std::cell::Cell<u64>,
+    remaining: u64,
+}
+
+impl<'a> PressureReliefAllowance<'a> {
+    fn claim(left: &'a std::cell::Cell<u64>, attempts: &std::cell::Cell<u8>, bytes: u64) -> Option<Self> {
+        if attempts.get() == 0 { return None; }
+        let remaining = claim_pressure_bytes(left, bytes);
+        if remaining == 0 { return None; }
+        attempts.set(attempts.get() - 1);
+        Some(Self { left, remaining })
+    }
+
+    pub(crate) fn remaining(&self) -> u64 { self.remaining }
+
+    pub(crate) fn issued(&mut self, bytes: u64) -> bool {
+        if bytes == 0 || bytes > self.remaining {
+            self.uncertain();
+            return false;
+        }
+        self.remaining -= bytes;
+        true
+    }
+
+    pub(crate) fn uncertain(&mut self) { self.remaining = 0; }
+}
+
+impl Drop for PressureReliefAllowance<'_> {
+    fn drop(&mut self) {
+        self.left.set(self.left.get().checked_add(self.remaining).expect("pressure allowance"));
+    }
+}
+
+#[test]
+fn cpu_b114_pressure_allowance_refunds_only_unissued_work_and_bounds_scans() {
+    use std::cell::Cell;
+    let left = Cell::new(64 << 20);
+    let attempts = Cell::new(16);
+    {
+        let mut allowance = PressureReliefAllowance::claim(&left, &attempts, 16 << 20).unwrap();
+        assert_eq!(left.get(), 48 << 20);
+        assert!(allowance.issued(4 << 20));
+        assert_eq!(allowance.remaining(), 12 << 20);
+    }
+    assert_eq!(left.get(), 60 << 20);
+    {
+        let mut allowance = PressureReliefAllowance::claim(&left, &attempts, 16 << 20).unwrap();
+        allowance.uncertain();
+    }
+    assert_eq!(left.get(), 44 << 20);
+    {
+        let mut allowance = PressureReliefAllowance::claim(&left, &attempts, 1).unwrap();
+        assert!(!allowance.issued(5 << 20));
+    }
+    assert_eq!(left.get(), 40 << 20);
+    for _ in 0..13 {
+        drop(PressureReliefAllowance::claim(&left, &attempts, 1).unwrap());
+    }
+    assert_eq!(left.get(), 40 << 20);
+    assert_eq!(attempts.get(), 0);
+    assert!(PressureReliefAllowance::claim(&left, &attempts, 1).is_none());
 }
 
 #[test]

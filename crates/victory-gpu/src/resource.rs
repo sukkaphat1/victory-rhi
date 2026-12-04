@@ -5932,8 +5932,7 @@ pub(crate) fn relieve_required_pressure(resource: This, target: &std::sync::Arc<
     const SCAN: usize = 256;
     const PROOFS: usize = 8;
     static FROM: AtomicUsize = AtomicUsize::new(0);
-    let mut remaining = proof.claim_pressure_relief(bytes);
-    if remaining == 0 { return Refused; }
+    let Some(mut allowance) = proof.claim_pressure_relief(bytes) else { return Refused; };
     let since = crate::tiles::retirement_credit();
     // Collect a previously issued, now landed return before evicting more.
     if crate::tiles::reclaim_required_retirements(since, std::time::Duration::ZERO) {
@@ -5944,9 +5943,9 @@ pub(crate) fn relieve_required_pressure(resource: This, target: &std::sync::Arc<
     // cap. Wait for this exact target's mapping to land before retry.
     let mut self_reclaimed = false;
     let mut wait_spent = std::time::Duration::ZERO;
-    match issue_required_self_relief(resource, target, requested, remaining, proof) {
+    match issue_required_self_relief(resource, target, requested, allowance.remaining(), proof) {
         crate::tiles::ActiveEviction::Queued { bytes, receipt, .. } => {
-            remaining = remaining.saturating_sub(bytes);
+            if !allowance.issued(bytes) { return Uncertain; }
             let Some(tiled) = &target.tiled else { return Uncertain; };
             let began = std::time::Instant::now();
             match tiled.reclaim_required_self(&receipt, std::time::Duration::from_millis(16)) {
@@ -5959,9 +5958,12 @@ pub(crate) fn relieve_required_pressure(resource: This, target: &std::sync::Arc<
             wait_spent = began.elapsed();
         }
         crate::tiles::ActiveEviction::Refused => {}
-        crate::tiles::ActiveEviction::Uncertain => return Uncertain,
+        crate::tiles::ActiveEviction::Uncertain => {
+            allowance.uncertain();
+            return Uncertain;
+        }
     }
-    if remaining == 0 { return if self_reclaimed { Reclaimed } else { Refused }; }
+    if allowance.remaining() == 0 { return if self_reclaimed { Reclaimed } else { Refused }; }
     let Ok(all) = TEXTURES.try_lock() else {
         return if self_reclaimed { Reclaimed } else { Refused };
     };
@@ -6000,7 +6002,7 @@ pub(crate) fn relieve_required_pressure(resource: This, target: &std::sync::Arc<
     let mut receipts = Vec::new();
     let mut proofs = 0;
     for pin in candidates {
-        if remaining == 0 || proofs == PROOFS { break; }
+        if allowance.remaining() == 0 || proofs == PROOFS { break; }
         let this = pin.resource();
         let r = self::resource(this);
         let Some((sparse, fallback)) = sparse_work_generations(r) else { continue; };
@@ -6027,28 +6029,34 @@ pub(crate) fn relieve_required_pressure(resource: This, target: &std::sync::Arc<
             let Some(tiled) = &sparse.0.tiled else { continue; };
             // Non-waiting issue; the tile owner excludes every live read,
             // pending demand, write, reservation and inseparable sibling.
-            tiled.evict_required_pressure(&sparse.0.texture, source, remaining, proof)
+            tiled.evict_required_pressure(&sparse.0.texture, source, allowance.remaining(), proof)
         };
         match result {
             crate::tiles::ActiveEviction::Queued { bytes, receipt, .. } => {
                 // Issued bytes limit work only, never grant allocation credit.
-                remaining = remaining.saturating_sub(bytes);
+                if !allowance.issued(bytes) { return Uncertain; }
                 receipts.push(receipt);
             }
             crate::tiles::ActiveEviction::Refused => {}
-            crate::tiles::ActiveEviction::Uncertain => return Uncertain,
+            crate::tiles::ActiveEviction::Uncertain => {
+                allowance.uncertain();
+                return Uncertain;
+            }
         }
     }
     for pin in sole_candidates {
-        if remaining == 0 || proofs == PROOFS { break; }
+        if allowance.remaining() == 0 || proofs == PROOFS { break; }
         proofs += 1;
-        match issue_required_sole_victim(pin.resource(), exclude_serial, remaining, proof, false) {
+        match issue_required_sole_victim(pin.resource(), exclude_serial, allowance.remaining(), proof, false) {
             crate::tiles::ActiveEviction::Queued { bytes, receipt, .. } => {
-                remaining = remaining.saturating_sub(bytes);
+                if !allowance.issued(bytes) { return Uncertain; }
                 receipts.push(receipt);
             }
             crate::tiles::ActiveEviction::Refused => {}
-            crate::tiles::ActiveEviction::Uncertain => return Uncertain,
+            crate::tiles::ActiveEviction::Uncertain => {
+                allowance.uncertain();
+                return Uncertain;
+            }
         }
     }
     // No registry, resource, claim or tile lock spans the bounded wait.

@@ -266,3 +266,13 @@ reconstruction check uses fresh host commit headroom for the rounded
 worst-case upload rather than refusing merely because a failed heap
 allocation started the speculative cooldown. This does not promise
 future commit or physical tile availability; all existing gates remain.
+
+B114 separates the mandatory recovery issuance budget from the scan
+budget. An occurrence still permits at most 64 MiB of newly issued
+retirement work and at most sixteen recovery scans. A scan reserves
+its rounded allowance, charges only exact newly issued retirement
+bytes, and returns unused allowance when it finishes. A mapping issue
+with uncertain size or completion forfeits its remaining allowance.
+An already issued operation that times out is not refunded. No scan
+or timeout can turn the reserved allowance into allocation credit;
+the same exact fence/receipt and fresh allocation checks remain.

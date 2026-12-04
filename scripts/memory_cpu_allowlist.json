@@ -55,6 +55,7 @@
                       "draw::thin_address22_same_raw_address_rebind_changes_owner_identity",
                       "fence::tests::wait47_delayed_fence_owns_exact_object_until_landing",
                       "host::cpu_b107_required_host_relief_resamples_and_is_once_per_occurrence",
+                      "host::cpu_b114_pressure_allowance_refunds_only_unissued_work_and_bounds_scans",
                       "host::cpu_b89_private_refresh_requires_fence_and_landing",
                       "host::cpu_b91_required_pressure_relief_is_bounded_per_occurrence",
                       "host::cpu_b95_required_pressure_can_exchange_large_indivisible_groups",
