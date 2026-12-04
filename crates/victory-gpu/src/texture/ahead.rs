@@ -156,7 +156,7 @@ fn private_copy_requested() -> bool {
 /// reserved_source_levels, across every array slice. A console packed
 /// tail is one source block; changing any of it marks every sibling.
 /// No claim is made from geometry or a partially captured chain.
-fn private_source_levels(layout: &victory_formats::texture::Layout, read: &[u8])
+pub(super) fn private_source_levels(layout: &victory_formats::texture::Layout, read: &[u8])
     -> Option<Box<[super::Digest; 16]>> {
     if read.len() as u64 != layout.size { return None; }
     private_level_blocks(layout, super::mip_mask(layout.mips.len())?, [0, u64::MAX],
@@ -1030,7 +1030,7 @@ fn restore_charge_limit(required: bool) -> u64 {
 /// reconstruction fits the existing mandatory transfer contract.
 /// This proves the geometry and bounded work, not future availability.
 pub(crate) fn sole_victim_reconstruction_bounded(copy: &HostTexture) -> bool {
-    if INITIAL_DISABLED.load(Acquire) || !crate::residency::allow_staging_growth(false) { return false; }
+    if INITIAL_DISABLED.load(Acquire) { return false; }
     let (Some(tiled), Some(staging)) = (&copy.tiled, &copy.sparse_source) else { return false; };
     let all = tiled.every_level();
     let Some((coverage, native)) = tiled.private_coverage(all) else { return false; };
@@ -1038,6 +1038,12 @@ pub(crate) fn sole_victim_reconstruction_bounded(copy: &HostTexture) -> bool {
     coverage == all && staging.serial == copy.serial
         && sole_restore_cost_bounded(staging.read as u64, native, upload.bytes,
             restore_charge_limit(true))
+        // A tile-heap OOM now starts the speculative growth cooldown.
+        // Do not let that cooldown alone forbid reclaiming a sole owner
+        // during mandatory recovery. Require a fresh host commit sample
+        // for its worst-case required upload instead.
+        && upload.bytes.checked_add(65535).map(|n| n & !65535)
+            .is_some_and(crate::residency::required_staging_room)
 }
 
 fn sole_restore_cost_bounded(source: u64, native: u64, upload: u64, limit: u64) -> bool {

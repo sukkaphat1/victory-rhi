@@ -2000,6 +2000,49 @@ struct ResidentSnapshot {
     reusable: bool,
 }
 
+/// Source bytes observed for one exact native identity. This is not
+/// physical coverage or an eviction authorization until compared under
+/// that owner's lock immediately before the retirement operation.
+pub(crate) struct EvictionSource {
+    native: usize,
+    digest: crate::texture::Digest,
+    levels: Option<Box<[crate::texture::Digest; 16]>>,
+}
+
+fn recoverable_source_groups(sampleable: u32, full_match: bool,
+    prior: Option<&[crate::texture::Digest; 16]>,
+    current: Option<&[crate::texture::Digest; 16]>) -> u32 {
+    if full_match { return sampleable; }
+    let (Some(prior), Some(current)) = (prior, current) else { return 0; };
+    prior.iter().zip(current).enumerate().fold(0, |mask, (mip, (a, b))|
+        if a == b { mask | (sampleable & (1 << mip)) } else { mask })
+}
+
+#[test]
+fn cpu_b113_eviction_source_only_authorizes_unchanged_completed_groups() {
+    let original = [crate::texture::digest(b"old"); 16];
+    let mut current = original;
+    current[0] = crate::texture::digest(b"changed");
+    current[3] = crate::texture::digest(b"changed tail");
+    assert_eq!(recoverable_source_groups(0b11111, false, Some(&original), Some(&current)), 0b10110);
+    assert_eq!(recoverable_source_groups(0b10110, true, None, None), 0b10110);
+    assert_eq!(recoverable_source_groups(0b11111, false, Some(&original), None), 0);
+    assert_eq!(recoverable_source_groups(0b11111, false, None, Some(&current)), 0);
+    assert_eq!(recoverable_source_groups(0, false, Some(&original), Some(&current)), 0);
+    // Fine group 0 changed, 1 is protected by a descriptor; native
+    // packed group 3/4 is indivisible even if only one sibling changed.
+    let groups = active_groups(&[8, 4, 2], 1, 5, 1,
+        0b11111, 0b11111, 0b11111,
+        recoverable_source_groups(0b11111, false, Some(&original), Some(&current)),
+        0b00010, 16*TILE);
+    assert_eq!(groups, vec![(2, 0b00100)]);
+    // An old capture must not authorize a newly refreshed mip whose
+    // current native content is different from the captured source.
+    let mut newer = original;
+    newer[2] = crate::texture::digest(b"new upload");
+    assert_eq!(recoverable_source_groups(0b00100, false, Some(&newer), Some(&current)), 0);
+}
+
 impl ResidentSnapshot {
     fn reusable(self, held: u32, mapped: u32, digest: crate::texture::Digest, initialized: u32, finished: u64, gpu_written: bool) -> bool {
         self.reusable && !gpu_written && held != 0 && held & !mapped == 0
@@ -2970,6 +3013,11 @@ impl Tiled {
             finished, given.gpu_written)
     }
 
+    pub(crate) fn eviction_source(&self, digest: crate::texture::Digest,
+        levels: Option<Box<[crate::texture::Digest; 16]>>) -> EvictionSource {
+        EvictionSource { native: self.native, digest, levels }
+    }
+
     pub(crate) fn has_private_level_proof(&self) -> bool {
         self.given.lock().unwrap_or_else(|e| e.into_inner()).private_levels.is_some()
     }
@@ -3136,13 +3184,13 @@ impl Tiled {
     /// the actual source before a new consumer is recorded. Do not call
     /// this merely because the resource has a low Arc reference count.
     pub(crate) fn evict_active(&self, texture: &ID3D12Resource,
-        recoverable: u32, max_bytes: u64) -> ActiveEviction {
+        source: EvictionSource, max_bytes: u64) -> ActiveEviction {
         if !virtual_streaming() || !crate::descriptor::host::reserved_view_admission() {
             return ActiveEviction::Refused;
         }
         let mut budget = ACTIVE_EVICT_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
         let max_bytes = max_bytes.min(*budget);
-        let result = self.evict_active_inner(texture, recoverable, max_bytes, 0, false);
+        let result = self.evict_active_inner(texture, source, max_bytes, 0, false);
         match &result {
             ActiveEviction::Queued { bytes, .. } => *budget -= *bytes,
             ActiveEviction::Uncertain => *budget = 0,
@@ -3155,14 +3203,14 @@ impl Tiled {
     /// budget as paired retirement, but only at a settled private
     /// occurrence and with all source and future restore proofs.
     pub(crate) fn evict_active_sole(&self, texture: &ID3D12Resource,
-        recoverable: u32, coarsest: u32, max_bytes: u64,
+        source: EvictionSource, coarsest: u32, max_bytes: u64,
         _proof: &crate::host::SettledPrivateSubmission<'_>) -> ActiveEviction {
         if coarsest.count_ones() != 1 || coarsest & !self.every_level() != 0
             || !sparse_policy_enabled() || !native_mapping_idle(self.native) {
             return ActiveEviction::Refused;
         }
         let mut budget = ACTIVE_EVICT_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
-        let result = self.evict_active_inner(texture, recoverable,
+        let result = self.evict_active_inner(texture, source,
             max_bytes.min(*budget), coarsest, true);
         match &result {
             ActiveEviction::Queued { bytes, .. } => *budget = budget.saturating_sub(*bytes),
@@ -3177,13 +3225,13 @@ impl Tiled {
     /// not request eviction. Caller owns the settled submission proof
     /// and spends its separate pressure-relief allowance.
     pub(crate) fn evict_required_pressure(&self, texture: &ID3D12Resource,
-        recoverable: u32, max_bytes: u64,
+        source: EvictionSource, max_bytes: u64,
         _proof: &crate::host::SettledPrivateSubmission<'_>) -> ActiveEviction {
         if !virtual_streaming() || !crate::descriptor::host::reserved_view_admission() {
             return ActiveEviction::Refused;
         }
         let mut budget = ACTIVE_EVICT_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
-        let result = self.evict_active_inner(texture, recoverable, max_bytes.min(ACTIVE_EVICT_LIMIT), 0, false);
+        let result = self.evict_active_inner(texture, source, max_bytes.min(ACTIVE_EVICT_LIMIT), 0, false);
         match &result {
             ActiveEviction::Queued { bytes, .. } => *budget = budget.saturating_sub(*bytes),
             ActiveEviction::Uncertain => *budget = 0,
@@ -3197,13 +3245,13 @@ impl Tiled {
     /// future read lease and the coarsest group; never evict a group
     /// needed by this occurrence, even if the request is still pending.
     pub(crate) fn evict_required_self(&self, texture: &ID3D12Resource,
-        recoverable: u32, requested: u32, max_bytes: u64,
+        source: EvictionSource, requested: u32, max_bytes: u64,
         _proof: &crate::host::SettledPrivateSubmission<'_>) -> ActiveEviction {
         if requested == 0 || requested & !self.every_level() != 0
             || !virtual_streaming() || !crate::descriptor::host::reserved_view_admission()
             || !native_mapping_idle(self.native) { return ActiveEviction::Refused; }
         let mut budget = ACTIVE_EVICT_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
-        let result = self.evict_active_inner(texture, recoverable, max_bytes.min(ACTIVE_EVICT_LIMIT), requested, false);
+        let result = self.evict_active_inner(texture, source, max_bytes.min(ACTIVE_EVICT_LIMIT), requested, false);
         match &result {
             ActiveEviction::Queued { bytes, .. } => *budget = budget.saturating_sub(*bytes),
             ActiveEviction::Uncertain => *budget = 0,
@@ -3242,8 +3290,8 @@ impl Tiled {
     }
 
     fn evict_active_inner(&self, texture: &ID3D12Resource,
-        recoverable: u32, max_bytes: u64, protected_extra: u32, idle_only: bool) -> ActiveEviction {
-        if max_bytes == 0 { return ActiveEviction::Refused; }
+        source: EvictionSource, max_bytes: u64, protected_extra: u32, idle_only: bool) -> ActiveEviction {
+        if max_bytes == 0 || source.native != self.native { return ActiveEviction::Refused; }
         let Some(host) = crate::host::host_made() else { return ActiveEviction::Refused; };
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         if given.failed { return ActiveEviction::Uncertain; }
@@ -3255,11 +3303,14 @@ impl Tiled {
         let (Some(snapshot), Some(fence)) = (given.snapshot, &given.upload_fence) else {
             return ActiveEviction::Refused;
         };
+        if snapshot.source_held != self.every_level() { return ActiveEviction::Refused; }
         let finished = unsafe { fence.GetCompletedValue() };
         if !mapping_landed(finished, snapshot.after) { return ActiveEviction::Refused; }
         let initialized = given.initialized.completed(finished);
         let mapped = self.every_level() & !self.without_locked(&given, self.every_level());
         let sampleable = snapshot.sampleable(mapped, initialized, finished, given.gpu_written);
+        let recoverable = recoverable_source_groups(sampleable, snapshot.digest == source.digest,
+            given.private_levels.as_deref(), source.levels.as_deref());
         let protected = self.card.load(Ordering::Relaxed) | self.claimed.load(Ordering::Relaxed)
             | given.pins.mask() | given.pending_pins.mask() | protected_extra;
         let groups = active_groups(&self.standard, self.packed, self.levels, self.layers,

@@ -5682,8 +5682,7 @@ pub(crate) fn evict_active_sparse() {
         // Capture outside the identity lock: source validation may enter
         // descriptor/watch locks. Our clone and guest pin keep both owners
         // alive while no residency change is made.
-        let recoverable = crate::texture::recoverable_sparse_mask(this, &sparse.0);
-        if recoverable == 0 { continue; }
+        let Some(source) = crate::texture::capture_eviction_source(this, &sparse.0) else { continue; };
         let Ok(made) = r.host.made.try_lock() else { continue; };
         let Ok(ordinary) = r.host.ordinary.try_lock() else { continue; };
         if !made.as_ref().is_some_and(|(current, _)| std::sync::Arc::ptr_eq(current, &sparse.0))
@@ -5693,7 +5692,7 @@ pub(crate) fn evict_active_sparse() {
             continue;
         }
         let Some(tiled) = &sparse.0.tiled else { continue; };
-        match tiled.evict_active(&sparse.0.texture, recoverable, remaining) {
+        match tiled.evict_active(&sparse.0.texture, source, remaining) {
             crate::tiles::ActiveEviction::Queued { bytes, .. } => {
                 remaining = remaining.saturating_sub(bytes);
                 // The sparse snapshot owns its own geometry and coverage;
@@ -5769,8 +5768,7 @@ fn issue_required_self_relief(this: This, target: &std::sync::Arc<HostTexture>,
         || target.single_native_fallback_requested.load(Acquire) { return Refused; }
     // Full source capture can enter descriptor/watch locks. No resource
     // generation or worker-claim lock may be held across this proof.
-    let recoverable = crate::texture::recoverable_sparse_mask(this, target);
-    if recoverable == 0 { return Refused; }
+    let Some(source) = crate::texture::capture_eviction_source(this, target) else { return Refused; };
     let r = resource(this);
     let Ok(made) = r.host.made.try_lock() else { return Refused; };
     let Ok(ordinary) = r.host.ordinary.try_lock() else { return Refused; };
@@ -5787,7 +5785,7 @@ fn issue_required_self_relief(this: This, target: &std::sync::Arc<HostTexture>,
     }
     // Non-waiting issue under exact resource/claim exclusion. The tile
     // permit protects requested, pinned, pending and coarsest groups.
-    tiled.evict_required_self(&target.texture, recoverable, requested, remaining, proof)
+    tiled.evict_required_self(&target.texture, source, requested, remaining, proof)
 }
 
 /// Unlike the target's own unused groups, unrelated sole-native victims
@@ -5843,8 +5841,7 @@ fn issue_required_sole_victim(this: This, excluded: u64, remaining: u64,
     // Source proof and full reconstruction geometry outside all
     // resource locks; the guest pin and exact native Arc remain live.
     if !crate::texture::ahead::sole_victim_reconstruction_bounded(&copy) { return Refused; }
-    let recoverable = crate::texture::recoverable_sparse_mask(this, &copy);
-    if recoverable == 0 { return Refused; }
+    let Some(source) = crate::texture::capture_eviction_source(this, &copy) else { return Refused; };
     let Ok(made) = r.host.made.try_lock() else { return Refused; };
     let Ok(ordinary) = r.host.ordinary.try_lock() else { return Refused; };
     let Ok(claim) = r.host.sparse_demand.try_lock() else { return Refused; };
@@ -5861,9 +5858,9 @@ fn issue_required_sole_victim(this: This, excluded: u64, remaining: u64,
     if all == 0 { return Refused; }
     let coarsest = 1 << (31 - all.leading_zeros());
     if periodic {
-        tiled.evict_active_sole(&copy.texture, recoverable, coarsest, remaining, proof)
+        tiled.evict_active_sole(&copy.texture, source, coarsest, remaining, proof)
     } else {
-        tiled.evict_required_self(&copy.texture, recoverable, coarsest, remaining, proof)
+        tiled.evict_required_self(&copy.texture, source, coarsest, remaining, proof)
     }
 }
 
@@ -6013,8 +6010,7 @@ pub(crate) fn relieve_required_pressure(resource: This, target: &std::sync::Arc<
         }
         // Hash the immutable source geometry outside every resource lock.
         proofs += 1;
-        let recoverable = crate::texture::recoverable_sparse_mask(this, &sparse.0);
-        if recoverable == 0 { continue; }
+        let Some(source) = crate::texture::capture_eviction_source(this, &sparse.0) else { continue; };
         let result = {
             let Ok(made) = r.host.made.try_lock() else { continue; };
             let Ok(ordinary) = r.host.ordinary.try_lock() else { continue; };
@@ -6031,7 +6027,7 @@ pub(crate) fn relieve_required_pressure(resource: This, target: &std::sync::Arc<
             let Some(tiled) = &sparse.0.tiled else { continue; };
             // Non-waiting issue; the tile owner excludes every live read,
             // pending demand, write, reservation and inseparable sibling.
-            tiled.evict_required_pressure(&sparse.0.texture, recoverable, remaining, proof)
+            tiled.evict_required_pressure(&sparse.0.texture, source, remaining, proof)
         };
         match result {
             crate::tiles::ActiveEviction::Queued { bytes, receipt, .. } => {

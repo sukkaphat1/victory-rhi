@@ -252,3 +252,17 @@ partitions and keeps these logical allocator totals separate from DXGI
 residency and process commitment. Native tile-heap E_OUTOFMEMORY failures
 under the virtual policy now feed the existing speculative upload-growth
 cooldown; required recovery still uses its separate admission checks.
+
+B113 replaces the detached eviction mask with a full backing capture
+bound to the exact native tile owner. Compare its full-chain digest
+and, when available, per-mip digests against the current completed
+snapshot under the tile lock immediately before selecting groups.
+A changed unrelated mip no longer prevents retiring an unchanged
+source-backed group. Missing proof, incomplete backing, changed
+candidate bytes, pins, pending demand, packed siblings and the
+coarsest group still exclude reclamation. No partial chain is accepted
+as evidence of future whole-chain reconstruction. The sole-owner
+reconstruction check uses fresh host commit headroom for the rounded
+worst-case upload rather than refusing merely because a failed heap
+allocation started the speculative cooldown. This does not promise
+future commit or physical tile availability; all existing gates remain.
