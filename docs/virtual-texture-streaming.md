@@ -313,3 +313,9 @@ retry the exact failed ordinary allocation once. Existing pinned,
 packed, coarsest and backing-source protections remain. A concurrent
 required writer can still prevent the trim. Multi-owner heap
 compaction is not attempted.
+
+B120 lets the bounded emergency upload scan resume past unfinished
+returns. Each scan checks up to 256 records and retains exact age
+and fence checks. Required staging reuse takes a qualified slice
+before periodic spare trimming can discard its containing block.
+It still cannot grow the pool or reset allocation backoff.

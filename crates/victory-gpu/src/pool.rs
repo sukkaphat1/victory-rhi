@@ -307,6 +307,8 @@ struct Pool<B> {
     blocks: Vec<Option<Block<B>>>,
     /// Pieces given back, and when each may be used again.
     resting: VecDeque<(u64, u64, Piece)>,
+    /// Next return to inspect during a bounded commitment recovery scan.
+    recovery_cursor: usize,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
@@ -315,7 +317,8 @@ struct Pool<B> {
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), recovery_cursor: 0,
+            spare: 0, most, retry_growth_at: 0 }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -326,11 +329,13 @@ impl<B: Clone> Pool<B> {
 
     /// Reuse only a fence/age-qualified existing block. An intentional
     /// refusal to grow must not start the ordinary pool's OOM cooldown.
-    fn take_existing(&mut self, len: u64, align: u64, now: u64) -> Option<(Piece, B, bool)> {
+    fn take_existing(&mut self, len: u64, align: u64, now: u64, finished: u64) -> Option<(Piece, B, bool)> {
         if len == 0 || len > BLOCK / 2 || !align.is_power_of_two() || align > BLOCK {
             return None;
         }
-        self.rested(now);
+        // Apply return watermarks before taking a piece. Trimming here
+        // could release the only suitable block just before this handout.
+        self.mature_returns(now, finished);
         for (i, slot) in self.blocks.iter_mut().enumerate() {
             let Some(block) = slot else { continue; };
             let Some(start) = block.free.take(len, align) else { continue; };
@@ -515,6 +520,7 @@ impl<B: Clone> Pool<B> {
     }
 
     fn mature_returns(&mut self, now: u64, finished: u64) -> bool {
+        self.recovery_cursor = 0;
         let mut any = false;
         // Returns can have different submission watermarks. A not-yet-safe
         // older range must not prevent an independent ready range being used.
@@ -542,12 +548,14 @@ impl<B: Clone> Pool<B> {
     // to be destroyed outside the allocator mutex.
     fn take_idle_for_recovery(&mut self, now: u64, finished: u64) -> Option<B> {
         // Avoid allocating a temporary pending vector while recovering
-        // from commitment exhaustion. Preserve the order of unlanded
-        // returns, and bound the number of entries examined per attempt.
-        let mut index = 0;
+        // from commitment exhaustion. Preserve the age order and resume
+        // past a prefix whose submissions have yet to finish.
+        let mut index = self.recovery_cursor;
         for _ in 0..256 {
-            let Some(&(ready, submission, _)) = self.resting.get(index) else { break; };
-            if ready > now { break; }
+            let Some(&(_, submission, _)) = self.resting.get(index).filter(|entry| entry.0 <= now) else {
+                index = 0;
+                break;
+            };
             if submission > finished {
                 index += 1;
                 continue;
@@ -557,6 +565,7 @@ impl<B: Clone> Pool<B> {
                 block.free.give(piece.start, piece.len);
             }
         }
+        self.recovery_cursor = if index < self.resting.len() { index } else { 0 };
         let slot = self.blocks.iter_mut().find(|b| b.as_ref().is_some_and(|b| b.free.whole(BLOCK)))?;
         Some(slot.take()?.memory)
     }
@@ -599,9 +608,9 @@ pub(crate) fn trim_idle_upload_for_recovery() -> u64 {
 fn cpu_b107_emergency_trim_never_takes_live_or_unlanded_blocks() {
     let mut p = Pool::new(8);
     for n in 1u8..=3 { p.add(n, 0); }
-    let (live, _, _) = p.take_existing(BLOCK/2, 512, 0).unwrap();
-    let (returned, _, _) = p.take_existing(BLOCK/2, 512, 0).unwrap();
-    let (pending, _, _) = p.take_existing(BLOCK/2, 512, 0).unwrap();
+    let (live, _, _) = p.take_existing(BLOCK/2, 512, 0, 0).unwrap();
+    let (returned, _, _) = p.take_existing(BLOCK/2, 512, 0, 0).unwrap();
+    let (pending, _, _) = p.take_existing(BLOCK/2, 512, 0, 0).unwrap();
     p.give_after(returned, 0, 7);
     p.give_after(pending, 0, 9);
     assert_eq!(p.take_idle_for_recovery(REST, 8), Some(3));
@@ -611,6 +620,28 @@ fn cpu_b107_emergency_trim_never_takes_live_or_unlanded_blocks() {
     assert_eq!(p.blocks(), 1);
     p.give_after(live, REST, 10);
     assert_eq!(p.take_idle_for_recovery(2*REST, 10), Some(1));
+}
+
+#[test]
+fn cpu_b120_emergency_trim_resumes_past_a_long_unlanded_prefix() {
+    let mut pool = Pool::new(2);
+    pool.add(1u8, 0);
+    pool.add(2u8, 0);
+    for _ in 0..256 {
+        let (piece, owner, _) = pool.take_existing(BLOCK / 256, 512, 0, 0).unwrap();
+        assert_eq!(owner, 1);
+        pool.give_after(piece, 0, 9);
+    }
+    for _ in 0..2 {
+        let (piece, owner, _) = pool.take_existing(BLOCK / 2, 512, 0, 0).unwrap();
+        assert_eq!(owner, 2);
+        pool.give_after(piece, 0, 8);
+    }
+    assert_eq!(pool.take_idle_for_recovery(REST, 8), None);
+    assert_eq!(pool.take_idle_for_recovery(REST, 8), Some(2));
+    assert_eq!(pool.resting.len(), 256);
+    assert_eq!(pool.take_idle_for_recovery(REST, 9), Some(1));
+    assert!(pool.resting.is_empty());
 }
 
 fn native_uploads_on() -> bool {
@@ -992,7 +1023,7 @@ fn staging_inner(host: &crate::host::Host, bytes: u64, reuse_only: bool) -> Opti
     let bytes = bytes.next_multiple_of(512);
     let speculative = !reuse_only && crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
     let (piece, memory, again) = if reuse_only {
-        lock(&STAGING).take_existing(bytes, 512, now())?
+        lock(&STAGING).take_existing(bytes, 512, now(), crate::host::submissions().1)?
     } else {
         let mut staging = lock(&STAGING);
         if speculative && crate::tiles::optional_allocation_paused() { return None; }
@@ -1025,17 +1056,39 @@ fn staging_inner(host: &crate::host::Host, bytes: u64, reuse_only: bool) -> Opti
 fn cpu_b96_staging_reuse_never_grows_or_changes_backoff() {
     let mut pool = Pool::new(2);
     pool.retry_growth_at = 500;
-    assert!(pool.take_existing(512, 512, 1).is_none());
+    assert!(pool.take_existing(512, 512, 1, 0).is_none());
     assert_eq!(pool.retry_growth_at, 500);
     pool.add(7u8, 0);
-    let (piece, memory, again) = pool.take_existing(512, 512, 2).unwrap();
+    let (piece, memory, again) = pool.take_existing(512, 512, 2, 0).unwrap();
     assert_eq!(memory, 7);
     assert!(!again);
     pool.give_after(piece, 2, u64::MAX);
-    let (other, _, _) = pool.take_existing(512, 512, 3).unwrap();
+    let (other, _, _) = pool.take_existing(512, 512, 3, 0).unwrap();
     assert_eq!(other.start, 512);
     assert_eq!(pool.retry_growth_at, 500);
     assert_eq!(pool.blocks(), 1);
+}
+
+#[test]
+fn cpu_b120_required_staging_takes_matured_block_before_spare_trim() {
+    let mut pool = Pool::new(0);
+    pool.add(7u8, 0);
+    let len = BLOCK / 2;
+    let (first, _, _) = pool.take_existing(len, 512, 0, 0).unwrap();
+    let (second, _, _) = pool.take_existing(len, 512, 0, 0).unwrap();
+    pool.give_after(first, 0, 2);
+    pool.give_after(second, 0, 2);
+    assert!(pool.take_existing(len, 512, REST - 1, 2).is_none());
+    assert!(pool.take_existing(len, 512, REST, 1).is_none());
+    let (piece, owner, again) = pool.take_existing(len, 512, REST, 2).unwrap();
+    assert_eq!(piece, first);
+    assert_eq!(owner, 7);
+    assert!(again);
+    pool.reclaim_at(REST, 2, 0, true);
+    assert_eq!(pool.blocks(), 1);
+    pool.give_after(piece, REST, 3);
+    pool.reclaim_at(2 * REST, 3, 0, true);
+    assert_eq!(pool.blocks(), 0);
 }
 
 /// An object the host texture holds and releases when it goes: its piece
