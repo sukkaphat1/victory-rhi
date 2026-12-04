@@ -71,3 +71,27 @@ Opt-in VICTORY_HYDRA_PRIVATE_CARD_CPU=1 replaces the persistent GPU-visible CPU-
 Private backing is fully committed, zero-initialized Windows memory owned by the shadow. Dirty byte runs produce immutable fence-retained uploads, with an exact copy-only fallback if normal scatter snapshot allocation fails. That fallback is capped at 32768 ranges, checks real commit headroom, and is released after completion rather than cached. If neither path prepares the required upload, refuse the submission rather than silently read stale bytes. Historical CPU baseline remains intact for GPU writeback. This is ownership separation, not general page decommit or proof of a physical RAM reduction. Selective private page release still requires lossless historical baseline preservation and access/lifetime coverage for all CPU readers and writers.
 
 Diagnostic private_card_cpu_commit_bytes tracks page-rounded live private allocations. It overlaps process commit and must not be added to it; it is distinct from DXGI shared usage. CPU checks cover admission, private allocation/release and exact dirty range layout. Physical execution is untested.
+
+## B100: demand-committed private baselines
+
+The additional default-off VICTORY_HYDRA_DEMAND_CPU_COMMIT=1 policy
+requires private CPU backing. It reserves the mirror's virtual address
+range without initially committing every page. Refresh, snapshot sends,
+declared shader writes, diagnostic reads, explicit CPU copies and GPU
+writeback commit their exact covered pages before CPU access. The
+allocation-relative page ledger coalesces adjacent missing pages and
+records only successful Windows commitments. Concurrent callers cannot
+double-charge a page; earlier committed bytes are never reset or discarded.
+Fully committed mirrors bypass the ledger lock. Existing eager backing
+and mapped fallback remain available. A required commitment failure is
+explicitly fatal rather than publishing stale bytes; this is not a
+guarantee of progress under OS commit exhaustion.
+
+private_card_cpu_reserved_bytes measures the live reserved virtual
+address span, while private_card_cpu_commit_bytes measures the page-rounded
+actual commitments within that span. Reservation is not physical memory,
+and neither counter is additive with process or DXGI accounting. The CPU
+regression covers page-boundary and bitmap-boundary accesses, overlap,
+repeated commitment, bounds, retained historical contents and release.
+Previously committed pages are not reclaimed by this policy. No hardware
+tests or measured memory savings have been performed.

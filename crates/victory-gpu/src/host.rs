@@ -12088,6 +12088,7 @@ impl Meter {
                 process_commit_bytes, process_working_set_bytes,
                 logical_staging_bytes = crate::texture::live_staging_bytes(),
                 private_card_cpu_commit_bytes = crate::shadow::private_card_cpu_bytes(),
+                private_card_cpu_reserved_bytes = crate::shadow::private_card_cpu_reserved(),
                 logical_mirrorless_bytes, mirrorless_entries, mirrorless_prepared_bytes_total,
                 texture_pool_block_bytes = texture_pool_mib << 20,
                 staging_pool_block_bytes = staging_pool_mib << 20,
