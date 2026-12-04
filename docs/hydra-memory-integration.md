@@ -121,3 +121,24 @@ exact nonzero and zero reconstruction, preservation of a nonuniform
 page, access-pin exclusion and lifetime accounting. General nonuniform
 baseline elimination and guaranteed recovery from OS commit exhaustion
 remain unresolved. The experimental policy is not hardware validated.
+
+## B103: pressure-aware completed send storage
+
+The optional VICTORY_HYDRA_SEND_PRESSURE=1 policy reduces the completed
+immutable-send cache limit using fresh OS headroom and the existing
+once-per-second DXGI budget sample. The original 256 MiB GPU-upload or
+768 MiB ordinary-upload limits remain upper bounds. The cap falls to at
+most 64 MiB under host pressure and zero below 1.5 GiB host headroom;
+known relevant adapter segment headroom also limits retention.
+Only completed cached owners are trimmed; live submissions and their
+immutable bytes remain retained. Resource release happens outside the
+cache mutex. The required copy-only recovery attempts best-fit completed
+storage before any new allocation, and under the opt-in pressure policy
+can release other completed storage before a fresh exact allocation.
+Failure remains explicit if required storage cannot be obtained.
+
+Benchmark logical_send_live_bytes includes logical_send_spare_bytes;
+send_spare_limit_bytes is a policy cap, not an allocation or a guarantee
+of headroom. Underlying native pooled blocks and DXGI/process usage are
+separate accounting domains. This change does not assert physical
+memory savings or GPU throughput without matched hardware runs.

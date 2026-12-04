@@ -540,7 +540,9 @@ fn sweep() {
         trim_spare_chunks();
         crate::shadow::reclaim_cold_private_cpu();
     }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    let memory = host().and_then(|h| h.video_memory());
+    send::budget_tick(memory);
+    crate::pool::room(memory);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -12062,6 +12064,7 @@ impl Meter {
             let [process_commit_bytes, process_working_set_bytes] = process.unwrap_or_default();
             let [logical_mirrorless_bytes, mirrorless_entries, mirrorless_prepared_bytes_total] = crate::texture::mirrorless_stats();
             let [private_card_cpu_reclaimed_bytes_total, private_card_cpu_restored_bytes_total, private_card_cpu_metadata_bytes] = crate::shadow::private_card_cpu_reclaim_stats();
+            let [logical_send_live_bytes, logical_send_spare_bytes, send_spare_limit_bytes] = send::memory_stats();
             let [texture_pool_mib, staging_pool_mib] = crate::pool::memory();
             tracing::info!(
                 target: "victory_gpu::virtual_texture_benchmark",
@@ -12093,6 +12096,7 @@ impl Meter {
                 private_card_cpu_reserved_bytes = crate::shadow::private_card_cpu_reserved(),
                 private_card_cpu_reclaimed_bytes_total, private_card_cpu_restored_bytes_total,
                 private_card_cpu_metadata_bytes,
+                logical_send_live_bytes, logical_send_spare_bytes, send_spare_limit_bytes,
                 logical_mirrorless_bytes, mirrorless_entries, mirrorless_prepared_bytes_total,
                 texture_pool_block_bytes = texture_pool_mib << 20,
                 staging_pool_block_bytes = staging_pool_mib << 20,

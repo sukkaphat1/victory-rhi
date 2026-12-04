@@ -116,12 +116,118 @@ pub(super) struct Memory {
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
 
+static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+static SPARE_BYTES: AtomicU64 = AtomicU64::new(0);
+static KEEP_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+impl Memory {
+    fn new(buffer: ID3D12Resource, data: *mut u8, size: u64, reusable: bool) -> Self {
+        LIVE_BYTES.fetch_add(size, Ordering::Relaxed);
+        Self { buffer, data: data as usize, size, reusable }
+    }
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) { LIVE_BYTES.fetch_sub(self.size, Ordering::Relaxed); }
+}
+
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    let base = if on_card() { 256 << 20 } else { 768 << 20 };
+    base.min(KEEP_LIMIT.load(Ordering::Relaxed))
+}
+
+fn adaptive_pressure() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HYDRA_SEND_PRESSURE").is_some_and(|v| v == "1"))
+}
+
+/// Soft cache retention only. Never interpret free logical buffer space
+/// as additional physical budget for a required allocation.
+fn pressure_keep(base: u64, local: bool, headroom: Option<u64>, memory: Option<[u64; 4]>, pressure: bool) -> u64 {
+    const MIB: u64 = 1 << 20;
+    let mut cap = base;
+    if let Some(room) = headroom {
+        cap = cap.min(if room < 1536 * MIB { 0 } else { room / 16 });
+    }
+    if pressure { cap = cap.min(64 * MIB); }
+    if let Some([local_budget, local_used, shared_budget, shared_used]) = memory {
+        if local && local_budget != 0 {
+            cap = cap.min(local_budget.saturating_sub(local_used) / 4);
+        }
+        // Local GPU_UPLOAD can fall back to an ordinary upload; unknown
+        // segments do not establish physical headroom.
+        if shared_budget != 0 {
+            cap = cap.min(shared_budget.saturating_sub(shared_used) / 4);
+        }
+    }
+    cap / MIB * MIB
+}
+
+pub(super) fn budget_tick(memory: Option<[u64; 4]>) {
+    if !adaptive_pressure() { return; }
+    let base = if on_card() { 256 << 20 } else { 768 << 20 };
+    let cap = pressure_keep(base, on_card(), crate::residency::headroom(), memory, crate::residency::pressured());
+    KEEP_LIMIT.store(cap, Ordering::Relaxed);
+    trim_completed(cap);
+}
+
+pub(super) fn memory_stats() -> [u64; 3] {
+    [LIVE_BYTES.load(Ordering::Relaxed), SPARE_BYTES.load(Ordering::Relaxed), kept()]
+}
+
+fn trim_completed(cap: u64) {
+    let retired = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        trim_spare_locked(&mut spare, cap)
+    };
+    // No native resource release under the spare mutex.
+    drop(retired);
+}
+
+fn trim_spare_locked(spare: &mut Vec<Memory>, cap: u64) -> Vec<Memory> {
+    let mut bytes = SPARE_BYTES.load(Ordering::Relaxed);
+    if bytes <= cap { return Vec::new(); }
+    if cap == 0 {
+        SPARE_BYTES.store(0, Ordering::Relaxed);
+        return std::mem::take(spare);
+    }
+    spare.sort_unstable_by_key(|m| m.size);
+    let mut retired = Vec::new();
+    while bytes > cap {
+        let Some(memory) = spare.pop() else { break; };
+        bytes -= memory.size;
+        retired.push(memory);
+    }
+    SPARE_BYTES.store(bytes, Ordering::Relaxed);
+    retired
+}
+
+fn take_spare(size: u64) -> Option<Memory> {
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i)?;
+    let memory = spare.swap_remove(fit);
+    SPARE_BYTES.fetch_sub(memory.size, Ordering::Relaxed);
+    Some(memory)
+}
+
+#[test]
+fn cpu_b103_send_retention_follows_host_and_adapter_headroom() {
+    const MIB: u64 = 1 << 20;
+    let base = 768 * MIB;
+    assert_eq!(pressure_keep(base, false, None, None, false), base);
+    assert_eq!(pressure_keep(base, false, Some(1535*MIB), None, true), 0);
+    assert_eq!(pressure_keep(base, false, Some(4*1024*MIB), None, true), 64*MIB);
+    for budget in [4, 8, 12, 24].map(|n| n * 1024*MIB) {
+        assert_eq!(pressure_keep(256*MIB, true, None,
+            Some([budget, budget-128*MIB, 0, 0]), false), 32*MIB);
+        assert_eq!(pressure_keep(base, false, None,
+            Some([budget, budget, 4*1024*MIB, 4*1024*MIB-256*MIB]), false), 64*MIB);
+    }
+    assert_eq!(pressure_keep(base, true, None, Some([1024*MIB, 2048*MIB, 0, 0]), false), 0);
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -176,13 +282,7 @@ fn cpu_b95_upload_retry_releases_only_after_failure_and_is_bounded() {
 }
 
 fn memory(host: &Host, size: u64) -> Option<Memory> {
-    {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
-        if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
-        }
-    }
+    if let Some(memory) = take_spare(size) { return Some(memory); }
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
     let allocate = |bytes| {
@@ -193,7 +293,11 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         allocate, || {
             // Only completed submissions return memory here. Release those
             // snapshots outside the mutex, before retrying the allocation.
-            let retired = std::mem::take(&mut *SPARE.lock().unwrap_or_else(|e| e.into_inner()));
+            let retired = {
+                let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+                SPARE_BYTES.store(0, Ordering::Relaxed);
+                std::mem::take(&mut *spare)
+            };
             let released = !retired.is_empty();
             let retired_bytes: u64 = retired.iter().map(|memory| memory.size).sum();
             drop(retired);
@@ -201,23 +305,19 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
             released
         })?;
     name(&buffer, || "bytes a submission sends up".into());
-    Some(Memory {
-        buffer,
-        data: data as usize,
-        size,
-        reusable: true,
-    })
+    Some(Memory::new(buffer, data, size, true))
 }
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
-    if !memory.reusable { return; }
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
-    }
+    if !memory.reusable || memory.size > kept() { return; }
+    let retired = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        SPARE_BYTES.fetch_add(memory.size, Ordering::Relaxed);
+        spare.push(memory);
+        trim_spare_locked(&mut spare, kept())
+    };
+    drop(retired);
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
@@ -307,13 +407,18 @@ fn take_inner(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>
     if at == 0 {
         return None;
     }
-    let memory = if scatter { memory(host, at)? } else {
+    let memory = if scatter { memory(host, at)? } else if let Some(memory) = take_spare(at) {
+        // Even if the scatter pipeline was unavailable, completed upload
+        // storage is an exact legal copy source.
+        memory
+    } else {
         // Only the failed required send uses this exact allocation path.
         // A bounded fresh commit check protects other required memory.
+        if adaptive_pressure() { trim_completed(0); }
         if !crate::residency::private_mirror_room(at) { return None; }
         let (buffer, data) = host.upload_buffer_committed(at)?;
         name(&buffer, || "exact required card send".into());
-        Memory { buffer, data: data as usize, size: at, reusable: false }
+        Memory::new(buffer, data, at, false)
     };
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();

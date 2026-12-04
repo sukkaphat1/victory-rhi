@@ -119,6 +119,16 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(result["private_card_cpu_reclaimed_bytes"], 8192)
         self.assertEqual(result["private_card_cpu_restored_bytes"], 4096)
 
+    def test_send_cache_capacity_remains_a_subset_of_live_send_storage(self):
+        data = "\n".join([sample(i, 10_000_000) for i in range(1, 201)] + [
+            window(100) + " logical_send_live_bytes=65536 logical_send_spare_bytes=32768 send_spare_limit_bytes=65536",
+            window(200) + " logical_send_live_bytes=32768 logical_send_spare_bytes=0 send_spare_limit_bytes=0",
+        ])
+        result = summarize(data, (1, 200))
+        self.assertEqual(result["logical_send_live_bytes_mean"], 49152)
+        self.assertEqual(result["logical_send_spare_bytes_mean"], 16384)
+        self.assertEqual(result["send_spare_limit_bytes_max"], 65536)
+
 
 if __name__ == "__main__":
     unittest.main()
