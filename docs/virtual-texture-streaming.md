@@ -276,3 +276,15 @@ with uncertain size or completion forfeits its remaining allowance.
 An already issued operation that times out is not refunded. No scan
 or timeout can turn the reserved allowance into allocation credit;
 the same exact fence/receipt and fresh allocation checks remain.
+
+B117 extends allocation priority to exclusive quiescent mandatory
+restoration before a recording can use the sole native owner. A settled
+submission may claim its higher-priority lane even while a quiescent
+preparation is active. Subsequent quiescent reservations then refuse;
+already reserved or issued work is not revoked. Both lanes pause new
+speculative admission and preserve free heaps, and dropping either
+token cannot resume speculation while the other remains active.
+Only the settled lane can trim heaps for a committed fallback or
+initiate mandatory victim retirement. Legacy required GPU writes
+retain their existing admission. CPU tests exercise both release
+orders, priority overlap, and pending-to-free heap retention.

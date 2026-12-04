@@ -1135,6 +1135,7 @@ impl InPlaceRestore {
         if staging.serial != copy.serial || !staging.initial_source_current(resource)
             || staging.read as u64 > INITIAL_LIMIT { return None; }
         let (source, digest, levels, copied, plan, charge) = staging.capture_initial(all, |read, digest| {
+            if recovery.is_some_and(|owner| !owner.still_admitted()) { return None; }
             let levels = private_source_levels(&staging.layout, read);
             let copied = permit.copy_mask(digest, levels.as_deref());
             if copied == 0 {
@@ -1410,7 +1411,10 @@ impl InPlaceRestore {
                 let Some(lane) = crate::tiles::RecoveryCapacity::begin(proof) else { return attempt; };
                 Some(lane)
             }
-            (None, None) => None,
+            (None, None) => {
+                let Some(lane) = crate::tiles::RecoveryCapacity::begin_quiescent(&permit) else { return attempt; };
+                Some(lane)
+            },
         };
         // Collect completed retirements before the new transaction; no
         // resource, tile or queue lock is held by this caller.

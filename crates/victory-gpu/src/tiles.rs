@@ -166,7 +166,11 @@ struct TilePool<B> {
     // A settled required recovery owns the optional allocation lane
     // until its retry has reserved or refused real physical tiles.
     recovery_active: bool,
+    quiescent_recovery_active: bool,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryLane { Settled, Quiescent }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TileLease {
@@ -185,7 +189,7 @@ impl<B> TilePool<B> {
     const fn new() -> Self {
         Self { heaps: Vec::new(), pending: Vec::new(), next_lease: 1,
             live: std::collections::BTreeMap::new(), live_bytes: 0, pending_bytes: 0,
-            recovery_active: false }
+            recovery_active: false, quiescent_recovery_active: false }
     }
 
     fn begin_recovery(&mut self) -> bool {
@@ -198,11 +202,28 @@ impl<B> TilePool<B> {
         self.recovery_active = false;
     }
 
-    fn admits_recovery_lane(&self, required: bool, recovery_owner: bool) -> bool {
+    fn begin_quiescent_recovery(&mut self) -> bool {
+        if self.optional_paused() { return false; }
+        self.quiescent_recovery_active = true;
+        true
+    }
+
+    fn end_quiescent_recovery(&mut self) {
+        self.quiescent_recovery_active = false;
+    }
+
+    fn optional_paused(&self) -> bool {
+        self.recovery_active || self.quiescent_recovery_active
+    }
+
+    fn admits_recovery_lane(&self, required: bool, lane: Option<RecoveryLane>) -> bool {
         // Legacy required GPU writes must not be starved. They retain
         // their existing priority; optional work cannot steal the retry.
-        if recovery_owner { self.recovery_active }
-        else { required || !self.recovery_active }
+        match lane {
+            Some(RecoveryLane::Settled) => self.recovery_active,
+            Some(RecoveryLane::Quiescent) => self.quiescent_recovery_active && !self.recovery_active,
+            None => required || !self.optional_paused(),
+        }
     }
 
     fn space(&self, count: u32, partial: bool) -> Option<(usize, u32)> {
@@ -328,7 +349,7 @@ impl<B> TilePool<B> {
     }
 
     fn trim_idle_limit(&mut self, limit: usize) -> Vec<B> {
-        if self.recovery_active { return Vec::new(); }
+        if self.optional_paused() { return Vec::new(); }
         self.trim_idle_inner(limit)
     }
 
@@ -400,7 +421,7 @@ impl<B> TilePool<B> {
         }
         h.free = joined;
         let all_free = h.free_tiles() == HEAP_TILES;
-        if all_free && !self.recovery_active && self.heaps.iter().flatten().count() > 1 {
+        if all_free && !self.optional_paused() && self.heaps.iter().flatten().count() > 1 {
             self.heaps[index] = None;
             true
         } else {
@@ -447,9 +468,10 @@ fn cpu_b95_optional_pool_capacity_preserves_landed_recovery_tiles() {
 
 /// Exclusive optional-allocation priority, not a budget bypass or a
 /// promise of available memory. No pool lock survives acquisition.
-/// Only settled mandatory recovery may construct this token.
+/// Settled recovery outranks recording-time quiescent recovery. Neither
+/// can revoke a lease already reserved by the other.
 pub(crate) struct RecoveryCapacity {
-    _private: (),
+    lane: RecoveryLane,
 }
 
 // Mirror the authoritative pool lane for admission checks that must not
@@ -470,35 +492,106 @@ impl RecoveryCapacity {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         if !pool.begin_recovery() { return None; }
         RECOVERY_ACTIVE.store(true, Ordering::Release);
-        Some(Self { _private: () })
+        Some(Self { lane: RecoveryLane::Settled })
+    }
+
+    pub(crate) fn begin_quiescent(permit: &RestorePermit) -> Option<Self> {
+        if !permit.required_restore() || permit.submission_refresh()
+            || !virtual_streaming() || !crate::descriptor::host::reserved_view_admission() {
+            return None;
+        }
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if !pool.begin_quiescent_recovery() { return None; }
+        RECOVERY_ACTIVE.store(true, Ordering::Release);
+        Some(Self { lane: RecoveryLane::Quiescent })
+    }
+
+    pub(crate) fn still_admitted(&self) -> bool {
+        POOL.lock().unwrap_or_else(|e| e.into_inner())
+            .admits_recovery_lane(false, Some(self.lane))
     }
 }
 
 impl Drop for RecoveryCapacity {
     fn drop(&mut self) {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        pool.end_recovery();
-        RECOVERY_ACTIVE.store(false, Ordering::Release);
+        match self.lane {
+            RecoveryLane::Settled => pool.end_recovery(),
+            RecoveryLane::Quiescent => pool.end_quiescent_recovery(),
+        }
+        RECOVERY_ACTIVE.store(pool.optional_paused(), Ordering::Release);
     }
 }
 
 #[test]
 fn cpu_b92_required_recovery_excludes_optional_allocators_without_bypassing_required() {
     let mut pool = TilePool::<u8>::new();
-    assert!(pool.admits_recovery_lane(false, false));
-    assert!(!pool.admits_recovery_lane(false, true));
+    assert!(pool.admits_recovery_lane(false, None));
+    assert!(!pool.admits_recovery_lane(false, Some(RecoveryLane::Settled)));
     assert!(pool.begin_recovery());
     assert!(!pool.begin_recovery());
-    assert!(!pool.admits_recovery_lane(false, false));
-    assert!(pool.admits_recovery_lane(true, false));
-    assert!(pool.admits_recovery_lane(false, true));
+    assert!(!pool.admits_recovery_lane(false, None));
+    assert!(pool.admits_recovery_lane(true, None));
+    assert!(pool.admits_recovery_lane(false, Some(RecoveryLane::Settled)));
     // Ownership does not change the normal private texture cap.
     assert!(!within_texture_cap(Some(2*TILE), TILE, TILE, 1));
     pool.end_recovery();
-    assert!(pool.admits_recovery_lane(false, false));
-    assert!(!pool.admits_recovery_lane(false, true));
+    assert!(pool.admits_recovery_lane(false, None));
+    assert!(!pool.admits_recovery_lane(false, Some(RecoveryLane::Settled)));
     assert!(pool.begin_recovery());
     pool.end_recovery();
+}
+
+#[test]
+fn cpu_b117_settled_recovery_has_priority_over_quiescent_preparation() {
+    let mut pool = TilePool::<u8>::new();
+    let settled = Some(RecoveryLane::Settled);
+    let quiescent = Some(RecoveryLane::Quiescent);
+    assert!(pool.begin_quiescent_recovery());
+    assert!(!pool.begin_quiescent_recovery());
+    assert!(pool.optional_paused());
+    assert!(pool.admits_recovery_lane(false, quiescent));
+    assert!(!pool.admits_recovery_lane(false, None));
+    assert!(pool.begin_recovery());
+    assert!(!pool.admits_recovery_lane(false, quiescent));
+    assert!(pool.admits_recovery_lane(false, settled));
+    assert!(pool.admits_recovery_lane(true, None));
+    pool.end_recovery();
+    assert!(pool.optional_paused());
+    assert!(pool.admits_recovery_lane(false, quiescent));
+    pool.end_quiescent_recovery();
+    assert!(!pool.optional_paused());
+    assert!(pool.admits_recovery_lane(false, None));
+    assert!(pool.begin_quiescent_recovery());
+    assert!(pool.begin_recovery());
+    pool.end_quiescent_recovery();
+    assert!(pool.optional_paused());
+    assert!(!pool.begin_quiescent_recovery());
+    assert!(pool.admits_recovery_lane(false, settled));
+    pool.end_recovery();
+    assert!(!pool.optional_paused());
+}
+
+#[test]
+fn cpu_b117_quiescent_lane_preserves_empty_heaps_through_settled_overlap() {
+    let mut pool = TilePool::new();
+    for heap in [1u8, 2] {
+        pool.heaps.push(Some(Heap { heap, free: vec![(0, HEAP_TILES)] }));
+    }
+    let keep = pool.take_runs(0, HEAP_TILES).unwrap();
+    let retired = pool.take_runs(1, HEAP_TILES).unwrap();
+    assert!(pool.begin_quiescent_recovery());
+    assert_eq!(pool.return_lease(retired, 9, 8), (0, 0));
+    assert!(pool.begin_recovery());
+    assert_eq!(pool.reclaim(9), (u64::from(HEAP_TILES)*TILE, 0));
+    assert!(pool.trim_idle().is_empty());
+    pool.end_recovery();
+    assert!(pool.trim_idle().is_empty());
+    assert_eq!(pool.space(HEAP_TILES, false), Some((1, HEAP_TILES)));
+    pool.end_quiescent_recovery();
+    assert_eq!(pool.trim_idle(), vec![2]);
+    assert!(pool.live.contains_key(&keep.id));
+    assert!(pool.ledger_matches());
 }
 
 #[test]
@@ -514,8 +607,8 @@ fn cpu_b109_initial_required_group_rollback_preserves_reusable_heaps() {
     let first = pool.take_runs(1, HEAP_TILES / 2).unwrap();
     let second = pool.take_runs(1, HEAP_TILES / 2).unwrap();
     assert!(pool.space(1, false).is_none());
-    assert!(!pool.admits_recovery_lane(false, false));
-    assert!(pool.admits_recovery_lane(false, true));
+    assert!(!pool.admits_recovery_lane(false, None));
+    assert!(pool.admits_recovery_lane(false, Some(RecoveryLane::Settled)));
     assert_eq!(pool.return_lease(first, 0, 0), (32 << 20, 0));
     assert_eq!(pool.return_lease(second, 0, 0), (32 << 20, 0));
     assert_eq!(pool.space(HEAP_TILES, false), Some((1, HEAP_TILES)));
@@ -542,11 +635,11 @@ fn cpu_b92_recovery_preserves_landed_empty_heaps_until_retry_or_cancellation() {
     assert_eq!(pool.reclaim(9), (u64::from(HEAP_TILES)*TILE, 0));
     assert_eq!(pool.space(HEAP_TILES, false), Some((1, HEAP_TILES)));
     assert!(pool.trim_idle().is_empty());
-    assert!(!pool.admits_recovery_lane(false, false));
+    assert!(!pool.admits_recovery_lane(false, None));
     let retry = pool.take_runs(1, 8).unwrap();
     assert!(pool.ledger_matches());
     pool.end_recovery();
-    assert!(pool.admits_recovery_lane(false, false));
+    assert!(pool.admits_recovery_lane(false, None));
     assert!(pool.trim_idle().is_empty());
     assert_eq!(pool.return_lease(retry, 0, 0), (8*TILE, 1));
     assert!(pool.heaps[1].is_none());
@@ -1098,7 +1191,7 @@ pub(crate) fn completed(finished: u64) {
 /// physical bytes or that a later committed allocation must succeed.
 pub(crate) fn trim_for_required_committed(max_heaps: usize,
     proof: &crate::host::SettledPrivateSubmission<'_>, _lane: &RecoveryCapacity) -> u64 {
-    if max_heaps == 0 || !sparse_policy_enabled() { return 0; }
+    if max_heaps == 0 || !sparse_policy_enabled() || _lane.lane != RecoveryLane::Settled { return 0; }
     collect_mapping_flights();
     let released = {
         let Ok(mut pool) = POOL.try_lock() else { return 0; };
@@ -1153,7 +1246,7 @@ fn take(device: &ID3D12Device, count: u32, required: bool, partial: bool,
     // Fast path: reuse already committed tiles without another DXGI query.
     let mut held = POOL.lock().unwrap_or_else(|e| e.into_inner());
     account_return(held.reclaim(crate::host::submissions().1));
-    if !held.admits_recovery_lane(required, recovery.is_some()) || !cap_allows(&held, count, required, preserve) {
+    if !held.admits_recovery_lane(required, recovery.map(|owner| owner.lane)) || !cap_allows(&held, count, required, preserve) {
         GROWTH_REFUSED.fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -1174,7 +1267,7 @@ fn take(device: &ID3D12Device, count: u32, required: bool, partial: bool,
         });
         held = POOL.lock().unwrap_or_else(|e| e.into_inner());
         account_return(held.reclaim(crate::host::submissions().1));
-        if !held.admits_recovery_lane(required, recovery.is_some()) || !cap_allows(&held, count, required, preserve) {
+        if !held.admits_recovery_lane(required, recovery.map(|owner| owner.lane)) || !cap_allows(&held, count, required, preserve) {
             GROWTH_REFUSED.fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -1926,7 +2019,9 @@ impl RestorePermit {
         texture: &ID3D12Resource, allocation_refused: &mut bool,
         recovery: Option<&RecoveryCapacity>) -> RequiredMapping {
         let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
-        if (recovery.is_some() && (!self.required || !self.submission))
+        if recovery.is_some_and(|owner| !self.required
+            || self.submission != (owner.lane == RecoveryLane::Settled)
+            || !owner.still_admitted())
             || self.mapped || !given.restoring || given.refreshing != 1 || !self.pins_allowed(given.pins.mask(), given.pending_pins.mask())
             || given.gpu_written || given.failed || given.reservation.active.is_some()
             || !self.owner.matches_native(texture)

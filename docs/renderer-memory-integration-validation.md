@@ -82,7 +82,7 @@ configurations, compiles the four library test executables with
 `scripts/memory_cpu_allowlist.json`, and executes only that explicit
 selection, in small groups with one test thread. It also runs the
 synthetic benchmark parser regressions. All cargo commands are locked
-and offline. The B116 manifest contains 334 selected Rust tests and
+and offline. The B117 manifest contains 336 selected Rust tests and
 the parser has 12 tests; this is not the complete native GPU suite.
 Do not broaden the selection by substring, module prefix or blanket
 test execution. Any new test must be reviewed for indirect native GPU
@@ -92,7 +92,7 @@ initialization before adding it to the manifest.
 
 The published renderer-development snapshot
 `8d8025097ceefb88aca0fec5e872d5a028f9ec1a` is an ancestor of the
-memory feature branch at B111; no merge is required for that snapshot.
+memory feature branch at B117; no merge is required for that snapshot.
 Do not infer the other agent's unpublished milestone progress from
 this ancestry. Recheck the actual remote and reconcile later changes
 on a separate branch.
