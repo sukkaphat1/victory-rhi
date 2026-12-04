@@ -12096,6 +12096,7 @@ impl Meter {
                 private_card_cpu_reserved_bytes = crate::shadow::private_card_cpu_reserved(),
                 private_card_cpu_reclaimed_bytes_total, private_card_cpu_restored_bytes_total,
                 private_card_cpu_metadata_bytes,
+                private_card_cpu_compressed_bytes = crate::shadow::private_card_cpu_compressed_bytes(),
                 logical_send_live_bytes, logical_send_spare_bytes, send_spare_limit_bytes,
                 logical_mirrorless_bytes, mirrorless_entries, mirrorless_prepared_bytes_total,
                 texture_pool_block_bytes = texture_pool_mib << 20,

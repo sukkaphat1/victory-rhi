@@ -142,3 +142,31 @@ send_spare_limit_bytes is a policy cap, not an allocation or a guarantee
 of headroom. Underlying native pooled blocks and DXGI/process usage are
 separate accounting domains. This change does not assert physical
 memory savings or GPU throughput without matched hardware runs.
+
+## B105: bounded lossless nonuniform page backing
+
+The optional VICTORY_HYDRA_COLD_CPU_RUNS=1 extends cold private-page
+reclamation to nonuniform pages that can be represented by at most 128
+exact aligned word runs (at most 1 KiB payload per 4 KiB page).
+Uniform pages keep the existing inline representation. Encoding is
+fallible and completed before Windows decommit; uncompressible pages,
+allocation refusal, or a failed decommit leave the original page intact.
+Each encoded entry belongs to the exact allocation and page, with
+bounded per-owner records (4096) and a global 32 MiB live charge for
+payload capacity plus record sizes. Vector capacity is reported separately
+as metadata; it is not a physical memory measurement. Restore requires
+no new encoding allocation and recreates all historical words before
+any CPU access. Destruction drops the exact owned backing.
+
+After a real required commitment refusal, the CPU access path attempts
+one bounded cold sweep, with nonblocking registry, pending-write and
+exclusive access checks. Retry only if at least one OS page was actually
+decommitted; no optimistic success or unbounded retry. The requesting
+mirror remains pinned, and other owners with live access are excluded.
+Failure still refuses the required access rather than losing historical
+bytes. The new compressed payload capacity counter is separate from
+committed private pages and metadata; all overlap process-level accounting.
+This independently implements lossless history preservation rather than
+Hydra's read-only whole-mirror discard, which cannot be assumed safe for
+unknown-write or recoverable source consumers. Runtime savings remain
+unmeasured.

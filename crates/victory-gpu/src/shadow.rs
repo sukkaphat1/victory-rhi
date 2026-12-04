@@ -161,6 +161,7 @@ struct PrivateCardCpu {
     /// A pressure sweep may only try (never wait for) the exclusive pin.
     access: RwLock<()>,
     reclaimable: bool,
+    compressible: bool,
     last_access: AtomicU64,
 }
 
@@ -168,9 +169,11 @@ struct PrivateCardCpu {
 struct PrivatePages {
     /// One bit per allocation-relative OS page, only for demand backing.
     committed: Vec<u64>,
-    /// Lossless representation of a decommitted repeated-u32 page.
-    /// 0 means untouched; bit 32 marks a preserved historical pattern.
+    /// Lossless representation of a decommitted page.
+    /// 0 means untouched; bit 32 marks a uniform historical pattern;
+    /// bit 63 marks an index into the exact encoded page table.
     patterns: Vec<u64>,
+    encoded: Vec<ColdRuns>,
     cursor: usize,
 }
 
@@ -188,6 +191,98 @@ static PRIVATE_CARD_CPU_RESERVED: AtomicU64 = AtomicU64::new(0);
 static PRIVATE_CARD_CPU_RECLAIMED: AtomicU64 = AtomicU64::new(0);
 static PRIVATE_CARD_CPU_RESTORED: AtomicU64 = AtomicU64::new(0);
 static PRIVATE_CARD_CPU_METADATA: AtomicU64 = AtomicU64::new(0);
+static PRIVATE_CARD_CPU_COMPRESSED: AtomicU64 = AtomicU64::new(0);
+static PRIVATE_CARD_CPU_COMPRESSED_CHARGE: AtomicU64 = AtomicU64::new(0);
+
+const COLD_RUN_TAG: u64 = 1 << 63;
+const COLD_RUN_LIMIT: usize = 128;
+const COLD_RUN_CAP: u64 = 32 << 20;
+
+struct ColdRuns {
+    page: usize,
+    runs: Vec<u64>,
+    charge: u64,
+}
+
+impl ColdRuns {
+    /// A bounded, exact word-run representation. Never allocate a page's
+    /// worth of replacement bytes just to remove its existing commitment.
+    fn encode(page: usize, words: &[u32]) -> Option<Self> {
+        if words.len() != KERNEL_PAGE / 4 { return None; }
+        let mut packed = [0u64; COLD_RUN_LIMIT];
+        let mut count = 0;
+        let mut at = 0;
+        while at < words.len() {
+            let word = words[at];
+            let first = at;
+            while at < words.len() && words[at] == word { at += 1; }
+            *packed.get_mut(count)? = ((at - first) as u64) << 32 | u64::from(word);
+            count += 1;
+        }
+        if count < 2 { return None; }
+        let mut runs = Vec::new();
+        runs.try_reserve_exact(count).ok()?;
+        let bytes = (runs.capacity() * 8) as u64;
+        let charge = bytes + std::mem::size_of::<Self>() as u64;
+        if bytes > 1024 || PRIVATE_CARD_CPU_COMPRESSED_CHARGE.fetch_update(
+            Ordering::AcqRel, Ordering::Relaxed,
+            |used| used.checked_add(charge).filter(|&next| next <= COLD_RUN_CAP)
+        ).is_err() { return None; }
+        runs.extend_from_slice(&packed[..count]);
+        PRIVATE_CARD_CPU_COMPRESSED.fetch_add(bytes, Ordering::Relaxed);
+        Some(Self { page, runs, charge })
+    }
+
+    fn restore(&self, words: &mut [u32]) {
+        let mut at = 0;
+        for &run in &self.runs {
+            let next = at + (run >> 32) as usize;
+            words[at..next].fill(run as u32);
+            at = next;
+        }
+        assert_eq!(at, words.len(), "invalid internal cold mirror run length");
+    }
+}
+
+impl Drop for ColdRuns {
+    fn drop(&mut self) {
+        PRIVATE_CARD_CPU_COMPRESSED.fetch_sub((self.runs.capacity() * 8) as u64, Ordering::Relaxed);
+        PRIVATE_CARD_CPU_COMPRESSED_CHARGE.fetch_sub(self.charge, Ordering::AcqRel);
+    }
+}
+
+impl PrivatePages {
+    fn metadata_bytes(&self) -> u64 {
+        ((self.committed.capacity() + self.patterns.capacity()) * 8
+            + self.encoded.capacity() * std::mem::size_of::<ColdRuns>()) as u64
+    }
+
+    fn prepare_encoded(&mut self, page: usize, words: &[u32]) -> Option<ColdRuns> {
+        // Limit per-owner metadata and lookup work. Allocation failures
+        // leave the original committed page completely untouched.
+        if self.encoded.len() >= 4096 { return None; }
+        let candidate = ColdRuns::encode(page, words)?;
+        let before = self.metadata_bytes();
+        self.encoded.try_reserve(1).ok()?;
+        PRIVATE_CARD_CPU_METADATA.fetch_add(self.metadata_bytes() - before, Ordering::Relaxed);
+        Some(candidate)
+    }
+
+    fn restore_encoded(&mut self, page: usize, tag: u64, words: &mut [u32]) {
+        let index = (tag & !COLD_RUN_TAG) as usize;
+        assert_eq!(self.encoded[index].page, page);
+        let entry = self.encoded.swap_remove(index);
+        if let Some(moved) = self.encoded.get(index) {
+            self.patterns[moved.page] = COLD_RUN_TAG | index as u64;
+        }
+        entry.restore(words);
+        if self.encoded.is_empty() {
+            let before = self.metadata_bytes();
+            self.encoded = Vec::new();
+            PRIVATE_CARD_CPU_METADATA.fetch_sub(before - self.metadata_bytes(), Ordering::Relaxed);
+        }
+    }
+}
 
 pub(crate) fn private_card_cpu_bytes() -> u64 {
     PRIVATE_CARD_CPU_BYTES.load(Ordering::Relaxed)
@@ -203,6 +298,10 @@ pub(crate) fn private_card_cpu_reclaim_stats() -> [u64; 3] {
      PRIVATE_CARD_CPU_METADATA.load(Ordering::Relaxed)]
 }
 
+pub(crate) fn private_card_cpu_compressed_bytes() -> u64 {
+    PRIVATE_CARD_CPU_COMPRESSED.load(Ordering::Relaxed)
+}
+
 fn repeated_page_pattern(words: &[u32]) -> Option<u32> {
     let &first = words.first()?;
     words.iter().all(|&word| word == first).then_some(first)
@@ -214,9 +313,14 @@ impl PrivateCardCpu {
     }
 
     fn allocate_with_reclaim(size: u64, demand: bool, reclaimable: bool) -> Option<Self> {
+        Self::allocate_with_policy(size, demand, reclaimable, reclaimable && cold_runs_on())
+    }
+
+    fn allocate_with_policy(size: u64, demand: bool, reclaimable: bool, compressible: bool) -> Option<Self> {
         use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
         let size = usize::try_from(size).ok()?.checked_add(KERNEL_PAGE - 1)? & !(KERNEL_PAGE - 1);
-        if size == 0 || size > isize::MAX as usize || reclaimable && !demand { return None; }
+        if size == 0 || size > isize::MAX as usize || reclaimable && !demand
+            || compressible && !reclaimable { return None; }
         let mut pages = PrivatePages::default();
         if demand {
             let words = (size / KERNEL_PAGE).div_ceil(64);
@@ -235,9 +339,9 @@ impl PrivateCardCpu {
         let committed = if demand { 0 } else { size };
         PRIVATE_CARD_CPU_RESERVED.fetch_add(size as u64, Ordering::Relaxed);
         PRIVATE_CARD_CPU_BYTES.fetch_add(committed as u64, Ordering::Relaxed);
-        PRIVATE_CARD_CPU_METADATA.fetch_add(((pages.committed.capacity() + pages.patterns.capacity()) * 8) as u64, Ordering::Relaxed);
+        PRIVATE_CARD_CPU_METADATA.fetch_add(pages.metadata_bytes(), Ordering::Relaxed);
         Some(Self { address, size, committed: AtomicUsize::new(committed), pages: Mutex::new(pages),
-            access: RwLock::new(()), reclaimable, last_access: AtomicU64::new(crate::host::coarse_ms()) })
+            access: RwLock::new(()), reclaimable, compressible, last_access: AtomicU64::new(crate::host::coarse_ms()) })
     }
 
     fn data(&self) -> *mut u8 { self.address as *mut u8 }
@@ -278,16 +382,20 @@ impl PrivateCardCpu {
                 return false;
             }
             for i in first..page {
-                if let Some(pattern) = pages.patterns.get_mut(i) {
-                    if *pattern != 0 {
-                        let word = *pattern as u32;
-                        if word != 0 {
+                if let Some(&pattern) = pages.patterns.get(i) {
+                    if pattern != 0 {
+                        if pattern & COLD_RUN_TAG != 0 {
+                            // SAFETY: newly committed page, ledger lock
+                            // and access pin prevent premature exposure.
+                            let words = unsafe { std::slice::from_raw_parts_mut((self.address + i * KERNEL_PAGE) as *mut u32, KERNEL_PAGE / 4) };
+                            pages.restore_encoded(i, pattern, words);
+                        } else if pattern as u32 != 0 {
                             // SAFETY: freshly committed aligned private page;
                             // no other caller can expose it until this ledger
                             // records its reconstructed contents.
-                            unsafe { std::slice::from_raw_parts_mut((self.address + i * KERNEL_PAGE) as *mut u32, KERNEL_PAGE / 4) }.fill(word);
+                            unsafe { std::slice::from_raw_parts_mut((self.address + i * KERNEL_PAGE) as *mut u32, KERNEL_PAGE / 4) }.fill(pattern as u32);
                         }
-                        *pattern = 0;
+                        pages.patterns[i] = 0;
                         PRIVATE_CARD_CPU_RESTORED.fetch_add(KERNEL_PAGE as u64, Ordering::Relaxed);
                     }
                 }
@@ -321,10 +429,20 @@ impl PrivateCardCpu {
             let address = self.address + page * KERNEL_PAGE;
             // SAFETY: committed page, exclusive access pin and ledger lock.
             let words = unsafe { std::slice::from_raw_parts(address as *const u32, KERNEL_PAGE / 4) };
-            let Some(pattern) = repeated_page_pattern(words) else { continue; };
+            let pattern = repeated_page_pattern(words);
+            let encoded = if pattern.is_none() && self.compressible {
+                pages.prepare_encoded(page, words)
+            } else { None };
+            if pattern.is_none() && encoded.is_none() { continue; }
             // SAFETY: exact private page with no outstanding CPU pointers.
             if unsafe { VirtualFree(address as *mut _, KERNEL_PAGE, MEM_DECOMMIT) } == 0 { continue; }
-            pages.patterns[page] = (1u64 << 32) | u64::from(pattern);
+            pages.patterns[page] = if let Some(pattern) = pattern {
+                (1u64 << 32) | u64::from(pattern)
+            } else {
+                let index = pages.encoded.len();
+                pages.encoded.push(encoded.expect("prepared exact page backing"));
+                COLD_RUN_TAG | index as u64
+            };
             pages.committed[page / 64] &= !(1 << (page % 64));
             self.committed.fetch_sub(KERNEL_PAGE, Ordering::Release);
             PRIVATE_CARD_CPU_BYTES.fetch_sub(KERNEL_PAGE as u64, Ordering::Relaxed);
@@ -344,7 +462,7 @@ impl Drop for PrivateCardCpu {
             PRIVATE_CARD_CPU_RESERVED.fetch_sub(self.size as u64, Ordering::Relaxed);
         }
         let pages = self.pages.get_mut().unwrap_or_else(|e| e.into_inner());
-        PRIVATE_CARD_CPU_METADATA.fetch_sub(((pages.committed.capacity() + pages.patterns.capacity()) * 8) as u64, Ordering::Relaxed);
+        PRIVATE_CARD_CPU_METADATA.fetch_sub(pages.metadata_bytes(), Ordering::Relaxed);
     }
 }
 
@@ -376,6 +494,11 @@ fn demand_card_cpu_on() -> bool {
 fn cold_card_cpu_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HYDRA_COLD_CPU_RECLAIM").is_some_and(|v| v == "1"))
+}
+
+fn cold_runs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HYDRA_COLD_CPU_RUNS").is_some_and(|v| v == "1"))
 }
 
 /// Select only a real local card allocation. The shared-card fallback,
@@ -471,7 +594,7 @@ fn cpu_b101_cold_private_reclaim_restores_exact_patterns_and_excludes_access_pin
     let reserved = private_card_cpu_reserved();
     let stats = private_card_cpu_reclaim_stats();
     {
-        let cpu = PrivateCardCpu::allocate_with_reclaim(4 * 4096, true, true).unwrap();
+        let cpu = PrivateCardCpu::allocate_with_policy(4 * 4096, true, true, false).unwrap();
         let pin = cpu.pin().unwrap();
         assert!(cpu.ensure(0, 3 * 4096));
         // SAFETY: all three pages were committed above, and pin excludes
@@ -509,6 +632,55 @@ fn cpu_b101_cold_private_reclaim_restores_exact_patterns_and_excludes_access_pin
     }
     assert_eq!(private_card_cpu_bytes(), before);
     assert_eq!(private_card_cpu_reserved(), reserved);
+    assert_eq!(private_card_cpu_reclaim_stats()[2], stats[2]);
+}
+
+#[test]
+fn cpu_b105_cold_nonuniform_pages_restore_exactly_and_release_backing() {
+    let before = private_card_cpu_bytes();
+    let stats = private_card_cpu_reclaim_stats();
+    let compressed = private_card_cpu_compressed_bytes();
+    let charge = PRIVATE_CARD_CPU_COMPRESSED_CHARGE.load(Ordering::Relaxed);
+    {
+        let cpu = PrivateCardCpu::allocate_with_policy(4 * 4096, true, true, true).unwrap();
+        let pin = cpu.pin().unwrap();
+        assert!(cpu.ensure(0, 4 * 4096));
+        // Each page has distinct content. The final page is intentionally
+        // incompressible in our bounded format.
+        let expected: Vec<u32> = (0..4096u32).map(|i| match i / 1024 {
+            0 => i / 128, 1 => 0xa1234567 ^ (i / 256),
+            2 => if i % 1024 < 512 { 0 } else { 0xdeadbeef },
+            _ => i,
+        }).collect();
+        unsafe { std::slice::from_raw_parts_mut(cpu.data().cast::<u32>(), expected.len()) }
+            .copy_from_slice(&expected);
+        let now = cpu.last_access.load(Ordering::Relaxed) + 6000;
+        assert_eq!(cpu.reclaim_cold(now, 4, 4), (0, 0));
+        drop(pin);
+        assert_eq!(cpu.reclaim_cold(now, 4, 4), (4, 3));
+        assert_eq!(private_card_cpu_bytes() - before, 4096);
+        assert!(private_card_cpu_compressed_bytes() > compressed);
+        assert!(private_card_cpu_compressed_bytes() - compressed <= 3 * 1024);
+        let pin = cpu.pin().unwrap();
+        // Restore in an order that forces relocation of an encoded
+        // entry; its original page must still resolve correctly.
+        for page in [0, 2, 1] {
+            assert!(cpu.ensure(page * 4096 + 7, 1));
+            let actual = unsafe { std::slice::from_raw_parts(cpu.data().add(page * 4096).cast::<u32>(), 1024) };
+            assert_eq!(actual, &expected[page*1024..(page+1)*1024]);
+        }
+        let actual = unsafe { std::slice::from_raw_parts(cpu.data().cast::<u32>(), expected.len()) };
+        assert_eq!(actual, expected);
+        assert_eq!(private_card_cpu_compressed_bytes(), compressed);
+        drop(pin);
+        // Destruction of a still-cold owner also drops its exact backing.
+        let now = cpu.last_access.load(Ordering::Relaxed) + 6000;
+        assert_eq!(cpu.reclaim_cold(now, 4, 1).1, 1);
+        assert!(private_card_cpu_compressed_bytes() > compressed);
+    }
+    assert_eq!(private_card_cpu_bytes(), before);
+    assert_eq!(private_card_cpu_compressed_bytes(), compressed);
+    assert_eq!(PRIVATE_CARD_CPU_COMPRESSED_CHARGE.load(Ordering::Relaxed), charge);
     assert_eq!(private_card_cpu_reclaim_stats()[2], stats[2]);
 }
 
@@ -725,18 +897,27 @@ fn carded(shadow: &Arc<Shadow>) {
 /// Bounded pressure-only work on the existing weak registry. Never hold
 /// the registry while scanning or changing OS page commitments.
 pub(crate) fn reclaim_cold_private_cpu() {
-    if !cold_card_cpu_on() || !crate::residency::pressured() { return; }
+    if crate::residency::pressured() { let _ = sweep_cold_private_cpu(); }
+}
+
+/// Used once after a real required page commitment failure as well as
+/// by the ordinary pressure tick. All cross-owner locks are try-only.
+fn sweep_cold_private_cpu() -> usize {
+    if !cold_card_cpu_on() { return 0; }
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     const CANDIDATES: usize = 64;
     const SCAN_PAGES: usize = (32 << 20) / KERNEL_PAGE;
     const RELEASE_PAGES: usize = (16 << 20) / KERNEL_PAGE;
     let owners = {
-        let Ok(carded) = CARDED.try_lock() else { return; };
-        if carded.is_empty() { return; }
+        let Ok(carded) = CARDED.try_lock() else { return 0; };
+        if carded.is_empty() { return 0; }
         // Rotate even if an earlier owner consumes the entire scan budget.
         let first = NEXT.fetch_add(1, Ordering::Relaxed) % carded.len();
         let count = CANDIDATES.min(carded.len());
-        (0..count).map(|i| carded[(first + i) % carded.len()].clone()).collect::<Vec<_>>()
+        let mut owners = Vec::new();
+        if owners.try_reserve_exact(count).is_err() { return 0; }
+        owners.extend((0..count).map(|i| carded[(first + i) % carded.len()].clone()));
+        owners
     };
     let now = crate::host::coarse_ms();
     let mut scan = SCAN_PAGES;
@@ -757,6 +938,24 @@ pub(crate) fn reclaim_cold_private_cpu() {
         scan -= scanned;
         release -= released;
     }
+    RELEASE_PAGES - release
+}
+
+fn required_cpu_access(mut ensure: impl FnMut() -> bool, reclaim: impl FnOnce() -> usize) -> bool {
+    ensure() || (reclaim() != 0 && ensure())
+}
+
+#[test]
+fn cpu_b105_required_cpu_commit_retries_only_after_real_reclamation() {
+    use std::cell::Cell;
+    let attempts = Cell::new(0);
+    assert!(required_cpu_access(|| { attempts.set(attempts.get()+1); attempts.get() == 2 }, || 1));
+    assert_eq!(attempts.get(), 2);
+    attempts.set(0);
+    assert!(!required_cpu_access(|| { attempts.set(attempts.get()+1); false }, || 0));
+    assert_eq!(attempts.get(), 1);
+    assert!(required_cpu_access(|| true, || panic!("successful commit must not sweep")));
+    assert!(!required_cpu_access(|| false, || 1));
 }
 
 /// Since the last frame line: bytes copied to card sides and the ranges
@@ -3629,12 +3828,12 @@ impl Shadow {
 
     /// Required access to the CPU baseline. A demand-committed mirror
     /// cannot expose an uncommitted pointer. Preserve existing failure
-    /// semantics on real commit exhaustion instead of skipping bytes or
-    /// recording stale data. No committed range is ever decommitted.
+    /// semantics on unrecoverable commit exhaustion instead of skipping
+    /// bytes or recording stale data. The pin protects the restored range.
     fn data_range(&self, at: usize, len: usize) -> CpuAccess<'_> {
         let pin = if let Some(Card { staging: CardCpu::Private(cpu), .. }) = &self.card {
             let pin = cpu.pin();
-            if !cpu.ensure(at, len) {
+            if !required_cpu_access(|| cpu.ensure(at, len), sweep_cold_private_cpu) {
                 crate::host::fail(format_args!("required CPU mirror commitment failed at {at:#x}+{len:#x}"));
             }
             pin
@@ -5044,7 +5243,7 @@ impl Shadow {
         let pin = if let Some(Card { staging: CardCpu::Private(cpu), .. }) = &self.card {
             let pin = cpu.pin();
             for &(a, b) in ranges {
-                if !cpu.ensure(a, b - a) {
+                if !required_cpu_access(|| cpu.ensure(a, b - a), sweep_cold_private_cpu) {
                     crate::host::fail(format_args!("required CPU mirror send commitment failed at {a:#x}..{b:#x}"));
                 }
             }

@@ -107,7 +107,7 @@ def summarize(text, bounds):
                   "logical_staging_bytes", "logical_mirrorless_bytes",
                   "mirrorless_entries", "texture_pool_block_bytes", "staging_pool_block_bytes",
                   "private_card_cpu_commit_bytes", "private_card_cpu_reserved_bytes",
-                  "private_card_cpu_metadata_bytes", "logical_send_live_bytes",
+                  "private_card_cpu_metadata_bytes", "private_card_cpu_compressed_bytes", "logical_send_live_bytes",
                   "logical_send_spare_bytes", "send_spare_limit_bytes"):
         if all(field in w for w in rows):
             result[field + "_max"] = max(w[field] for w in rows)

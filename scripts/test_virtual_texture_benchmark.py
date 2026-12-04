@@ -129,6 +129,16 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(result["logical_send_spare_bytes_mean"], 16384)
         self.assertEqual(result["send_spare_limit_bytes_max"], 65536)
 
+    def test_compressed_cpu_backing_is_reported_separately_from_os_commit(self):
+        data = "\n".join([sample(i, 10_000_000) for i in range(1, 201)] + [
+            window(100) + " private_card_cpu_commit_bytes=4096 private_card_cpu_compressed_bytes=128 private_card_cpu_metadata_bytes=256",
+            window(200) + " private_card_cpu_commit_bytes=8192 private_card_cpu_compressed_bytes=0 private_card_cpu_metadata_bytes=128",
+        ])
+        result = summarize(data, (1, 200))
+        self.assertEqual(result["private_card_cpu_commit_bytes_mean"], 6144)
+        self.assertEqual(result["private_card_cpu_compressed_bytes_max"], 128)
+        self.assertEqual(result["private_card_cpu_metadata_bytes_max"], 256)
+
 
 if __name__ == "__main__":
     unittest.main()
