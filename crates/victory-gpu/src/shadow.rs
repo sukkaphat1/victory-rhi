@@ -197,6 +197,9 @@ static PRIVATE_CARD_CPU_COMPRESSED_CHARGE: AtomicU64 = AtomicU64::new(0);
 const COLD_RUN_TAG: u64 = 1 << 63;
 const COLD_RUN_LIMIT: usize = 128;
 const COLD_RUN_CAP: u64 = 32 << 20;
+// One bounded contiguous decommit of at most the existing per-owner
+// release allowance. Uniform pages require no encoded heap storage.
+const COLD_UNIFORM_BATCH: usize = 128;
 // Record tag within the encoded payload, independent of the page tag.
 // An ordinary record stores (count, word); a reference stores
 // (tag | count, distance in previously decoded words).
@@ -353,6 +356,20 @@ impl PrivatePages {
             PRIVATE_CARD_CPU_METADATA.fetch_sub(before - self.metadata_bytes(), Ordering::Relaxed);
         }
     }
+
+    fn retire_uniform(&mut self, first: usize, patterns: &[u32],
+        decommit: impl FnOnce() -> bool) -> usize {
+        let Some(end) = first.checked_add(patterns.len()) else { return 0; };
+        if patterns.is_empty() || end > self.patterns.len()
+            || (first..end).any(|page| self.patterns[page] != 0
+                || self.committed[page / 64] & (1 << (page % 64)) == 0)
+            || !decommit() { return 0; }
+        for (page, &pattern) in (first..end).zip(patterns) {
+            self.patterns[page] = (1u64 << 32) | u64::from(pattern);
+            self.committed[page / 64] &= !(1 << (page % 64));
+        }
+        patterns.len()
+    }
 }
 
 pub(crate) fn private_card_cpu_bytes() -> u64 {
@@ -480,6 +497,24 @@ impl PrivateCardCpu {
 
     /// Release only exactly representable pages; do not hash or approximate
     /// arbitrary contents. Both scan work and successful release are capped.
+    fn reclaim_uniform(&self, pages: &mut PrivatePages, first: usize, patterns: &[u32]) -> usize {
+        use windows_sys::Win32::System::Memory::{VirtualFree, MEM_DECOMMIT};
+        // SAFETY: one contiguous range of exactly representable, committed
+        // pages within this reservation, under the exclusive access pin
+        // and page-ledger lock. Publish only after the whole call succeeds.
+        let released = pages.retire_uniform(first, patterns, || unsafe {
+            VirtualFree((self.address + first * KERNEL_PAGE) as *mut _,
+                patterns.len() * KERNEL_PAGE, MEM_DECOMMIT) != 0
+        });
+        let bytes = released * KERNEL_PAGE;
+        if bytes != 0 {
+            self.committed.fetch_sub(bytes, Ordering::Release);
+            PRIVATE_CARD_CPU_BYTES.fetch_sub(bytes as u64, Ordering::Relaxed);
+            PRIVATE_CARD_CPU_RECLAIMED.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+        released
+    }
+
     fn reclaim_cold(&self, now: u64, scan: usize, release: usize) -> (usize, usize) {
         use windows_sys::Win32::System::Memory::{VirtualFree, MEM_DECOMMIT};
         if !self.reclaimable || scan == 0 || release == 0
@@ -492,33 +527,58 @@ impl PrivateCardCpu {
         let count = self.size / KERNEL_PAGE;
         let mut scanned = 0;
         let mut released = 0;
+        let mut uniform = [0u32; COLD_UNIFORM_BATCH];
+        let mut first = 0;
+        let mut pending = 0;
         while scanned < scan.min(count) && released < release {
             let page = pages.cursor;
+            // Do not cross the end of the reservation or an unexamined
+            // hole, and never prepare more than the remaining allowance.
+            if pending != 0 && (page != first + pending
+                || pending == COLD_UNIFORM_BATCH || pending == release - released) {
+                released += self.reclaim_uniform(&mut pages, first, &uniform[..pending]);
+                pending = 0;
+                if released == release { break; }
+            }
             pages.cursor = (page + 1) % count;
             scanned += 1;
-            if pages.committed[page / 64] & (1 << (page % 64)) == 0 { continue; }
+            if pages.committed[page / 64] & (1 << (page % 64)) == 0 {
+                if pending != 0 {
+                    released += self.reclaim_uniform(&mut pages, first, &uniform[..pending]);
+                    pending = 0;
+                }
+                continue;
+            }
             let address = self.address + page * KERNEL_PAGE;
             // SAFETY: committed page, exclusive access pin and ledger lock.
             let words = unsafe { std::slice::from_raw_parts(address as *const u32, KERNEL_PAGE / 4) };
-            let pattern = repeated_page_pattern(words);
-            let encoded = if pattern.is_none() && self.compressible {
+            if let Some(pattern) = repeated_page_pattern(words) {
+                if pending == 0 { first = page; }
+                uniform[pending] = pattern;
+                pending += 1;
+                continue;
+            }
+            if pending != 0 {
+                released += self.reclaim_uniform(&mut pages, first, &uniform[..pending]);
+                pending = 0;
+            }
+            let encoded = if self.compressible {
                 pages.prepare_encoded(page, words)
             } else { None };
-            if pattern.is_none() && encoded.is_none() { continue; }
+            let Some(encoded) = encoded else { continue; };
             // SAFETY: exact private page with no outstanding CPU pointers.
             if unsafe { VirtualFree(address as *mut _, KERNEL_PAGE, MEM_DECOMMIT) } == 0 { continue; }
-            pages.patterns[page] = if let Some(pattern) = pattern {
-                (1u64 << 32) | u64::from(pattern)
-            } else {
-                let index = pages.encoded.len();
-                pages.encoded.push(encoded.expect("prepared exact page backing"));
-                COLD_RUN_TAG | index as u64
-            };
+            let index = pages.encoded.len();
+            pages.encoded.push(encoded);
+            pages.patterns[page] = COLD_RUN_TAG | index as u64;
             pages.committed[page / 64] &= !(1 << (page % 64));
             self.committed.fetch_sub(KERNEL_PAGE, Ordering::Release);
             PRIVATE_CARD_CPU_BYTES.fetch_sub(KERNEL_PAGE as u64, Ordering::Relaxed);
             PRIVATE_CARD_CPU_RECLAIMED.fetch_add(KERNEL_PAGE as u64, Ordering::Relaxed);
             released += 1;
+        }
+        if pending != 0 {
+            released += self.reclaim_uniform(&mut pages, first, &uniform[..pending]);
         }
         (scanned, released)
     }
@@ -704,6 +764,60 @@ fn cpu_b101_cold_private_reclaim_restores_exact_patterns_and_excludes_access_pin
     assert_eq!(private_card_cpu_bytes(), before);
     assert_eq!(private_card_cpu_reserved(), reserved);
     assert_eq!(private_card_cpu_reclaim_stats()[2], stats[2]);
+}
+
+#[test]
+fn cpu_b137_uniform_batch_preserves_failed_range_and_exact_wrapped_restore() {
+    let mut pages = PrivatePages {
+        committed: vec![0b1111],
+        patterns: vec![0; 4],
+        ..Default::default()
+    };
+    let calls = std::cell::Cell::new(0);
+    let patterns = [0, 0x12345678, 0xffffffff];
+    assert_eq!(pages.retire_uniform(1, &patterns, || {
+        calls.set(calls.get() + 1);
+        false
+    }), 0);
+    assert_eq!(pages.committed, [0b1111]);
+    assert_eq!(pages.patterns, [0; 4]);
+    assert_eq!(pages.retire_uniform(1, &patterns, || {
+        calls.set(calls.get() + 1);
+        true
+    }), 3);
+    assert_eq!(calls.get(), 2);
+    assert_eq!(pages.committed, [1]);
+    assert_eq!(pages.patterns, [0, 1 << 32, (1 << 32) | 0x12345678, (1 << 32) | 0xffffffff]);
+    assert_eq!(pages.retire_uniform(0, &[1, 2], || panic!("cold range must refuse before decommit")), 0);
+
+    let before = private_card_cpu_bytes();
+    {
+        let cpu = PrivateCardCpu::allocate_with_policy(6 * KERNEL_PAGE as u64, true, true, false).unwrap();
+        let pin = cpu.pin().unwrap();
+        for page in [0usize, 1, 4, 5] {
+            assert!(cpu.ensure(page * KERNEL_PAGE, KERNEL_PAGE));
+            unsafe {
+                std::slice::from_raw_parts_mut(cpu.data().add(page * KERNEL_PAGE).cast::<u32>(), KERNEL_PAGE / 4)
+                    .fill(0x11223344u32.wrapping_mul(page as u32 + 1));
+            }
+        }
+        cpu.pages.lock().unwrap().cursor = 4;
+        let now = cpu.last_access.load(Ordering::Relaxed) + 6000;
+        drop(pin);
+        assert_eq!(cpu.reclaim_cold(now, 6, 3), (3, 3));
+        assert_eq!(cpu.committed.load(Ordering::Acquire), KERNEL_PAGE);
+        assert_eq!(cpu.pages.lock().unwrap().cursor, 1);
+        let _pin = cpu.pin().unwrap();
+        for page in [5usize, 0, 4, 1] {
+            assert!(cpu.ensure(page * KERNEL_PAGE, KERNEL_PAGE));
+            let expected = 0x11223344u32.wrapping_mul(page as u32 + 1);
+            assert!(unsafe {
+                std::slice::from_raw_parts(cpu.data().add(page * KERNEL_PAGE).cast::<u32>(), KERNEL_PAGE / 4)
+            }.iter().all(|&word| word == expected));
+        }
+        assert_eq!(cpu.committed.load(Ordering::Acquire), 4 * KERNEL_PAGE);
+    }
+    assert_eq!(private_card_cpu_bytes(), before);
 }
 
 #[test]

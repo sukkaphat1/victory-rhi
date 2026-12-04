@@ -240,3 +240,14 @@ commitment. Freeing numbers does not imply that a section's backing
 has been released: aliases or other remaining owners can retain it.
 The count is not added to the tracked subtotal and does not change
 guest-visible working-set statistics.
+
+B137 batches adjacent uniform cold CPU mirror pages into contiguous
+decommit ranges of up to 128 pages under the existing exclusive
+access and ledger locks. Each page retains its exact distinct
+historical pattern, including zero. A refused range leaves all
+metadata and charges intact. Scan and release allowances, holes and
+reservation boundaries remain respected; nonuniform encoded pages
+retain their existing individual path. This is an independent
+optimization of our source-preserving mirror design, not Hydra's
+authoritative title-page discard. Actual runtime syscall and RAM
+improvements still require matched validation.
