@@ -356,3 +356,11 @@ without waiting on its mutex. Timeout defers the texture without
 retiring extra mips. The issued list and its resources remain with the
 probe until exact completion. Native driver calls retain their own
 timing, and other probe callers retain the existing wait policy.
+
+B130 uses fixed-capacity stack storage for bounded active and mandatory
+pressure scan candidate pins and retirement receipt references. This
+removes temporary list growth while memory is scarce without increasing
+scan or proof limits. Every expected receipt must still complete exactly;
+a missing receipt in the populated prefix is uncertain. This is not a
+claim that source capture, tile retirement, or driver calls are entirely
+allocation-free.

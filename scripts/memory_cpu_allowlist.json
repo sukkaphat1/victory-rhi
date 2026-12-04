@@ -296,6 +296,7 @@
                       "tiles::tests::cpu_b91_exact_native_retirement_credit_rejects_unrelated_progress",
                       "tiles::tests::cpu_b91_full_pool_self_exchange_waits_for_retirement_and_new_upload",
                       "tiles::tests::cpu_b93_receipt_batch_requires_all_exact_completed_returns_and_sticky_failure",
+                      "tiles::tests::cpu_b130_fixed_receipt_prefix_never_ignores_missing_or_pending_owner",
                       "tiles::tests::cpu_b99_failed_issued_restore_keeps_ownership_and_refuses_new_consumers",
                       "tiles::tests::cpu_b122_quarantined_restore_blocks_fallback_until_permit_retires",
                       "tiles::tests::cpu_b125_mismatched_restore_mapping_invalidates_previous_contents",

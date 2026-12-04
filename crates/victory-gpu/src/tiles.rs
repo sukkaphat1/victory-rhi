@@ -825,28 +825,39 @@ impl RetirementReceipt {
     }
 }
 
-fn receipt_batch_status(receipts: &[Arc<RetirementReceipt>]) -> RequiredPressureRelief {
+fn receipt_batch_status<'a>(receipts: impl IntoIterator<Item = &'a Arc<RetirementReceipt>>) -> RequiredPressureRelief {
     use RequiredPressureRelief::*;
-    let mut ready = !receipts.is_empty();
+    let mut any = false;
+    let mut ready = true;
     for receipt in receipts {
+        any = true;
         match receipt.status() {
             Uncertain => return Uncertain,
             Refused => ready = false,
             Reclaimed => {}
         }
     }
-    if ready { Reclaimed } else { Refused }
+    if any && ready { Reclaimed } else { Refused }
+}
+
+fn receipt_slots_status(receipts: &[Option<Arc<RetirementReceipt>>]) -> RequiredPressureRelief {
+    // Only the populated prefix is passed. A missing expected receipt
+    // must never be ignored to claim successful retirement.
+    if receipts.iter().any(Option::is_none) {
+        return RequiredPressureRelief::Uncertain;
+    }
+    receipt_batch_status(receipts.iter().flatten())
 }
 
 /// Called without resource or tile locks. Do not let unrelated returns,
 /// or a partial return from the same flight, satisfy a required retry.
-pub(crate) fn reclaim_required_receipts(receipts: &[Arc<RetirementReceipt>],
+pub(crate) fn reclaim_required_receipts(receipts: &[Option<Arc<RetirementReceipt>>],
     wait: std::time::Duration) -> RequiredPressureRelief {
     let start = std::time::Instant::now();
     let wait = wait.min(std::time::Duration::from_millis(16));
     loop {
         collect_mapping_flights();
-        let status = receipt_batch_status(receipts);
+        let status = receipt_slots_status(receipts);
         if status != RequiredPressureRelief::Refused || receipts.is_empty()
             || start.elapsed() >= wait { return status; }
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -5183,6 +5194,27 @@ void look() {
         failed.fail();
         failed.finish(TILE);
         assert_eq!(receipt_batch_status(&[b, failed]), Uncertain);
+    }
+
+    #[test]
+    fn cpu_b130_fixed_receipt_prefix_never_ignores_missing_or_pending_owner() {
+        use RequiredPressureRelief::*;
+        let a = Arc::new(RetirementReceipt::new(1, TILE));
+        let b = Arc::new(RetirementReceipt::new(2, 2*TILE));
+        let mut slots = [Some(a.clone()), Some(b.clone()), None, None];
+        assert_eq!(receipt_slots_status(&slots[..0]), Refused);
+        assert_eq!(receipt_slots_status(&slots[..2]), Refused);
+        a.finish(TILE);
+        assert_eq!(receipt_slots_status(&slots[..2]), Refused);
+        b.finish(2*TILE);
+        assert_eq!(receipt_slots_status(&slots[..2]), Reclaimed);
+        assert_eq!(receipt_slots_status(&slots), Uncertain);
+        slots[0] = None;
+        assert_eq!(receipt_slots_status(&slots[..2]), Uncertain);
+        let failed = Arc::new(RetirementReceipt::new(3, TILE));
+        failed.fail();
+        slots[0] = Some(failed);
+        assert_eq!(receipt_slots_status(&slots[..2]), Uncertain);
     }
 
     #[test]

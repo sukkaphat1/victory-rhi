@@ -5681,7 +5681,9 @@ pub(crate) fn evict_active_sparse() {
     let Ok(all) = TEXTURES.try_lock() else { return; };
     let from = FROM.load(Relaxed);
     let mut next = 0;
-    let mut candidates = Vec::new();
+    // The sweep runs under pressure: bounded guest pins need no heap allocation.
+    let mut candidates: [Option<TextureIdentityPin>; PROOFS] = std::array::from_fn(|_| None);
+    let mut count = 0;
     for &at in all.range(from..).take(SCAN) {
         next = at.saturating_add(1);
         let r = unsafe { &*(at as *const Resource) };
@@ -5690,15 +5692,16 @@ pub(crate) fn evict_active_sparse() {
         if made.as_ref().is_some_and(|(copy, _)| copy.tiled.is_some()
             && copy.sparse_fallback_serial.is_some())
             && unsafe { object::try_add_live_ref(at as This) } {
-            candidates.push(TextureIdentityPin(at));
-            if candidates.len() == PROOFS { break; }
+            candidates[count] = Some(TextureIdentityPin(at));
+            count += 1;
+            if count == PROOFS { break; }
         }
     }
     if next == from || next == 0 || all.range(next..).next().is_none() { next = 0; }
     FROM.store(next, Relaxed);
     drop(all);
     let mut remaining = LIMIT;
-    for pin in candidates {
+    for pin in candidates.into_iter().flatten() {
         if remaining == 0 || !crate::tiles::active_pressure() { break; }
         let this = pin.0 as This;
         let r = resource(this);
@@ -5920,7 +5923,8 @@ pub(crate) fn evict_cold_sole_sparse(proof: &crate::host::SettledPrivateSubmissi
     let Ok(all) = TEXTURES.try_lock() else { return true; };
     let from = FROM.load(Relaxed);
     let mut next = 0;
-    let mut candidates = Vec::new();
+    let mut candidates: [Option<TextureIdentityPin>; PROOFS] = std::array::from_fn(|_| None);
+    let mut count = 0;
     for &at in all.range(from..).take(SCAN) {
         next = at.saturating_add(1);
         let r = unsafe { &*(at as *const Resource) };
@@ -5930,15 +5934,16 @@ pub(crate) fn evict_cold_sole_sparse(proof: &crate::host::SettledPrivateSubmissi
             || !made.as_ref().is_some_and(|(copy, twin)|
                 twin.is_none() && single_native_owner_ready(copy)) { continue; }
         if unsafe { object::try_add_live_ref(at as This) } {
-            candidates.push(TextureIdentityPin(at));
-            if candidates.len() == PROOFS { break; }
+            candidates[count] = Some(TextureIdentityPin(at));
+            count += 1;
+            if count == PROOFS { break; }
         }
     }
     if next == 0 || next == from || all.range(next..).next().is_none() { next = 0; }
     FROM.store(next, Relaxed);
     drop(all);
     let mut remaining = 16 << 20;
-    for pin in candidates {
+    for pin in candidates.into_iter().flatten() {
         if remaining == 0 || !crate::tiles::active_pressure() { break; }
         match issue_required_sole_victim(pin.resource(), 0, remaining, proof, true, false) {
             Queued { bytes, .. } => remaining = remaining.saturating_sub(bytes),
@@ -6021,8 +6026,12 @@ fn relieve_required_pressure_inner(resource: This, target: &std::sync::Arc<HostT
     };
     let from = FROM.load(Relaxed);
     let mut next = 0;
-    let mut candidates = Vec::new();
-    let mut sole_candidates = Vec::new();
+    // Bounded mandatory collection must not grow the process heap under
+    // commitment exhaustion. Take at most the existing number of pins.
+    let mut candidates: [Option<TextureIdentityPin>; PROOFS] = std::array::from_fn(|_| None);
+    let mut sole_candidates: [Option<TextureIdentityPin>; PROOFS] = std::array::from_fn(|_| None);
+    let mut paired_count = 0;
+    let mut sole_count = 0;
     for &at in all.range(from..).take(SCAN) {
         next = at.saturating_add(1);
         if at == resource as usize { continue; }
@@ -6031,30 +6040,34 @@ fn relieve_required_pressure_inner(resource: This, target: &std::sync::Arc<HostT
         let Ok(made) = r.host.made.try_lock() else { continue; };
         let Ok(ordinary) = r.host.ordinary.try_lock() else { continue; };
         let Ok(claim) = r.host.sparse_demand.try_lock() else { continue; };
-        if candidates.len() < PROOFS && made.as_ref().zip(ordinary.as_ref()).is_some_and(|(sparse, fallback)|
+        if paired_count < PROOFS && made.as_ref().zip(ordinary.as_ref()).is_some_and(|(sparse, fallback)|
             required_pressure_victim(sparse.0.serial, exclude_serial,
                 !sparse.0.single_native_private && range_eviction_pair_ready(sparse, fallback),
                 crate::host::long_ago(r.host.sparse_used.load(Relaxed), 2000, 8),
                 sparse.0.raw_exposed.load(Acquire), claim.is_some()))
             && unsafe { object::try_add_live_ref(at as This) } {
-            candidates.push(TextureIdentityPin(at));
-        } else if sole_candidates.len() < PROOFS && made.as_ref().is_some_and(|(copy, twin)|
+            candidates[paired_count] = Some(TextureIdentityPin(at));
+            paired_count += 1;
+        } else if sole_count < PROOFS && made.as_ref().is_some_and(|(copy, twin)|
             sole_pressure_victim(copy.serial, exclude_serial, twin.is_none(), ordinary.is_none(),
                 single_native_owner_ready(copy),
                 crate::host::long_ago(r.host.sparse_used.load(Relaxed), 5000, 16),
                 copy.single_native_fallback_requested.load(Acquire), claim.is_some(), false, true))
             && unsafe { object::try_add_live_ref(at as This) } {
-            sole_candidates.push(TextureIdentityPin(at));
+            sole_candidates[sole_count] = Some(TextureIdentityPin(at));
+            sole_count += 1;
         }
-        if candidates.len() == PROOFS && sole_candidates.len() == PROOFS { break; }
+        if paired_count == PROOFS && sole_count == PROOFS { break; }
     }
     if next == 0 || next == from || all.range(next..).next().is_none() { next = 0; }
     FROM.store(next, Relaxed);
     drop(all);
-    let mut receipts = Vec::new();
+    let mut receipts: [Option<std::sync::Arc<crate::tiles::RetirementReceipt>>; PROOFS] =
+        std::array::from_fn(|_| None);
+    let mut receipt_count = 0;
     let mut proofs = 0;
-    for pin in candidates {
-        if allowance.remaining() == 0 || proofs == PROOFS || (requested.is_none() && !receipts.is_empty()) { break; }
+    for pin in candidates.into_iter().flatten() {
+        if allowance.remaining() == 0 || proofs == PROOFS || (requested.is_none() && receipt_count != 0) { break; }
         let this = pin.resource();
         let r = self::resource(this);
         let Some((sparse, fallback)) = sparse_work_generations(r) else { continue; };
@@ -6087,7 +6100,8 @@ fn relieve_required_pressure_inner(resource: This, target: &std::sync::Arc<HostT
             crate::tiles::ActiveEviction::Queued { bytes, receipt, .. } => {
                 // Issued bytes limit work only, never grant allocation credit.
                 if !allowance.issued(bytes) { return Uncertain; }
-                receipts.push(receipt);
+                receipts[receipt_count] = Some(receipt);
+                receipt_count += 1;
             }
             crate::tiles::ActiveEviction::Refused => {}
             crate::tiles::ActiveEviction::Uncertain => {
@@ -6096,13 +6110,14 @@ fn relieve_required_pressure_inner(resource: This, target: &std::sync::Arc<HostT
             }
         }
     }
-    for pin in sole_candidates {
-        if allowance.remaining() == 0 || proofs == PROOFS || (requested.is_none() && !receipts.is_empty()) { break; }
+    for pin in sole_candidates.into_iter().flatten() {
+        if allowance.remaining() == 0 || proofs == PROOFS || (requested.is_none() && receipt_count != 0) { break; }
         proofs += 1;
         match issue_required_sole_victim(pin.resource(), exclude_serial, allowance.remaining(), proof, false, requested.is_none()) {
             crate::tiles::ActiveEviction::Queued { bytes, receipt, .. } => {
                 if !allowance.issued(bytes) { return Uncertain; }
-                receipts.push(receipt);
+                receipts[receipt_count] = Some(receipt);
+                receipt_count += 1;
             }
             crate::tiles::ActiveEviction::Refused => {}
             crate::tiles::ActiveEviction::Uncertain => {
@@ -6112,10 +6127,10 @@ fn relieve_required_pressure_inner(resource: This, target: &std::sync::Arc<HostT
         }
     }
     // No registry, resource, claim or tile lock spans the bounded wait.
-    if receipts.is_empty() {
+    if receipt_count == 0 {
         return if self_reclaimed { Reclaimed } else { Refused };
     }
-    crate::tiles::reclaim_required_receipts(&receipts,
+    crate::tiles::reclaim_required_receipts(&receipts[..receipt_count],
         std::time::Duration::from_millis(16).saturating_sub(wait_spent))
 }
 
