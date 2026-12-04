@@ -1074,6 +1074,12 @@ fn private_budget_headroom(memory: Option<[u64; 4]>, line: u64, reserve: u64,
         .min(cap.map_or(u64::MAX, |limit| limit.saturating_sub(charged)))
 }
 
+// Unlike the mapped-byte statistics, this includes every prepared lease
+// and every return that has not reached its exact completion boundary.
+fn private_texture_charge<B>(pool: &TilePool<B>, ordinary: u64) -> u64 {
+    ordinary.saturating_add(pool.reserved_bytes())
+}
+
 pub(crate) fn private_candidate_limit() -> u64 {
     if optional_allocation_paused() { return 0; }
     let limit = private_candidate_budget();
@@ -1088,8 +1094,14 @@ fn private_candidate_budget() -> u64 {
         (crate::resource::room_line(budget), crate::shadow::card_room_kept()
             .saturating_add(crate::resource::targets_room_kept(budget)))
     });
-    private_budget_headroom(memory, line, reserve,
-        crate::resource::KINDS[1].load(Ordering::Relaxed).saturating_add(given_total()),
+    // Admission must not wait for a concurrent CreateHeap, or assume
+    // unissued reservations are free. Do not hold POOL during DXGI,
+    // reserve queries or active-pressure checks.
+    let charged = {
+        let Ok(pool) = POOL.try_lock() else { return 0; };
+        private_texture_charge(&pool, crate::resource::KINDS[1].load(Ordering::Relaxed))
+    };
+    private_budget_headroom(memory, line, reserve, charged,
         crate::resource::texture_budget_limit(), active_pressure()).saturating_sub(RECOVERY_BYTES)
 }
 
@@ -1103,6 +1115,27 @@ pub(crate) fn private_candidate_publication_room() -> bool {
 
 pub(crate) fn private_candidate_room() -> bool {
     private_candidate_limit() >= TILE
+}
+
+#[test]
+fn cpu_b118_candidate_charge_includes_prepared_and_pending_leases() {
+    let mut pool = TilePool::new();
+    pool.heaps.push(Some(Heap { heap: 1u8, free: vec![(0, HEAP_TILES)] }));
+    let ordinary = 4 * TILE;
+    let prepared = pool.take_runs(0, 3).unwrap();
+    let mapped = pool.take_runs(0, 2).unwrap();
+    assert_eq!(private_texture_charge(&pool, ordinary), 9 * TILE);
+    assert_eq!(private_budget_headroom(Some([16*TILE, 0, 0, 0]), 16*TILE,
+        0, private_texture_charge(&pool, ordinary), Some(10*TILE), false), TILE);
+    pool.return_lease(mapped, 9, 8);
+    assert_eq!(private_texture_charge(&pool, ordinary), 9 * TILE);
+    pool.reclaim(8);
+    assert_eq!(private_texture_charge(&pool, ordinary), 9 * TILE);
+    pool.reclaim(9);
+    assert_eq!(private_texture_charge(&pool, ordinary), 7 * TILE);
+    pool.return_lease(prepared, 0, 0);
+    assert_eq!(private_texture_charge(&pool, ordinary), ordinary);
+    assert!(pool.ledger_matches());
 }
 
 #[test]
@@ -1145,8 +1178,12 @@ pub(crate) fn budget_tick(memory: Option<[u64; 4]>, pressure: bool) {
         let reserve = memory.map_or(0, |[budget, ..]| {
             crate::shadow::card_room_kept().saturating_add(crate::resource::targets_room_kept(budget))
         });
-        let charged = crate::resource::KINDS[1].load(Ordering::Relaxed)
-            .saturating_add(given_total());
+        // When allocation holds POOL, use the already-issued lower
+        // bound for advisory retirement, never for allocation admission.
+        let ordinary = crate::resource::KINDS[1].load(Ordering::Relaxed);
+        let charged = POOL.try_lock().map_or_else(
+            |_| ordinary.saturating_add(given_total()),
+            |pool| private_texture_charge(&pool, ordinary));
         let pending_retirement = MIP_RETIRE_ISSUED_BYTES.load(Ordering::Relaxed)
             .saturating_sub(MIP_RECLAIMED_BYTES.load(Ordering::Relaxed));
         // Pending unmaps remain fully charged to the allocation policy.

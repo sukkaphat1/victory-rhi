@@ -288,3 +288,10 @@ Only the settled lane can trim heaps for a committed fallback or
 initiate mandatory victim retirement. Legacy required GPU writes
 retain their existing admission. CPU tests exercise both release
 orders, priority overlap, and pending-to-free heap retention.
+
+B118 speculative candidate admission charges all live reservations
+and fence-pending returns, not only mapped-byte statistics. Busy pool
+sampling refuses new speculative admission rather than assuming room.
+Advisory retirement uses the same ledger when available, with the
+issued-byte lower bound as a nonblocking fallback. Exact reservation
+still rechecks the cap under the allocator lock.
