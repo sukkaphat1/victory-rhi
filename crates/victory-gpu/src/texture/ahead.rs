@@ -302,6 +302,41 @@ fn cpu_b86_private_range_capture_ignores_unrequested_mips_and_requires_all_slice
         (start < 3 * layout.slice_size as usize).then(|| super::digest(&bytes[start..end]))).is_none());
 }
 
+#[test]
+fn cpu_b111_union_source_validation_preserves_each_requested_mip_and_reads_tail_once() {
+    use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    let layout = Layout::new(&Desc { dimension: Dimension::Tex2d,
+        width: 512, height: 512, depth: 4, mips: 10,
+        element_bytes: 16, block: 4, samples: 1, swizzle: Swizzle::SW_64KB_S }).unwrap();
+    let tail = layout.first_tail_mip as usize;
+    assert!(tail > 0 && tail + 1 < 10);
+    let mut bytes = vec![0u8; layout.size as usize];
+    let a = (1 << 0) | (1 << tail);
+    let b = 1 << (tail + 1);
+    let separate = |mask| private_level_blocks(&layout, mask, [0, u64::MAX],
+        |start, end| Some(super::digest(&bytes[start..end]))).unwrap();
+    let left = separate(a);
+    let right = separate(b);
+    let mut reads = 0;
+    let union = private_level_blocks(&layout, a | b, [0, u64::MAX], |start, end| {
+        reads += 1;
+        Some(super::digest(&bytes[start..end]))
+    }).unwrap();
+    for mip in 0..10 {
+        if a & (1 << mip) != 0 { assert_eq!(union[mip], left[mip]); }
+        if b & (1 << mip) != 0 { assert_eq!(union[mip], right[mip]); }
+    }
+    assert_eq!(reads, 2 * layout.slices as usize);
+    bytes[(3 * layout.slice_size) as usize] = 0x55;
+    let changed = private_level_blocks(&layout, a | b, [0, u64::MAX],
+        |start, end| Some(super::digest(&bytes[start..end]))).unwrap();
+    assert_eq!(changed[0], union[0]);
+    assert_ne!(changed[tail], union[tail]);
+    assert_ne!(changed[tail+1], union[tail+1]);
+    assert!(private_level_blocks(&layout, a | b, [0, u64::MAX], |start, end|
+        (start < 3 * layout.slice_size as usize).then(|| super::digest(&bytes[start..end]))).is_none());
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReplacementOrigin {
     serial: u64,

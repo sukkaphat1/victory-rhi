@@ -69,3 +69,45 @@ and recovery failures. Never sum overlapping accounting domains or
 describe logical prepared bytes as PCIe counters. Inspect image parity,
 debug-layer messages, device removal and recovery progress before accepting
 performance results. No gameplay measurements have been collected.
+
+## Reproducible CPU-only validation
+
+From the source checkout, with the pinned Rust toolchain and dependencies
+already installed, run the PowerShell script
+`scripts/test_memory_cpu.ps1` (optionally pass `-Cargo` and `-Python`
+with local executable paths). Set CARGO_TARGET_DIR to a build directory
+with sufficient free space. The script checks normal and diagnostics
+configurations, compiles the three library test executables with
+`--no-run`, verifies every exact test name against
+`scripts/memory_cpu_allowlist.json`, and executes only that explicit
+selection, in small groups with one test thread. It also runs the
+synthetic benchmark parser regressions. All cargo commands are locked
+and offline. The B111 manifest contains 328 selected Rust tests and
+the parser has 11 tests; this is not the complete native GPU suite.
+Do not broaden the selection by substring, module prefix or blanket
+test execution. Any new test must be reviewed for indirect native GPU
+initialization before adding it to the manifest.
+
+## Current integration and admission boundary
+
+The published renderer-development snapshot
+`8d8025097ceefb88aca0fec5e872d5a028f9ec1a` is an ancestor of the
+memory feature branch at B111; no merge is required for that snapshot.
+Do not infer the other agent's unpublished milestone progress from
+this ancestry. Recheck the actual remote and reconcile later changes
+on a separate branch.
+
+| Area | Implemented source | Outstanding admission requirement |
+| --- | --- | --- |
+| Sole-native allocation, eviction and restoration | Exact owner/range leases, bounded recoverable mip retirement, mandatory and ordinary fallback, protected tile/staging allocation | Real reserved texture mapping, readback and descriptor parity; verify every unsupported consumer remains on ordinary fallback |
+| Hydra memory | Strict mirrorless uploads, private baseline backing, demand commit, uniform/run-encoded cold pages, remap journal, completed send and capture trimming | Verify actual writeback, page pressure and savings; arbitrary noncompressible historical data must remain owned |
+| Severe pressure | Bounded host and tile relief, exact retirement receipts, real OS/DXGI budget checks and priority lanes | Sustained concurrent workloads, failed native allocation and exhaustion; a pinned working set or vanished title backing may still refuse safely |
+| Asynchronous transfer | Private DIRECT/COPY/DIRECT handoff and grouped preparations, exact per-flight fences, quarantine | Debug-layer/state/alias validation, queue overlap, timeout/device removal and final consumer promotion |
+| Indirect allocation/budget | B98 fixture corrections and CPU cost-model tests | Separately authorized reruns of host_list_budget_starts_empty_at_each_submission and warp_batch_charges_every_execution; not runtime verified |
+
+RESERVED_VIEW_ADMISSION, SINGLE_NATIVE_ADMISSION, RESERVED_COPY_QUEUE,
+IN_PLACE_COPY_QUEUE and BATCH_SUBMISSION_RESTORE remain hard false.
+No benchmark or CPU test authorizes changing them. Do not describe the
+subsystem as production-ready, or guarantee recovery from arbitrary
+exhaustion, until the relevant native paths have demonstrated correct
+behavior under the agreed physical validation protocol.

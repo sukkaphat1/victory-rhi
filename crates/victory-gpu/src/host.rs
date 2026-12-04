@@ -10284,8 +10284,12 @@ impl HostList {
             }) else { return false; };
             if !pins.is_empty() { return false; }
         }
-        expected.iter().all(|pin| self.can_release_sparse_descriptor_pins(pin.serial())
-            && pin.source_current())
+        let mut groups = std::collections::BTreeMap::<u64, Vec<_>>::new();
+        for pin in expected {
+            groups.entry(pin.serial()).or_default().push(pin);
+        }
+        groups.iter().all(|(&serial, pins)| self.can_release_sparse_descriptor_pins(serial)
+            && crate::descriptor::host::TextureDescriptorPin::source_group_current(pins))
     }
 
     fn prelude_uploads(&self, batch: &mut Batch, snapshots: &mut crate::texture::SnapshotPlan,
@@ -10308,23 +10312,28 @@ impl HostList {
         // its ready ordinary generation, or refuse the main list.
         let sparse = {
             let deferred = self.deferred();
-            deferred.sparse_descriptor_pins.values().map(|pin| {
-                let pair = deferred.sparse_fallback_states.get(&pin.serial()).cloned();
+            let mut groups = std::collections::BTreeMap::<u64, Vec<_>>::new();
+            for pin in deferred.sparse_descriptor_pins.values() {
+                groups.entry(pin.serial()).or_default().push(pin.clone());
+            }
+            groups.into_iter().map(|(serial, pins)| {
+                let pair = deferred.sparse_fallback_states.get(&serial).cloned();
                 let ordinary_conflict = pair.as_ref().is_some_and(|pair|
                     deferred.snapshot_writes.contains_key(&pair.copy.serial)
                         || deferred.texture_written.contains_key(&pair.copy.serial)
                         || deferred.texture_state_changes.contains(&(Arc::as_ptr(&pair.copy) as usize)));
-                (pin.clone(), pair, ordinary_conflict)
+                (serial, pins, pair, ordinary_conflict)
             }).collect::<Vec<_>>()
         };
         let stale_sparse: std::collections::HashSet<u64> = sparse.into_iter()
-            .filter(|(pin, pair, ordinary_conflict)| *ordinary_conflict || !pin.source_current()
-                || pin.pending()
-                || if pin.single_native() { pair.is_some() } else { pair.as_ref().is_none_or(|pair|
+            .filter(|(_, pins, pair, ordinary_conflict)| *ordinary_conflict
+                || pins.iter().any(|pin| pin.pending())
+                || !crate::descriptor::host::TextureDescriptorPin::source_group_current(pins)
+                || if pins[0].single_native() { pair.is_some() } else { pair.as_ref().is_none_or(|pair|
                     !crate::resource::is_current_copy(pair.resource as crate::object::This, &pair.copy)
                         || pair.copy.host_written.load(Ordering::Acquire)
                         || pair.copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_none()) })
-            .map(|(pin, _, _)| pin.serial()).collect();
+            .map(|(serial, _, _, _)| serial).collect();
         let mut failed = stale_sparse;
         if let Some(proof) = settled_private {
             use crate::texture::ahead::SubmissionRefresh::*;
@@ -10358,7 +10367,7 @@ impl HostList {
                 // charges have landed and their sources can be retired.
                 for (serial, outcome, pins) in outcomes {
                     match outcome.recover(grouped) {
-                        Ready if pins.iter().all(|pin| pin.source_current()) => { failed.remove(&serial); }
+                        Ready if crate::descriptor::host::TextureDescriptorPin::source_group_current(&pins) => { failed.remove(&serial); }
                         Ready | Refused => {}
                         Uncertain => {
                             self.deferred().prelude_refused = true;

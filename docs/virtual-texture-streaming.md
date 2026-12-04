@@ -229,3 +229,16 @@ lock, and a closed or full queue rolls back an unissued claim. CPU tests
 exercise real guest identity retention, upgrade, dequeue and cancellation
 without a native device. Physical timing and starvation under sustained
 required workloads still require validation.
+
+B111 groups source validation by exact native serial in the submission
+prelude, after a required refresh, and at the final private readiness
+boundary. Each group must retain the same guest identity and native
+owner, the same sole/paired contract, and exact sampleable or pending
+leases. Only then is the requested mip union re-read and checked.
+Packed console source ranges shared by several SRVs are read once per
+slice rather than once per view. Missing source, differing owners,
+incomplete coverage or mismatches refuse the whole serial; existing
+ordinary fallback and descriptor promotion checks remain. No proof
+is cached across separate validation stages or submissions. CPU
+coverage verifies per-mip digest equivalence, shared-tail coalescing,
+changed source and refusal on a missing array slice.

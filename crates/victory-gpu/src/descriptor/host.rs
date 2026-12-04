@@ -171,6 +171,32 @@ impl TextureDescriptorPin {
         }
     }
 
+    /// One validation for the union of exact pinned ranges of a single
+    /// native identity. This is occurrence-local, never a cache across
+    /// submissions or across separate validation boundaries.
+    pub(crate) fn source_group_current(pins: &[std::sync::Arc<Self>]) -> bool {
+        let Some(first) = pins.first() else { return false; };
+        let Some(tiled) = first.copy.tiled.as_ref() else { return false; };
+        let mut requested = 0;
+        for pin in pins {
+            if pin.resource != first.resource || pin.single_native != first.single_native
+                || !std::sync::Arc::ptr_eq(&pin.copy, &first.copy)
+                || pin._identity.is_none() { return false; }
+            if pin.pending() {
+                if !pin.pending_owner_current() { return false; }
+            } else if !pin.range.as_ref().is_some_and(|range|
+                range.belongs_to(tiled) && private_srv_lease(pin.requested, range.mask(), tiled.every_level())) {
+                return false;
+            }
+            requested |= pin.requested;
+        }
+        if first.single_native {
+            crate::resource::single_native_source_current(first.resource(), &first.copy, requested)
+        } else {
+            crate::resource::sparse_source_current(first.resource(), &first.copy, requested)
+        }
+    }
+
     fn pending_owner_current(&self) -> bool {
         self.single_native && self.range.is_none() && self._identity.is_some()
             && self.pending.as_ref().zip(self.copy.tiled.as_ref()).is_some_and(|(range, tiled)|
