@@ -319,3 +319,11 @@ returns. Each scan checks up to 256 records and retains exact age
 and fence checks. Required staging reuse takes a qualified slice
 before periodic spare trimming can discard its containing block.
 It still cannot grow the pool or reset allocation backoff.
+
+B122 prevents sole-native ordinary recovery while a private restore
+holds the owner, including after the transfer enters quarantine.
+Pending ownership is held until all applicable fences prove completion.
+A failed signal or observed device removal permanently invalidates the
+affected restore owner on both the DIRECT-only and COPY handoff paths.
+The quarantine collector retains the exact transfer objects and can
+record late completed contents only for a successfully signalled flight.

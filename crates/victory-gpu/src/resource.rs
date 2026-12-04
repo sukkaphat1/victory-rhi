@@ -4463,8 +4463,12 @@ pub(crate) fn materialize_single_native_ordinary(this: This, expected: &std::syn
     -> Option<std::sync::Arc<HostTexture>> {
     use std::sync::atomic::Ordering::{Acquire, Relaxed};
     if !SINGLE_NATIVE_ADMISSION || this.is_null() || !expected.single_native_private
-        || expected.sparse_fallback_serial.is_some() || expected.tiled.is_none()
+        || expected.sparse_fallback_serial.is_some()
         || expected.host_written.load(Acquire) || has_alias_target(this) { return None; }
+    let tiled = expected.tiled.as_ref()?;
+    let restore_clear = || !expected.single_native_restore_uncertain.load(Acquire)
+        && tiled.permits_ordinary_recovery();
+    if !restore_clear() { return None; }
     let _identity = pin_texture_identity_live(this)?;
     let r = resource(this);
     // Before requesting independently committed backing, make room
@@ -4477,6 +4481,7 @@ pub(crate) fn materialize_single_native_ordinary(this: This, expected: &std::syn
             let ordinary = r.host.ordinary.try_lock().ok()?;
             ordinary.is_none() && made.as_ref().is_some_and(|(copy, twin)|
                 twin.is_none() && std::sync::Arc::ptr_eq(copy, expected))
+                && restore_clear()
                 && crate::host::coarse_ms() >= r.host.retry_at.load(Relaxed)
         };
         if eligible {
@@ -4508,7 +4513,7 @@ pub(crate) fn materialize_single_native_ordinary(this: This, expected: &std::syn
         let mut ordinary = r.host.ordinary.try_lock().map_err(|_| Refused)?;
         if !made.as_ref().is_some_and(|(copy, twin)| twin.is_none()
             && std::sync::Arc::ptr_eq(copy, expected)) || has_alias_target(this)
-            || expected.host_written.load(Acquire) { return Err(Refused); }
+            || expected.host_written.load(Acquire) || !restore_clear() { return Err(Refused); }
         let new = ordinary.is_none();
         let (copy, twin) = if let Some(owner) = ordinary.as_ref() {
             owner.clone()

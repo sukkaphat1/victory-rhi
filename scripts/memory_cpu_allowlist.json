@@ -293,6 +293,7 @@
                       "tiles::tests::cpu_b91_full_pool_self_exchange_waits_for_retirement_and_new_upload",
                       "tiles::tests::cpu_b93_receipt_batch_requires_all_exact_completed_returns_and_sticky_failure",
                       "tiles::tests::cpu_b99_failed_issued_restore_keeps_ownership_and_refuses_new_consumers",
+                      "tiles::tests::cpu_b122_quarantined_restore_blocks_fallback_until_permit_retires",
                       "tiles::tests::cpu_required_reservation21_claim_excludes_duplicate_and_stale_release",
                       "tiles::tests::cpu_required_reservation21_drop_returns_only_unissued_leases",
                       "tiles::tests::cpu_required_reservation21_native_notice_clears_liveness",

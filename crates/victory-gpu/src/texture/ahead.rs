@@ -1321,7 +1321,7 @@ impl InPlaceRestore {
             INITIAL_DISABLED.store(true, Release);
             // A partial cross-queue chain cannot be retried or exposed.
             // Quarantine owns the source, destination, permit and queues.
-            if flight.handoff.is_some() { flight.permit.mark_transfer_uncertain(); }
+            flight.permit.quarantine_transfer(true);
         }
         Some(Self { flight: Some(flight) })
     }
@@ -1341,9 +1341,9 @@ impl InPlaceRestore {
         requested: u32, proof: &'p crate::host::SettledPrivateSubmission<'s>) -> Result<SubmissionRestore<'p, 's>, SubmissionRefresh> {
         use SubmissionRefresh::*;
         let identity = crate::resource::pin_texture_identity_live(resource).ok_or(Refused)?;
-        if !crate::resource::single_native_refresh_owner(resource, &copy) { return Err(Refused); }
         let Some(tiled) = copy.tiled.as_ref() else { return Err(Refused); };
         if tiled.restore_uncertain() { return Err(Uncertain); }
+        if !crate::resource::single_native_refresh_owner(resource, &copy) { return Err(Refused); }
         let Some(permit) = tiled.begin_submission_refresh(requested, proof) else { return Err(Refused); };
         let bytes = permit.extra_bytes();
         let attempt = Self::begin_required_inner(resource, &copy, permit, None, Some(proof));
@@ -1461,11 +1461,12 @@ impl Drop for InPlaceRestore {
     fn drop(&mut self) {
         if let Some(mut flight) = self.flight.take() {
             let seen = flight.completion_seen();
-            if flight.handoff.is_some() && seen == u64::MAX {
-                flight.permit.mark_transfer_uncertain();
+            let failed = !flight.signalled || seen == u64::MAX;
+            if failed {
                 INITIAL_DISABLED.store(true, Release);
             }
             if fence_state(seen, 1) != FenceState::Complete {
+                flight.permit.quarantine_transfer(failed);
                 RESTORE_QUARANTINE.lock().unwrap_or_else(|e| e.into_inner()).push(flight);
             } else {
                 flight.record_completed_contents();

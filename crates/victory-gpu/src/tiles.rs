@@ -1800,6 +1800,7 @@ struct Given {
     pending_pins: MipPins,
     refreshing: u32,
     restoring: bool,
+    restore_quarantined: bool,
     reservation: MappingSlot,
 }
 
@@ -2060,16 +2061,18 @@ impl RestorePermit {
     pub(crate) fn changes_mapping(&self) -> bool { self.before != self.coverage }
     pub(crate) fn submission_refresh(&self) -> bool { self.submission }
     pub(crate) fn required_restore(&self) -> bool { self.required }
-    /// The mapping/transfer has issued, but a later queue dependency or
-    /// signal failed. Keep the leases and refuse every subsequent native
-    /// consumer; the flight owns this permit until exact completion.
-    pub(crate) fn mark_transfer_uncertain(&self) {
+    /// Keep this issued permit unavailable while completion is unproved.
+    /// A failed signal or removed device also invalidates the owner.
+    pub(crate) fn quarantine_transfer(&self, failed: bool) {
         let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
         if self.mapped && given.restoring {
-            given.failed = true;
-            given.snapshot = None;
-            given.private_levels = None;
-            given.initialized = MipInitialization::default();
+            given.restore_quarantined = true;
+            if failed {
+                given.failed = true;
+                given.snapshot = None;
+                given.private_levels = None;
+                given.initialized = MipInitialization::default();
+            }
         }
     }
     fn pins_allowed(&self, pinned: u32, pending: u32) -> bool {
@@ -2181,6 +2184,7 @@ impl Drop for RestorePermit {
         let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
         assert!(given.restoring, "restore owner");
         given.restoring = false;
+        given.restore_quarantined = false;
         given.refreshing = given.refreshing.checked_sub(1).expect("restore permit");
     }
 }
@@ -2566,6 +2570,7 @@ impl Tiled {
                 pending_pins: MipPins::default(),
                 refreshing: 0,
                 restoring: false,
+                restore_quarantined: false,
                 reservation: MappingSlot::default(),
             }),
             standard,
@@ -3272,9 +3277,16 @@ impl Tiled {
         Some(DemandPin { owner: self.clone(), mask: requested })
     }
 
-    /// A failed mapping cannot be mistaken for a temporary admission miss.
+    /// Quarantined work and failed mappings cannot use the fallback path
+    /// for simple preparation refusal.
     pub(crate) fn restore_uncertain(&self) -> bool {
-        self.given.lock().unwrap_or_else(|e| e.into_inner()).failed
+        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        given.failed || given.restore_quarantined
+    }
+
+    pub(crate) fn permits_ordinary_recovery(&self) -> bool {
+        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        !given.failed && !given.restoring
     }
 
     pub(crate) fn begin_refresh(self: &Arc<Self>, held: u32) -> Option<RefreshPermit> {
@@ -4765,7 +4777,8 @@ void look() {
             standard: vec![1], standard_widths: vec![1], packed: 0, levels: 1, layers: 1, full: TILE,
             given: Mutex::new(Given { levels: vec![false], packed: false, leases: Vec::new(), failed: false,
                 initialized: MipInitialization::default(), upload_fence: None, initial_after: None, snapshot: None, private_levels: None, gpu_written: false,
-                pins: MipPins::default(), pending_pins: MipPins::default(), refreshing: 0, restoring: false, reservation: MappingSlot::default() }),
+                pins: MipPins::default(), pending_pins: MipPins::default(), refreshing: 0, restoring: false,
+                restore_quarantined: false, reservation: MappingSlot::default() }),
             shown: AtomicU32::new(u32::MAX), held: AtomicU32::new(0),
             card: AtomicU32::new(0), claimed: AtomicU32::new(0),
         }
@@ -4809,12 +4822,13 @@ void look() {
             extra_bytes: 0, prior_digest: crate::texture::digest(b"prior"),
             prior_levels: None, mapped: false, submission: true, required: true };
         // Preissue refusal can use the ordinary DIRECT preparation.
-        permit.mark_transfer_uncertain();
+        permit.quarantine_transfer(true);
         assert!(!owner.restore_uncertain());
         // Model an issued mapping/transfer without constructing a device.
         permit.mapped = true;
-        permit.mark_transfer_uncertain();
+        permit.quarantine_transfer(true);
         assert!(owner.restore_uncertain());
+        assert!(!owner.permits_ordinary_recovery());
         assert!(owner.pin_sampleable(1).is_none());
         assert!(owner.pin_pending(1).is_none());
         {
@@ -4827,12 +4841,39 @@ void look() {
         }
         drop(permit);
         assert!(owner.restore_uncertain());
+        assert!(!owner.permits_ordinary_recovery());
         assert!(owner.begin_refresh(1).is_none());
         let mut given = owner.given.lock().unwrap();
         assert!(!given.restoring);
         assert_eq!(given.refreshing, 0);
         given.pins.release(1);
         given.pending_pins.release(1);
+    }
+
+    #[test]
+    fn cpu_b122_quarantined_restore_blocks_fallback_until_permit_retires() {
+        let owner = Arc::new(ownership_fixture());
+        assert!(owner.permits_ordinary_recovery());
+        {
+            let mut given = owner.given.lock().unwrap();
+            given.restoring = true;
+            given.refreshing = 1;
+        }
+        let permit = RestorePermit { owner: owner.clone(), before: 1, coverage: 1,
+            extra_bytes: 0, prior_digest: crate::texture::digest(b"prior"), prior_levels: None,
+            mapped: true, submission: true, required: true };
+        assert!(!owner.restore_uncertain());
+        assert!(!owner.permits_ordinary_recovery());
+        permit.quarantine_transfer(false);
+        assert!(owner.restore_uncertain());
+        assert!(!owner.permits_ordinary_recovery());
+        assert!(owner.begin_refresh(1).is_none());
+        // The flight retains the permit while pending. This models its
+        // release after the quarantine collector saw exact completion.
+        drop(permit);
+        assert!(!owner.restore_uncertain());
+        assert!(owner.permits_ordinary_recovery());
+        assert_eq!(owner.completed_sampleable_mask(), 0);
     }
 
     #[test]
@@ -5904,6 +5945,7 @@ void look() {
                 pending_pins: MipPins::default(),
                 refreshing: 0,
                 restoring: false,
+                restore_quarantined: false,
                 reservation: MappingSlot::default(),
             }),
             shown: AtomicU32::new(u32::MAX),
