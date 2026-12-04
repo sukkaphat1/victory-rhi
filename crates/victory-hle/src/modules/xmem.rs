@@ -32,6 +32,8 @@ use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
 
+mod title_memory;
+
 const MIB: usize = 1 << 20;
 
 /// The allocation census (`VICTORY_ALLOC_CENSUS=1`, diagnostics builds): the
@@ -168,7 +170,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let at = title_memory::private_alloc(!placeholder && kind & MEM_RESERVE_PLACEHOLDER == 0, || unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -182,7 +184,7 @@ pub extern "system" fn XMemVirtualAlloc(
             },
             constrained.into(),
         )
-    };
+    });
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {
@@ -397,6 +399,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         user.sub(HEADER)
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
+        title_memory::heap_alloc(layout.size());
         census::alloc(false, user as usize, size, attributes);
         user.cast()
     }
@@ -412,11 +415,12 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            VirtualFree(address, 0, MEM_RELEASE);
+            title_memory::private_free(address as usize, true, || VirtualFree(address, 0, MEM_RELEASE));
             return;
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        title_memory::heap_free(size);
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -444,6 +448,8 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// Optional ownership accounting follows this section, never its aliases.
+    charge: Option<title_memory::SectionCharge<'static>>,
     /// A resolved request can own a slice before its first commitment.
     /// Once exposed, its physical identity must never be rearranged.
     exposed: Box<[AtomicU64]>,
@@ -505,9 +511,7 @@ impl Section {
             if !commit(base + page * PAGE, run * PAGE) {
                 return None;
             }
-            for p in page..page + run {
-                self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
-            }
+            self.note_committed(page..page + run);
             page += run;
         }
         Some(base + index * PAGE)
@@ -515,6 +519,17 @@ impl Section {
 }
 
 impl Section {
+    fn note_committed(&self, pages: std::ops::Range<usize>) {
+        let mut newly = 0;
+        for p in pages {
+            let bit = 1 << (p % 64);
+            if self.committed[p / 64].fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+                newly += 1;
+            }
+        }
+        if let Some(charge) = &self.charge { charge.newly_committed(newly); }
+    }
+
     /// Commits the pages from `index` on that a view at `base` shows, unless
     /// all of them are ([`lean`]): committed for one view is for all.
     fn commit_shown(&self, index: usize, base: usize, len: usize) -> bool {
@@ -533,10 +548,7 @@ impl Section {
         if !counted(Call::Commit, || commit(base, len)) {
             return false;
         }
-        for p in pages {
-            let (word, bit) = bit(p);
-            word.fetch_or(bit, Ordering::AcqRel);
-        }
+        self.note_committed(pages);
         true
     }
 }
@@ -842,6 +854,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         pages: n,
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        charge: title_memory::section_charge(size, on_wine()),
         exposed: (0..n.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
         flags,
     });
@@ -3090,6 +3103,22 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             used_mb = stats.title_used >> 20,
             "the title asks how much memory it uses"
         );
+        if title_memory::enabled() {
+            if let Some(owned) = title_memory::sample() {
+                tracing::info!(target: "victory_hle::title_memory_accounting",
+                    sample_valid = true, owned_section_capacity = owned.section_capacity,
+                    owned_section_committed = owned.section_committed,
+                    owned_private_capacity = owned.private_capacity,
+                    owned_private_committed = owned.private_committed,
+                    default_heap_logical_bytes = owned.default_heap_bytes,
+                    tracked_subtotal = owned.tracked_bytes(),
+                    process_pagefile_bytes = counters.PagefileUsage,
+                    "tracked guest memory subtotal; guest budget reporting unchanged");
+            } else {
+                tracing::info!(target: "victory_hle::title_memory_accounting",
+                    sample_valid = false, "guest ownership sample unavailable");
+            }
+        }
     }
     // SAFETY: checked non-null; the title passes room for the structure.
     unsafe { out.write(stats) };
@@ -3130,7 +3159,9 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     }
     census::virtual_free(address as usize, size, kind);
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    title_memory::private_free(address as usize,
+        kind == MEM_RELEASE && size == 0,
+        || unsafe { VirtualFree(address, size, kind) })
 }
 
 /// The title's own `VirtualQuery`, while views are kept in the books alone

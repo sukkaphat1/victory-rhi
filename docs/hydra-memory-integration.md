@@ -191,3 +191,29 @@ and needs no new allocation or title source read. Uncompressible pages
 remain committed. This is an independent lossless adaptation of the
 memory objective, not Hydra's whole-mirror discard; retained historical
 CPU bytes still support comparison and later writeback.
+
+## B116: guest-owned memory accounting
+
+The default-off VICTORY_HYDRA_TITLE_MEMORY_ACCOUNTING=1 policy records
+the owned physical-page sections through their final Section lifetime.
+Successful first page commitments are counted once even if several
+views map or write the same section; eagerly committed Wine sections
+are charged once at creation. Private XMem allocations are tracked by
+their allocation base and extent, with bounded VirtualQuery sampling
+of actual committed subregions. Repeated commit requests, protection
+splits and partial decommits do not create duplicate charges. Only a
+successful full release removes the tracked allocation identity.
+The default XMem heap allocator's logical layout sizes are counted
+separately; low-address virtual allocations and custom allocator
+suballocations are not added again.
+
+The diagnostic sample is a tracked subtotal, not a complete title
+working set or a physical residency measurement. Invalid extents,
+ledger capacity/refusal or unavailable samples are reported explicitly.
+The guest's original XMemGetWorkingSetStatistics values remain unchanged:
+untracked native heap/virtual APIs, exact bandwidth-class semantics,
+and the actual title's allocation/alias coverage still require proof.
+Host commit, process memory and DXGI budgets remain independent.
+The pinned Hydra GPLv3 reference reports a clamped title-only subtotal;
+this adaptation deliberately does not silently replace the title's
+budget with an incomplete or inferred measurement.

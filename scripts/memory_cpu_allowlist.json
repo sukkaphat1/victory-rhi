@@ -357,5 +357,14 @@
                       "resource::sparse_read_contract_tests::sparse_read_contract_rejects_unbounded_sources_and_non_read_accesses",
                       "resource::sparse_read_contract_tests::static_root_table_sample_produces_complete_per_access_proof"
                   ]
+    },
+    {
+        "package": "victory-hle",
+        "target": "victory_hle",
+        "features": [],
+        "tests": [
+            "modules::xmem::title_memory::cpu_b116_owned_sections_count_commit_once_and_retain_until_last_owner",
+            "modules::xmem::title_memory::cpu_b116_private_extent_counts_real_commit_not_repeated_requests"
+        ]
     }
 ]

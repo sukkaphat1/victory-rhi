@@ -77,12 +77,12 @@ already installed, run the PowerShell script
 `scripts/test_memory_cpu.ps1` (optionally pass `-Cargo` and `-Python`
 with local executable paths). Set CARGO_TARGET_DIR to a build directory
 with sufficient free space. The script checks normal and diagnostics
-configurations, compiles the three library test executables with
+configurations, compiles the four library test executables with
 `--no-run`, verifies every exact test name against
 `scripts/memory_cpu_allowlist.json`, and executes only that explicit
 selection, in small groups with one test thread. It also runs the
 synthetic benchmark parser regressions. All cargo commands are locked
-and offline. The B115 manifest contains 332 selected Rust tests and
+and offline. The B116 manifest contains 334 selected Rust tests and
 the parser has 12 tests; this is not the complete native GPU suite.
 Do not broaden the selection by substring, module prefix or blanket
 test execution. Any new test must be reviewed for indirect native GPU
