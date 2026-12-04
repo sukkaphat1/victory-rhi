@@ -180,3 +180,14 @@ boundary. Logical capture capacity includes live retained scratch
 allocations, not physical committed pages or resident working set;
 it is reported independently of GPU staging and private mirror backing.
 A removed scratch owner is not an OS headroom guarantee.
+
+B115 extends the existing default-off cold run backing with exact
+page-local multiword references. A fixed-size stack table selects one
+candidate earlier sequence, compares every word exactly, and encodes
+only within the existing 128-record/1 KiB payload cap. Hash collisions
+can lose compression opportunities but cannot substitute data. Restore
+validates the full record shape before writing the newly committed page,
+and needs no new allocation or title source read. Uncompressible pages
+remain committed. This is an independent lossless adaptation of the
+memory objective, not Hydra's whole-mirror discard; retained historical
+CPU bytes still support comparison and later writeback.

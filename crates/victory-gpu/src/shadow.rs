@@ -197,6 +197,93 @@ static PRIVATE_CARD_CPU_COMPRESSED_CHARGE: AtomicU64 = AtomicU64::new(0);
 const COLD_RUN_TAG: u64 = 1 << 63;
 const COLD_RUN_LIMIT: usize = 128;
 const COLD_RUN_CAP: u64 = 32 << 20;
+// Record tag within the encoded payload, independent of the page tag.
+// An ordinary record stores (count, word); a reference stores
+// (tag | count, distance in previously decoded words).
+const COLD_REFERENCE: u64 = 1 << 63;
+
+fn cold_word_slot(words: &[u32], at: usize) -> usize {
+    let a = words[at].wrapping_mul(0x9e3779b1).rotate_left(13);
+    let b = words[at + 1].wrapping_mul(0x85ebca6b);
+    ((a ^ b) >> 24) as usize
+}
+
+/// Encode repeated words and repeated multiword sequences with fixed
+/// bounded scratch. The hash selects one candidate only; every matched
+/// word is compared exactly. Collisions may reduce savings, never alter
+/// data. References are local to one page, including overlapping copies.
+fn cold_word_records(words: &[u32], packed: &mut [u64; COLD_RUN_LIMIT]) -> Option<usize> {
+    if words.len() != KERNEL_PAGE / 4 { return None; }
+    let mut recent = [u16::MAX; 256];
+    let mut count = 0;
+    let mut at = 0;
+    while at < words.len() {
+        let word = words[at];
+        let mut run = 1;
+        while at + run < words.len() && words[at + run] == word { run += 1; }
+        let mut matched = 0;
+        let mut distance = 0;
+        if at + 1 < words.len() {
+            let prior = usize::from(recent[cold_word_slot(words, at)]);
+            if prior < at {
+                while at + matched < words.len() && words[prior + matched] == words[at + matched] {
+                    matched += 1;
+                }
+                distance = at - prior;
+            }
+        }
+        let (len, record) = if matched >= 2 && matched > run {
+            (matched, COLD_REFERENCE | ((matched as u64) << 32) | distance as u64)
+        } else {
+            (run, ((run as u64) << 32) | u64::from(word))
+        };
+        *packed.get_mut(count)? = record;
+        count += 1;
+        for pos in at..at + len {
+            if pos + 1 < words.len() {
+                recent[cold_word_slot(words, pos)] = pos as u16;
+            }
+        }
+        at += len;
+    }
+    (count >= 2).then_some(count)
+}
+
+/// Decode only internally authored records. Validate the entire shape
+/// before touching the output; no allocations or source-page reads are
+/// needed after the OS commits a previously cold page.
+fn restore_cold_words(records: &[u64], words: &mut [u32]) -> bool {
+    if words.len() != KERNEL_PAGE / 4 || records.is_empty() || records.len() > COLD_RUN_LIMIT {
+        return false;
+    }
+    let mut at = 0usize;
+    for &record in records {
+        let len = ((record & !COLD_REFERENCE) >> 32) as usize;
+        let value = record as u32 as usize;
+        if len == 0 || len > words.len() - at
+            || (record & COLD_REFERENCE != 0 && (value == 0 || value > at)) {
+            return false;
+        }
+        at += len;
+    }
+    if at != words.len() { return false; }
+    let mut at = 0;
+    for &record in records {
+        let len = ((record & !COLD_REFERENCE) >> 32) as usize;
+        let value = record as u32;
+        if record & COLD_REFERENCE != 0 {
+            let distance = value as usize;
+            for _ in 0..len {
+                words[at] = words[at - distance];
+                at += 1;
+            }
+        } else {
+            words[at..at + len].fill(value);
+            at += len;
+        }
+    }
+    true
+}
 
 struct ColdRuns {
     page: usize,
@@ -205,21 +292,11 @@ struct ColdRuns {
 }
 
 impl ColdRuns {
-    /// A bounded, exact word-run representation. Never allocate a page's
+    /// A bounded, exact word-run/reference representation. Never allocate a page's
     /// worth of replacement bytes just to remove its existing commitment.
     fn encode(page: usize, words: &[u32]) -> Option<Self> {
-        if words.len() != KERNEL_PAGE / 4 { return None; }
         let mut packed = [0u64; COLD_RUN_LIMIT];
-        let mut count = 0;
-        let mut at = 0;
-        while at < words.len() {
-            let word = words[at];
-            let first = at;
-            while at < words.len() && words[at] == word { at += 1; }
-            *packed.get_mut(count)? = ((at - first) as u64) << 32 | u64::from(word);
-            count += 1;
-        }
-        if count < 2 { return None; }
+        let count = cold_word_records(words, &mut packed)?;
         let mut runs = Vec::new();
         runs.try_reserve_exact(count).ok()?;
         let bytes = (runs.capacity() * 8) as u64;
@@ -234,13 +311,7 @@ impl ColdRuns {
     }
 
     fn restore(&self, words: &mut [u32]) {
-        let mut at = 0;
-        for &run in &self.runs {
-            let next = at + (run >> 32) as usize;
-            words[at..next].fill(run as u32);
-            at = next;
-        }
-        assert_eq!(at, words.len(), "invalid internal cold mirror run length");
+        assert!(restore_cold_words(&self.runs, words), "invalid internal cold mirror records");
     }
 }
 
@@ -682,6 +753,55 @@ fn cpu_b105_cold_nonuniform_pages_restore_exactly_and_release_backing() {
     assert_eq!(private_card_cpu_compressed_bytes(), compressed);
     assert_eq!(PRIVATE_CARD_CPU_COMPRESSED_CHARGE.load(Ordering::Relaxed), charge);
     assert_eq!(private_card_cpu_reclaim_stats()[2], stats[2]);
+}
+
+#[test]
+fn cpu_b115_cold_references_restore_nonuniform_repeated_page_without_new_backing() {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_RESERVE};
+    let before = private_card_cpu_bytes();
+    let compressed = private_card_cpu_compressed_bytes();
+    let charge = PRIVATE_CARD_CPU_COMPRESSED_CHARGE.load(Ordering::Relaxed);
+    let mut packed = [0u64; COLD_RUN_LIMIT];
+    let repeated: Vec<u32> = (0..1024).map(|i| (i % 17u32).wrapping_mul(0x91234cde)).collect();
+    let n = cold_word_records(&repeated, &mut packed).unwrap();
+    assert!(n <= 24);
+    assert!(packed[..n].iter().any(|&record| record & COLD_REFERENCE != 0));
+    let mut output = [0xaabbccdd; 1024];
+    assert!(restore_cold_words(&packed[..n], &mut output));
+    assert_eq!(output.as_slice(), repeated.as_slice());
+    // Refuse malformed references before mutating even the first word.
+    output.fill(0xaabbccdd);
+    assert!(!restore_cold_words(&[COLD_REFERENCE | (1024u64 << 32) | 1], &mut output));
+    assert!(output.iter().all(|&word| word == 0xaabbccdd));
+    assert!(!restore_cold_words(&[1u64 << 32, COLD_REFERENCE | (1023u64 << 32) | 2], &mut output));
+    assert!(output.iter().all(|&word| word == 0xaabbccdd));
+    let unique: Vec<u32> = (0..1024).map(|i| i ^ 0xabcdef00).collect();
+    assert!(cold_word_records(&unique, &mut packed).is_none());
+    {
+        let cpu = PrivateCardCpu::allocate_with_policy(8192, true, true, true).unwrap();
+        let pin = cpu.pin().unwrap();
+        assert!(cpu.ensure(0, 8192));
+        unsafe {
+            std::slice::from_raw_parts_mut(cpu.data().cast::<u32>(), 1024).copy_from_slice(&repeated);
+            std::slice::from_raw_parts_mut(cpu.data().add(4096).cast::<u32>(), 1024).copy_from_slice(&unique);
+        }
+        let now = cpu.last_access.load(Ordering::Relaxed) + 6000;
+        assert_eq!(cpu.reclaim_cold(now, 2, 2), (0, 0));
+        drop(pin);
+        assert_eq!(cpu.reclaim_cold(now, 2, 2), (2, 1));
+        assert_eq!(private_card_cpu_bytes() - before, 4096);
+        assert!(private_card_cpu_compressed_bytes() - compressed <= 24 * 8);
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        assert_ne!(unsafe { VirtualQuery(cpu.data().cast(), &mut info, std::mem::size_of_val(&info)) }, 0);
+        assert_eq!(info.State, MEM_RESERVE);
+        let _pin = cpu.pin().unwrap();
+        assert!(cpu.ensure(7, 1));
+        assert_eq!(unsafe { std::slice::from_raw_parts(cpu.data().cast::<u32>(), 1024) }, repeated.as_slice());
+        assert_eq!(unsafe { std::slice::from_raw_parts(cpu.data().add(4096).cast::<u32>(), 1024) }, unique.as_slice());
+        assert_eq!(private_card_cpu_compressed_bytes(), compressed);
+    }
+    assert_eq!(private_card_cpu_bytes(), before);
+    assert_eq!(PRIVATE_CARD_CPU_COMPRESSED_CHARGE.load(Ordering::Relaxed), charge);
 }
 
 /// Whether the host copies of big title buffers are in the card's own

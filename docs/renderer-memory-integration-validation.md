@@ -82,7 +82,7 @@ configurations, compiles the three library test executables with
 `scripts/memory_cpu_allowlist.json`, and executes only that explicit
 selection, in small groups with one test thread. It also runs the
 synthetic benchmark parser regressions. All cargo commands are locked
-and offline. The B114 manifest contains 331 selected Rust tests and
+and offline. The B115 manifest contains 332 selected Rust tests and
 the parser has 12 tests; this is not the complete native GPU suite.
 Do not broaden the selection by substring, module prefix or blanket
 test execution. Any new test must be reviewed for indirect native GPU
