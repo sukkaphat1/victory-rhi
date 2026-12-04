@@ -401,3 +401,13 @@ retains the transferred leases in quarantine. Group selection and
 duplicate/whole-heap validation use fallible scratch reservation,
 with deterministic heap selection on equal costs. Retirement receipt
 creation and native driver calls still have allocation dependencies.
+
+B135 replaces dynamic retirement receipt allocation with a bounded
+128-slot static pool. Each slot remains assigned until the last handle
+is dropped; failed flights retain their handles. A full pool refuses
+before changing mapping or logical ownership, and new assignments
+start with no completion credit. Periodic trimming detaches at most
+16 idle native heaps per tick; required relief uses two stack slots,
+preserving the existing occurrence budget. COM owners are dropped
+outside the pool lock. Scratch preparation and driver allocation can
+still refuse; arbitrary exhaustion recovery is not guaranteed.

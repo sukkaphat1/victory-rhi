@@ -26,7 +26,7 @@
 
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
@@ -419,20 +419,24 @@ impl<B> TilePool<B> {
 
     // Release only wholly free heaps, never heaps with outstanding returns.
     // Return the native owners so their destruction can run outside POOL.
+    #[cfg(test)]
     fn trim_idle(&mut self) -> Vec<B> {
         self.trim_idle_limit(usize::MAX)
     }
 
+    #[cfg(test)]
     fn trim_idle_limit(&mut self, limit: usize) -> Vec<B> {
         if self.optional_paused() { return Vec::new(); }
         self.trim_idle_inner(limit)
     }
 
+    #[cfg(test)]
     fn trim_idle_for_recovery(&mut self, limit: usize) -> Vec<B> {
         if !self.recovery_active { return Vec::new(); }
         self.trim_idle_inner(limit)
     }
 
+    #[cfg(test)]
     fn trim_idle_inner(&mut self, limit: usize) -> Vec<B> {
         let mut released = Vec::new();
         for (index, slot) in self.heaps.iter_mut().enumerate() {
@@ -445,6 +449,28 @@ impl<B> TilePool<B> {
             }
         }
         released
+    }
+
+    // A bounded batch is sufficient for both periodic trim and the
+    // two-heap mandatory relief allowance. Drop COM owners outside POOL.
+    fn trim_idle_into<const N: usize>(&mut self, slots: &mut [Option<B>; N],
+        limit: usize, recovery: bool) -> usize {
+        if (recovery && !self.recovery_active) || (!recovery && self.optional_paused()) {
+            return 0;
+        }
+        let mut count = 0;
+        for (index, slot) in self.heaps.iter_mut().enumerate() {
+            if count == limit.min(N) { break; }
+            if slots[count].is_some() { break; }
+            if slot.as_ref().is_some_and(|h| h.free_tiles() == HEAP_TILES)
+                && !self.pending.iter().any(|p| p.index == index)
+                && !self.live.values().any(|lease| lease.index == index)
+            {
+                slots[count] = Some(slot.take().unwrap().heap);
+                count += 1;
+            }
+        }
+        count
     }
 
     // Return (bytes reclaimed, empty heaps released).
@@ -852,7 +878,7 @@ struct MappingFlight {
     // The mip group tag is retained so a pre-submit refusal can restore it.
     retired: Vec<(u32, TileLease)>,
     // Exact retirement operation, not cumulative per-native/global credit.
-    retirement: Option<Arc<RetirementReceipt>>,
+    retirement: Option<RetirementReceipt>,
 }
 
 struct MappingQueue {
@@ -891,7 +917,7 @@ pub(crate) enum RequiredMapping {
 #[derive(Debug)]
 pub(crate) enum ActiveEviction {
     Refused,
-    Queued { mask: u32, bytes: u64, receipt: Arc<RetirementReceipt> },
+    Queued { mask: u32, bytes: u64, receipt: RetirementReceipt },
     Uncertain,
 }
 
@@ -906,39 +932,92 @@ pub(crate) enum RequiredPressureRelief {
 /// 0 = pending; MAX = uncertain/refused return; expected bytes = landed.
 /// A failed receipt is sticky even if later telemetry shows reclamation.
 #[derive(Debug)]
-pub(crate) struct RetirementReceipt {
-    native: usize,
-    expected: u64,
+struct ReceiptSlot {
+    refs: AtomicUsize,
+    native: AtomicUsize,
+    expected: AtomicU64,
     returned: AtomicU64,
 }
 
+impl ReceiptSlot {
+    const fn empty() -> Self {
+        Self { refs: AtomicUsize::new(0), native: AtomicUsize::new(0),
+            expected: AtomicU64::new(0), returned: AtomicU64::new(0) }
+    }
+}
+
+// A pressure operation cannot depend on allocating a new Arc while
+// attempting to recover from process commitment exhaustion. Each slot
+// remains exclusively assigned until the last receipt handle is dropped.
+// Failed native flights keep their handle and cannot donate stale credit.
+static RETIREMENT_RECEIPTS: [ReceiptSlot; 128] = [const { ReceiptSlot::empty() }; 128];
+
+#[derive(Debug)]
+pub(crate) struct RetirementReceipt {
+    slot: &'static ReceiptSlot,
+}
+
+impl Clone for RetirementReceipt {
+    fn clone(&self) -> Self {
+        // A borrowed handle keeps refs nonzero throughout this operation.
+        self.slot.refs.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+            |n| n.checked_add(1)).expect("retirement receipt reference overflow");
+        Self { slot: self.slot }
+    }
+}
+
+impl Drop for RetirementReceipt {
+    fn drop(&mut self) {
+        self.slot.refs.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl RetirementReceipt {
-    fn new(native: usize, expected: u64) -> Self {
-        Self { native, expected, returned: AtomicU64::new(0) }
+    fn try_new(native: usize, expected: u64) -> Option<Self> {
+        Self::acquire_from(&RETIREMENT_RECEIPTS, native, expected)
+    }
+
+    fn acquire_from(slots: &'static [ReceiptSlot], native: usize, expected: u64) -> Option<Self> {
+        if native == 0 || expected == 0 || expected == u64::MAX { return None; }
+        for slot in slots {
+            if slot.refs.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                // No observer can hold a handle from the previous use.
+                // Initialization precedes publication of this first handle.
+                slot.native.store(native, Ordering::Relaxed);
+                slot.expected.store(expected, Ordering::Relaxed);
+                slot.returned.store(0, Ordering::Relaxed);
+                return Some(Self { slot });
+            }
+        }
+        None
+    }
+
+    fn native(&self) -> usize {
+        self.slot.native.load(Ordering::Relaxed)
     }
 
     fn finish(&self, accepted: u64) {
-        let value = if accepted == self.expected && accepted != 0 && accepted != u64::MAX {
+        let value = if accepted == self.slot.expected.load(Ordering::Relaxed) && accepted != 0 && accepted != u64::MAX {
             accepted
         } else { u64::MAX };
-        let _ = self.returned.compare_exchange(0, value, Ordering::Release, Ordering::Relaxed);
+        let _ = self.slot.returned.compare_exchange(0, value, Ordering::Release, Ordering::Relaxed);
     }
 
     fn fail(&self) {
-        let _ = self.returned.compare_exchange(0, u64::MAX, Ordering::Release, Ordering::Relaxed);
+        let _ = self.slot.returned.compare_exchange(0, u64::MAX, Ordering::Release, Ordering::Relaxed);
     }
 
     fn status(&self) -> RequiredPressureRelief {
-        match self.returned.load(Ordering::Acquire) {
+        match self.slot.returned.load(Ordering::Acquire) {
             0 => RequiredPressureRelief::Refused,
             u64::MAX => RequiredPressureRelief::Uncertain,
-            n if n == self.expected => RequiredPressureRelief::Reclaimed,
+            n if n == self.slot.expected.load(Ordering::Relaxed) => RequiredPressureRelief::Reclaimed,
             _ => RequiredPressureRelief::Uncertain,
         }
     }
 }
 
-fn receipt_batch_status<'a>(receipts: impl IntoIterator<Item = &'a Arc<RetirementReceipt>>) -> RequiredPressureRelief {
+fn receipt_batch_status<'a>(receipts: impl IntoIterator<Item = &'a RetirementReceipt>) -> RequiredPressureRelief {
     use RequiredPressureRelief::*;
     let mut any = false;
     let mut ready = true;
@@ -953,7 +1032,32 @@ fn receipt_batch_status<'a>(receipts: impl IntoIterator<Item = &'a Arc<Retiremen
     if any && ready { Reclaimed } else { Refused }
 }
 
-fn receipt_slots_status(receipts: &[Option<Arc<RetirementReceipt>>]) -> RequiredPressureRelief {
+#[test]
+fn cpu_b135_retirement_slots_preserve_identity_until_last_handle_and_reset() {
+    use RequiredPressureRelief::*;
+    static SLOTS: [ReceiptSlot; 2] = [const { ReceiptSlot::empty() }; 2];
+    assert!(RetirementReceipt::acquire_from(&SLOTS, 0, TILE).is_none());
+    assert!(RetirementReceipt::acquire_from(&SLOTS, 1, 0).is_none());
+    let a = RetirementReceipt::acquire_from(&SLOTS, 1, TILE).unwrap();
+    let b = RetirementReceipt::acquire_from(&SLOTS, 2, 2*TILE).unwrap();
+    let pin = a.clone();
+    a.fail();
+    a.finish(TILE);
+    assert_eq!(pin.status(), Uncertain);
+    drop(a);
+    assert!(RetirementReceipt::acquire_from(&SLOTS, 3, TILE).is_none());
+    assert_eq!(pin.native(), 1);
+    drop(pin);
+    let fresh = RetirementReceipt::acquire_from(&SLOTS, 3, 3*TILE).unwrap();
+    assert_eq!(fresh.native(), 3);
+    assert_eq!(fresh.status(), Refused);
+    assert_eq!(b.status(), Refused);
+    fresh.finish(3*TILE);
+    assert_eq!(fresh.status(), Reclaimed);
+    assert!(RetirementReceipt::acquire_from(&SLOTS, 4, TILE).is_none());
+}
+
+fn receipt_slots_status(receipts: &[Option<RetirementReceipt>]) -> RequiredPressureRelief {
     // Only the populated prefix is passed. A missing expected receipt
     // must never be ignored to claim successful retirement.
     if receipts.iter().any(Option::is_none) {
@@ -964,7 +1068,7 @@ fn receipt_slots_status(receipts: &[Option<Arc<RetirementReceipt>>]) -> Required
 
 /// Called without resource or tile locks. Do not let unrelated returns,
 /// or a partial return from the same flight, satisfy a required retry.
-pub(crate) fn reclaim_required_receipts(receipts: &[Option<Arc<RetirementReceipt>>],
+pub(crate) fn reclaim_required_receipts(receipts: &[Option<RetirementReceipt>],
     wait: std::time::Duration) -> RequiredPressureRelief {
     let start = std::time::Instant::now();
     let wait = wait.min(std::time::Duration::from_millis(16));
@@ -1026,7 +1130,7 @@ fn queue_mapping(
     device: &ID3D12Device,
     queue: &ID3D12CommandQueue,
     texture: &ID3D12Resource,
-    retirement: Option<Arc<RetirementReceipt>>,
+    retirement: Option<RetirementReceipt>,
     take_retired: impl FnOnce() -> Vec<(u32, TileLease)>,
     record: impl FnOnce(),
 ) -> MappingResult {
@@ -1388,12 +1492,11 @@ pub(crate) fn completed(finished: u64) {
     collect_mapping_flights();
     if let Ok(mut pool) = POOL.try_lock() {
         account_return(pool.reclaim(finished));
-        let released = if TRIM_IDLE.load(Ordering::Relaxed) {
-            pool.trim_idle()
-        } else {
-            Vec::new()
-        };
-        account_return((0, released.len() as u64));
+        let mut released: [Option<ID3D12Heap>; 16] = std::array::from_fn(|_| None);
+        let count = if TRIM_IDLE.load(Ordering::Relaxed) {
+            pool.trim_idle_into(&mut released, 16, false)
+        } else { 0 };
+        account_return((0, count as u64));
         drop(pool);
         drop(released);
     }
@@ -1407,19 +1510,46 @@ pub(crate) fn trim_for_required_committed(max_heaps: usize,
     proof: &crate::host::SettledPrivateSubmission<'_>, _lane: &RecoveryCapacity) -> u64 {
     if max_heaps == 0 || !sparse_policy_enabled() || _lane.lane != RecoveryLane::Settled { return 0; }
     collect_mapping_flights();
-    let released = {
+    let mut released: [Option<ID3D12Heap>; 2] = std::array::from_fn(|_| None);
+    let count = {
         let Ok(mut pool) = POOL.try_lock() else { return 0; };
         if !pool.recovery_active { return 0; }
         account_return(pool.reclaim(crate::host::submissions().1));
-        let released = pool.trim_idle_for_recovery(max_heaps.min(proof.remaining_committed_heap_trim()));
-        let charged = proof.claim_committed_heap_trim(released.len());
-        debug_assert_eq!(charged, released.len());
-        account_return((0, released.len() as u64));
-        released
+        let count = pool.trim_idle_into(&mut released,
+            max_heaps.min(proof.remaining_committed_heap_trim()), true);
+        let charged = proof.claim_committed_heap_trim(count);
+        debug_assert_eq!(charged, count);
+        account_return((0, count as u64));
+        count
     };
-    let bytes = released.len() as u64 * u64::from(HEAP_TILES) * TILE;
+    let bytes = count as u64 * u64::from(HEAP_TILES) * TILE;
     drop(released);
     bytes
+}
+
+#[test]
+fn cpu_b135_fixed_heap_trim_keeps_pending_live_and_excess_owners() {
+    let mut pool = TilePool::new();
+    for heap in 1u8..=5 {
+        pool.heaps.push(Some(Heap { heap, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
+    }
+    let live = pool.take_runs(0, 1).unwrap();
+    let pending = pool.take_runs(1, 1).unwrap();
+    assert_eq!(pool.return_lease(pending, 5, 4), (0, 0));
+    let mut slots = [None; 2];
+    assert_eq!(pool.trim_idle_into(&mut slots, 2, true), 0);
+    assert!(pool.begin_recovery());
+    assert_eq!(pool.trim_idle_into(&mut slots, 2, false), 0);
+    assert_eq!(pool.trim_idle_into(&mut slots, usize::MAX, true), 2);
+    assert_eq!(slots, [Some(3), Some(4)]);
+    assert!(pool.heaps[0].is_some() && pool.heaps[1].is_some() && pool.heaps[4].is_some());
+    assert_eq!(pool.trim_idle_into(&mut slots, 2, true), 0);
+    pool.end_recovery();
+    slots = [None; 2];
+    assert_eq!(pool.trim_idle_into(&mut slots, 1, false), 1);
+    assert_eq!(slots, [Some(5), None]);
+    assert!(pool.live.contains_key(&live.id));
+    assert!(pool.ledger_matches());
 }
 
 #[test]
@@ -3787,7 +3917,7 @@ impl Tiled {
     /// fence lands and its leases actually return to the shared pool.
     pub(crate) fn reclaim_required_self(&self, receipt: &RetirementReceipt,
         wait: std::time::Duration) -> RequiredPressureRelief {
-        if receipt.native != self.native { return RequiredPressureRelief::Refused; }
+        if receipt.native() != self.native { return RequiredPressureRelief::Refused; }
         let start = std::time::Instant::now();
         let wait = wait.min(std::time::Duration::from_millis(16));
         loop {
@@ -3867,7 +3997,9 @@ impl Tiled {
         // Until the queue's preflight succeeds, the original ordered
         // lease vector and all logical coverage remain untouched.
         let bytes = actual * TILE;
-        let receipt = Arc::new(RetirementReceipt::new(self.native, bytes));
+        let Some(receipt) = RetirementReceipt::try_new(self.native, bytes) else {
+            return ActiveEviction::Refused;
+        };
         let result = queue_mapping(device, queue, texture, Some(receipt.clone()),
             || transfer_retired(&mut given.leases, retired, selected), || {
             for &(mip, _) in groups {
@@ -5431,9 +5563,12 @@ void look() {
 
     #[test]
     fn cpu_b91_exact_native_retirement_credit_rejects_unrelated_progress() {
-        let target = ownership_fixture();
-        let receipt = RetirementReceipt::new(target.native, TILE);
-        let earlier = RetirementReceipt::new(target.native, 4*TILE);
+        let mut target = ownership_fixture();
+        // An exact receipt always identifies a non-null native owner.
+        // This synthetic identity is never dereferenced or submitted.
+        target.native = 1;
+        let receipt = RetirementReceipt::try_new(target.native, TILE).unwrap();
+        let earlier = RetirementReceipt::try_new(target.native, 4*TILE).unwrap();
         earlier.finish(4*TILE);
         assert_eq!(target.reclaim_required_self(&receipt, std::time::Duration::ZERO),
             RequiredPressureRelief::Refused);
@@ -5448,8 +5583,8 @@ void look() {
     #[test]
     fn cpu_b93_receipt_batch_requires_all_exact_completed_returns_and_sticky_failure() {
         use RequiredPressureRelief::*;
-        let a = Arc::new(RetirementReceipt::new(1, 2*TILE));
-        let b = Arc::new(RetirementReceipt::new(2, TILE));
+        let a = RetirementReceipt::try_new(1, 2*TILE).unwrap();
+        let b = RetirementReceipt::try_new(2, TILE).unwrap();
         let receipts = [a.clone(), b.clone()];
         assert_eq!(receipt_batch_status(&[]), Refused);
         assert_eq!(receipt_batch_status(&receipts), Refused);
@@ -5457,11 +5592,11 @@ void look() {
         assert_eq!(receipt_batch_status(&receipts), Refused);
         b.finish(TILE);
         assert_eq!(receipt_batch_status(&receipts), Reclaimed);
-        let partial = Arc::new(RetirementReceipt::new(1, 2*TILE));
+        let partial = RetirementReceipt::try_new(1, 2*TILE).unwrap();
         partial.finish(TILE);
         partial.finish(2*TILE);
         assert_eq!(receipt_batch_status(&[a, partial]), Uncertain);
-        let failed = Arc::new(RetirementReceipt::new(2, TILE));
+        let failed = RetirementReceipt::try_new(2, TILE).unwrap();
         failed.fail();
         failed.finish(TILE);
         assert_eq!(receipt_batch_status(&[b, failed]), Uncertain);
@@ -5470,8 +5605,8 @@ void look() {
     #[test]
     fn cpu_b130_fixed_receipt_prefix_never_ignores_missing_or_pending_owner() {
         use RequiredPressureRelief::*;
-        let a = Arc::new(RetirementReceipt::new(1, TILE));
-        let b = Arc::new(RetirementReceipt::new(2, 2*TILE));
+        let a = RetirementReceipt::try_new(1, TILE).unwrap();
+        let b = RetirementReceipt::try_new(2, 2*TILE).unwrap();
         let mut slots = [Some(a.clone()), Some(b.clone()), None, None];
         assert_eq!(receipt_slots_status(&slots[..0]), Refused);
         assert_eq!(receipt_slots_status(&slots[..2]), Refused);
@@ -5482,7 +5617,7 @@ void look() {
         assert_eq!(receipt_slots_status(&slots), Uncertain);
         slots[0] = None;
         assert_eq!(receipt_slots_status(&slots[..2]), Uncertain);
-        let failed = Arc::new(RetirementReceipt::new(3, TILE));
+        let failed = RetirementReceipt::try_new(3, TILE).unwrap();
         failed.fail();
         slots[0] = Some(failed);
         assert_eq!(receipt_slots_status(&slots[..2]), Uncertain);

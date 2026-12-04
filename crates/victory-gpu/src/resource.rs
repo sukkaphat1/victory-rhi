@@ -6062,7 +6062,7 @@ fn relieve_required_pressure_inner(resource: This, target: &std::sync::Arc<HostT
     if next == 0 || next == from || all.range(next..).next().is_none() { next = 0; }
     FROM.store(next, Relaxed);
     drop(all);
-    let mut receipts: [Option<std::sync::Arc<crate::tiles::RetirementReceipt>>; PROOFS] =
+    let mut receipts: [Option<crate::tiles::RetirementReceipt>; PROOFS] =
         std::array::from_fn(|_| None);
     let mut receipt_count = 0;
     let mut proofs = 0;
