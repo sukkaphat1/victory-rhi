@@ -97,6 +97,76 @@ impl Drop for InitialCharge {
     fn drop(&mut self) { self.1.fetch_sub(self.0, AcqRel); }
 }
 
+// Reserve the failure-retention slot before issuing any native work.
+// A failed signal must not need a new host allocation to keep its owners.
+struct FlightQuarantine<T> {
+    pending: Vec<T>,
+    reserved: usize,
+}
+impl<T> FlightQuarantine<T> {
+    const fn new() -> Self { Self { pending: Vec::new(), reserved: 0 } }
+    fn reserve(&mut self) -> Option<()> {
+        let needed = self.reserved.checked_add(1)?;
+        self.pending.try_reserve(needed).ok()?;
+        self.reserved = needed;
+        Some(())
+    }
+    fn release(&mut self) {
+        self.reserved = self.reserved.checked_sub(1).expect("live quarantine reservation");
+    }
+    fn park(&mut self, flight: T) {
+        self.release();
+        debug_assert!(self.pending.len() < self.pending.capacity());
+        self.pending.push(flight);
+    }
+    fn landed<const N: usize>(&mut self, mut seen: impl FnMut(&T) -> u64) -> [Option<T>; N] {
+        let mut complete = std::array::from_fn(|_| None);
+        let mut at = 0;
+        for slot in &mut complete {
+            while at < self.pending.len()
+                && fence_state(seen(&self.pending[at]), 1) != FenceState::Complete { at += 1; }
+            if at == self.pending.len() { break; }
+            *slot = Some(self.pending.swap_remove(at));
+        }
+        complete
+    }
+}
+struct QuarantineSlot<T: 'static> {
+    pool: &'static Mutex<FlightQuarantine<T>>,
+    active: bool,
+}
+impl<T> QuarantineSlot<T> {
+    fn reserve(pool: &'static Mutex<FlightQuarantine<T>>) -> Option<Self> {
+        pool.lock().unwrap_or_else(|e| e.into_inner()).reserve()?;
+        Some(Self { pool, active: true })
+    }
+    fn park(mut self, flight: T) {
+        self.pool.lock().unwrap_or_else(|e| e.into_inner()).park(flight);
+        self.active = false;
+    }
+}
+impl<T> Drop for QuarantineSlot<T> {
+    fn drop(&mut self) {
+        if self.active {
+            self.pool.lock().unwrap_or_else(|e| e.into_inner()).release();
+        }
+    }
+}
+
+// Reuse already committed pool storage for private work as well as
+// mandatory restoration. No speculative growth of the shared pool.
+fn private_upload_source(host: &crate::host::Host, bytes: u64)
+    -> Option<(Option<crate::pool::StagingPiece>, ID3D12Resource, u64, *mut u8)> {
+    required_upload_source(
+        || crate::pool::staging_reuse_only(host, bytes)
+            .map(|(piece, buffer, base, data)| (Some(piece), buffer, base, data)),
+        || host.upload_buffer(bytes).map(|(buffer, data)| (None, buffer, 0, data)),
+    )
+}
+fn private_source_bounds(base: u64, bytes: u64, width: u64) -> bool {
+    bytes != 0 && base % 512 == 0 && base.checked_add(bytes).is_some_and(|end| end <= width)
+}
+
 struct InitialFlight {
     copy: HostTexture,
     staging: Arc<Staging>,
@@ -110,6 +180,10 @@ struct InitialFlight {
     resource: usize,
     _charge: InitialCharge,
     _source: ID3D12Resource,
+    // The ordinary host completion watermark is not this private queue's
+    // completion. Retain the exact pool slice through the private fence.
+    _source_piece: Option<crate::pool::StagingPiece>,
+    quarantine: Option<QuarantineSlot<InitialFlight>>,
     _command: ClosedTransferList,
     _queue: ID3D12CommandQueue,
     // Retain the alias command, mapping signal and COPY queue even if
@@ -124,6 +198,49 @@ struct PrivateCopyHandoff {
     queue: ID3D12CommandQueue,
     alias: ClosedTransferList,
     mapped: ID3D12Fence,
+}
+
+fn initial_copy_completion(mapped: u64, copied: u64) -> u64 {
+    if mapped == u64::MAX || copied == u64::MAX { return u64::MAX; }
+    if mapped >= 1 && copied >= 1 { copied } else { 0 }
+}
+
+#[test]
+fn cpu_b144_private_copy_requires_both_fences_and_bounded_retirement() {
+    for mapped in [0, 1, u64::MAX] {
+        for copied in [0, 1, u64::MAX] {
+            let seen = initial_copy_completion(mapped, copied);
+            assert_eq!(fence_state(seen, 1) == FenceState::Complete, mapped == 1 && copied == 1);
+            assert_eq!(seen == u64::MAX, mapped == u64::MAX || copied == u64::MAX);
+        }
+    }
+    let mut pool = FlightQuarantine::new();
+    for _ in 0..18 { pool.reserve().unwrap(); }
+    let capacity = pool.pending.capacity();
+    pool.release();
+    for i in 0..17 { pool.park((i, if i < 15 { 1 } else if i == 15 { 0 } else { u64::MAX })); }
+    assert_eq!(pool.reserved, 0);
+    assert_eq!(pool.pending.capacity(), capacity);
+    assert_eq!(pool.landed::<8>(|v| v.1).into_iter().flatten().count(), 8);
+    assert_eq!(pool.landed::<8>(|v| v.1).into_iter().flatten().count(), 7);
+    assert_eq!(pool.pending.len(), 2);
+    assert!(pool.pending.iter().all(|v| v.1 != 1));
+}
+
+#[test]
+fn cpu_b144_private_staging_checks_exact_rebased_extent() {
+    assert!(private_source_bounds(512, 65536, 66048));
+    assert!(!private_source_bounds(512, 65536, 66047));
+    assert!(!private_source_bounds(1, 65536, u64::MAX));
+    assert!(!private_source_bounds(u64::MAX & !511, 65536, u64::MAX));
+    assert!(!private_source_bounds(0, 0, 0));
+}
+impl InitialFlight {
+    fn completion_seen(&self) -> u64 {
+        let copied = unsafe { self.fence.GetCompletedValue() };
+        self.handoff.as_ref().map_or(copied, |handoff|
+            initial_copy_completion(unsafe { handoff.mapped.GetCompletedValue() }, copied))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -363,7 +480,7 @@ fn replacement_shape(old: &D3D12_RESOURCE_DESC, new: &D3D12_RESOURCE_DESC) -> bo
 // capture geometry. The upload allocation is never written after send.
 unsafe impl Send for InitialFlight {}
 
-static INITIAL_QUARANTINE: Mutex<Vec<InitialFlight>> = Mutex::new(Vec::new());
+static INITIAL_QUARANTINE: Mutex<FlightQuarantine<InitialFlight>> = Mutex::new(FlightQuarantine::new());
 
 pub(crate) struct InitialSparse {
     flight: Option<InitialFlight>,
@@ -458,10 +575,10 @@ impl InitialSparse {
         let limit = INITIAL_LIMIT.min(crate::tiles::private_candidate_limit());
         if !charge_bytes(&INITIAL_BYTES, bytes, limit) { return None; }
         let charge = InitialCharge(bytes, &INITIAL_BYTES);
-        let (source, digest, levels, raw_digest) = staging.capture_replacement(all, ordinary, |read, digest, raw_digest| {
-            let (buffer, data) = host.upload_buffer(upload_bytes)?;
-            if data.is_null() { return None; }
-            // SAFETY: the dedicated upload allocation covers the whole
+        let ((source_piece, source, source_base), digest, levels, raw_digest) = staging.capture_replacement(all, ordinary, |read, digest, raw_digest| {
+            let (piece, buffer, base, data) = private_upload_source(host, upload_bytes)?;
+            if data.is_null() || !private_source_bounds(base, upload_bytes, unsafe { buffer.GetDesc() }.Width) { return None; }
+            // SAFETY: the exclusive upload slice covers the whole
             // validated footprint, and no GPU command has been issued.
             let dest = unsafe { std::slice::from_raw_parts_mut(data, usize::try_from(upload_bytes).ok()?) };
             if let Some(plan) = &mip_upload {
@@ -472,7 +589,7 @@ impl InitialSparse {
                 if initialized != all { return None; }
             }
             let levels = (!ordinary).then(|| private_source_levels(&staging.layout, read)).flatten();
-            Some((buffer, digest, levels, raw_digest))
+            Some(((piece, buffer, base), digest, levels, raw_digest))
         })?;
         struct Queue(Mutex<ID3D12CommandQueue>);
         // SAFETY: the queue is free-threaded; lock serializes entire
@@ -488,9 +605,9 @@ impl InitialSparse {
         if INITIAL_DISABLED.load(Acquire) || !crate::tiles::private_candidate_room() { return None; }
         let record_copy = |list: &ID3D12GraphicsCommandList| {
             if let Some(plan) = &mip_upload {
-                plan.record(list, &copy.texture, &source);
+                plan.record_at(list, &copy.texture, &source, source_base);
             } else {
-                staging.record_full(list, &copy.texture, &source, 0);
+                staging.record_full(list, &copy.texture, &source, source_base);
             }
         };
         // A separate opt-in only for unpublished sparse destinations.
@@ -533,6 +650,7 @@ impl InitialSparse {
             }).ok()?, None)
         };
         let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()? };
+        let quarantine = QuarantineSlot::reserve(&INITIAL_QUARANTINE)?;
         use crate::tiles::RequiredMapping;
         if let Some(tiled) = tiled { match tiled.map_required_checked_on(&queue, &host.device, &copy.texture, coverage, 0,
             crate::resource::room(host.video_memory())) {
@@ -549,7 +667,8 @@ impl InitialSparse {
         // fails, because ExecuteCommandLists does not return a result.
         let mut flight = InitialFlight { copy, staging, coverage, mip_upload, upload_bytes,
             digest, levels, raw_digest, origin, resource: resource as usize, _charge: charge,
-            _source: source, _command: command, _queue: queue.clone(), handoff, fence,
+            _source: source, _source_piece: source_piece, quarantine: Some(quarantine),
+            _command: command, _queue: queue.clone(), handoff, fence,
             signalled: false, began: std::time::Instant::now() };
         flight.signalled = if let Some(handoff) = &flight.handoff {
             // A failed wait/signal is uncertain ownership. Never execute
@@ -577,7 +696,7 @@ impl InitialSparse {
 
     pub(crate) fn status(&self) -> InitialStatus {
         let Some(flight) = &self.flight else { return InitialStatus::Failed; };
-        initial_status(flight.signalled, unsafe { flight.fence.GetCompletedValue() },
+        initial_status(flight.signalled, flight.completion_seen(),
             flight.began.elapsed().as_secs() >= 2)
     }
 
@@ -650,11 +769,11 @@ impl InitialSparse {
 
 impl Drop for InitialSparse {
     fn drop(&mut self) {
-        if let Some(flight) = self.flight.take() {
+        if let Some(mut flight) = self.flight.take() {
             // A failed signal, device removal or pending fence is not
             // proof of completion. Transfer every actual owner together.
-            if fence_state(unsafe { flight.fence.GetCompletedValue() }, 1) != FenceState::Complete {
-                INITIAL_QUARANTINE.lock().unwrap_or_else(|e| e.into_inner()).push(flight);
+            if fence_state(flight.completion_seen(), 1) != FenceState::Complete {
+                flight.quarantine.take().expect("preissued quarantine slot").park(flight);
             }
         }
     }
@@ -663,14 +782,14 @@ impl Drop for InitialSparse {
 fn collect_initial_quarantine() {
     let complete = {
         let mut pending = INITIAL_QUARANTINE.lock().unwrap_or_else(|e| e.into_inner());
-        take_completed(&mut pending, |flight| (unsafe { flight.fence.GetCompletedValue() }, 1))
+        pending.landed::<8>(InitialFlight::completion_seen)
     };
     drop(complete);
     let restored = {
         let mut pending = RESTORE_QUARANTINE.lock().unwrap_or_else(|e| e.into_inner());
-        take_completed(&mut pending, |flight| (flight.completion_seen(), 1))
+        pending.landed::<8>(RestoreFlight::completion_seen)
     };
-    for mut flight in restored {
+    for mut flight in restored.into_iter().flatten() {
         // The GPU copy physically landed even if its worker timed out.
         // Preserve the exact copied-byte proof, not a claim that the
         // guest still contains those bytes. Future readers independently
@@ -824,6 +943,7 @@ struct RestoreFlight {
     // retirement. Keep the exact pool slice until its own fence lands,
     // including uncertain transfers held by quarantine.
     _source_piece: Option<crate::pool::StagingPiece>,
+    quarantine: Option<QuarantineSlot<RestoreFlight>>,
     _command: ClosedTransferList,
     _queue: ID3D12CommandQueue,
     handoff: Option<RestoreCopyHandoff>,
@@ -878,7 +998,7 @@ fn cpu_b87_restore_retains_only_exact_completed_native_contents() {
     assert!(!initial_source_eligible(old, Some(changed), true, false));
     assert!(initial_source_eligible(old, Some(old), true, false));
 }
-static RESTORE_QUARANTINE: Mutex<Vec<RestoreFlight>> = Mutex::new(Vec::new());
+static RESTORE_QUARANTINE: Mutex<FlightQuarantine<RestoreFlight>> = Mutex::new(FlightQuarantine::new());
 
 pub(crate) struct InPlaceRestore {
     flight: Option<RestoreFlight>,
@@ -1164,8 +1284,7 @@ impl InPlaceRestore {
                     },
                 )?
             } else {
-                let (buffer, data) = host.upload_buffer(plan.bytes)?;
-                (None, buffer, 0, data)
+                private_upload_source(host, plan.bytes)?
             };
             // Exact resource-relative footprint bounds, before mapping
             // or executing either queue. The slice pointer is already
@@ -1262,6 +1381,7 @@ impl InPlaceRestore {
             }).ok()?, None)
         };
         let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()? };
+        let quarantine = QuarantineSlot::reserve(&RESTORE_QUARANTINE)?;
         if INITIAL_DISABLED.load(Acquire)
             || (!required && !crate::tiles::private_candidate_room())
             || (required && !crate::resource::single_native_refresh_owner(resource, &copy))
@@ -1281,7 +1401,7 @@ impl InPlaceRestore {
             }
         }
         let mut flight = RestoreFlight { copy, permit, plan, digest, levels, copied, resource: resource as usize,
-            _charge: charge, _source: source, _source_piece: source_piece,
+            _charge: charge, _source: source, _source_piece: source_piece, quarantine: Some(quarantine),
             _command: command, _queue: queue.clone(), handoff, fence,
             signalled: false, began: std::time::Instant::now() };
         flight.signalled = if let Some(handoff) = &flight.handoff {
@@ -1459,7 +1579,7 @@ impl Drop for InPlaceRestore {
             }
             if fence_state(seen, 1) != FenceState::Complete {
                 flight.permit.quarantine_transfer(failed);
-                RESTORE_QUARANTINE.lock().unwrap_or_else(|e| e.into_inner()).push(flight);
+                flight.quarantine.take().expect("preissued quarantine slot").park(flight);
             } else {
                 flight.record_completed_contents();
             }

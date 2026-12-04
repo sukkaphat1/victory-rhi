@@ -1,0 +1,387 @@
+//! The original close-ring drain and submit-thread enqueue. The original
+//! submit consumer still owns execution and the exact packet-retirement
+//! callbacks. A producer credit is not a GPU completion.
+use super::{
+    Mode, Site, StaticTlsInfo, ring_outer::fingerprint, shadow::{self, Shadow},
+    tracker_close::{read, writable}, tracker_dispatch::wait_fingerprint,
+    tramp::{Jump, ShadowSite},
+};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Relaxed, SeqCst}};
+
+const CLOSE: usize = 0x75e0e98;
+const CLOSE_SIZE: usize = 0x6050;
+const SUBMIT: usize = 0x75df298;
+const FREE: usize = SUBMIT + 8;
+const LOCK: usize = SUBMIT + 0x1b10;
+const TAIL: usize = SUBMIT + 0x1b28;
+const COUNT: usize = SUBMIT + 0x1b30;
+const READY: usize = SUBMIT + 0x1b38;
+const CREDIT: u64 = 1 << 32;
+const MASK: u64 = (1 << 56) - 1;
+const SLOTS: u32 = 96;
+static BASE: AtomicUsize = AtomicUsize::new(0);
+static FULL: AtomicU64 = AtomicU64::new(0);
+static DRAIN: Shadow = Shadow::new("TRACK_DRAIN", ShadowSite {
+    site: Site { name: "TRACK_DRAIN", rva: 0x50bb280,
+        expected: &[0x41,0x57,0x41,0x56,0x56,0x57,0x55,0x53,0x48,0x83,0xec,0x58] },
+    insns: &[&[0x41,0x57], &[0x41,0x56], &[0x56]], jump: Jump::Near5,
+});
+static ENQUEUE: Shadow = Shadow::new("TRACK_SUBMIT_ENQUEUE", ShadowSite {
+    site: Site { name: "TRACK_SUBMIT_ENQUEUE", rva: 0x1f6330,
+        expected: &[0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x56,0x57,0x55,0x53] },
+    insns: &[&[0x41,0x57], &[0x41,0x56], &[0x41,0x55]], jump: Jump::Near5,
+});
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Submission {
+    queue: usize,
+    kind: u8,
+    _pad: [u8; 7],
+    packets: usize,
+    capacity: u32,
+    first: u32,
+    count: u32,
+    _pad2: u32,
+    credits: usize,
+    fence: usize,
+    fence_argument: usize,
+    serial: u64,
+}
+const _: () = assert!(std::mem::size_of::<Submission>() == 0x48);
+const _: () = assert!(std::mem::offset_of!(Submission, serial) == 0x40);
+
+type SubmitFn = extern "win64" fn(usize,u32,usize,u32,u32,u32,usize,usize,usize,u64);
+impl Submission {
+    fn new(queue: usize, kind: u32, packets: usize, capacity: u32, first: u32,
+           count: u32, credits: usize, fence: usize, fence_argument: usize, serial: u64) -> Self {
+        Self { queue, kind: kind as u8, _pad:[0;7], packets, capacity, first,
+            count, _pad2:0, credits, fence, fence_argument, serial }
+    }
+    fn call(self, f: SubmitFn) {
+        f(self.queue,self.kind as u32,self.packets,self.capacity,self.first,self.count,
+          self.credits,self.fence,self.fence_argument,self.serial)
+    }
+    fn supported(&self, base: usize) -> bool {
+        // Only the exact close-ring producer contract. Other producers
+        // (including termination records) keep the original ABI and path.
+        let ring = base + CLOSE;
+        self.queue != 0 && self.packets == ring + 0x38 &&
+            self.capacity == 256 && self.first < 256 &&
+            self.count > 0 && self.count < 256 &&
+            self.credits == ring + 0x5040 &&
+            ((self.fence == 0 && self.fence_argument == 0 && self.serial == 0) ||
+             (self.fence != 0 && self.fence_argument == ring + 0x28 && self.serial <= MASK))
+    }
+}
+
+trait Memory {
+    fn byte(&self, at: usize) -> u8;
+    fn dword(&self, at: usize) -> u32;
+    fn word(&self, at: usize) -> u64;
+    fn put_byte(&mut self, at: usize, value: u8);
+    fn put_dword(&mut self, at: usize, value: u32);
+    fn put_word(&mut self, at: usize, value: u64);
+}
+trait Drain: Memory {
+    fn submit(&mut self, args: Submission);
+    fn callback(&mut self, func: usize, arg: usize);
+}
+fn occupancy(first: u32, next: u32) -> u32 {
+    next.wrapping_sub(first).wrapping_add(if next < first { 256 } else { 0 })
+}
+fn drain(host: &mut impl Drain, ring: usize, output: usize) {
+    let first = host.dword(ring + 0x5038);
+    let next = host.dword(ring + 0x503c);
+    let kind = host.byte(ring + 8);
+    let count = occupancy(first, next);
+    let serial = if count == 0 {
+        host.word(ring + 0x20)
+    } else {
+        let pending = host.byte(ring + 0x5048) == 1;
+        let (fence, arg, serial) = if pending {
+            host.put_byte(ring + 0x5048, 0);
+            (host.word(ring + 0x10) as usize, ring + 0x28, host.word(ring + 0x30))
+        } else { (0, 0, 0) };
+        let submit = Submission::new(host.word(ring) as usize,kind as u32,
+            ring+0x38,256,first,count,ring+0x5040,fence,arg,serial);
+        // This transfers the exact packet range; the submit thread, not
+        // this producer, returns its slot credits after processing it.
+        host.submit(submit);
+        let serial = if pending {
+            host.put_word(ring + 0x20, serial);
+            host.put_word(ring + 0x30, serial.wrapping_add(1) & MASK);
+            serial
+        } else { host.word(ring + 0x20) };
+        host.put_dword(ring + 0x5038, next);
+        serial
+    };
+    host.put_word(output, (serial & MASK) | ((kind as u64) << 56));
+    // Capture count after submission; the original invokes the current
+    // callback/argument for each index and clears count only at the end.
+    let callbacks = host.dword(ring + 0x504c);
+    for i in 0..callbacks as usize {
+        host.callback(host.word(ring + 0x5050+i*8) as usize,
+                      host.word(ring + 0x5850+i*8) as usize);
+    }
+    if callbacks != 0 { host.put_dword(ring + 0x504c, 0); }
+}
+
+trait Queue: Memory {
+    fn claim(&mut self);
+    fn lock(&mut self);
+    fn unlock(&mut self);
+    fn write_slot(&mut self, index: u32, submission: Submission);
+    fn signal(&mut self);
+}
+fn enqueue(host: &mut impl Queue, base: usize, args: Submission) -> bool {
+    host.claim();
+    host.lock();
+    let count = host.dword(base + COUNT);
+    if count >= SLOTS {
+        // A successful credit acquisition should preclude this. Preserve
+        // the original full-ring refusal (no overwrite, no ready signal).
+        // It remains a native contract violation, not a successful send.
+        host.unlock();
+        return false;
+    }
+    let tail = host.dword(base + TAIL).wrapping_add(1);
+    let tail = if tail == SLOTS { 0 } else { tail };
+    if tail >= SLOTS { host.unlock(); return false; }
+    host.put_dword(base + TAIL, tail);
+    host.write_slot(tail,args);
+    host.put_dword(base + COUNT,count+1);
+    host.unlock();
+    host.signal();
+    true
+}
+
+struct Live(usize);
+impl Live {
+    fn get<T: Copy>(&self, at: usize) -> T { unsafe { (at as *const T).read_unaligned() } }
+    fn put<T>(&mut self, at: usize, v: T) { unsafe { (at as *mut T).write_unaligned(v) }; }
+    fn semaphore(&self, rva: usize) -> &AtomicU64 {
+        // Exact original aligned semaphore cell, never held across a call
+        // to the original slow path which can access it concurrently.
+        unsafe { &*((self.0+rva) as *const AtomicU64) }
+    }
+    fn slow(&self, helper: usize, sem: usize, observed: &mut u64) -> bool {
+        let f: extern "win64" fn(usize,u32,*mut u64)->u8 = unsafe { std::mem::transmute(self.0+helper) };
+        f(self.0+sem,1,observed) != 0
+    }
+}
+impl Memory for Live {
+    fn byte(&self,at:usize)->u8 { self.get(at) }
+    fn dword(&self,at:usize)->u32 { self.get(at) }
+    fn word(&self,at:usize)->u64 { self.get(at) }
+    fn put_byte(&mut self,at:usize,v:u8) { self.put(at,v) }
+    fn put_dword(&mut self,at:usize,v:u32) { self.put(at,v) }
+    fn put_word(&mut self,at:usize,v:u64) { self.put(at,v) }
+}
+impl Drain for Live {
+    fn submit(&mut self,args:Submission) { args.call(unsafe { std::mem::transmute(self.0+0x1f6330) }); }
+    fn callback(&mut self,func:usize,arg:usize) {
+        let f:extern "win64" fn(usize)=unsafe { std::mem::transmute(func) };
+        f(arg);
+    }
+}
+impl Queue for Live {
+    fn claim(&mut self) {
+        let sem=self.semaphore(FREE);
+        let spins=((sem.load(SeqCst) as u32>>7)&0x00ff_ffff) as usize;
+        let mut old=sem.load(SeqCst);
+        for _ in 0..spins {
+            if old as i64 >= CREDIT as i64 {
+                match sem.compare_exchange(old,old.wrapping_sub(CREDIT),SeqCst,SeqCst) {
+                    Ok(_)=>return, Err(now)=>old=now,
+                }
+            } else { std::hint::spin_loop(); old=sem.load(SeqCst); }
+        }
+        old=sem.load(SeqCst);
+        loop {
+            if old as i64 >= CREDIT as i64 {
+                match sem.compare_exchange(old,old.wrapping_sub(CREDIT),SeqCst,SeqCst) {
+                    Ok(_)=>return, Err(now)=>old=now,
+                }
+            } else if self.slow(0x6180,FREE,&mut old) { return; }
+        }
+    }
+    fn lock(&mut self) {
+        let f:extern "win64" fn(usize)=unsafe { std::mem::transmute(self.0+0x4e9b640) };
+        f(self.0+LOCK);
+    }
+    fn unlock(&mut self) {
+        let f:extern "win64" fn(usize)=unsafe { std::mem::transmute(self.0+0x4e9b630) };
+        f(self.0+LOCK);
+    }
+    fn write_slot(&mut self,index:u32,args:Submission) {
+        self.put(self.0+SUBMIT+0x10+index as usize*0x48,args);
+    }
+    fn signal(&mut self) {
+        let sem=self.semaphore(READY);
+        let mut old=sem.load(SeqCst);
+        loop {
+            if old as i64 >= 0 {
+                match sem.compare_exchange(old,old.wrapping_add(CREDIT),SeqCst,SeqCst) {
+                    Ok(_)=>return, Err(now)=>old=now,
+                }
+            } else if self.slow(0x62d0,READY,&mut old) { return; }
+        }
+    }
+}
+
+extern "win64" fn drain_entry(ring:usize,out:usize) {
+    let base=BASE.load(Relaxed);
+    DRAIN.stats.calls.fetch_add(1,Relaxed);
+    let safe=ring==base+CLOSE && writable(ring,CLOSE_SIZE) && writable(out,8) &&
+        read::<u32>(ring+0x5038).is_some_and(|x|x<256) &&
+        read::<u32>(ring+0x503c).is_some_and(|x|x<256) &&
+        read::<u32>(ring+0x504c).is_some_and(|x|x<=256);
+    if !safe {
+        DRAIN.stats.skip();
+        let f:extern "win64" fn(usize,usize)=unsafe { std::mem::transmute(DRAIN.original()) };
+        f(ring,out); return;
+    }
+    drain(&mut Live(base),ring,out);
+    DRAIN.stats.matches.fetch_add(1,Relaxed);
+}
+extern "win64" fn enqueue_entry(queue:usize,kind:u32,packets:usize,capacity:u32,first:u32,
+                               count:u32,credits:usize,fence:usize,arg:usize,serial:u64) {
+    let base=BASE.load(Relaxed);
+    let args=Submission::new(queue,kind,packets,capacity,first,count,credits,fence,arg,serial);
+    ENQUEUE.stats.calls.fetch_add(1,Relaxed);
+    if kind>255 || !args.supported(base) || !writable(base+SUBMIT,0x1b40) {
+        ENQUEUE.stats.skip();
+        let f:SubmitFn=unsafe { std::mem::transmute(ENQUEUE.original()) };
+        f(queue,kind,packets,capacity,first,count,credits,fence,arg,serial);
+        return;
+    }
+    if enqueue(&mut Live(base),base,args) {
+        ENQUEUE.stats.matches.fetch_add(1,Relaxed);
+    } else { FULL.fetch_add(1,Relaxed); }
+}
+fn matches(base:usize,size:usize,rva:usize,n:usize,hash:u64)->bool {
+    rva.checked_add(n).is_some_and(|e|e<=size) &&
+        fingerprint(unsafe { std::slice::from_raw_parts((base+rva) as *const u8,n) })==hash
+}
+fn signal_fingerprint(base:usize,size:usize,t:StaticTlsInfo)->bool {
+    if t.index_rva!=0x6e08b2c || size<0x62d0+0x113 { return false; }
+    let Some(mut code)=read::<[u8;0x113]>(base+0x62d0) else { return false; };
+    let orig=[0x65,0x4c,0x8b,0x0c,0x25,0x58,0,0,0];
+    let load=&mut code[0xf..0x18];
+    if t.index==0 {
+        if load!=orig { return false; }
+    } else {
+        if load[0]!=0xe8 || load[5..]!=[0x0f,0x1f,0x40,0] { return false; }
+        let rel=i32::from_le_bytes(load[1..5].try_into().unwrap());
+        let Some(at)=(base+0x62d0+0xf+5).checked_add_signed(rel as isize) else { return false; };
+        let Some(disp)=t.index.checked_mul(8) else { return false; };
+        let mut thunk=[0u8;17]; thunk[..9].copy_from_slice(&orig);
+        thunk[9..12].copy_from_slice(&[0x4d,0x8d,0x89]);
+        thunk[12..16].copy_from_slice(&disp.to_le_bytes()); thunk[16]=0xc3;
+        if read::<[u8;17]>(at)!=Some(thunk) { return false; }
+        load.copy_from_slice(&orig);
+    }
+    fingerprint(&code)==0x552169c3dc23260b
+}
+pub(super) fn install(base:usize,size:usize,tls:Option<StaticTlsInfo>) {
+    if base==0 || base.checked_add(size).is_none() || size<CLOSE+CLOSE_SIZE { return; }
+    BASE.store(base,Relaxed);
+    // The consumer's exact packet ABI is a dependency of either entry.
+    let checked=matches(base,size,0x1f6330,0x260,0x295a3bb796a3dfc7) &&
+        matches(base,size,0x2481e90,0x7c3,0xb944d4ec235ddc4c);
+    if Mode::of(DRAIN.name)==Mode::On {
+        if checked && matches(base,size,0x50bb280,0x16a,0xcb888e3481fc2e39) &&
+            matches(base,size,0x50bb3f0,0xa3,0x53150ceb46f31da0) {
+            let _=shadow::install_replacement(base,size,&DRAIN,drain_entry as *const () as usize);
+        } else { eprintln!("VIctory: TRACK_DRAIN helper mismatch; original retained"); }
+    }
+    if Mode::of(ENQUEUE.name)==Mode::On {
+        if checked && [ (0x4e9b640,0x13,0x3b56e310f3332e03),
+            (0x4e9b630,0xb,0x25c748940aad666f), (0x5c330,0x5e,0x1240f0c3784d5bd1),
+            (0x5c390,0x10,0xcb1b7e6658d89dbe) ].into_iter().all(|(a,n,h)|matches(base,size,a,n,h)) &&
+            tls.is_some_and(|t|wait_fingerprint(base,size,t)&&signal_fingerprint(base,size,t)) {
+            let _=shadow::install_replacement(base,size,&ENQUEUE,enqueue_entry as *const () as usize);
+        } else { eprintln!("VIctory: TRACK_SUBMIT_ENQUEUE helper mismatch; original retained"); }
+    }
+}
+#[cfg(feature="diagnostics")]
+pub(super) fn summary()->Option<String> {
+    let rows:Vec<_>=[&DRAIN,&ENQUEUE].into_iter().filter(|s|s.stats.installed.load(Relaxed))
+        .map(|s|format!("{} replaced={} fallback={}",s.name,s.stats.matches.load(Relaxed),s.stats.skipped.load(Relaxed))).collect();
+    (!rows.is_empty()).then(||format!("{} full_refusal={}",rows.join("; "),FULL.load(Relaxed)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    #[derive(Default)]
+    struct Fake { bytes:BTreeMap<usize,u8>, trace:Vec<&'static str>, sends:Vec<Submission>,
+        slots:Vec<(u32,Submission)>, callback:Vec<(usize,usize)>, locked:bool }
+    impl Memory for Fake {
+        fn byte(&self,a:usize)->u8{*self.bytes.get(&a).unwrap_or(&0)}
+        fn dword(&self,a:usize)->u32{u32::from_le_bytes(std::array::from_fn(|i|self.byte(a+i)))}
+        fn word(&self,a:usize)->u64{u64::from_le_bytes(std::array::from_fn(|i|self.byte(a+i)))}
+        fn put_byte(&mut self,a:usize,v:u8){self.bytes.insert(a,v);}
+        fn put_dword(&mut self,a:usize,v:u32){for(i,b)in v.to_le_bytes().into_iter().enumerate(){self.put_byte(a+i,b);}}
+        fn put_word(&mut self,a:usize,v:u64){for(i,b)in v.to_le_bytes().into_iter().enumerate(){self.put_byte(a+i,b);}}
+    }
+    impl Drain for Fake {
+        fn submit(&mut self,a:Submission){self.trace.push("submit");self.sends.push(a);}
+        fn callback(&mut self,f:usize,a:usize){self.trace.push("callback");self.callback.push((f,a));}
+    }
+    impl Queue for Fake {
+        fn claim(&mut self){assert!(!self.locked);self.trace.push("claim");}
+        fn lock(&mut self){assert!(!self.locked);self.locked=true;self.trace.push("lock");}
+        fn unlock(&mut self){assert!(self.locked);self.locked=false;self.trace.push("unlock");}
+        fn write_slot(&mut self,i:u32,s:Submission){assert!(self.locked);self.slots.push((i,s));self.trace.push("write");}
+        fn signal(&mut self){assert!(!self.locked);self.trace.push("signal");}
+    }
+    #[test]
+    fn drain_wrapped_range_fence_and_callbacks() {
+        let mut f=Fake::default(); let r=CLOSE;let out=0x800;
+        f.put_word(r,9);f.put_byte(r+8,2);f.put_word(r+0x10,15);
+        f.put_word(r+0x30,MASK);f.put_byte(r+0x5048,1);
+        f.put_dword(r+0x5038,254);f.put_dword(r+0x503c,3);
+        f.put_dword(r+0x504c,2);f.put_word(r+0x5050,21);f.put_word(r+0x5850,22);
+        f.put_word(r+0x5058,31);f.put_word(r+0x5858,32);
+        drain(&mut f,r,out);
+        assert_eq!(f.trace,["submit","callback","callback"]);
+        assert_eq!(f.callback,[(21,22),(31,32)]);
+        assert_eq!(f.sends,[Submission::new(9,2,r+0x38,256,254,5,r+0x5040,15,r+0x28,MASK)]);
+        assert_eq!(f.word(out),MASK|(2u64<<56));assert_eq!(f.word(r+0x30),0);
+        assert_eq!(f.dword(r+0x5038),3);assert_eq!(f.dword(r+0x504c),0);
+        assert_eq!(f.byte(r+0x5048),0);
+    }
+    #[test]
+    fn empty_drain_keeps_pending_and_no_fabricated_submission() {
+        let mut f=Fake::default();let r=CLOSE;let out=0x800;
+        f.put_byte(r+8,3);f.put_word(r+0x20,4);f.put_word(r+0x30,5);
+        f.put_byte(r+0x5048,1);f.put_dword(r+0x504c,1);
+        f.put_word(r+0x5050,21);f.put_word(r+0x5850,22);
+        drain(&mut f,r,out);
+        assert!(f.sends.is_empty());assert_eq!(f.trace,["callback"]);
+        assert_eq!(f.byte(r+0x5048),1);assert_eq!(f.word(r+0x30),5);
+        assert_eq!(f.word(out),(3u64<<56)|4);
+    }
+    #[test]
+    fn drain_without_fence_preserves_serial_and_transfers_only_range() {
+        let mut f=Fake::default();let r=CLOSE;
+        f.put_word(r,9);f.put_word(r+0x20,14);f.put_word(r+0x30,15);
+        f.put_dword(r+0x5038,4);f.put_dword(r+0x503c,5);
+        drain(&mut f,r,0x800);
+        assert_eq!(f.sends,[Submission::new(9,0,r+0x38,256,4,1,r+0x5040,0,0,0)]);
+        assert_eq!(f.word(0x800),14);assert_eq!(f.word(r+0x30),15);
+    }
+    #[test]
+    fn producer_claims_then_publishes_under_lock_and_signals_after_unlock() {
+        let mut f=Fake::default();f.put_dword(TAIL,95);f.put_dword(COUNT,95);
+        let a=Submission::new(9,0,CLOSE+0x38,256,4,1,CLOSE+0x5040,0,0,0);
+        assert!(a.supported(0));assert!(enqueue(&mut f,0,a));
+        assert_eq!(f.slots,[(0,a)]);assert_eq!(f.dword(COUNT),96);
+        assert_eq!(f.trace,["claim","lock","write","unlock","signal"]);
+        f.trace.clear();assert!(!enqueue(&mut f,0,a));
+        assert_eq!(f.trace,["claim","lock","unlock"]);assert_eq!(f.slots.len(),1);
+    }
+}

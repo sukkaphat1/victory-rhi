@@ -299,7 +299,7 @@ fn matches(base: usize, size: usize, rva: usize, len: usize, hash: u64) -> bool 
 
 // The slow credit helper's R8 static TLS load is relocated by the loader.
 // Validate its complete mapped fingerprint after proving the thunk target.
-fn wait_fingerprint(base: usize, size: usize, tls: StaticTlsInfo) -> bool {
+pub(super) fn wait_fingerprint(base: usize, size: usize, tls: StaticTlsInfo) -> bool {
     if tls.index_rva != 0x6e08b2c || size < 0x6180 + 0x141 { return false; }
     let Some(mut code) = read::<[u8; 0x141]>(base + 0x6180) else { return false; };
     let orig = [0x65,0x4c,0x8b,0x04,0x25,0x58,0,0,0];

@@ -197,6 +197,8 @@
                       "texture::ahead::cpu_b74_restore21_native_geometry_preserves_all_subresources",
                       "texture::ahead::cpu_b74_restore21_publication_checks_exact_origin_and_both_source_digests",
                       "texture::ahead::cpu_b82_private_copy_never_sends_after_a_failed_predecessor",
+                      "texture::ahead::cpu_b144_private_copy_requires_both_fences_and_bounded_retirement",
+                      "texture::ahead::cpu_b144_private_staging_checks_exact_rebased_extent",
                       "texture::ahead::cpu_b83_restore_rejects_unproved_native_states",
                       "texture::ahead::cpu_b86_private_level_proof_tracks_every_bc_array_slice_and_console_tail",
                       "texture::ahead::cpu_b86_private_range_capture_ignores_unrequested_mips_and_requires_all_slices",
@@ -420,7 +422,11 @@
                       "tracker_dispatch::tests::dispatcher_resolves_before_credit_and_publishes_after_enqueue",
                       "tracker_dispatch::tests::dispatcher_nested_skip_and_callback_overflow_use_original_helpers",
                       "tracker_dispatch::tests::dispatcher_credit_loss_requires_real_wait_not_fabricated_slot",
-                      "tracker_dispatch::tests::dispatcher_index_chain_and_empty_packet_callback_flush"
+                      "tracker_dispatch::tests::dispatcher_index_chain_and_empty_packet_callback_flush",
+                      "tracker_submit::tests::drain_wrapped_range_fence_and_callbacks",
+                      "tracker_submit::tests::empty_drain_keeps_pending_and_no_fabricated_submission",
+                      "tracker_submit::tests::drain_without_fence_preserves_serial_and_transfers_only_range",
+                      "tracker_submit::tests::producer_claims_then_publishes_under_lock_and_signals_after_unlock"
                   ]
     },
     {
