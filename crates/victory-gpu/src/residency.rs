@@ -77,6 +77,14 @@ pub(crate) fn required_staging_room(bytes: u64) -> bool {
         required_staging_commit_room(status.ullAvailPageFile, bytes))
 }
 
+/// Private card mirrors consume ordinary pageable process commit. Use
+/// an actual fresh OS sample, not the logical VRAM span ledger.
+pub(crate) fn private_mirror_room(bytes: u64) -> bool {
+    memory_status().is_some_and(|status|
+        bytes != 0 && bytes < GIB
+            && status.ullAvailPageFile.checked_sub(bytes).is_some_and(|left| left >= GIB))
+}
+
 fn required_staging_commit_room(commit: u64, bytes: u64) -> bool {
     bytes != 0 && bytes <= 64 * MIB
         && commit.checked_sub(bytes).is_some_and(|left| has_growth_reserve(left, false))

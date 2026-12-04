@@ -1768,6 +1768,18 @@ impl RestorePermit {
     pub(crate) fn changes_mapping(&self) -> bool { self.before != self.coverage }
     pub(crate) fn submission_refresh(&self) -> bool { self.submission }
     pub(crate) fn required_restore(&self) -> bool { self.required }
+    /// The mapping/transfer has issued, but a later queue dependency or
+    /// signal failed. Keep the leases and refuse every subsequent native
+    /// consumer; the flight owns this permit until exact completion.
+    pub(crate) fn mark_transfer_uncertain(&self) {
+        let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
+        if self.mapped && given.restoring {
+            given.failed = true;
+            given.snapshot = None;
+            given.private_levels = None;
+            given.initialized = MipInitialization::default();
+        }
+    }
     fn pins_allowed(&self, pinned: u32, pending: u32) -> bool {
         restore_pins_allowed(self.submission, self.before, self.coverage, pinned)
             && (self.submission || pending == 0)
@@ -4430,6 +4442,46 @@ void look() {
         assert!(!owner.given.lock().unwrap().restoring);
         assert_eq!(owner.given.lock().unwrap().refreshing, 0);
         assert!(owner.begin_refresh(1).is_some());
+    }
+
+    #[test]
+    fn cpu_b99_failed_issued_restore_keeps_ownership_and_refuses_new_consumers() {
+        let owner = Arc::new(ownership_fixture());
+        {
+            let mut given = owner.given.lock().unwrap();
+            given.restoring = true;
+            given.refreshing = 1;
+            assert!(given.pins.acquire(1, 1));
+            assert!(given.pending_pins.acquire(1, 1));
+        }
+        let mut permit = RestorePermit { owner: owner.clone(), before: 1, coverage: 1,
+            extra_bytes: 0, prior_digest: crate::texture::digest(b"prior"),
+            prior_levels: None, mapped: false, submission: true, required: true };
+        // Preissue refusal can use the ordinary DIRECT preparation.
+        permit.mark_transfer_uncertain();
+        assert!(!owner.restore_uncertain());
+        // Model an issued mapping/transfer without constructing a device.
+        permit.mapped = true;
+        permit.mark_transfer_uncertain();
+        assert!(owner.restore_uncertain());
+        assert!(owner.pin_sampleable(1).is_none());
+        assert!(owner.pin_pending(1).is_none());
+        {
+            let given = owner.given.lock().unwrap();
+            assert!(given.restoring);
+            assert_eq!(given.refreshing, 1);
+            assert_eq!(given.pins.mask(), 1);
+            assert_eq!(given.pending_pins.mask(), 1);
+            assert!(given.snapshot.is_none());
+        }
+        drop(permit);
+        assert!(owner.restore_uncertain());
+        assert!(owner.begin_refresh(1).is_none());
+        let mut given = owner.given.lock().unwrap();
+        assert!(!given.restoring);
+        assert_eq!(given.refreshing, 0);
+        given.pins.release(1);
+        given.pending_pins.release(1);
     }
 
     #[test]

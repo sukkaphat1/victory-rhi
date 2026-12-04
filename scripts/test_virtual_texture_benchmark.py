@@ -97,6 +97,16 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(result["mirrorless_prepared_bytes"], 9*mib)
         self.assertNotIn("total_memory_bytes", result)
 
+    def test_private_cpu_commit_is_independent_of_staging_and_dxgi(self):
+        data = "\n".join([sample(i, 10_000_000) for i in range(1, 201)] + [
+            window(100) + " private_card_cpu_commit_bytes=4096 logical_staging_bytes=8192",
+            window(200) + " private_card_cpu_commit_bytes=12288 logical_staging_bytes=4096",
+        ])
+        result = summarize(data, (1, 200))
+        self.assertEqual(result["private_card_cpu_commit_bytes_max"], 12288)
+        self.assertEqual(result["private_card_cpu_commit_bytes_mean"], 8192)
+        self.assertEqual(result["logical_staging_bytes_max"], 8192)
+
 
 if __name__ == "__main__":
     unittest.main()

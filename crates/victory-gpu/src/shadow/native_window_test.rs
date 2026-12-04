@@ -103,9 +103,10 @@ fn native_address_arena_shared_sides() {
     let card = arena.card.as_ref().expect("two sides");
     // Set VICTORY_MEMORY_CARD_MB=0 for both sides to be shared memory,
     // which is the production fallback of by_address.
-    assert_eq!(placed(&card.staging), expected, "CPU side");
+    let staging = card.staging.resource().expect("address arena retains GPU-visible CPU side");
+    assert_eq!(placed(staging), expected, "CPU side");
     assert_eq!(placed(&arena.buffer), expected, "shader-visible shared side");
-    assert_ne!(card.staging.as_raw(), arena.buffer.as_raw());
+    assert_ne!(staging.as_raw(), arena.buffer.as_raw());
     let list = host.new_list().expect("list");
     let readback = host.read_back_buffer(len).expect("readback");
     arena.refresh(&list, at, len);

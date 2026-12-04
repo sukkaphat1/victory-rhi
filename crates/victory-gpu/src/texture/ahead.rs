@@ -26,6 +26,9 @@ use crate::resource::HostTexture;
 /// Native admission remains closed independently of the ordinary ahead
 /// switch. This is a separate transfer path, not a speculative allocation.
 pub(crate) const RESERVED_COPY_QUEUE: bool = false;
+// Separately qualified same-native restoration. No environment switch
+// may open this path until the native cross-queue lifecycle is validated.
+const IN_PLACE_COPY_QUEUE: bool = false;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReservedSend {
@@ -622,7 +625,7 @@ fn collect_initial_quarantine() {
     drop(complete);
     let restored = {
         let mut pending = RESTORE_QUARANTINE.lock().unwrap_or_else(|e| e.into_inner());
-        take_completed(&mut pending, |flight| (unsafe { flight.fence.GetCompletedValue() }, 1))
+        take_completed(&mut pending, |flight| (flight.completion_seen(), 1))
     };
     for mut flight in restored {
         // The GPU copy physically landed even if its worker timed out.
@@ -631,6 +634,85 @@ fn collect_initial_quarantine() {
         // revalidate backing, requested source ranges and current owner.
         flight.record_completed_contents();
     }
+}
+
+/// The private DIRECT queue owns mapping, alias activation and state
+/// transitions. The COPY queue only touches a COMMON destination.
+/// Retain the whole chain until the final DIRECT restoration lands.
+struct RestoreCopyHandoff {
+    queue: ID3D12CommandQueue,
+    prepare: ClosedTransferList,
+    restore: ClosedTransferList,
+    prepared: ID3D12Fence,
+    copied: ID3D12Fence,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestoreCopyStep {
+    Prepare,
+    SignalPrepared,
+    WaitPrepared,
+    Copy,
+    SignalCopied,
+    WaitCopied,
+    RestoreState,
+    SignalComplete,
+}
+
+fn send_restore_copy<E>(mut step: impl FnMut(RestoreCopyStep) -> Result<(), E>) -> Result<(), E> {
+    use RestoreCopyStep::*;
+    for op in [Prepare, SignalPrepared, WaitPrepared, Copy, SignalCopied,
+        WaitCopied, RestoreState, SignalComplete] {
+        step(op)?;
+    }
+    Ok(())
+}
+
+/// No intermediate fence is a completion receipt for the whole chain.
+fn restore_copy_completion(prepared: u64, copied: u64, restored: u64) -> u64 {
+    if [prepared, copied, restored].contains(&u64::MAX) { return u64::MAX; }
+    if prepared >= 1 && copied >= 1 && restored >= 1 { restored } else { 0 }
+}
+
+#[test]
+fn cpu_b99_in_place_copy_orders_mapping_activation_transfer_and_restoration() {
+    use RestoreCopyStep::*;
+    let expected = [Prepare, SignalPrepared, WaitPrepared, Copy, SignalCopied,
+        WaitCopied, RestoreState, SignalComplete];
+    let mut seen = Vec::new();
+    send_restore_copy(|step| { seen.push(step); Ok::<(), ()>(()) }).unwrap();
+    assert_eq!(seen, expected);
+    for (i, &failed) in expected.iter().enumerate() {
+        let mut seen = Vec::new();
+        assert_eq!(send_restore_copy(|step| {
+            seen.push(step);
+            if step == failed { Err(step) } else { Ok(()) }
+        }), Err(failed));
+        assert_eq!(seen.as_slice(), &expected[..=i]);
+    }
+    assert!(!IN_PLACE_COPY_QUEUE);
+}
+
+#[test]
+fn cpu_b99_in_place_copy_needs_every_exact_fence_and_successful_signal() {
+    for prepared in [0, 1, u64::MAX] {
+        for copied in [0, 1, u64::MAX] {
+            for restored in [0, 1, u64::MAX] {
+                let seen = restore_copy_completion(prepared, copied, restored);
+                let complete = prepared == 1 && copied == 1 && restored == 1;
+                assert_eq!(restored_contents_complete(true, seen, false), complete);
+                assert!(!restored_contents_complete(false, seen, false));
+                assert!(!restored_contents_complete(true, seen, true));
+                if [prepared, copied, restored].contains(&u64::MAX) {
+                    assert_eq!(initial_status(true, seen, false), InitialStatus::Failed);
+                }
+            }
+        }
+    }
+    // A timed-out transfer is not publishable. A late, exact complete
+    // chain can still retain the actual uploaded contents in quarantine.
+    assert_eq!(initial_status(true, restore_copy_completion(1, 1, 0), true), InitialStatus::Failed);
+    assert_eq!(initial_status(true, restore_copy_completion(1, 1, 1), true), InitialStatus::Complete);
 }
 
 /// Same-native expansion is intentionally more conservative than first
@@ -649,6 +731,7 @@ struct RestoreFlight {
     _source: ID3D12Resource,
     _command: ClosedTransferList,
     _queue: ID3D12CommandQueue,
+    handoff: Option<RestoreCopyHandoff>,
     fence: ID3D12Fence,
     signalled: bool,
     began: std::time::Instant,
@@ -659,8 +742,16 @@ struct RestoreFlight {
 unsafe impl Send for RestoreFlight {}
 
 impl RestoreFlight {
+    fn completion_seen(&self) -> u64 {
+        let final_seen = unsafe { self.fence.GetCompletedValue() };
+        self.handoff.as_ref().map_or(final_seen, |handoff| {
+            restore_copy_completion(unsafe { handoff.prepared.GetCompletedValue() },
+                unsafe { handoff.copied.GetCompletedValue() }, final_seen)
+        })
+    }
+
     fn record_completed_contents(&mut self) -> bool {
-        if !restored_contents_complete(self.signalled, unsafe { self.fence.GetCompletedValue() },
+        if !restored_contents_complete(self.signalled, self.completion_seen(),
             self.copy.host_written.load(Acquire))
             || !self.permit.finish(self.digest, self.levels.take(), self.copied, &self.fence, 1) {
             return false;
@@ -843,9 +934,52 @@ impl InPlaceRestore {
                 Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default()
             }).ok().map(|queue| Queue(Mutex::new(queue)))
         }).as_ref()?.0.lock().unwrap_or_else(|e| e.into_inner());
+        // All cross-queue objects are created before mapping or any
+        // execution. Only a settled mandatory occurrence may use this
+        // path; the existing private DIRECT path remains the fallback
+        // if this preflight fails. The queue lock serializes the entire
+        // mapping/prepare/COPY/restore chain.
+        let private_transfer = if IN_PLACE_COPY_QUEUE && submission && required && private_copy_requested() {
+            (|| {
+                static COPY: OnceLock<Option<Queue>> = OnceLock::new();
+                let copy_queue = COPY.get_or_init(|| unsafe {
+                    host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default()
+                    }).ok().map(|queue| Queue(Mutex::new(queue)))
+                }).as_ref()?.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let prepare = ClosedTransferList::record(&host.device, D3D12_COMMAND_LIST_TYPE_DIRECT, |list| {
+                    unsafe {
+                        if permit.changes_mapping() {
+                            list.ResourceBarrier(&[crate::host::aliasing_barrier(&copy)]);
+                        }
+                        if state != D3D12_RESOURCE_STATE_COMMON {
+                            list.ResourceBarrier(&[crate::host::transition(&copy.texture,
+                                state, D3D12_RESOURCE_STATE_COMMON)]);
+                        }
+                    }
+                }).ok()?;
+                let transfer = ClosedTransferList::record(&host.device, D3D12_COMMAND_LIST_TYPE_COPY, |list| {
+                    // COPY queue promotion from COMMON and decay on
+                    // completion. No shader-state barrier on COPY.
+                    plan.record(list, &copy.texture, &source);
+                }).ok()?;
+                let restore = ClosedTransferList::record(&host.device, D3D12_COMMAND_LIST_TYPE_DIRECT, |list| {
+                    if state != D3D12_RESOURCE_STATE_COMMON {
+                        unsafe { list.ResourceBarrier(&[crate::host::transition(&copy.texture,
+                            D3D12_RESOURCE_STATE_COMMON, state)]) };
+                    }
+                }).ok()?;
+                let prepared = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()? };
+                let copied = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()? };
+                Some((transfer, RestoreCopyHandoff { queue: copy_queue, prepare, restore, prepared, copied }))
+            })()
+        } else { None };
         // Restore the same tracked state before signalling. No other
         // command list may acquire a sparse pin until completion.
-        let command = ClosedTransferList::record(&host.device, D3D12_COMMAND_LIST_TYPE_DIRECT, |list| {
+        let (command, handoff) = if let Some((command, handoff)) = private_transfer {
+            (command, Some(handoff))
+        } else {
+            (ClosedTransferList::record(&host.device, D3D12_COMMAND_LIST_TYPE_DIRECT, |list| {
             unsafe {
                 if permit.changes_mapping() {
                     list.ResourceBarrier(&[crate::host::aliasing_barrier(&copy)]);
@@ -856,12 +990,14 @@ impl InPlaceRestore {
             plan.record(list, &copy.texture, &source);
             unsafe { list.ResourceBarrier(&[crate::host::transition(&copy.texture,
                 D3D12_RESOURCE_STATE_COPY_DEST, state)]) };
-        }).ok()?;
+            }).ok()?, None)
+        };
         let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()? };
         if INITIAL_DISABLED.load(Acquire)
             || (!required && !crate::tiles::private_candidate_room())
             || (required && !crate::resource::single_native_refresh_owner(resource, &copy))
-            || copy.host_written.load(Acquire) || !staging.initial_source_current(resource) {
+            || copy.host_written.load(Acquire) || !staging.initial_source_current(resource)
+            || copy.state.load(Acquire) != state.0 as u32 {
             return None;
         }
         use crate::tiles::RequiredMapping;
@@ -876,13 +1012,34 @@ impl InPlaceRestore {
             }
         }
         let mut flight = RestoreFlight { copy, permit, plan, digest, levels, copied, resource: resource as usize,
-            _charge: charge, _source: source, _command: command, _queue: queue.clone(), fence,
+            _charge: charge, _source: source, _command: command, _queue: queue.clone(), handoff, fence,
             signalled: false, began: std::time::Instant::now() };
-        unsafe {
-            queue.ExecuteCommandLists(&[Some(flight._command.list.clone())]);
-            flight.signalled = queue.Signal(&flight.fence, 1).is_ok();
+        flight.signalled = if let Some(handoff) = &flight.handoff {
+            send_restore_copy(|step| unsafe {
+                match step {
+                    RestoreCopyStep::Prepare => queue.ExecuteCommandLists(&[Some(handoff.prepare.list.clone())]),
+                    RestoreCopyStep::SignalPrepared => queue.Signal(&handoff.prepared, 1)?,
+                    RestoreCopyStep::WaitPrepared => handoff.queue.Wait(&handoff.prepared, 1)?,
+                    RestoreCopyStep::Copy => handoff.queue.ExecuteCommandLists(&[Some(flight._command.list.clone())]),
+                    RestoreCopyStep::SignalCopied => handoff.queue.Signal(&handoff.copied, 1)?,
+                    RestoreCopyStep::WaitCopied => queue.Wait(&handoff.copied, 1)?,
+                    RestoreCopyStep::RestoreState => queue.ExecuteCommandLists(&[Some(handoff.restore.list.clone())]),
+                    RestoreCopyStep::SignalComplete => queue.Signal(&flight.fence, 1)?,
+                }
+                Ok::<(), windows::core::Error>(())
+            }).is_ok()
+        } else {
+            unsafe {
+                queue.ExecuteCommandLists(&[Some(flight._command.list.clone())]);
+                queue.Signal(&flight.fence, 1).is_ok()
+            }
+        };
+        if !flight.signalled {
+            INITIAL_DISABLED.store(true, Release);
+            // A partial cross-queue chain cannot be retried or exposed.
+            // Quarantine owns the source, destination, permit and queues.
+            if flight.handoff.is_some() { flight.permit.mark_transfer_uncertain(); }
         }
-        if !flight.signalled { INITIAL_DISABLED.store(true, Release); }
         Some(Self { flight: Some(flight) })
     }
 
@@ -971,7 +1128,7 @@ impl InPlaceRestore {
 
     pub(crate) fn status(&self) -> InitialStatus {
         let Some(flight) = &self.flight else { return InitialStatus::Failed; };
-        initial_status(flight.signalled, unsafe { flight.fence.GetCompletedValue() },
+        initial_status(flight.signalled, flight.completion_seen(),
             flight.began.elapsed().as_secs() >= 2)
     }
 
@@ -1001,7 +1158,12 @@ impl InPlaceRestore {
 impl Drop for InPlaceRestore {
     fn drop(&mut self) {
         if let Some(mut flight) = self.flight.take() {
-            if fence_state(unsafe { flight.fence.GetCompletedValue() }, 1) != FenceState::Complete {
+            let seen = flight.completion_seen();
+            if flight.handoff.is_some() && seen == u64::MAX {
+                flight.permit.mark_transfer_uncertain();
+                INITIAL_DISABLED.store(true, Release);
+            }
+            if fence_state(seen, 1) != FenceState::Complete {
                 RESTORE_QUARANTINE.lock().unwrap_or_else(|e| e.into_inner()).push(flight);
             } else {
                 flight.record_completed_contents();

@@ -105,7 +105,8 @@ def summarize(text, bounds):
     # and DXGI usage separate: these accounting domains overlap.
     for field in ("sparse_live_textures", "sparse_leased_bytes", "sparse_heap_bytes",
                   "logical_staging_bytes", "logical_mirrorless_bytes",
-                  "mirrorless_entries", "texture_pool_block_bytes", "staging_pool_block_bytes"):
+                  "mirrorless_entries", "texture_pool_block_bytes", "staging_pool_block_bytes",
+                  "private_card_cpu_commit_bytes"):
         if all(field in w for w in rows):
             result[field + "_max"] = max(w[field] for w in rows)
             result[field + "_mean"] = statistics.mean(w[field] for w in rows)

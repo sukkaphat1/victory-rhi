@@ -110,6 +110,7 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    reusable: bool,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -204,11 +205,13 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         buffer,
         data: data as usize,
         size,
+        reusable: true,
     })
 }
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
+    if !memory.reusable { return; }
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
@@ -239,27 +242,79 @@ const RUNS_AT_A_TIME: usize = 4096;
 
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
-    let began = std::time::Instant::now();
     pass(host)?;
+    take_inner(host, dirty, true)
+}
+
+/// If a private CPU mirror has no persistent GPU-visible source, a
+/// failed scatter/snapshot allocation may still use one compact exact
+/// copy-only upload. Do not need the scatter pipeline or round to 8 MiB.
+pub(super) fn take_direct(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+    // Do not turn a failed scatter allocation into unbounded command recording.
+    if dirty.iter().try_fold(0usize, |n, (_, ranges)| n.checked_add(ranges.len()))? > 32768 {
+        return None;
+    }
+    take_inner(host, dirty, false)
+}
+
+fn snapshot_layout(ranges: &[(usize, usize)], at: &mut u64, scatter: bool) -> Option<Copy> {
+    let mut runs = Vec::new();
+    let mut words = 0u64;
+    for &(a,b) in ranges {
+        let len = b.checked_sub(a)?;
+        if len == 0 { continue; }
+        if scatter && short(a, len) {
+            words = words.checked_add((len / 4) as u64)?;
+        } else {
+            runs.push((a, *at, len));
+            *at = at.checked_add((len as u64).checked_add(15)? & !15)?;
+        }
+    }
+    let pairs = (*at, u32::try_from(words).ok()?);
+    *at = at.checked_add(words.checked_mul(8)?.checked_add(15)? & !15)?;
+    Some(Copy { runs, pairs })
+}
+
+#[test]
+fn cpu_b99_copy_only_snapshot_preserves_exact_dirty_ranges_without_scatter() {
+    let ranges = [(0, 4), (12, 19), (32, 288)];
+    let mut at = 0;
+    let direct = snapshot_layout(&ranges, &mut at, false).unwrap();
+    assert_eq!(direct.runs, vec![(0,0,4), (12,16,7), (32,32,256)]);
+    assert_eq!(direct.pairs, (288,0));
+    assert_eq!(at, 288);
+    let mut at = 0;
+    let scatter = snapshot_layout(&ranges, &mut at, true).unwrap();
+    assert_eq!(scatter.runs, vec![(12,0,7)]);
+    assert_eq!(scatter.pairs, (16,65));
+    assert_eq!(at, 544);
+    assert!(snapshot_layout(&[(4,3)], &mut at, false).is_none());
+    let mut overflow = u64::MAX;
+    assert!(snapshot_layout(&[(0,4)], &mut overflow, false).is_none());
+}
+
+fn take_inner(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)], scatter: bool) -> Option<Own> {
+    let began = std::time::Instant::now();
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
-    let short = |&(a, b): &(usize, usize)| short(a, b - a);
+    let short = |&(a, b): &(usize, usize)| scatter && short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
-    for (_, ranges) in dirty {
-        let mut runs = Vec::new();
-        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push((a, at, b - a));
-            at += ((b - a) as u64).next_multiple_of(16);
-        }
-        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-        copies.push(Copy { runs, pairs: (at, words as u32) });
-        at += (words as u64 * 8).next_multiple_of(16);
+    for (shadow, ranges) in dirty {
+        if ranges.iter().any(|&(a,b)| a > b || b as u64 > shadow.span().1) { return None; }
+        copies.push(snapshot_layout(ranges, &mut at, scatter)?);
     }
     if at == 0 {
         return None;
     }
-    let memory = memory(host, at)?;
+    let memory = if scatter { memory(host, at)? } else {
+        // Only the failed required send uses this exact allocation path.
+        // A bounded fresh commit check protects other required memory.
+        if !crate::residency::private_mirror_room(at) { return None; }
+        let (buffer, data) = host.upload_buffer_committed(at)?;
+        name(&buffer, || "exact required card send".into());
+        Memory { buffer, data: data as usize, size: at, reusable: false }
+    };
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {

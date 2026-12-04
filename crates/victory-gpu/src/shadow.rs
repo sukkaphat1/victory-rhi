@@ -119,7 +119,7 @@ struct Card {
     /// The CPU's side, in the PC's memory: what `data` maps. Title memory
     /// is copied into it as into any copy, and what changed in it goes to
     /// the card's side before the next submission.
-    staging: ID3D12Resource,
+    staging: CardCpu,
     /// The card side's bytes as they were when the submission's shaders
     /// started, in the card's memory too: made when shader writes are
     /// first declared for the copy, and compared with the card's side, on
@@ -140,6 +140,127 @@ struct Card {
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+}
+
+/// CPU storage need not itself be GPU-visible if every send freezes its
+/// bytes into a submission-owned upload. Unlike a D3D12 mapping, this
+/// private allocation can eventually support selective page reclamation.
+/// Keep it fully committed here: GPU writeback and unknown stores need
+/// the exact prior CPU baseline, even when guest pages disappear.
+enum CardCpu {
+    Mapped(ID3D12Resource),
+    Private(PrivateCardCpu),
+}
+
+struct PrivateCardCpu {
+    address: usize,
+    size: usize,
+}
+
+static PRIVATE_CARD_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn private_card_cpu_bytes() -> u64 {
+    PRIVATE_CARD_CPU_BYTES.load(Ordering::Relaxed)
+}
+
+impl PrivateCardCpu {
+    fn allocate(size: u64) -> Option<Self> {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
+        let size = usize::try_from(size).ok()?.checked_add(KERNEL_PAGE - 1)? & !(KERNEL_PAGE - 1);
+        if size == 0 || size > isize::MAX as usize { return None; }
+        // SAFETY: fresh private zero-initialized allocation owned by Self.
+        let address = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        if address == 0 { return None; }
+        PRIVATE_CARD_CPU_BYTES.fetch_add(size as u64, Ordering::Relaxed);
+        Some(Self { address, size })
+    }
+
+    fn data(&self) -> *mut u8 { self.address as *mut u8 }
+}
+
+impl Drop for PrivateCardCpu {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
+        // SAFETY: the exact owned reservation; all Arc-held readers are gone.
+        if unsafe { VirtualFree(self.address as *mut _, 0, MEM_RELEASE) } != 0 {
+            PRIVATE_CARD_CPU_BYTES.fetch_sub(self.size as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+impl CardCpu {
+    fn resource(&self) -> Option<&ID3D12Resource> {
+        match self { Self::Mapped(resource) => Some(resource), Self::Private(_) => None }
+    }
+    fn exclusive(&self) -> bool {
+        self.resource().is_none_or(|resource| crate::host::references(resource) == 1)
+    }
+}
+
+fn private_card_cpu_enabled(requested: bool, immutable_sends: bool, checker: bool) -> bool {
+    requested && immutable_sends && !checker
+}
+
+fn private_card_cpu_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| private_card_cpu_enabled(
+        std::env::var_os("VICTORY_HYDRA_PRIVATE_CARD_CPU").is_some_and(|v| v == "1"),
+        crate::host::immutable_card_sends(), crate::host::upcheck::on()))
+}
+
+/// Select only a real local card allocation. The shared-card fallback,
+/// raw-address arenas and one-sided/placed/native copies retain their
+/// original backing. If private allocation refuses, return the exact
+/// local allocation charge before the caller takes its ordinary path.
+fn private_card_shadow(start: u64, len: u64, size: u64, window: bool) -> Option<Arc<Shadow>> {
+    if !private_card_cpu_on() || size < 64 << 10 || len == 0 || len > size
+        || !crate::residency::private_mirror_room(size) { return None; }
+    let buffer = if window { window_room_for(size)? } else { card_room_for(size)? };
+    let Some(cpu) = PrivateCardCpu::allocate(size) else {
+        if window { WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed); }
+        else { CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed); }
+        return None;
+    };
+    let data = cpu.data();
+    // SAFETY: live resource owned by the new shadow.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    crate::host::name(&buffer, || "title buffer with private CPU mirror".into());
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.window = window;
+    shadow.card = Some(Card {
+        staging: CardCpu::Private(cpu), before: Mutex::default(),
+        dirty: Mutex::default(), sent: Mutex::default(), touched: Default::default(),
+        me: std::sync::OnceLock::new(), size,
+    });
+    let shadow = Arc::new(shadow);
+    carded(&shadow);
+    Some(shadow)
+}
+
+#[test]
+fn cpu_b99_private_card_backing_requires_immutable_send_and_no_gpu_checker() {
+    assert!(private_card_cpu_enabled(true, true, false));
+    assert!(!private_card_cpu_enabled(false, true, false));
+    assert!(!private_card_cpu_enabled(true, false, false));
+    assert!(!private_card_cpu_enabled(true, true, true));
+}
+
+#[test]
+fn cpu_b99_private_card_cpu_exact_commit_and_lifetime() {
+    let before = private_card_cpu_bytes();
+    assert!(PrivateCardCpu::allocate(0).is_none());
+    assert!(PrivateCardCpu::allocate(u64::MAX).is_none());
+    {
+        let cpu = PrivateCardCpu::allocate(4097).unwrap();
+        assert_eq!(cpu.size, 8192);
+        assert_eq!(private_card_cpu_bytes() - before, 8192);
+        // SAFETY: CPU-only test of our own exact committed allocation.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(cpu.data(), cpu.size) };
+        assert!(bytes.iter().all(|&b| b == 0));
+        bytes[4096] = 71;
+        assert_eq!(bytes[4096], 71);
+    }
+    assert_eq!(private_card_cpu_bytes(), before);
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -3066,7 +3187,7 @@ impl Shadow {
             self.direct || self.mapped || self.place.is_some(),
             self.written.load(Ordering::Acquire), self.changes_only.load(Ordering::Acquire),
             self.unsized_asks.load(Ordering::Acquire) != 0, busy,
-            crate::host::references(&card.staging))
+            u32::from(card.staging.exclusive()))
     }
 }
 
@@ -4626,10 +4747,14 @@ impl Shadow {
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
     /// card side's bytes from before if made yet, and their size.
-    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
+    pub(crate) fn card_sides(&self) -> Option<(Option<&ID3D12Resource>, Option<ID3D12Resource>, u64)> {
         let card = self.card.as_ref()?;
         let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Some((&card.staging, before, card.size))
+        Some((card.staging.resource(), before, card.size))
+    }
+
+    pub(crate) fn private_card_cpu(&self) -> bool {
+        self.card.as_ref().is_some_and(|card| matches!(card.staging, CardCpu::Private(_)))
     }
 
     /// Shader writes are declared for a copy in the card's memory: makes
@@ -4861,7 +4986,7 @@ impl Shadow {
         let mut shadow = Shadow::new(none(), data, 0, start, len);
         if card {
             shadow.card = Some(Card {
-                staging: none(),
+                staging: CardCpu::Mapped(none()),
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
@@ -5006,7 +5131,7 @@ impl Shadow {
 
 #[cfg(test)]
 mod land_tests {
-    use super::{Card, PIECE, Shadow};
+    use super::{Card, CardCpu, PIECE, Shadow};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -5018,7 +5143,7 @@ mod land_tests {
         unsafe { std::ptr::write_bytes(data, 0, len) };
         let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
         shadow.card = Some(Card {
-            staging: buffer,
+            staging: CardCpu::Mapped(buffer),
             before: Mutex::default(),
             dirty: Mutex::default(),
             sent: Mutex::default(),
@@ -5752,6 +5877,10 @@ fn make_buffer_shadow(key: (u64, usize), entry: &mut Entry) -> Option<Arc<Shadow
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }
+        if let Some(shadow) = private_card_shadow(key.0, len, size, false) {
+            entry.shadow = Some(shadow);
+            return entry.shadow.clone();
+        }
         let (buffer, data) = host()?.title_shared_buffer(size)?;
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
@@ -5765,7 +5894,7 @@ fn make_buffer_shadow(key: (u64, usize), entry: &mut Entry) -> Option<Arc<Shadow
                     "a buffer's host copy is in the card's memory"
                 );
                 let card = Card {
-                    staging: buffer,
+                    staging: CardCpu::Mapped(buffer),
                     before: Mutex::default(),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
@@ -5999,7 +6128,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     shadow.window = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
-        staging,
+        staging: CardCpu::Mapped(staging),
         before: Mutex::default(),
         dirty: Mutex::default(),
         sent: Mutex::default(),
@@ -6081,6 +6210,11 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
+    if let Some(shadow) = private_card_shadow(start, len, len, true) {
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        return Some(shadow);
+    }
     let (buffer, data) = host()?.window_shared_buffer(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
@@ -6089,7 +6223,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {
-                staging: buffer,
+                staging: CardCpu::Mapped(buffer),
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),

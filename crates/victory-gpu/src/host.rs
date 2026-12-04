@@ -5190,6 +5190,8 @@ pub(crate) fn upload_ring_switch_enabled_for_test(value: Option<std::ffi::OsStri
     upload_ring::switch_enabled_for_test(value)
 }
 mod send;
+
+pub(crate) fn immutable_card_sends() -> bool { send::own() }
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
@@ -5814,7 +5816,16 @@ impl Host {
         let mut looks = None;
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = if send::own() { send::take(self, &dirty) } else { None };
+        let mut own = if send::own() { send::take(self, &dirty) } else { None };
+        if own.is_none() && dirty.iter().any(|(shadow, ranges)| shadow.private_card_cpu() && !ranges.is_empty()) {
+            own = send::take_direct(self, &dirty);
+            if own.is_none() {
+                // A pageable CPU mirror cannot be bound as a D3D copy
+                // source. Never silently omit its dirty bytes or let a
+                // submission read an earlier generation.
+                fail(format_args!("required private CPU mirror upload could not be allocated"));
+            }
+        }
         taking.end();
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
@@ -5845,8 +5856,11 @@ impl Host {
                             continue;
                         };
                         if own.is_none() {
-                            for &(a, b) in ranges {
-                                list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                            if !ranges.is_empty() {
+                                let staging = staging.unwrap_or_else(|| fail(format_args!("no GPU-visible source for card send")));
+                                for &(a, b) in ranges {
+                                    list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                                }
                             }
                         }
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
@@ -12073,6 +12087,7 @@ impl Meter {
                 process_memory_valid = process.is_some(),
                 process_commit_bytes, process_working_set_bytes,
                 logical_staging_bytes = crate::texture::live_staging_bytes(),
+                private_card_cpu_commit_bytes = crate::shadow::private_card_cpu_bytes(),
                 logical_mirrorless_bytes, mirrorless_entries, mirrorless_prepared_bytes_total,
                 texture_pool_block_bytes = texture_pool_mib << 20,
                 staging_pool_block_bytes = staging_pool_mib << 20,
