@@ -263,6 +263,7 @@
                       "tiles::cpu_b81_private_mip_plan_keeps_packed_siblings_and_all_slices",
                       "tiles::cpu_b82_private_candidates_preserve_required_budget_at_all_card_sizes",
                       "tiles::cpu_b118_candidate_charge_includes_prepared_and_pending_leases",
+                      "tiles::cpu_b119_committed_relief_selects_only_groups_that_could_empty_heap",
                       "tiles::cpu_b83_restore_only_charges_new_groups_and_preserves_packed_tail",
                       "tiles::cpu_b84_budget_ledger_tracks_live_pending_and_stale_returns",
                       "tiles::cpu_b84_packed_heap_selection_leaves_large_free_regions_available",

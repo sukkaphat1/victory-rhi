@@ -4539,7 +4539,17 @@ pub(crate) fn materialize_single_native_ordinary(this: This, expected: &std::syn
             // wholly idle heaps were actually removed from pool ownership.
             // No resource locks span collection; recheck exact identity
             // and local cooldown on retry. Global upload cooldown remains.
-            let bytes = crate::tiles::trim_for_required_committed(2, proof, lane);
+            let mut bytes = crate::tiles::trim_for_required_committed(2, proof, lane);
+            if bytes == 0 && proof.remaining_committed_heap_trim() != 0 {
+                // Reusable tiles alone do not release physical backing.
+                // Seek only a reconstructible victim whose eligible
+                // groups can empty a whole heap. Exact landed receipts
+                // and the subsequent real trim are both mandatory.
+                if relieve_required_pressure_inner(this, expected, None, 64 << 20, proof)
+                    == crate::tiles::RequiredPressureRelief::Reclaimed {
+                    bytes = crate::tiles::trim_for_required_committed(2, proof, lane);
+                }
+            }
             if bytes == 0 { return None; }
             tracing::debug!(retired_heap_bytes = bytes, "retrying exact committed fallback allocation");
             attempt(Some(retry_at)).ok()
@@ -5785,7 +5795,7 @@ fn issue_required_self_relief(this: This, target: &std::sync::Arc<HostTexture>,
     }
     // Non-waiting issue under exact resource/claim exclusion. The tile
     // permit protects requested, pinned, pending and coarsest groups.
-    tiled.evict_required_self(&target.texture, source, requested, remaining, proof)
+    tiled.evict_required_self(&target.texture, source, requested, remaining, false, proof)
 }
 
 /// Unlike the target's own unused groups, unrelated sole-native victims
@@ -5820,7 +5830,8 @@ fn cpu_b95_sole_pressure_victim_requires_exact_cold_reconstructible_owner() {
 /// mandatory recovery allowance or the periodic pressure allowance.
 #[cfg(windows)]
 fn issue_required_sole_victim(this: This, excluded: u64, remaining: u64,
-    proof: &crate::host::SettledPrivateSubmission<'_>, periodic: bool) -> crate::tiles::ActiveEviction {
+    proof: &crate::host::SettledPrivateSubmission<'_>, periodic: bool,
+    whole_heap: bool) -> crate::tiles::ActiveEviction {
     use crate::tiles::ActiveEviction::*;
     use std::sync::atomic::Ordering::{Acquire, Relaxed};
     let r = resource(this);
@@ -5860,7 +5871,7 @@ fn issue_required_sole_victim(this: This, excluded: u64, remaining: u64,
     if periodic {
         tiled.evict_active_sole(&copy.texture, source, coarsest, remaining, proof)
     } else {
-        tiled.evict_required_self(&copy.texture, source, coarsest, remaining, proof)
+        tiled.evict_required_self(&copy.texture, source, coarsest, remaining, whole_heap, proof)
     }
 }
 
@@ -5899,7 +5910,7 @@ pub(crate) fn evict_cold_sole_sparse(proof: &crate::host::SettledPrivateSubmissi
     let mut remaining = 16 << 20;
     for pin in candidates {
         if remaining == 0 || !crate::tiles::active_pressure() { break; }
-        match issue_required_sole_victim(pin.resource(), 0, remaining, proof, true) {
+        match issue_required_sole_victim(pin.resource(), 0, remaining, proof, true, false) {
             Queued { bytes, .. } => remaining = remaining.saturating_sub(bytes),
             Refused => {}
             Uncertain => return false,
@@ -5917,17 +5928,26 @@ pub(crate) fn evict_cold_sole_sparse(proof: &crate::host::SettledPrivateSubmissi
 pub(crate) fn relieve_required_pressure(resource: This, target: &std::sync::Arc<HostTexture>,
     requested: u32, bytes: u64,
     proof: &crate::host::SettledPrivateSubmission<'_>) -> crate::tiles::RequiredPressureRelief {
+    relieve_required_pressure_inner(resource, target, Some(requested), bytes, proof)
+}
+
+/// None selects committed-fallback relief: never retire target groups,
+/// and issue at most one exact victim retirement that may empty a heap.
+#[cfg(windows)]
+fn relieve_required_pressure_inner(resource: This, target: &std::sync::Arc<HostTexture>,
+    requested: Option<u32>, bytes: u64,
+    proof: &crate::host::SettledPrivateSubmission<'_>) -> crate::tiles::RequiredPressureRelief {
     use crate::tiles::RequiredPressureRelief::*;
     use std::sync::atomic::{AtomicUsize, Ordering::{Acquire, Relaxed}};
     if !SINGLE_NATIVE_ADMISSION || !crate::tiles::sparse_policy_enabled()
-        || resource.is_null() || target.serial == 0 || requested == 0 || bytes == 0 { return Refused; }
+        || resource.is_null() || target.serial == 0 || requested == Some(0) || bytes == 0 { return Refused; }
     let Some(_identity) = pin_texture_identity_live(resource) else { return Refused; };
     let exclude_serial = target.serial;
     let Some(tiled) = &target.tiled else { return Refused; };
     if target.single_native_restore_uncertain.load(Acquire) || tiled.restore_uncertain() {
         return Uncertain;
     }
-    if requested & !tiled.every_level() != 0 || !single_native_refresh_owner(resource, target)
+    if requested.is_some_and(|mask| mask & !tiled.every_level() != 0) || !single_native_refresh_owner(resource, target)
         || target.single_native_fallback_requested.load(Acquire) { return Refused; }
     const SCAN: usize = 256;
     const PROOFS: usize = 8;
@@ -5935,7 +5955,7 @@ pub(crate) fn relieve_required_pressure(resource: This, target: &std::sync::Arc<
     let Some(mut allowance) = proof.claim_pressure_relief(bytes) else { return Refused; };
     let since = crate::tiles::retirement_credit();
     // Collect a previously issued, now landed return before evicting more.
-    if crate::tiles::reclaim_required_retirements(since, std::time::Duration::ZERO) {
+    if requested.is_some() && crate::tiles::reclaim_required_retirements(since, std::time::Duration::ZERO) {
         return Reclaimed;
     }
     // Prefer reclaiming unneeded groups of the target itself, rather
@@ -5943,6 +5963,7 @@ pub(crate) fn relieve_required_pressure(resource: This, target: &std::sync::Arc<
     // cap. Wait for this exact target's mapping to land before retry.
     let mut self_reclaimed = false;
     let mut wait_spent = std::time::Duration::ZERO;
+    if let Some(requested) = requested {
     match issue_required_self_relief(resource, target, requested, allowance.remaining(), proof) {
         crate::tiles::ActiveEviction::Queued { bytes, receipt, .. } => {
             if !allowance.issued(bytes) { return Uncertain; }
@@ -5962,6 +5983,7 @@ pub(crate) fn relieve_required_pressure(resource: This, target: &std::sync::Arc<
             allowance.uncertain();
             return Uncertain;
         }
+    }
     }
     if allowance.remaining() == 0 { return if self_reclaimed { Reclaimed } else { Refused }; }
     let Ok(all) = TEXTURES.try_lock() else {
@@ -6002,7 +6024,7 @@ pub(crate) fn relieve_required_pressure(resource: This, target: &std::sync::Arc<
     let mut receipts = Vec::new();
     let mut proofs = 0;
     for pin in candidates {
-        if allowance.remaining() == 0 || proofs == PROOFS { break; }
+        if allowance.remaining() == 0 || proofs == PROOFS || (requested.is_none() && !receipts.is_empty()) { break; }
         let this = pin.resource();
         let r = self::resource(this);
         let Some((sparse, fallback)) = sparse_work_generations(r) else { continue; };
@@ -6029,7 +6051,7 @@ pub(crate) fn relieve_required_pressure(resource: This, target: &std::sync::Arc<
             let Some(tiled) = &sparse.0.tiled else { continue; };
             // Non-waiting issue; the tile owner excludes every live read,
             // pending demand, write, reservation and inseparable sibling.
-            tiled.evict_required_pressure(&sparse.0.texture, source, allowance.remaining(), proof)
+            tiled.evict_required_pressure(&sparse.0.texture, source, allowance.remaining(), requested.is_none(), proof)
         };
         match result {
             crate::tiles::ActiveEviction::Queued { bytes, receipt, .. } => {
@@ -6045,9 +6067,9 @@ pub(crate) fn relieve_required_pressure(resource: This, target: &std::sync::Arc<
         }
     }
     for pin in sole_candidates {
-        if allowance.remaining() == 0 || proofs == PROOFS { break; }
+        if allowance.remaining() == 0 || proofs == PROOFS || (requested.is_none() && !receipts.is_empty()) { break; }
         proofs += 1;
-        match issue_required_sole_victim(pin.resource(), exclude_serial, allowance.remaining(), proof, false) {
+        match issue_required_sole_victim(pin.resource(), exclude_serial, allowance.remaining(), proof, false, requested.is_none()) {
             crate::tiles::ActiveEviction::Queued { bytes, receipt, .. } => {
                 if !allowance.issued(bytes) { return Uncertain; }
                 receipts.push(receipt);

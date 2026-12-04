@@ -295,3 +295,21 @@ sampling refuses new speculative admission rather than assuming room.
 Advisory retirement uses the same ledger when available, with the
 issued-byte lower bound as a nonblocking fallback. Exact reservation
 still rechecks the cap under the allocator lock.
+
+B119 adds a whole-heap goal to mandatory pressure relief for an
+independently committed ordinary fallback. After a real allocation
+failure, first trim any already empty heaps. If none can be removed,
+and the occurrence has trim and retirement allowance remaining, scan
+the same bounded, source-proved cold paired or sole-native victims
+(never the fallback target). Select only complete eligible groups
+whose exact live leases plus currently free runs could empty one
+heap. Charge every selected group's full cross-heap cost, reject
+pending returns or other owners of the proposed heap, and choose the
+least-cost eligible combination within one victim. At most one such
+retirement is issued for this attempt. No physical budget credit is
+inferred from the selection or the fence: the exact receipt must land,
+then the allocator must actually remove a wholly idle heap. Only then
+retry the exact failed ordinary allocation once. Existing pinned,
+packed, coarsest and backing-source protections remain. A concurrent
+required writer can still prevent the trim. Multi-owner heap
+compaction is not attempted.

@@ -1708,6 +1708,71 @@ fn retirement_tiles(leases: &[(u32, TileLease)], groups: &[(u32, u32)],
     (total != 0).then_some(total)
 }
 
+/// Select complete eligible groups which could empty one physical heap.
+/// Free runs alone cannot fund a separately committed ordinary texture.
+/// Include the full cost of each group even if it spans several heaps.
+/// The snapshot is advisory: another required writer can consume its
+/// free runs, so the caller must still trim an actually empty heap.
+fn heap_release_groups<B>(pool: &TilePool<B>, leases: &[(u32, TileLease)],
+    eligible: &[(u32, u32)], limit: u64) -> Vec<(u32, u32)> {
+    let mut costs = [0u64; 16];
+    let mut heaps = std::collections::BTreeMap::<usize, (u64, u32)>::new();
+    let mut ids = std::collections::BTreeSet::new();
+    for (group, lease) in leases {
+        if *group >= 16 || !eligible.iter().any(|(mip, _)| mip == group) { continue; }
+        if !ids.insert(lease.id) || pool.live.get(&lease.id) != Some(lease) {
+            return Vec::new();
+        }
+        let tiles: u64 = lease.runs.iter().map(|&(_, n)| u64::from(n)).sum();
+        costs[*group as usize] = costs[*group as usize].saturating_add(tiles.saturating_mul(TILE));
+        let entry = heaps.entry(lease.index).or_default();
+        entry.0 = entry.0.saturating_add(tiles);
+        entry.1 |= 1 << group;
+    }
+    let mut best = None;
+    for (index, (tiles, mask)) in heaps {
+        let Some(Some(heap)) = pool.heaps.get(index) else { continue; };
+        if tiles == 0 || tiles.saturating_add(u64::from(heap.free_tiles())) != u64::from(HEAP_TILES)
+            || pool.pending.iter().any(|p| p.index == index) { continue; }
+        let cost = costs.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0)
+            .fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
+        if cost != 0 && cost <= limit && best.is_none_or(|(prior, _)| cost < prior) {
+            best = Some((cost, mask));
+        }
+    }
+    let Some((_, mask)) = best else { return Vec::new(); };
+    eligible.iter().copied().filter(|(mip, _)| *mip < 16 && mask & (1 << mip) != 0).collect()
+}
+
+#[test]
+fn cpu_b119_committed_relief_selects_only_groups_that_could_empty_heap() {
+    let mut pool = TilePool::new();
+    for heap in [1u8, 2, 3] {
+        pool.heaps.push(Some(Heap { heap, free: vec![(0, HEAP_TILES)] }));
+    }
+    // The cheapest group alone shares a heap with a protected owner.
+    let small = pool.take_runs(0, 2).unwrap();
+    let protected = pool.take_runs(0, 1).unwrap();
+    // Group 1 spans two heaps; heap 1 cannot empty without group 2.
+    let split_a = pool.take_runs(1, 8).unwrap();
+    let split_b = pool.take_runs(0, 4).unwrap();
+    let last = pool.take_runs(1, 3).unwrap();
+    let pending = pool.take_runs(2, 1).unwrap();
+    let third = pool.take_runs(2, 1).unwrap();
+    pool.return_lease(pending, 9, 8);
+    let leases = vec![(0, small), (1, split_a), (1, split_b), (2, last), (3, third.clone())];
+    let eligible = [(0, 1), (1, 2), (2, 4), (3, 8)];
+    assert!(heap_release_groups(&pool, &leases, &eligible, 14*TILE).is_empty());
+    assert_eq!(heap_release_groups(&pool, &leases, &eligible, 15*TILE), vec![(1, 2), (2, 4)]);
+    pool.reclaim(9);
+    assert_eq!(heap_release_groups(&pool, &leases, &eligible, TILE), vec![(3, 8)]);
+    let mut stale = leases.clone();
+    stale.last_mut().unwrap().1.id += 100;
+    assert!(heap_release_groups(&pool, &stale, &eligible, 64*TILE).is_empty());
+    assert!(pool.live.contains_key(&protected.id));
+    assert!(pool.live.contains_key(&third.id));
+}
+
 /// What is given so far to one texture.
 struct Given {
     /// Per level with tiles of its own: whether it has them.
@@ -3322,7 +3387,7 @@ impl Tiled {
         }
         let mut budget = ACTIVE_EVICT_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
         let max_bytes = max_bytes.min(*budget);
-        let result = self.evict_active_inner(texture, source, max_bytes, 0, false);
+        let result = self.evict_active_inner(texture, source, max_bytes, 0, false, false);
         match &result {
             ActiveEviction::Queued { bytes, .. } => *budget -= *bytes,
             ActiveEviction::Uncertain => *budget = 0,
@@ -3343,7 +3408,7 @@ impl Tiled {
         }
         let mut budget = ACTIVE_EVICT_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
         let result = self.evict_active_inner(texture, source,
-            max_bytes.min(*budget), coarsest, true);
+            max_bytes.min(*budget), coarsest, true, false);
         match &result {
             ActiveEviction::Queued { bytes, .. } => *budget = budget.saturating_sub(*bytes),
             ActiveEviction::Uncertain => *budget = 0,
@@ -3357,13 +3422,13 @@ impl Tiled {
     /// not request eviction. Caller owns the settled submission proof
     /// and spends its separate pressure-relief allowance.
     pub(crate) fn evict_required_pressure(&self, texture: &ID3D12Resource,
-        source: EvictionSource, max_bytes: u64,
+        source: EvictionSource, max_bytes: u64, whole_heap: bool,
         _proof: &crate::host::SettledPrivateSubmission<'_>) -> ActiveEviction {
         if !virtual_streaming() || !crate::descriptor::host::reserved_view_admission() {
             return ActiveEviction::Refused;
         }
         let mut budget = ACTIVE_EVICT_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
-        let result = self.evict_active_inner(texture, source, max_bytes.min(ACTIVE_EVICT_LIMIT), 0, false);
+        let result = self.evict_active_inner(texture, source, max_bytes.min(ACTIVE_EVICT_LIMIT), 0, false, whole_heap);
         match &result {
             ActiveEviction::Queued { bytes, .. } => *budget = budget.saturating_sub(*bytes),
             ActiveEviction::Uncertain => *budget = 0,
@@ -3377,13 +3442,13 @@ impl Tiled {
     /// future read lease and the coarsest group; never evict a group
     /// needed by this occurrence, even if the request is still pending.
     pub(crate) fn evict_required_self(&self, texture: &ID3D12Resource,
-        source: EvictionSource, requested: u32, max_bytes: u64,
+        source: EvictionSource, requested: u32, max_bytes: u64, whole_heap: bool,
         _proof: &crate::host::SettledPrivateSubmission<'_>) -> ActiveEviction {
         if requested == 0 || requested & !self.every_level() != 0
             || !virtual_streaming() || !crate::descriptor::host::reserved_view_admission()
             || !native_mapping_idle(self.native) { return ActiveEviction::Refused; }
         let mut budget = ACTIVE_EVICT_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
-        let result = self.evict_active_inner(texture, source, max_bytes.min(ACTIVE_EVICT_LIMIT), requested, false);
+        let result = self.evict_active_inner(texture, source, max_bytes.min(ACTIVE_EVICT_LIMIT), requested, false, whole_heap);
         match &result {
             ActiveEviction::Queued { bytes, .. } => *budget = budget.saturating_sub(*bytes),
             ActiveEviction::Uncertain => *budget = 0,
@@ -3422,7 +3487,8 @@ impl Tiled {
     }
 
     fn evict_active_inner(&self, texture: &ID3D12Resource,
-        source: EvictionSource, max_bytes: u64, protected_extra: u32, idle_only: bool) -> ActiveEviction {
+        source: EvictionSource, max_bytes: u64, protected_extra: u32, idle_only: bool,
+        whole_heap: bool) -> ActiveEviction {
         if max_bytes == 0 || source.native != self.native { return ActiveEviction::Refused; }
         let Some(host) = crate::host::host_made() else { return ActiveEviction::Refused; };
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
@@ -3445,8 +3511,13 @@ impl Tiled {
             given.private_levels.as_deref(), source.levels.as_deref());
         let protected = self.card.load(Ordering::Relaxed) | self.claimed.load(Ordering::Relaxed)
             | given.pins.mask() | given.pending_pins.mask() | protected_extra;
-        let groups = active_groups(&self.standard, self.packed, self.levels, self.layers,
-            mapped, sampleable, initialized, recoverable, protected, max_bytes);
+        let mut groups = active_groups(&self.standard, self.packed, self.levels, self.layers,
+            mapped, sampleable, initialized, recoverable, protected,
+            if whole_heap { u64::MAX } else { max_bytes });
+        if whole_heap {
+            let Ok(pool) = POOL.try_lock() else { return ActiveEviction::Refused; };
+            groups = heap_release_groups(&pool, &given.leases, &groups, max_bytes);
+        }
         self.retire_groups_locked(&mut given, host.queue(), &host.device, texture, &groups, true)
     }
 
