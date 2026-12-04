@@ -4,8 +4,10 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_PRIVATE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery,
+    MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE,
+    MEM_RESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, VirtualQuery,
 };
 
 const MAX_OWNERS: usize = 8192;
@@ -129,6 +131,50 @@ impl PrivateLedger {
         at
     }
 
+    fn free(&mut self, base: usize, size: usize, kind: u32, free: impl FnOnce() -> i32) -> i32 {
+        let ok = free();
+        if ok != 0 {
+            if kind == MEM_RELEASE && size == 0 {
+                self.forget(base);
+            } else if kind == (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) {
+                self.restore_placeholder(base);
+            }
+        }
+        ok
+    }
+
+    fn restore_placeholder(&mut self, base: usize) {
+        if self.invalid { return; }
+        let Some(index) = self.owners.partition_point(|owner| owner.base <= base).checked_sub(1) else { return; };
+        let owner = self.owners[index];
+        if base >= owner.end { return; }
+
+        // Windows can restore a subrange and assign a different allocation
+        // base to the surviving span on its right. Use the observed split
+        // rather than guessing from the caller's length.
+        let mut budget = MAX_REGIONS;
+        let Some((cut, 0)) = private_extent(base, &mut budget) else {
+            self.invalid = true;
+            return;
+        };
+        if cut.base != base || cut.end > owner.end {
+            self.invalid = true;
+            return;
+        }
+        let survivors = [PrivateOwner { base: owner.base, end: cut.base },
+            PrivateOwner { base: cut.end, end: owner.end }];
+        let survivors = survivors.into_iter().filter(|owner| owner.base < owner.end);
+        if !survivors.clone().all(|owner| private_extent(owner.base, &mut budget)
+            .is_some_and(|(observed, _)| observed == owner)) {
+            self.invalid = true;
+            return;
+        }
+        self.owners.remove(index);
+        for owner in survivors {
+            self.remember(owner);
+        }
+    }
+
     fn remember(&mut self, owner: PrivateOwner) {
         if self.invalid { return; }
         match self.owners.binary_search_by_key(&owner.base, |prior| prior.base) {
@@ -207,16 +253,38 @@ fn private_extent(at: usize, budget: &mut usize) -> Option<(PrivateOwner, usize)
 
 /// Serialize bookkeeping with the actual OS operation. Failure never
 /// changes the ledger, and no GPU or title-memory callbacks run under it.
-pub(super) fn private_alloc(eligible: bool, new_owner: bool, make: impl FnOnce() -> *mut c_void) -> *mut c_void {
-    if !eligible || !enabled() { return make(); }
-    PRIVATE.lock().unwrap_or_else(|e| e.into_inner()).allocate(new_owner, make)
+pub(super) fn private_alloc(base: *const c_void, kind: u32, make: impl FnOnce() -> *mut c_void) -> *mut c_void {
+    if !enabled() || kind & MEM_RESERVE_PLACEHOLDER != 0 { return make(); }
+    let new_owner = creates_private_owner(base, kind);
+    let mut last_error = 0;
+    let at = PRIVATE.lock().unwrap_or_else(|e| e.into_inner()).allocate(new_owner, || {
+        let at = make();
+        // SAFETY: reads this thread's last-error value.
+        last_error = unsafe { GetLastError() };
+        at
+    });
+    // SAFETY: restore the OS call's result after queries and unlocking.
+    unsafe { SetLastError(last_error) };
+    at
 }
 
-pub(super) fn private_free(base: usize, release: bool, free: impl FnOnce() -> i32) -> i32 {
+fn creates_private_owner(base: *const c_void, kind: u32) -> bool {
+    kind & MEM_RESERVE_PLACEHOLDER == 0
+        && (kind & (MEM_RESERVE | MEM_REPLACE_PLACEHOLDER) != 0
+            || (base.is_null() && kind & MEM_COMMIT != 0))
+}
+
+pub(super) fn private_free(base: usize, size: usize, kind: u32, free: impl FnOnce() -> i32) -> i32 {
     if !enabled() { return free(); }
-    let mut ledger = PRIVATE.lock().unwrap_or_else(|e| e.into_inner());
-    let ok = free();
-    if ok != 0 && release { ledger.forget(base); }
+    let mut last_error = 0;
+    let ok = PRIVATE.lock().unwrap_or_else(|e| e.into_inner()).free(base, size, kind, || {
+        let ok = free();
+        // SAFETY: reads this thread's last-error value.
+        last_error = unsafe { GetLastError() };
+        ok
+    });
+    // SAFETY: restore the OS call's result after bookkeeping and unlocking.
+    unsafe { SetLastError(last_error) };
     ok
 }
 
@@ -352,4 +420,50 @@ fn cpu_b121_sample_requires_both_ledgers_and_keeps_domains_separate() {
     assert_eq!(sample_ledgers(&private, &totals).unwrap().tracked_bytes(), Some(512));
     totals.lock().unwrap().invalid = true;
     assert!(sample_ledgers(&private, &totals).is_none());
+}
+
+#[test]
+fn cpu_b124_placeholder_replacement_releases_exact_private_owner() {
+    use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc2, VirtualFree};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use std::ptr::null;
+    let mut ledger = PrivateLedger::default();
+    let placeholder_kind = MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
+    let allocate = |at, size, kind, protect| unsafe {
+        VirtualAlloc2(GetCurrentProcess(), at, size, kind, protect, std::ptr::null_mut(), 0)
+    };
+    assert!(!creates_private_owner(null(), placeholder_kind));
+    let bytes = 4 * PAGE;
+    let base = ledger.allocate(false, || allocate(null(), bytes, placeholder_kind, PAGE_NOACCESS));
+    assert!(!base.is_null());
+    assert_eq!(ledger.sample(), Some((0, 0)));
+    let kind = MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER;
+    assert!(creates_private_owner(base, kind));
+    assert_eq!(ledger.allocate(true, || allocate(base, bytes, kind, PAGE_READWRITE)), base);
+    assert_eq!(ledger.sample(), Some((bytes, bytes)));
+
+    let kind = MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER;
+    assert_eq!(ledger.free(base as usize, bytes, kind, || 0), 0);
+    assert_eq!(ledger.sample(), Some((bytes, bytes)));
+    let middle = unsafe { base.cast::<u8>().add(PAGE).cast() };
+    let tail = unsafe { base.cast::<u8>().add(2 * PAGE).cast() };
+    assert_ne!(ledger.free(middle as usize, PAGE, kind, || unsafe {
+        VirtualFree(middle, PAGE, kind)
+    }), 0);
+    assert_eq!(ledger.sample(), Some((3 * PAGE, 3 * PAGE)));
+    assert_eq!(ledger.owners.len(), 2);
+    assert_eq!(ledger.owners[0].base, base as usize);
+    assert_eq!(ledger.owners[1].base, tail as usize);
+
+    assert_ne!(ledger.free(tail as usize, 2 * PAGE, kind, || unsafe {
+        VirtualFree(tail, 2 * PAGE, kind)
+    }), 0);
+    assert_eq!(ledger.sample(), Some((PAGE, PAGE)));
+    assert_ne!(ledger.free(base as usize, PAGE, kind, || unsafe {
+        VirtualFree(base, PAGE, kind)
+    }), 0);
+    assert_eq!(ledger.sample(), Some((0, 0)));
+    for placeholder in [base, middle, tail] {
+        assert_ne!(unsafe { VirtualFree(placeholder, 0, MEM_RELEASE) }, 0);
+    }
 }

@@ -170,25 +170,21 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = title_memory::private_alloc(
-        !placeholder && kind & MEM_RESERVE_PLACEHOLDER == 0,
-        kind & MEM_RESERVE != 0,
-        || unsafe {
-            VirtualAlloc2(
-                GetCurrentProcess(),
-                base,
-                size,
-                kind,
-                protect,
-                if constrained {
-                    &mut parameter
-                } else {
-                    std::ptr::null_mut()
-                },
-                constrained.into(),
-            )
-        },
-    );
+    let at = title_memory::private_alloc(base, kind, || unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            base,
+            size,
+            kind,
+            protect,
+            if constrained {
+                &mut parameter
+            } else {
+                std::ptr::null_mut()
+            },
+            constrained.into(),
+        )
+    });
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {
@@ -419,7 +415,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            title_memory::private_free(address as usize, true, || VirtualFree(address, 0, MEM_RELEASE));
+            title_memory::private_free(address as usize, 0, MEM_RELEASE, || VirtualFree(address, 0, MEM_RELEASE));
             return;
         }
         let user = address.cast::<u8>();
@@ -3150,6 +3146,13 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     moved.into()
 }
 
+/// Observe guest-owned reservations made through a native import when the
+/// title memory diagnostic is enabled. Forward the original allocation.
+extern "system" fn title_virtual_alloc(address: *const c_void, size: usize, kind: u32, protect: u32) -> *mut c_void {
+    // SAFETY: forwards the title's own arguments unchanged.
+    title_memory::private_alloc(address, kind, || unsafe { VirtualAlloc(address, size, kind, protect) })
+}
+
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
@@ -3163,8 +3166,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     }
     census::virtual_free(address as usize, size, kind);
     // SAFETY: the title's own arguments.
-    title_memory::private_free(address as usize,
-        kind == MEM_RELEASE && size == 0,
+    title_memory::private_free(address as usize, size, kind,
         || unsafe { VirtualFree(address, size, kind) })
 }
 
@@ -3194,10 +3196,13 @@ pub(crate) fn module() -> HleModule {
         crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize },
         crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize },
     ];
+    let track_native = title_memory::enabled().then_some(crate::HleExport {
+        name: "VirtualAlloc", address: title_virtual_alloc as *const () as usize,
+    });
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
-        exports: soft.then_some(asks).into_iter().flatten().chain([
+        exports: soft.then_some(asks).into_iter().flatten().chain(track_native).chain([
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),

@@ -224,3 +224,12 @@ unavailable. A commit into an existing address changes the sampled
 commitment of a known private reservation but cannot add ownership of
 an untracked reservation. Section totals still describe recorded
 successful commitments, and process/DXGI sampling remains independent.
+
+B124 includes private reservations made through the native VirtualAlloc
+import when the guest accounting policy is explicitly enabled.
+XMemVirtualAlloc also accounts for a placeholder only when Windows
+successfully replaces it with private backing. Returning a full or partial
+range to a placeholder removes that range's charge after the OS confirms
+success and the ledger verifies the surviving allocation identities.
+The wrappers preserve the native last-error result. Native
+allocations outside the covered imports still require separate evidence.
