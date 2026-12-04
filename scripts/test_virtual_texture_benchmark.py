@@ -149,6 +149,25 @@ class BenchmarkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             summarize(data + "\n" + header + "4" + totals + " issued_physical_pages=5", (1, 4))
 
+    def test_native_heap_requests_are_separate_and_coverage_is_explicit(self):
+        intervals = "\n".join(sample(i, 10_000_000) for i in range(1, 5))
+        target = "victory_hle::native_heap_accounting"
+        header = f"{target}: sample_valid=true present_sample="
+        data = "\n".join([intervals,
+                          header + "1 native_heap_logical_bytes=64 native_heap_blocks=1 native_heap_created=1 native_heap_unknown_successes=0",
+                          f"{target}: sample_valid=false present_sample=2",
+                          header + "3 native_heap_logical_bytes=96 native_heap_blocks=2 native_heap_created=1 native_heap_unknown_successes=1"])
+        result = summarize(data, (1, 4))
+        self.assertEqual(result["native_heap_samples"], 2)
+        self.assertEqual(result["native_heap_logical_bytes_mean"], 80)
+        self.assertEqual(result["native_heap_unknown_successes_max"], 1)
+        self.assertNotIn("guest_tracked_subtotal_max", result)
+        self.assertNotIn("native_heap_samples", summarize(data, (2, 2)))
+        with self.assertRaises(ValueError):
+            summarize(data + "\n" + header + "4", (1, 4))
+        with self.assertRaises(ValueError):
+            summarize(data + "\n" + header + "4 native_heap_logical_bytes=64 native_heap_blocks=0 native_heap_created=1 native_heap_unknown_successes=1", (1, 4))
+
     def test_private_reclaim_does_not_confuse_reservation_and_commit(self):
         data = "\n".join([sample(i, 10_000_000) for i in range(1, 201)] + [
             window(100) + " private_card_cpu_reserved_bytes=65536 private_card_cpu_commit_bytes=16384 private_card_cpu_metadata_bytes=128 private_card_cpu_reclaimed_bytes_total=4096 private_card_cpu_restored_bytes_total=0",

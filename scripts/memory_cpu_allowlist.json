@@ -441,7 +441,11 @@
                       "modules::xmem::title_memory::cpu_b121_existing_commit_never_claims_untracked_reservation",
                       "modules::xmem::title_memory::cpu_b121_sample_requires_both_ledgers_and_keeps_domains_separate",
                       "modules::xmem::title_memory::cpu_b124_placeholder_replacement_releases_exact_private_owner",
-                      "modules::xmem::title_memory::cpu_b129_issued_pages_are_distinct_from_retained_section_backing"
+                      "modules::xmem::title_memory::cpu_b129_issued_pages_are_distinct_from_retained_section_backing",
+                      "modules::xmem::native_heap::tests::cpu_b139_realloc_failure_and_address_reuse",
+                      "modules::xmem::native_heap::tests::cpu_b139_destroy_failure_and_generation",
+                      "modules::xmem::native_heap::tests::cpu_b139_unknown_and_exception_paths_cannot_invent_coverage",
+                      "modules::xmem::native_heap::tests::cpu_b139_native_heap_roundtrip_preserves_data_and_last_error"
                   ]
     }
 ]

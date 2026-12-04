@@ -91,8 +91,8 @@ configurations, compiles the four library test executables with
 `scripts/memory_cpu_allowlist.json`, and executes only that explicit
 selection, in small groups with one test thread. It also runs the
 synthetic benchmark parser regressions. All cargo commands are locked
-and offline. The B138 manifest contains 409 selected Rust tests and
-the parser has 14 tests. The native GPU suite requires separate validation.
+and offline. The B139 manifest contains 413 selected Rust tests and
+the parser has 15 tests. The native GPU suite requires separate validation.
 Do not broaden the selection by substring, module prefix or blanket
 test execution. Any new test must be reviewed for indirect native GPU
 initialization before adding it to the manifest.

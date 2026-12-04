@@ -33,6 +33,7 @@ use windows_sys::core::BOOL;
 use crate::{HleModule, hle_export};
 
 mod title_memory;
+mod native_heap;
 
 const MIB: usize = 1 << 20;
 
@@ -3109,6 +3110,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             #[cfg(feature = "diagnostics")]
             let interval_before = victory_gpu::benchmark_present_sample();
             let owned = title_memory::sample();
+            let native_owned = native_heap::sample();
             #[cfg(feature = "diagnostics")]
             let present_sample = if interval_before != 0
                 && interval_before == victory_gpu::benchmark_present_sample() {
@@ -3120,6 +3122,16 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             };
             #[cfg(not(feature = "diagnostics"))]
             let present_sample = 0;
+            if let Some(heap) = native_owned {
+                tracing::info!(target: "victory_hle::native_heap_accounting",
+                    sample_valid = true, present_sample, native_heap_logical_bytes = heap.logical_bytes,
+                    native_heap_blocks = heap.blocks, native_heap_created = heap.created_heaps,
+                    native_heap_unknown_successes = heap.unknown_successes,
+                    "observed guest Win32 heap requests; not native heap commitment");
+            } else {
+                tracing::info!(target: "victory_hle::native_heap_accounting",
+                    sample_valid = false, present_sample, "native heap ownership sample unavailable");
+            }
             if let Some(owned) = owned {
                 tracing::info!(target: "victory_hle::title_memory_accounting",
                     sample_valid = true, present_sample, owned_section_capacity = owned.section_capacity,
@@ -3218,8 +3230,9 @@ pub(crate) fn module() -> HleModule {
     });
     HleModule {
         name: "xmem",
-        dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
-        exports: soft.then_some(asks).into_iter().flatten().chain(track_native).chain([
+        dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*", "api-ms-win-core-heap-*"],
+        exports: soft.then_some(asks).into_iter().flatten().chain(track_native)
+            .chain(title_memory::enabled().then(native_heap::exports).into_iter().flatten()).chain([
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),

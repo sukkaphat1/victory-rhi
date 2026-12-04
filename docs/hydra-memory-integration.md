@@ -251,3 +251,22 @@ retain their existing individual path. This is an independent
 optimization of our source-preserving mirror design, not Hydra's
 authoritative title-page discard. Actual runtime syscall and RAM
 improvements still require matched validation.
+
+B139 extends the opt-in guest accounting import path to Win32 HeapCreate,
+HeapAlloc, HeapReAlloc, HeapFree and HeapDestroy (including the heap API
+set). The native allocator remains authoritative. Observed block sizes
+are requested logical bytes, not actual native heap commitment. The
+ledger follows heap generations, removes a retiring identity before the
+native operation can recycle its address, and restores failed operations.
+No ledger mutex spans a native heap call. Last-error state is preserved.
+Busy, contradictory, exceptional or exhausted bookkeeping refuses a
+sample without changing the native operation's result.
+
+The benchmark reports these observed bytes, blocks, created heaps and
+successful operations on unknown blocks separately from the existing
+guest backing subtotal. Neither the default budget report nor dynamic
+pressure decisions consume this partial measurement. Direct Rtl/CRT
+allocation paths, external heap mutations and native heap commitment
+remain unproved. Exception-generating calls and heap lifetimes require
+runtime compatibility validation. This is an independent adaptation
+of the guest ownership approach, not a copy of Hydra's budget policy.
