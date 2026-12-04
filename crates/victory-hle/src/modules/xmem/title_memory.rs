@@ -4,11 +4,13 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+use windows_sys::Win32::Foundation::{ERROR_NOT_SAME_OBJECT, GetLastError, HANDLE, SetLastError};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, VirtualQuery,
+    MEM_RESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MEMORY_BASIC_INFORMATION,
+    MEM_EXTENDED_PARAMETER, VirtualAlloc2, VirtualAllocEx, VirtualFreeEx, VirtualQuery,
 };
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetProcessId};
 
 const MAX_OWNERS: usize = 8192;
 const MAX_REGIONS: usize = 65536;
@@ -269,15 +271,75 @@ fn private_extent(at: usize, budget: &mut usize) -> Option<(PrivateOwner, usize)
 /// Serialize bookkeeping with the actual OS operation. Failure never
 /// changes the ledger, and no GPU or title-memory callbacks run under it.
 pub(super) fn private_alloc(base: *const c_void, kind: u32, make: impl FnOnce() -> *mut c_void) -> *mut c_void {
-    if !enabled() || kind & MEM_RESERVE_PLACEHOLDER != 0 { return make(); }
+    if !enabled() { return make(); }
+    private_alloc_in(&PRIVATE, ProcessScope::Current, base, kind, make)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProcessScope {
+    Current,
+    Other,
+    Unknown,
+}
+
+/// Compare kernel objects first: VM_OPERATION alone need not permit a PID
+/// query. Resolve the comparison optionally, so this diagnostic adds no
+/// mandatory host import on the default/Wine paths. Never infer ownership
+/// from the numeric address. The handle has the native API's lifetime.
+fn process_scope(process: HANDLE, null_is_current: bool) -> ProcessScope {
+    type Compare = unsafe extern "system" fn(HANDLE, HANDLE) -> i32;
+    static COMPARE: OnceLock<Option<Compare>> = OnceLock::new();
+    let error = unsafe { GetLastError() };
+    let current = unsafe { GetCurrentProcess() };
+    let scope = if (process.is_null() && null_is_current)
+        || process == current {
+        ProcessScope::Current
+    } else if process.is_null() {
+        ProcessScope::Unknown
+    } else {
+        let comparison = COMPARE.get_or_init(|| {
+            crate::host::function("kernelbase.dll", "CompareObjectHandles")
+                .map(|address| unsafe { std::mem::transmute::<usize, Compare>(address) })
+        });
+        let compared = comparison.and_then(|compare| {
+            // A provider that fails without setting an error must not reuse
+            // a stale ERROR_NOT_SAME_OBJECT from an unrelated operation.
+            unsafe { SetLastError(0) };
+            if unsafe { compare(current, process) } != 0 { Some(ProcessScope::Current) }
+            else if unsafe { GetLastError() } == ERROR_NOT_SAME_OBJECT { Some(ProcessScope::Other) }
+            else { None }
+        });
+        compared.unwrap_or_else(|| {
+            let pid = unsafe { GetProcessId(process) };
+            if pid == 0 { ProcessScope::Unknown }
+            else if pid == unsafe { GetCurrentProcessId() } { ProcessScope::Current }
+            else { ProcessScope::Other }
+        })
+    };
+    unsafe { SetLastError(error) };
+    scope
+}
+
+fn private_alloc_in(ledger: &Mutex<PrivateLedger>, scope: ProcessScope, base: *const c_void,
+    kind: u32, make: impl FnOnce() -> *mut c_void) -> *mut c_void {
+    if scope == ProcessScope::Other || kind & MEM_RESERVE_PLACEHOLDER != 0 { return make(); }
     let new_owner = creates_private_owner(base, kind);
+    let input_error = unsafe { GetLastError() };
     let mut last_error = 0;
-    let at = PRIVATE.lock().unwrap_or_else(|e| e.into_inner()).allocate(new_owner, || {
-        let at = make();
-        // SAFETY: reads this thread's last-error value.
-        last_error = unsafe { GetLastError() };
+    let at = {
+        let mut ledger = ledger.lock().unwrap_or_else(|e| e.into_inner());
+        let at = ledger.allocate(new_owner && scope == ProcessScope::Current, || {
+            unsafe { SetLastError(input_error) };
+            let at = make();
+            last_error = unsafe { GetLastError() };
+            at
+        });
+        // A successful operation through an unqueryable process handle may
+        // have changed a guest-owned reservation. Refuse the sample rather
+        // than either inventing ownership or retaining a stale identity.
+        if !at.is_null() && scope == ProcessScope::Unknown { ledger.invalid = true; }
         at
-    });
+    };
     // SAFETY: restore the OS call's result after queries and unlocking.
     unsafe { SetLastError(last_error) };
     at
@@ -291,16 +353,62 @@ fn creates_private_owner(base: *const c_void, kind: u32) -> bool {
 
 pub(super) fn private_free(base: usize, size: usize, kind: u32, free: impl FnOnce() -> i32) -> i32 {
     if !enabled() { return free(); }
+    private_free_in(&PRIVATE, ProcessScope::Current, base, size, kind, free)
+}
+
+fn private_free_in(ledger: &Mutex<PrivateLedger>, scope: ProcessScope, base: usize,
+    size: usize, kind: u32, free: impl FnOnce() -> i32) -> i32 {
+    if scope == ProcessScope::Other { return free(); }
+    let input_error = unsafe { GetLastError() };
     let mut last_error = 0;
-    let ok = PRIVATE.lock().unwrap_or_else(|e| e.into_inner()).free(base, size, kind, || {
-        let ok = free();
-        // SAFETY: reads this thread's last-error value.
-        last_error = unsafe { GetLastError() };
-        ok
-    });
+    let ok = {
+        let mut ledger = ledger.lock().unwrap_or_else(|e| e.into_inner());
+        let forward = || {
+            unsafe { SetLastError(input_error) };
+            let ok = free();
+            last_error = unsafe { GetLastError() };
+            ok
+        };
+        if scope == ProcessScope::Current {
+            ledger.free(base, size, kind, forward)
+        } else {
+            let ok = forward();
+            if ok != 0 { ledger.invalid = true; }
+            ok
+        }
+    };
     // SAFETY: restore the OS call's result after bookkeeping and unlocking.
     unsafe { SetLastError(last_error) };
     ok
+}
+
+// Native import entrypoints. The Win32 result and all original arguments
+// are forwarded, including VirtualAlloc2's extended parameter array.
+// These imports observe the native operation, with no synthetic XMem or
+// soft-view behavior for Ex/2 callers.
+extern "system" fn alloc_ex(process: HANDLE, base: *const c_void, size: usize,
+    kind: u32, protect: u32) -> *mut c_void {
+    private_alloc_in(&PRIVATE, process_scope(process, false), base, kind,
+        || unsafe { VirtualAllocEx(process, base, size, kind, protect) })
+}
+
+extern "system" fn alloc2(process: HANDLE, base: *const c_void, size: usize, kind: u32,
+    protect: u32, parameters: *mut MEM_EXTENDED_PARAMETER, count: u32) -> *mut c_void {
+    private_alloc_in(&PRIVATE, process_scope(process, true), base, kind,
+        || unsafe { VirtualAlloc2(process, base, size, kind, protect, parameters, count) })
+}
+
+extern "system" fn free_ex(process: HANDLE, base: *mut c_void, size: usize, kind: u32) -> i32 {
+    private_free_in(&PRIVATE, process_scope(process, false), base as usize, size, kind,
+        || unsafe { VirtualFreeEx(process, base, size, kind) })
+}
+
+pub(super) fn native_exports() -> [crate::HleExport; 3] {
+    [
+        crate::HleExport { name: "VirtualAllocEx", address: alloc_ex as *const () as usize },
+        crate::HleExport { name: "VirtualAlloc2", address: alloc2 as *const () as usize },
+        crate::HleExport { name: "VirtualFreeEx", address: free_ex as *const () as usize },
+    ]
 }
 
 /// A tracked subtotal, not an assertion that all title allocations or
@@ -515,4 +623,81 @@ fn cpu_b124_placeholder_replacement_releases_exact_private_owner() {
     for placeholder in [base, middle, tail] {
         assert_ne!(unsafe { VirtualFree(placeholder, 0, MEM_RELEASE) }, 0);
     }
+}
+
+#[test]
+fn cpu_b144_native_private_ex_and_alloc2_share_exact_owner_lifetime() {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, PAGE_READWRITE};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_OPERATION};
+    use std::ptr::{null, null_mut};
+
+    let ledger = Mutex::new(PrivateLedger::default());
+    let pseudo = unsafe { GetCurrentProcess() };
+    let real = unsafe { OpenProcess(PROCESS_VM_OPERATION | PROCESS_QUERY_LIMITED_INFORMATION, 0, GetCurrentProcessId()) };
+    let limited = unsafe { OpenProcess(PROCESS_VM_OPERATION, 0, GetCurrentProcessId()) };
+    assert!(!real.is_null());
+    assert!(!limited.is_null());
+    assert_eq!(process_scope(pseudo, false), ProcessScope::Current);
+    assert_eq!(process_scope(real, false), ProcessScope::Current);
+    assert_eq!(process_scope(limited, false), ProcessScope::Current);
+    assert_eq!(process_scope(null_mut(), true), ProcessScope::Current);
+    assert_eq!(process_scope(null_mut(), false), ProcessScope::Unknown);
+    let base = private_alloc_in(&ledger, process_scope(limited, false), null(), MEM_RESERVE,
+        || unsafe { VirtualAllocEx(limited, null(), PAGE, MEM_RESERVE, PAGE_READWRITE) });
+    assert!(!base.is_null());
+    assert_eq!(ledger.lock().unwrap().sample(), Some((PAGE, 0)));
+    for _ in 0..2 {
+        assert_eq!(private_alloc_in(&ledger, process_scope(null_mut(), true), base, MEM_COMMIT,
+            || unsafe { VirtualAlloc2(null_mut(), base, 8192, MEM_COMMIT, PAGE_READWRITE, null_mut(), 0) }), base);
+    }
+    assert_eq!(ledger.lock().unwrap().sample(), Some((PAGE, 8192)));
+    assert_ne!(private_free_in(&ledger, process_scope(real, false), base as usize, 4096, MEM_DECOMMIT,
+        || unsafe { VirtualFreeEx(real, base, 4096, MEM_DECOMMIT) }), 0);
+    assert_eq!(ledger.lock().unwrap().sample(), Some((PAGE, 4096)));
+    assert_ne!(private_free_in(&ledger, process_scope(pseudo, false), base as usize, 0, MEM_RELEASE,
+        || unsafe { VirtualFreeEx(pseudo, base, 0, MEM_RELEASE) }), 0);
+    assert_eq!(ledger.lock().unwrap().sample(), Some((0, 0)));
+    let base = private_alloc_in(&ledger, process_scope(null_mut(), true), null(), MEM_RESERVE | MEM_COMMIT,
+        || unsafe { VirtualAlloc2(null_mut(), null(), PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, null_mut(), 0) });
+    assert!(!base.is_null());
+    assert_eq!(ledger.lock().unwrap().sample(), Some((PAGE, PAGE)));
+    assert_ne!(private_free_in(&ledger, process_scope(real, false), base as usize, 0, MEM_RELEASE,
+        || unsafe { VirtualFreeEx(real, base, 0, MEM_RELEASE) }), 0);
+    assert_eq!(ledger.lock().unwrap().sample(), Some((0, 0)));
+    assert_ne!(unsafe { CloseHandle(limited) }, 0);
+    assert_ne!(unsafe { CloseHandle(real) }, 0);
+}
+
+#[test]
+fn cpu_b144_native_private_scope_never_guesses_remote_or_unknown_ownership() {
+    let ledger = Mutex::new(PrivateLedger::default());
+    let base = std::ptr::null();
+    let result = 0x10000usize as *mut c_void;
+    unsafe { SetLastError(1234) };
+    let scope = process_scope(std::ptr::null_mut(), false);
+    assert_eq!(scope, ProcessScope::Unknown);
+    assert_eq!(unsafe { GetLastError() }, 1234);
+    let failed = private_alloc_in(&ledger, scope, base, MEM_RESERVE, || {
+        assert_eq!(unsafe { GetLastError() }, 1234);
+        unsafe { SetLastError(4321) };
+        std::ptr::null_mut()
+    });
+    assert!(failed.is_null());
+    assert_eq!(unsafe { GetLastError() }, 4321);
+    assert_eq!(ledger.lock().unwrap().sample(), Some((0, 0)));
+    assert_eq!(private_alloc_in(&ledger, ProcessScope::Other, base, MEM_RESERVE, || result), result);
+    assert_eq!(private_free_in(&ledger, ProcessScope::Other, result as usize, 0, MEM_RELEASE, || 1), 1);
+    assert_eq!(ledger.lock().unwrap().sample(), Some((0, 0)));
+    assert_eq!(private_free_in(&ledger, scope, result as usize, 0, MEM_RELEASE, || 0), 0);
+    assert_eq!(ledger.lock().unwrap().sample(), Some((0, 0)));
+    assert_eq!(private_alloc_in(&ledger, scope, base, MEM_RESERVE, || result), result);
+    assert!(ledger.lock().unwrap().sample().is_none());
+    let ledger = Mutex::new(PrivateLedger::default());
+    assert_eq!(private_free_in(&ledger, scope, result as usize, 0, MEM_RELEASE, || {
+        unsafe { SetLastError(2468) };
+        1
+    }), 1);
+    assert_eq!(unsafe { GetLastError() }, 2468);
+    assert!(ledger.lock().unwrap().sample().is_none());
 }

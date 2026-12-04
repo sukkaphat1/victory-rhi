@@ -457,6 +457,8 @@
                       "modules::xmem::title_memory::cpu_b121_existing_commit_never_claims_untracked_reservation",
                       "modules::xmem::title_memory::cpu_b121_sample_requires_both_ledgers_and_keeps_domains_separate",
                       "modules::xmem::title_memory::cpu_b124_placeholder_replacement_releases_exact_private_owner",
+                      "modules::xmem::title_memory::cpu_b144_native_private_ex_and_alloc2_share_exact_owner_lifetime",
+                      "modules::xmem::title_memory::cpu_b144_native_private_scope_never_guesses_remote_or_unknown_ownership",
                       "modules::xmem::title_memory::cpu_b129_issued_pages_are_distinct_from_retained_section_backing",
                       "modules::xmem::native_heap::tests::cpu_b139_realloc_failure_and_address_reuse",
                       "modules::xmem::native_heap::tests::cpu_b139_destroy_failure_and_generation",

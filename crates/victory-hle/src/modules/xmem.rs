@@ -3242,6 +3242,7 @@ pub(crate) fn module() -> HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*", "api-ms-win-core-heap-*"],
         exports: soft.then_some(asks).into_iter().flatten().chain(track_native)
+            .chain(title_memory::enabled().then(title_memory::native_exports).into_iter().flatten())
             .chain(title_memory::enabled().then(native_heap::exports).into_iter().flatten()).chain([
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
             hle_export!(XMemAlloc),
