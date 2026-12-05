@@ -480,6 +480,8 @@
                       "layer_tracker::tests::b155_overflow_retirement_requires_real_pressure_and_scheduler_phase",
                       "ring_owner_release::tests::b157_owner_release_exact_nonfinal_and_last_refs_preserve_allocator_chain",
                       "ring_owner_release::tests::b157_owner_release_unknown_owner_tail_and_duplicate_ref_fall_back_atomically",
+                      "ring_context_release::tests::b159_context_relinquishment_orders_actual_release_and_sideband",
+                      "ring_context_release::tests::b159_context_relinquishment_refuses_before_any_callback_or_write",
                       "ring_retire_packet::tests::b158_packet_retirement_appends_exact_token_and_preserves_serial_chains",
                       "ring_retire_packet::tests::b158_packet_retirement_refuses_cycles_live_owners_and_replay_before_writes",
                       "ring_provenance::tests::b158_selected_retirement_requires_exact_handoff_fence_and_chain_record",

@@ -331,6 +331,27 @@ fn pool_contains(pool: PoolIdentity, at: usize) -> bool {
         .is_some_and(|off| off % SLOT_STRIDE == 0 && off / SLOT_STRIDE < pool.count)
 }
 
+/// At the genuine job-end context release only, identify the retained
+/// allocator and its current serial in the active bump node. This is
+/// not evidence of completion. The caller owns the context; take no
+/// slot/host lock and release the pool lifetime lease before callbacks.
+pub(super) fn retained_slot(class: PoolClass, node: usize, allocator: usize) -> bool {
+    use super::tracker_close::read;
+    let base = BASE.load(Relaxed);
+    let Ok(lifetime) = pool_lifetime().try_read() else { return false; };
+    let Some(pool) = (unsafe { live_pool(base, &lifetime, class) }) else { return false; };
+    let Some(slot) = (unsafe { Slot::of(pool.start, pool.count, base + class.head(), allocator, class) })
+        else { return false; };
+    let Some(node) = (unsafe { node_at(base, node) }) else { return false; };
+    let Some(head) = read::<usize>(node.at + 0x48).filter(|&at| node.record(at)) else { return false; };
+    let Some(record_allocator) = read::<usize>(head + 8) else { return false; };
+    let Some(serial) = read::<u32>(head + 0x10) else { return false; };
+    let Some(next) = read::<usize>(head) else { return false; };
+    record_allocator == allocator && next != head && (next == 0 || node.record(next))
+        && read::<usize>(allocator).is_some_and(|com| com != 0)
+        && unsafe { slot.current() == serial && slot.completed().wrapping_add(1) == serial }
+}
+
 unsafe fn live_pool_for(base: usize, lifetime: &PoolLifetime, at: usize) -> Option<PoolIdentity> {
     PoolClass::ALL
         .into_iter()

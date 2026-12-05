@@ -78,10 +78,10 @@ impl Table {
 /// Validate the actual pending chain, not merely a writable arbitrary
 /// tail pointer. The packet builder initializes one of the embedded
 /// head fields; the last-reference path advances the tail to node+0x38.
-fn tail_matches(t: Table, ctx: usize, node: usize, tail: usize, count: u32) -> bool {
+fn tail_matches_head(t: Table, ctx: usize, node: usize, tail: usize, count: u32, off: usize) -> bool {
     let count = count as usize;
     if count >= t.count || count > MAX_CHAIN { return false; }
-    let matches = |off: usize| -> Option<bool> {
+    let matches = || -> Option<bool> {
         let mut field = ctx.checked_add(off)?;
         for _ in 0..count {
             let at = read::<usize>(field)?;
@@ -95,7 +95,10 @@ fn tail_matches(t: Table, ctx: usize, node: usize, tail: usize, count: u32) -> b
         }
         Some(field == tail && read::<usize>(field)? == 0)
     };
-    HEADS.into_iter().filter(|&off| matches(off) == Some(true)).count() == 1
+    matches() == Some(true)
+}
+fn tail_matches(t: Table, ctx: usize, node: usize, tail: usize, count: u32) -> bool {
+    HEADS.into_iter().filter(|&off| tail_matches_head(t, ctx, node, tail, count, off)).count() == 1
 }
 
 enum Release {
@@ -135,7 +138,16 @@ fn prepare(t: Table, ctx: usize, node: usize) -> Option<Release> {
     }
 }
 
-fn release(
+pub(super) fn can_release_final(t: Table, ctx: usize, node: usize, head: usize) -> bool {
+    match prepare(t, ctx, node) {
+        Some(Release::Last { tail, count, .. }) =>
+            head.checked_sub(ctx).is_some_and(|off| HEADS.contains(&off)
+                && tail_matches_head(t, ctx, node, tail, count - 1, off)),
+        _ => false,
+    }
+}
+
+pub(super) fn release(
     table: Option<Table>, ctx: usize, node: usize,
     original: impl FnOnce() -> u8,
 ) -> u8 {

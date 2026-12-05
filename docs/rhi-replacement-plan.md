@@ -1378,3 +1378,39 @@ unsupported queue classes. A failed publication after actual epoch
 advance poisons the epoch and cannot replay Reset. This does not
 replace original blocking waits or prove the all-busy retained
 context continuation, and does not open the strict admission gate.
+
+### B159: original job-end retained context relinquishment
+
+The scheduler's job-end graphics and compute helpers are different
+from a pressure-triggered close. At the real job-end entry they close
+the list, clear its current bump node/cursor/room, release that node
+through the original context-owned reference decrement, detach the
+retained allocator and last-list node, finalize the pending sideband,
+and clear the two packet tails. The graphics flag-true path can retain
+the allocator and is not the same contract.
+
+Default-off RING_CONTEXT_RELEASE_G/C hooks (VICTORY_HOOK_ prefix)
+implement this sequence when the context is active, the retained list
+is already closed, and it has no pending barrier groups or separate
+list reference. The live current bump node and allocator record must
+have matching class, owner, serial and current pool identity, with
+the final node reference and its class-specific pending chain
+validated. The original close is then a verified empty operation.
+The unpublished packet chain, arena bounds, writable packet fields
+and a fast sideband reservation are checked before any mutation.
+The original producer remains authoritative for concurrent arena
+reclamation. Both the reference release and packet sideband
+finalizer are invoked once at their original positions.
+The return pointer is reloaded after finalization. The nonblocking
+pool lifetime lease is dropped before all original callbacks; no
+additional wait, slot return, force-close or scheduler credit is
+introduced. Unknown state, including open lists and graphics
+retention, retains the original before mutations. The hooks require
+the existing serial provenance instrumentation.
+
+This establishes a supported genuine retained-context release at
+the existing scheduler boundary; packet attachment and the actual
+fence/serial completion still own subsequent allocator retirement.
+Other contexts may be open or held behind an outer scheduler lock,
+and progress for an arbitrary all-busy pool remains unproved.
+The strict admission gate remains closed.

@@ -30,6 +30,7 @@ mod tracker_submit;
 mod ring_provenance;
 mod ring_pressure;
 mod ring_owner_release;
+mod ring_context_release;
 mod ring_retire_packet;
 pub mod shadow;
 pub mod snap;
@@ -197,6 +198,8 @@ pub fn install_hooks(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
     victory_gpu::census::init(base, size);
     #[cfg(feature = "diagnostics")]
     victory_gpu::summary::register(log_summary);
+    // Check the original callback bodies before their optional replacements.
+    ring_context_release::install(base, size);
     layer_descriptors::install(base, size, tls);
     layer_tracker::install(base, size);
     if !layer_descriptors::installed() {
@@ -292,6 +295,9 @@ fn log_summary() {
         tracing::info!("{line}");
     }
     if let Some(line) = ring_owner_release::summary() {
+        tracing::info!("{line}");
+    }
+    if let Some(line) = ring_context_release::summary() {
         tracing::info!("{line}");
     }
     if let Some(line) = ring_retire_packet::summary() {
