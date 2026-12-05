@@ -331,10 +331,10 @@ pub(super) fn private_source_levels(layout: &victory_formats::texture::Layout, r
 /// Shared geometry for full snapshot proof and selected-range
 /// revalidation. A tail read covers the entire source packing block,
 /// even if the native view only needs one mip in it.
-fn private_level_blocks(layout: &victory_formats::texture::Layout,
+fn visit_private_blocks(layout: &victory_formats::texture::Layout,
     requested: u32, [first, limit]: [u64; 2],
-    mut read: impl FnMut(usize, usize) -> Option<super::Digest>)
-    -> Option<Box<[super::Digest; 16]>> {
+    mut visit: impl FnMut(u32, std::ops::Range<usize>) -> Option<()>)
+    -> Option<()> {
     let count = layout.mips.len();
     let tail = layout.first_tail_mip as usize;
     if !(1..=16).contains(&count) || !(1..=64).contains(&layout.slices)
@@ -342,37 +342,43 @@ fn private_level_blocks(layout: &victory_formats::texture::Layout,
         || first >= count as u64 || requested & ((1u32 << first) - 1) != 0
         || layout.slice_size.checked_mul(u64::from(layout.slices))? != layout.size
         || !layout.addressable() { return None; }
-    let mut levels = Box::new([super::digest(&[]); 16]);
     for slice in 0..layout.slices {
-        let base = u64::from(slice).checked_mul(layout.slice_size)?;
-        let mut fold = |mip: usize, block: super::Digest| {
-            let mut pair = [0u8; 32];
-            pair[..16].copy_from_slice(&levels[mip].0.to_le_bytes());
-            pair[16..].copy_from_slice(&block.0.to_le_bytes());
-            levels[mip] = super::digest(&pair);
-        };
-        let mut block = |from: u64, end: u64| -> Option<super::Digest> {
-            if end <= from || end > layout.slice_size { return None; }
-            let start = usize::try_from(base.checked_add(from)?).ok()?;
-            let end = base.checked_add(end)?;
-            if end > limit || end > layout.size { return None; }
-            read(start, usize::try_from(end).ok()?)
+        let mut block = |mip: usize, mask: u32| -> Option<()> {
+            let range = layout.canonical_2d_source_block(mip as u32, slice).ok()?;
+            if range.end as u64 > limit { return None; }
+            visit(mask, range)
         };
         for mip in 0..tail {
             if requested & (1 << mip) == 0 { continue; }
-            let end = if mip == 0 { layout.slice_size } else { layout.mips[mip - 1].offset };
-            fold(mip, block(layout.mips[mip].offset, end)?);
+            block(mip, 1 << mip)?;
         }
         let tail_mask = requested & !((1u32 << tail) - 1);
         if tail < count && tail_mask != 0 {
-            let end = layout.alignment.min(layout.slice_size);
-            if tail != 0 && layout.mips[tail - 1].offset < end { return None; }
-            let digest = block(0, end)?;
-            for mip in tail..count {
-                if tail_mask & (1 << mip) != 0 { fold(mip, digest); }
-            }
+            block(tail, tail_mask)?;
         }
     }
+    Some(())
+}
+
+fn fold_private_levels(levels: &mut [super::Digest; 16], mask: u32, block: super::Digest) {
+    for (mip, level) in levels.iter_mut().enumerate() {
+        if mask & (1 << mip) == 0 { continue; }
+        let mut pair = [0u8; 32];
+        pair[..16].copy_from_slice(&level.0.to_le_bytes());
+        pair[16..].copy_from_slice(&block.0.to_le_bytes());
+        *level = super::digest(&pair);
+    }
+}
+
+fn private_level_blocks(layout: &victory_formats::texture::Layout,
+    requested: u32, judgement: [u64; 2],
+    mut read: impl FnMut(usize, usize) -> Option<super::Digest>)
+    -> Option<Box<[super::Digest; 16]>> {
+    let mut levels = Box::new([super::digest(&[]); 16]);
+    visit_private_blocks(layout, requested, judgement, |mask, range| {
+        fold_private_levels(&mut levels, mask, read(range.start, range.end)?);
+        Some(())
+    })?;
     Some(levels)
 }
 
@@ -408,21 +414,80 @@ fn capture_private_range(staging: &Staging, requested: u32)
     })
 }
 
-/// Read only the selected canonical source blocks into the existing
-/// logical-addressed scratch. Clear the other bytes so a detile can
-/// never consume stale scratch from another texture. The same block
-/// geometry supplies both the bytes and their per-level proof.
-fn capture_restore_blocks(layout: &victory_formats::texture::Layout,
-    coverage: u32, judgement: [u64; 2], scratch: &mut [u8],
-    mut read: impl FnMut(usize, &mut [u8]) -> Option<()>)
-    -> Option<Box<[super::Digest; 16]>> {
-    if scratch.len() as u64 != layout.size { return None; }
-    scratch.fill(0);
-    private_level_blocks(layout, coverage, judgement, |start, end| {
-        let block = scratch.get_mut(start..end)?;
-        read(start, block)?;
-        Some(super::digest(block))
-    })
+struct CompactRestoreBlock {
+    logical: std::ops::Range<usize>,
+    packed: std::ops::Range<usize>,
+    mask: u32,
+}
+
+struct CompactRestorePlan {
+    blocks: Vec<CompactRestoreBlock>,
+    bytes: usize,
+}
+
+impl CompactRestorePlan {
+    fn new(layout: &victory_formats::texture::Layout, coverage: u32, judgement: [u64; 2])
+        -> Option<Self> {
+        let mut plan = Self { blocks: Vec::new(), bytes: 0 };
+        visit_private_blocks(layout, coverage, judgement, |mask, logical| {
+            let end = plan.bytes.checked_add(logical.len())?;
+            if end as u64 > layout.size || end > isize::MAX as usize { return None; }
+            plan.blocks.try_reserve(1).ok()?;
+            plan.blocks.push(CompactRestoreBlock { logical, packed: plan.bytes..end, mask });
+            plan.bytes = end;
+            Some(())
+        })?;
+        // Logical ranges are disjoint and ordered by slice. Sorting
+        // inside each slice changes no per-level fold order and gives
+        // exact logarithmic lookup for every native upload subresource.
+        plan.blocks.sort_unstable_by_key(|block| block.logical.start);
+        if plan.blocks.windows(2).any(|pair| pair[0].logical.end > pair[1].logical.start) {
+            return None;
+        }
+        (plan.bytes != 0).then_some(plan)
+    }
+
+    /// Read each exact block once in the original slice order, hashing
+    /// the same compact bytes the native upload will subsequently use.
+    fn capture(&self, scratch: &mut [u8],
+        mut read: impl FnMut(usize, &mut [u8]) -> Option<()>)
+        -> Option<Box<[super::Digest; 16]>> {
+        if scratch.len() != self.bytes { return None; }
+        let mut levels = Box::new([super::digest(&[]); 16]);
+        for block in &self.blocks {
+            let data = scratch.get_mut(block.packed.clone())?;
+            read(block.logical.start, data)?;
+            fold_private_levels(&mut levels, block.mask, super::digest(data));
+        }
+        Some(levels)
+    }
+
+    fn block<'a>(&self, scratch: &'a [u8], layout: &victory_formats::texture::Layout,
+        mip: u32, slice: u32) -> Option<&'a [u8]> {
+        if scratch.len() != self.bytes { return None; }
+        let logical = layout.canonical_2d_source_block(mip, slice).ok()?;
+        let bit = 1u32.checked_shl(mip)?;
+        let index = self.blocks.binary_search_by_key(&logical.start, |entry| entry.logical.start).ok()?;
+        let entry = &self.blocks[index];
+        if entry.logical != logical || entry.mask & bit == 0 { return None; }
+        scratch.get(entry.packed.clone())
+    }
+}
+
+enum RestoreSource<'a> {
+    Full(&'a [u8]),
+    Selected(&'a CompactRestorePlan, &'a [u8]),
+}
+
+impl RestoreSource<'_> {
+    fn detile(&self, plan: &super::PrivateMipUpload, layout: &victory_formats::texture::Layout,
+        dest: &mut [u8]) -> Option<()> {
+        match self {
+            Self::Full(source) => plan.detile(layout, source, dest),
+            Self::Selected(capture, bytes) => plan.detile_selected(layout, dest,
+                |mip, slice| capture.block(bytes, layout, mip, slice)),
+        }
+    }
 }
 
 fn selected_levels_match(coverage: u32, expected: &[super::Digest; 16],
@@ -443,16 +508,22 @@ enum RetainedRestore<R> {
 /// Changed selected blocks require the original full capture. An
 /// unreadable selected block is a refusal, not a speculative fallback.
 fn capture_restore_source<R>(staging: &Staging, permit: &crate::tiles::RestorePermit,
-    all: u32, accept: impl FnOnce(&[u8], super::Digest, Option<Box<[super::Digest; 16]>>, bool) -> Option<R>)
+    all: u32, accept: impl FnOnce(RestoreSource<'_>, super::Digest, Option<Box<[super::Digest; 16]>>, bool) -> Option<R>)
     -> Option<R> {
     let coverage = permit.coverage();
     if coverage == 0 || coverage & !all != 0 { return None; }
     let mut accept = Some(accept);
     if coverage != all && let Some((digest, expected)) = permit.retained_source() {
-        let selected = super::with_reserved_read(staging.read, |scratch| {
+        let judgement = {
+            let _mapped = crate::watch::title_memory_reading();
+            staging.judgement()
+        };
+        let capture = CompactRestorePlan::new(&staging.layout, coverage, judgement)?;
+        let selected = super::with_reserved_read(capture.bytes, |scratch| {
             let actual = {
                 let _mapped = crate::watch::title_memory_reading();
-                capture_restore_blocks(&staging.layout, coverage, staging.judgement(), scratch,
+                if staging.judgement() != judgement { return None; }
+                capture.capture(scratch,
                     |offset, out| {
                         let address = (staging.memory as usize).checked_add(offset)?;
                         address.checked_add(out.len())?;
@@ -464,7 +535,7 @@ fn capture_restore_source<R>(staging: &Staging, permit: &crate::tiles::RestorePe
             if !selected_levels_match(coverage, expected, &actual) {
                 return Some(RetainedRestore::Changed);
             }
-            accept.take()?(scratch, digest, Some(Box::new(*expected)), true)
+            accept.take()?(RestoreSource::Selected(&capture, scratch), digest, Some(Box::new(*expected)), true)
                 .map(RetainedRestore::Ready)
         })?;
         match selected {
@@ -474,7 +545,7 @@ fn capture_restore_source<R>(staging: &Staging, permit: &crate::tiles::RestorePe
     }
     staging.capture_initial(all, |read, digest| {
         let levels = private_source_levels(&staging.layout, read);
-        accept.take()?(read, digest, levels, false)
+        accept.take()?(RestoreSource::Full(read), digest, levels, false)
     })
 }
 
@@ -519,11 +590,13 @@ fn cpu_b157_retained_restore_capture_detiles_exact_union_without_unmapped_reads(
         let slice_bytes = layout.slice_size as usize;
         current[unmapped] ^= 0xff;
         assert_ne!(super::digest(&current), super::digest(&original));
-        let mut scratch = vec![0xff; original.len()];
+        let compact = CompactRestorePlan::new(&layout, coverage, [0, u64::MAX]).unwrap();
+        assert!(compact.bytes < original.len());
+        let mut scratch = vec![0xff; compact.bytes];
         let capture = |source: &[u8], scratch: &mut [u8], missing: Option<usize>| {
             let mut reads = 0;
             let mut read_bytes = 0;
-            let levels = capture_restore_blocks(&layout, coverage, [0, u64::MAX], scratch,
+            let levels = compact.capture(scratch,
                 |start, out| {
                     let slice = start / slice_bytes;
                     // No standard mip zero read, and the shared tail
@@ -537,15 +610,15 @@ fn cpu_b157_retained_restore_capture_detiles_exact_union_without_unmapped_reads(
                 });
             if levels.is_some() {
                 assert_eq!(reads, 8);
-                assert!(read_bytes < source.len());
+                assert_eq!(read_bytes, compact.bytes);
             }
             levels
         };
         let actual = capture(&current, &mut scratch, None).unwrap();
         assert!(selected_levels_match(coverage, &old_levels, &actual));
-        assert_eq!(scratch[unmapped], 0);
+        assert!(compact.block(&scratch, &layout, 0, 0).is_none());
         let mut restored = vec![0xff; plan.bytes as usize];
-        plan.detile(&layout, &scratch, &mut restored).unwrap();
+        RestoreSource::Selected(&compact, &scratch).detile(&plan, &layout, &mut restored).unwrap();
         assert_eq!(restored, expected);
         assert!(capture(&current, &mut scratch, Some(3)).is_none());
         // A changed retained standard mip or packed-tail block cannot
@@ -558,8 +631,81 @@ fn cpu_b157_retained_restore_capture_detiles_exact_union_without_unmapped_reads(
         current[2 * slice_bytes] ^= 0x55;
         let actual = capture(&current, &mut scratch, None).unwrap();
         assert!(!selected_levels_match(coverage, &old_levels, &actual));
-        assert!(capture_restore_blocks(&layout, coverage, [2, u64::MAX],
-            &mut scratch, |_, _| unreachable!()).is_none());
+        assert!(CompactRestorePlan::new(&layout, coverage, [2, u64::MAX]).is_none());
+    }
+}
+
+#[test]
+fn cpu_b158_compact_capture_rebases_exact_blocks_and_refuses_missing_mips() {
+    use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    for (swizzle, block, element_bytes) in [
+        (Swizzle::LINEAR, 1, 4), (Swizzle::SW_64KB_S, 4, 8),
+        (Swizzle::SW_64KB_S, 4, 16), (Swizzle::SW_64KB_S, 1, 4),
+    ] {
+        let layout = Layout::new(&Desc { dimension: Dimension::Tex2d,
+            width: 1023, height: 511, depth: 3, mips: 10, element_bytes,
+            block, samples: 1, swizzle }).unwrap();
+        let tail = layout.first_tail_mip;
+        // Select disjoint standard mips and only one packed sibling.
+        let coverage = (1 << 0) | (1 << 2) | (1 << 9);
+        let source: Vec<u8> = (0..layout.size as usize)
+            .map(|i| (i ^ (i >> 8) ^ (i >> 17)) as u8).collect();
+        let full_levels = private_source_levels(&layout, &source).unwrap();
+        let compact = CompactRestorePlan::new(&layout, coverage, [0, u64::MAX]).unwrap();
+        assert!(compact.bytes < source.len());
+        let mut scratch = vec![0; compact.bytes];
+        let mut captured = 0;
+        let levels = compact.capture(&mut scratch, |start, out| {
+            captured += out.len();
+            out.copy_from_slice(source.get(start..start.checked_add(out.len())?)?);
+            Some(())
+        }).unwrap();
+        assert_eq!(captured, compact.bytes);
+        assert!(selected_levels_match(coverage, &full_levels, &levels));
+        assert!(compact.capture(&mut scratch[..compact.bytes - 1], |_, _| unreachable!()).is_none());
+        for slice in 0..layout.slices {
+            for mip in 0..layout.desc.mips {
+                let selected = coverage & (1 << mip) != 0;
+                let bytes = compact.block(&scratch, &layout, mip, slice);
+                assert_eq!(bytes.is_some(), selected);
+                let Some(bytes) = bytes else { continue; };
+                let logical = layout.canonical_2d_source_block(mip, slice).unwrap();
+                assert_eq!(bytes, &source[logical]);
+                let shape = &layout.mips[mip as usize];
+                let pitch = (shape.width as usize * element_bytes as usize).next_multiple_of(256);
+                let len = pitch * shape.height as usize;
+                let mut expected = vec![0x5a; len];
+                let mut actual = expected.clone();
+                layout.detile(&source, mip, slice, &mut expected, pitch, len).unwrap();
+                layout.detile_source_block(bytes, mip, slice, &mut actual, pitch, len).unwrap();
+                assert_eq!(actual, expected);
+                assert!(layout.detile_source_block(&bytes[..bytes.len() - 1], mip, slice,
+                    &mut actual, pitch, len).is_err());
+            }
+            if tail < 9 && coverage & (1 << tail) == 0 {
+                assert_eq!(layout.canonical_2d_source_block(tail, slice).unwrap(),
+                    layout.canonical_2d_source_block(9, slice).unwrap());
+                assert!(compact.block(&scratch, &layout, tail, slice).is_none());
+            }
+        }
+        let mut footprints = Vec::new();
+        let mut rows = Vec::new();
+        let mut row_bytes = Vec::new();
+        for shape in layout.mips.iter().cycle().take(30) {
+            let row = shape.width as usize * element_bytes as usize;
+            footprints.push(D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Width: shape.width, Height: shape.height, Depth: 1,
+                    RowPitch: row.next_multiple_of(256) as u32, ..Default::default()
+                },
+            });
+            rows.push(shape.height);
+            row_bytes.push(row as u64);
+        }
+        let upload = super::PrivateMipUpload::new(10, 3, coverage | (1 << 1),
+            &footprints, &rows, &row_bytes).unwrap();
+        let mut dest = vec![0; upload.bytes as usize];
+        assert!(RestoreSource::Selected(&compact, &scratch).detile(&upload, &layout, &mut dest).is_none());
     }
 }
 
@@ -1604,7 +1750,7 @@ impl InPlaceRestore {
             // biased to base, whereas copy locations must be rebased.
             if data.is_null() || !plan.source_base_valid(base, unsafe { buffer.GetDesc() }.Width) { return None; }
             let dest = unsafe { std::slice::from_raw_parts_mut(data, usize::try_from(plan.bytes).ok()?) };
-            plan.detile(&staging.layout, read, dest)?;
+            read.detile(&plan, &staging.layout, dest)?;
             Some((Some((piece, buffer, base)), digest, levels, copied, Some(plan), Some(charge), retained))
         })?;
         if copied == 0 {

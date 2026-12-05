@@ -2689,8 +2689,20 @@ impl PrivateMipUpload {
 
     fn detile(&self, layout: &victory_formats::texture::Layout, source: &[u8],
         dest: &mut [u8]) -> Option<()> {
-        if source.len() as u64 != layout.size || dest.len() as u64 != self.bytes
-            || !layout.addressable() { return None; }
+        if source.len() as u64 != layout.size { return None; }
+        self.detile_inner(layout, dest, |mip, slice, out, pitch, len|
+            layout.detile(source, mip, slice, out, pitch, len).ok())
+    }
+
+    fn detile_selected<'a>(&self, layout: &victory_formats::texture::Layout,
+        dest: &mut [u8], mut source: impl FnMut(u32, u32) -> Option<&'a [u8]>) -> Option<()> {
+        self.detile_inner(layout, dest, |mip, slice, out, pitch, len|
+            layout.detile_source_block(source(mip, slice)?, mip, slice, out, pitch, len).ok())
+    }
+
+    fn detile_inner(&self, layout: &victory_formats::texture::Layout, dest: &mut [u8],
+        mut detile: impl FnMut(u32, u32, &mut [u8], usize, usize) -> Option<()>) -> Option<()> {
+        if dest.len() as u64 != self.bytes || !layout.addressable() { return None; }
         dest.fill(0);
         for &(subresource, footprint, rows, row_bytes) in &self.entries {
             let mips = u32::try_from(layout.mips.len()).ok()?;
@@ -2704,8 +2716,7 @@ impl PrivateMipUpload {
             let pitch = footprint.Footprint.RowPitch as usize;
             let len = pitch.checked_mul(rows as usize)?;
             let start = usize::try_from(footprint.Offset).ok()?;
-            layout.detile(source, mip, slice, dest.get_mut(start..start.checked_add(len)?)?,
-                pitch, len).ok()?;
+            detile(mip, slice, dest.get_mut(start..start.checked_add(len)?)?, pitch, len)?;
         }
         Some(())
     }

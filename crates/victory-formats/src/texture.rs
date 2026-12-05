@@ -639,7 +639,53 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch)
+        self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch, None)
+    }
+
+    /// The complete canonical source block for a single-sampled thin
+    /// 2D array mip. All console tail siblings share the same block.
+    /// The returned range is in the original logical texture, including
+    /// its exact slice; padding belongs to the source proof as well.
+    pub fn canonical_2d_source_block(&self, mip: u32, slice: u32)
+        -> Result<std::ops::Range<usize>, Error> {
+        if self.desc.dimension != Dimension::Tex2d || self.thick || self.desc.samples != 1
+            || self.desc.depth != self.slices || slice >= self.slices
+            || self.desc.mips as usize != self.mips.len()
+            || self.first_tail_mip > self.desc.mips || !self.addressable()
+            || self.slice_size.checked_mul(u64::from(self.slices)) != Some(self.size) {
+            return Err(Error::Invalid);
+        }
+        let shape = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
+        let (start, end) = if mip < self.first_tail_mip {
+            if shape.tail.is_some() { return Err(Error::Invalid); }
+            (shape.offset, if mip == 0 { self.slice_size }
+                else { self.mips[mip as usize - 1].offset })
+        } else {
+            if shape.tail.is_none() || shape.offset != 0 { return Err(Error::Invalid); }
+            let end = self.alignment.min(self.slice_size);
+            if self.first_tail_mip != 0
+                && self.mips[self.first_tail_mip as usize - 1].offset < end {
+                return Err(Error::Invalid);
+            }
+            (0, end)
+        };
+        if start >= end || end > self.slice_size { return Err(Error::Invalid); }
+        let base = self.slice_size.checked_mul(u64::from(slice)).ok_or(Error::Invalid)?;
+        let start = usize::try_from(base.checked_add(start).ok_or(Error::Invalid)?)
+            .map_err(|_| Error::TooSmall)?;
+        let end = usize::try_from(base.checked_add(end).ok_or(Error::Invalid)?)
+            .map_err(|_| Error::TooSmall)?;
+        Ok(start..end)
+    }
+
+    /// Detile from the exact canonical block instead of a full logical
+    /// texture buffer. The original slice/mip addressing is preserved;
+    /// no bytes outside this captured block may be used.
+    pub fn detile_source_block(&self, tiled: &[u8], mip: u32, slice: u32,
+        linear: &mut [u8], row_pitch: usize, depth_pitch: usize) -> Result<(), Error> {
+        let block = self.canonical_2d_source_block(mip, slice)?;
+        if tiled.len() != block.len() { return Err(Error::TooSmall); }
+        self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch, Some(block.start as u64))
     }
 
     /// The reverse of [`Layout::detile`]: linear rows into tiled memory.
@@ -652,7 +698,7 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch)
+        self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch, None)
     }
 
     /// Copies contiguous runs in one direction between the two layouts.
@@ -665,6 +711,7 @@ impl Layout {
         slice: u32,
         row_pitch: usize,
         depth_pitch: usize,
+        source_origin: Option<u64>,
     ) -> Result<(), Error> {
         let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
         let depth = m.depth;
@@ -703,7 +750,8 @@ impl Layout {
         } else {
             (dst.len(), src.len())
         };
-        let tiled_need = if DETILE { self.bytes_from(mip) } else { self.size };
+        let tiled_need = if source_origin.is_some() { 0 }
+            else if DETILE { self.bytes_from(mip) } else { self.size };
         if tiled_len < tiled_need as usize || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
         }
@@ -732,16 +780,37 @@ impl Layout {
             body.iter()
                 .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
         });
+        // The compact source is exactly one canonical block. Prove
+        // the entire row's tiled extent before the existing copy runs
+        // can index it. The ordinary full-buffer path is unchanged.
+        let compact_row_extent = if source_origin.is_some() {
+            Some(if linear { bytes } else {
+                runs.iter().try_fold(0usize, |end, &(offset, _, len)|
+                    Some(end.max(offset.checked_add(len)?))).ok_or(Error::TooSmall)?
+            })
+        } else { None };
         for z in 0..depth {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
+            let base = if let Some(origin) = source_origin {
+                base.checked_sub(origin).ok_or(Error::Invalid)?
+            } else { base };
             for y in 0..m.height {
                 let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+                let relative_row = if linear {
+                    u64::from(y) * u64::from(m.pitch) * n as u64
+                } else { self.row(m, y, inner) };
+                let tiled_row = if let Some(extent) = compact_row_extent {
+                    let row = usize::try_from(base.checked_add(relative_row).ok_or(Error::TooSmall)?)
+                        .map_err(|_| Error::TooSmall)?;
+                    if row.checked_add(extent).is_none_or(|end| end > src.len()) {
+                        return Err(Error::TooSmall);
+                    }
+                    row
+                } else { (base + relative_row) as usize };
                 if linear {
-                    let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
-                    copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
+                    copy_run::<DETILE>(src, dst, tiled_row, linear_row, bytes);
                 } else {
-                    let tiled_row = (base + self.row(m, y, inner)) as usize;
                     match chunk_size {
                         Some(8) if tiled_row.is_multiple_of(8) => {
                             copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
