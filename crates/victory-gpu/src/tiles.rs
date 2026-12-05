@@ -2518,6 +2518,7 @@ pub(crate) struct RestorePermit {
     coverage: u32,
     extra_bytes: u64,
     prior_digest: crate::texture::Digest,
+    prior_digest_coherent: bool,
     prior_levels: Option<Box<[crate::texture::Digest; 16]>>,
     mapped: bool,
     // Only the serialized, settled private submission may refresh
@@ -2525,6 +2526,35 @@ pub(crate) struct RestorePermit {
     // A background restore always requires zero pins.
     submission: bool,
     required: bool,
+}
+
+/// Exact issue-time source evidence. Selected captures never invent a
+/// whole-texture digest. The permit keeps the last actual full capture
+/// separately from the per-level evidence for the current native bytes.
+pub(crate) enum RestoreSourceProof {
+    Full {
+        digest: crate::texture::Digest,
+        levels: Option<Box<[crate::texture::Digest; 16]>>,
+    },
+    Selected {
+        coverage: u32,
+        levels: Box<[crate::texture::Digest; 16]>,
+    },
+}
+
+impl RestoreSourceProof {
+    pub(crate) fn levels(&self) -> Option<&[crate::texture::Digest; 16]> {
+        match self {
+            Self::Full { levels, .. } => levels.as_deref(),
+            Self::Selected { levels, .. } => Some(levels),
+        }
+    }
+    pub(crate) fn full_digest(&self) -> Option<crate::texture::Digest> {
+        match self {
+            Self::Full { digest, .. } => Some(*digest),
+            Self::Selected { .. } => None,
+        }
+    }
 }
 
 fn restore_pins_allowed(submission: bool, before: u32, coverage: u32, pinned: u32) -> bool {
@@ -2564,15 +2594,14 @@ impl RestorePermit {
         restore_pins_allowed(self.submission, self.before, self.coverage, pinned)
     }
     pub(crate) fn needs_copy(&self, digest: crate::texture::Digest) -> bool {
-        self.changes_mapping() || digest != self.prior_digest
+        self.changes_mapping() || !self.prior_digest_coherent || digest != self.prior_digest
     }
 
-    /// The prior full-source capture is historical evidence, not a
-    /// statement that every guest mip is still current. A restore may
-    /// reuse this lineage only after freshly capturing and matching
-    /// every block in the new mapped union, including newly mapped mips.
-    pub(crate) fn retained_source(&self) -> Option<(crate::texture::Digest, &[crate::texture::Digest; 16])> {
-        Some((self.prior_digest, self.prior_levels.as_deref()?))
+    /// A complete historical capture supplies lineage for all mips.
+    /// Later selected transfers may update individual level proofs
+    /// without claiming a new coherent full capture.
+    pub(crate) fn has_retained_levels(&self) -> bool {
+        self.prior_levels.is_some()
     }
 
     /// Remapping still reinitializes the entire union. With unchanged
@@ -2580,13 +2609,44 @@ impl RestorePermit {
     pub(crate) fn copy_mask(&self, digest: crate::texture::Digest,
         levels: Option<&[crate::texture::Digest; 16]>) -> u32 {
         if self.changes_mapping() { return self.coverage; }
-        if digest == self.prior_digest { return 0; }
+        if self.prior_digest_coherent && digest == self.prior_digest { return 0; }
         let (Some(old), Some(new)) = (self.prior_levels.as_deref(), levels) else {
             return self.coverage;
         };
-        let changed = old.iter().zip(new).enumerate().fold(0u32, |mask, (mip, (a, b))|
-            if a != b { mask | (1 << mip) } else { mask });
-        changed & self.coverage
+        changed_source_levels(old, new) & self.coverage
+    }
+
+    pub(crate) fn copy_mask_for(&self, proof: &RestoreSourceProof) -> Option<u32> {
+        match proof {
+            RestoreSourceProof::Full { digest, levels } =>
+                Some(self.copy_mask(*digest, levels.as_deref())),
+            RestoreSourceProof::Selected { coverage, levels } => {
+                let old = self.prior_levels.as_deref()?;
+                if *coverage != self.coverage || self.coverage == 0 || self.coverage == self.owner.every_level()
+                    || self.coverage & !self.owner.every_level() != 0 { return None; }
+                if self.changes_mapping() { return Some(self.coverage); }
+                Some(changed_source_levels(old, levels) & self.coverage)
+            }
+        }
+    }
+
+    /// Publish only the actual copied level evidence, keeping the old
+    /// real whole digest as historical lineage. A selected operation
+    /// cannot reestablish coherent whole-digest equality once lost.
+    fn completed_lineage(&self, proof: RestoreSourceProof)
+        -> Option<(crate::texture::Digest, bool, Option<Box<[crate::texture::Digest; 16]>>)> {
+        match proof {
+            RestoreSourceProof::Full { digest, levels } => Some((digest, true, levels)),
+            RestoreSourceProof::Selected { coverage, mut levels } => {
+                if coverage != self.coverage { return None; }
+                let old = self.prior_levels.as_deref()?;
+                let changed = changed_source_levels(old, &levels) & self.coverage;
+                for (mip, level) in levels.iter_mut().enumerate() {
+                    if self.coverage & (1 << mip) == 0 { *level = old[mip]; }
+                }
+                Some((self.prior_digest, self.prior_digest_coherent && changed == 0, Some(levels)))
+            }
+        }
     }
 
     /// Only nonresident source groups changed. No native mutation or
@@ -2601,10 +2661,13 @@ impl RestorePermit {
         if !given.restoring || given.refreshing != 1 || !self.pins_allowed(given.pins.mask(), given.pending_pins.mask())
             || given.gpu_written || given.failed || given.reservation.active.is_some()
             || self.owner.sampleable_locked(&given) != self.before
-            || !given.snapshot.is_some_and(|proof| proof.digest == self.prior_digest) {
+            || !given.snapshot.is_some_and(|proof| proof.digest == self.prior_digest
+                && proof.digest_coherent == self.prior_digest_coherent) {
             return false;
         }
-        given.snapshot.as_mut().expect("validated proof").digest = digest;
+        let snapshot = given.snapshot.as_mut().expect("validated proof");
+        snapshot.digest = digest;
+        snapshot.digest_coherent = true;
         given.private_levels = levels;
         true
     }
@@ -2636,8 +2699,7 @@ impl RestorePermit {
         result
     }
 
-    pub(crate) fn finish(&self, digest: crate::texture::Digest,
-        levels: Option<Box<[crate::texture::Digest; 16]>>, copied: u32,
+    pub(crate) fn finish(&self, proof: RestoreSourceProof, copied: u32,
         fence: &ID3D12Fence, after: u64) -> bool {
         let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
         let all = self.owner.every_level();
@@ -2650,19 +2712,25 @@ impl RestorePermit {
             || !self.owner.native_attached.load(Ordering::Acquire)
             || all & !self.owner.without_locked(&given, all) != self.coverage
             || copied == 0 || copied & !self.coverage != 0
-            || copied != self.copy_mask(digest, levels.as_deref())
+            || self.copy_mask_for(&proof) != Some(copied)
             || after != 1 || unsafe { fence.GetCompletedValue() } != 1 {
             return false;
         }
+        let Some((digest, digest_coherent, levels)) = self.completed_lineage(proof) else { return false; };
         given.upload_fence = Some(fence.clone());
         given.initial_after = Some(after);
         given.initialized.note(self.coverage, after);
         given.snapshot = Some(ResidentSnapshot { held: self.coverage, source_held: all,
-            mapped: self.coverage, digest, after, reusable: self.coverage == all });
+            mapped: self.coverage, digest, digest_coherent, after, reusable: self.coverage == all });
         given.private_levels = levels;
         self.owner.update_required_shown(self.coverage, self.coverage);
         true
     }
+}
+
+fn changed_source_levels(old: &[crate::texture::Digest; 16], new: &[crate::texture::Digest; 16]) -> u32 {
+    old.iter().zip(new).enumerate().fold(0, |mask, (mip, (a, b))|
+        if a != b { mask | (1 << mip) } else { mask })
 }
 
 impl Drop for RestorePermit {
@@ -2696,6 +2764,9 @@ struct ResidentSnapshot {
     source_held: u32,
     mapped: u32,
     digest: crate::texture::Digest,
+    // This remains the last actual whole-source digest even when a
+    // subsequent partial upload has made it historical-only.
+    digest_coherent: bool,
     after: u64,
     // A surviving view may still use the completed source-backed mips,
     // but the digest of a pre-eviction full copy cannot justify reuse.
@@ -2746,9 +2817,12 @@ fn cpu_b113_eviction_source_only_authorizes_unchanged_completed_groups() {
 }
 
 impl ResidentSnapshot {
+    fn matches_digest(self, digest: crate::texture::Digest) -> bool {
+        self.digest_coherent && self.digest == digest
+    }
     fn reusable(self, held: u32, mapped: u32, digest: crate::texture::Digest, initialized: u32, finished: u64, gpu_written: bool) -> bool {
         self.reusable && !gpu_written && held != 0 && held & !mapped == 0
-            && self.held == held && self.mapped == mapped && self.digest == digest
+            && self.held == held && self.mapped == mapped && self.matches_digest(digest)
             && initialized & mapped == mapped && mapping_landed(finished, self.after)
     }
 
@@ -2766,7 +2840,7 @@ impl ResidentSnapshot {
     /// merely because its original source digest still matches.
     fn source_sampleable(self, all: u32, digest: crate::texture::Digest, mapped: u32,
         initialized: u32, finished: u64, gpu_written: bool) -> u32 {
-        if all == 0 || self.source_held != all || self.digest != digest { return 0; }
+        if all == 0 || self.source_held != all || !self.matches_digest(digest) { return 0; }
         self.sampleable(mapped, initialized, finished, gpu_written)
     }
 
@@ -2778,7 +2852,7 @@ impl ResidentSnapshot {
 
     fn replacement_digest(self, mapped: u32, initialized: u32, finished: u64,
         all: u32) -> Option<crate::texture::Digest> {
-        (all != 0 && self.source_held == all && self.held != 0
+        (self.digest_coherent && all != 0 && self.source_held == all && self.held != 0
             && self.held == mapped && self.mapped == mapped
             && initialized & mapped == mapped && mapping_landed(finished, self.after))
             .then_some(self.digest)
@@ -3606,7 +3680,8 @@ impl Tiled {
         given.upload_fence = Some(fence.clone());
         given.initial_after = Some(after);
         given.initialized.note(held, after);
-        given.snapshot = Some(ResidentSnapshot { held, source_held: all, mapped: held, digest, after, reusable: held == all });
+        given.snapshot = Some(ResidentSnapshot { held, source_held: all, mapped: held, digest,
+            digest_coherent: true, after, reusable: held == all });
         given.private_levels = levels;
         self.held.store(all, Ordering::Relaxed);
         self.update_required_shown(held, held);
@@ -3643,7 +3718,8 @@ impl Tiled {
         let changed = given.initialized.note(mask, after);
         let current = self.every_level() & !self.without_locked(&given, self.every_level());
         given.snapshot = (!given.gpu_written && held != 0 && held & !mask == 0
-            && mask == current).then_some(ResidentSnapshot { held, source_held: held, mapped: mask, digest, after, reusable: true });
+            && mask == current).then_some(ResidentSnapshot { held, source_held: held, mapped: mask, digest,
+                digest_coherent: true, after, reusable: true });
         given.private_levels = None;
         // A newly read source level may already have initialized zero
         // storage in a packed group. Its new coverage still requires a
@@ -3663,9 +3739,9 @@ impl Tiled {
         proof.reusable(held, mapped, digest, given.initialized.completed(finished), finished, given.gpu_written)
     }
 
-    /// The retained digest names the original *full* source even after
-    /// selected groups were retired. It is not an upload-reuse proof.
-    /// Replacement must independently capture that same full source.
+    /// The retained digest names a real full capture. Replacement may
+    /// independently capture it only while the completed native
+    /// contents still agree with that lineage; mixed proof refuses.
     pub(crate) fn replacement_source_digest(&self) -> Option<crate::texture::Digest> {
         let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         if given.failed || given.gpu_written || given.refreshing != 0
@@ -3854,13 +3930,15 @@ impl Tiled {
             || before != self.every_level() & !self.without_locked(&given, self.every_level()) {
             return None;
         }
-        let prior_digest = given.snapshot?.digest;
+        let prior = given.snapshot?;
+        let prior_digest = prior.digest;
         let prior_levels = given.private_levels.clone();
         let (coverage, extra_bytes) = refresh_or_restore_plan(&self.standard, self.packed,
             self.levels, self.layers, before, requested)?;
         given.refreshing = 1;
         given.restoring = true;
-        Some(RestorePermit { owner: self.clone(), before, coverage, extra_bytes, prior_digest, prior_levels,
+        Some(RestorePermit { owner: self.clone(), before, coverage, extra_bytes, prior_digest,
+            prior_digest_coherent: prior.digest_coherent, prior_levels,
             mapped: false, submission: false, required })
     }
 
@@ -3895,7 +3973,8 @@ impl Tiled {
         given.refreshing = 1;
         given.restoring = true;
         Some(RestorePermit { owner: self.clone(), before, coverage, extra_bytes,
-            prior_digest: proof.digest, prior_levels, mapped: false, submission: true, required: true })
+            prior_digest: proof.digest, prior_digest_coherent: proof.digest_coherent,
+            prior_levels, mapped: false, submission: true, required: true })
     }
 
     /// At the renderer's existing idle sweep boundary only. The caller
@@ -4051,7 +4130,7 @@ impl Tiled {
         let initialized = given.initialized.completed(finished);
         let mapped = self.every_level() & !self.without_locked(&given, self.every_level());
         let sampleable = snapshot.sampleable(mapped, initialized, finished, given.gpu_written);
-        let recoverable = recoverable_source_groups(sampleable, snapshot.digest == source.digest,
+        let recoverable = recoverable_source_groups(sampleable, snapshot.matches_digest(source.digest),
             given.private_levels.as_deref(), source.levels.as_deref());
         let protected = self.card.load(Ordering::Relaxed) | self.claimed.load(Ordering::Relaxed)
             | given.pins.mask() | given.pending_pins.mask() | protected_extra;
@@ -5309,7 +5388,7 @@ void look() {
             given.refreshing = 1;
         }
         let permit = RestorePermit { owner: owner.clone(), before: 1, coverage: 3,
-            extra_bytes: TILE, prior_digest: crate::texture::digest(b"prior"), prior_levels: None, mapped: false, submission: false, required: false };
+            extra_bytes: TILE, prior_digest: crate::texture::digest(b"prior"), prior_digest_coherent: true, prior_levels: None, mapped: false, submission: false, required: false };
         assert!(owner.begin_refresh(1).is_none());
         assert!(owner.begin_restore(1).is_none());
         assert!(owner.pin_sampleable(1).is_none());
@@ -5332,7 +5411,7 @@ void look() {
         }
         let mut permit = RestorePermit { owner: owner.clone(), before: 1, coverage: 1,
             extra_bytes: 0, prior_digest: crate::texture::digest(b"prior"),
-            prior_levels: None, mapped: false, submission: true, required: true };
+            prior_digest_coherent: true, prior_levels: None, mapped: false, submission: true, required: true };
         // Preissue refusal can use the ordinary DIRECT preparation.
         permit.quarantine_transfer(true);
         assert!(!owner.restore_uncertain());
@@ -5372,7 +5451,7 @@ void look() {
             given.refreshing = 1;
         }
         let permit = RestorePermit { owner: owner.clone(), before: 1, coverage: 1,
-            extra_bytes: 0, prior_digest: crate::texture::digest(b"prior"), prior_levels: None,
+            extra_bytes: 0, prior_digest: crate::texture::digest(b"prior"), prior_digest_coherent: true, prior_levels: None,
             mapped: true, submission: true, required: true };
         assert!(!owner.restore_uncertain());
         assert!(!owner.permits_ordinary_recovery());
@@ -5416,7 +5495,7 @@ void look() {
         }
         let prior_digest = crate::texture::digest(b"prior");
         let mut permit = RestorePermit { owner: owner.clone(), before: 1, coverage: 1,
-            extra_bytes: 0, prior_digest, prior_levels: None, mapped: false, submission: false, required: false };
+            extra_bytes: 0, prior_digest, prior_digest_coherent: true, prior_levels: None, mapped: false, submission: false, required: false };
         assert!(!permit.changes_mapping());
         assert!(!permit.needs_copy(prior_digest));
         assert!(permit.needs_copy(crate::texture::digest(b"changed")));
@@ -5436,7 +5515,7 @@ void look() {
         let old = crate::texture::digest(b"old");
         let new = crate::texture::digest(b"new");
         let mut permit = RestorePermit { owner: owner.clone(), before: 0b1110, coverage: 0b1110,
-            extra_bytes: 0, prior_digest: old, prior_levels: Some(Box::new([old;16])), mapped: false, submission: false, required: false };
+            extra_bytes: 0, prior_digest: old, prior_digest_coherent: true, prior_levels: Some(Box::new([old;16])), mapped: false, submission: false, required: false };
         let mut levels = [old;16];
         levels[0] = new;
         assert_eq!(permit.copy_mask(new, Some(&levels)), 0);
@@ -5447,6 +5526,67 @@ void look() {
         permit.coverage = 0b1111;
         assert_eq!(permit.copy_mask(new, Some(&levels)), 0b1111);
         assert_eq!(permit.copy_mask(old, Some(&levels)), 0b1111);
+    }
+
+    #[test]
+    fn cpu_b159_selected_restore_preserves_historical_digest_not_full_reuse() {
+        let mut fixture = ownership_fixture();
+        fixture.levels = 5;
+        let owner = Arc::new(fixture);
+        {
+            let mut given = owner.given.lock().unwrap();
+            given.restoring = true;
+            given.refreshing = 1;
+        }
+        let digest = crate::texture::digest(b"real full capture");
+        let old = crate::texture::digest(b"old level");
+        let changed = crate::texture::digest(b"new level");
+        let mut permit = RestorePermit { owner: owner.clone(), before: 0b11100, coverage: 0b11100,
+            extra_bytes: 0, prior_digest: digest, prior_digest_coherent: true,
+            prior_levels: Some(Box::new([old; 16])), mapped: false, submission: false, required: false };
+        let coverage = permit.coverage;
+        let mut levels = [crate::texture::digest(&[]); 16];
+        levels[2] = old;
+        // These siblings share a packed source block.
+        levels[3] = changed;
+        levels[4] = changed;
+        let selected = || RestoreSourceProof::Selected { coverage, levels: Box::new(levels) };
+        assert_eq!(selected().full_digest(), None);
+        assert_eq!(permit.copy_mask_for(&selected()), Some(0b11000));
+        assert_eq!(permit.copy_mask_for(&RestoreSourceProof::Selected {
+            coverage: 0b01100, levels: Box::new(levels)
+        }), None);
+        let (historical, coherent, merged) = permit.completed_lineage(selected()).unwrap();
+        let merged = merged.unwrap();
+        assert_eq!(historical, digest);
+        assert!(!coherent);
+        assert_eq!(&merged[..5], &[old, old, old, changed, changed]);
+        let snapshot = ResidentSnapshot { held: coverage, source_held: 0b11111,
+            mapped: coverage, digest: historical, digest_coherent: coherent, after: 1, reusable: true };
+        assert_eq!(snapshot.sampleable(coverage, coverage, 1, false), coverage);
+        assert!(!snapshot.matches_digest(digest));
+        assert!(!snapshot.reusable(coverage, coverage, digest, coverage, 1, false));
+        assert_eq!(snapshot.source_sampleable(0b11111, digest, coverage, coverage, 1, false), 0);
+        assert_eq!(snapshot.replacement_digest(coverage, coverage, 1, 0b11111), None);
+        assert_eq!(recoverable_source_groups(coverage, snapshot.matches_digest(digest),
+            Some(&merged), Some(&[old; 16])), 0b00100);
+        // Even after retiring changed siblings, whole digest proof
+        // remains historical-only until a real full capture.
+        assert!(!snapshot.retire(0b11000).unwrap().matches_digest(digest));
+        permit.prior_digest_coherent = coherent;
+        permit.prior_levels = Some(merged);
+        assert_eq!(permit.copy_mask_for(&selected()), Some(0));
+        // A full capture of the original content must restore changed
+        // mips instead of skipping because its digest equals history.
+        let full = || RestoreSourceProof::Full { digest, levels: Some(Box::new([old; 16])) };
+        assert_eq!(permit.copy_mask_for(&full()), Some(0b11000));
+        assert_eq!(permit.copy_mask(digest, None), coverage);
+        assert!(!permit.completed_lineage(selected()).unwrap().1);
+        assert!(permit.completed_lineage(full()).unwrap().1);
+        permit.before = 0b11000;
+        assert_eq!(permit.copy_mask_for(&selected()), Some(coverage));
+        permit.prior_levels = None;
+        assert_eq!(permit.copy_mask_for(&selected()), None);
     }
 
     #[test]
@@ -5464,7 +5604,7 @@ void look() {
         assert!(given.pins.acquire(0b0010, 0b1110));
         drop(given);
         let permit = RestorePermit { owner: owner.clone(), before: 0b1110, coverage: 0b1110,
-            extra_bytes: 0, prior_digest: crate::texture::digest(b"old"), prior_levels: None,
+            extra_bytes: 0, prior_digest: crate::texture::digest(b"old"), prior_digest_coherent: true, prior_levels: None,
             mapped: false, submission: true, required: true };
         assert!(permit.pins_allowed(0b0010, 0b0001));
         assert!(owner.pin_sampleable(0b0100).is_none());
@@ -5509,7 +5649,7 @@ void look() {
         }
         let mut permit = RestorePermit { owner: owner.clone(), before: 1, coverage: 1,
             extra_bytes: 0, prior_digest: crate::texture::digest(b"prior"),
-            prior_levels: None, mapped: true, submission: false, required: false };
+            prior_digest_coherent: true, prior_levels: None, mapped: true, submission: false, required: false };
         let demand = owner.pin_pending(1).expect("existing restore accepts null demand");
         assert!(owner.restore_in_progress());
         assert!(permit.pins_allowed(0, demand.mask()));
@@ -5653,7 +5793,7 @@ void look() {
             before, protected | 1, 4*TILE).is_empty());
         let digest = crate::texture::digest(b"complete source");
         let snapshot = ResidentSnapshot { held: before, source_held: all, mapped: before,
-            digest, after: 7, reusable: false };
+            digest, digest_coherent: true, after: 7, reusable: false };
         let reduced = snapshot.retire(1).unwrap();
         let mapped = before & !1;
         // Model the exact unmap flight. No early pool credit, even though
@@ -5750,7 +5890,7 @@ void look() {
     #[test]
     fn cpu_b73_active21_eviction_retains_survivor_proof_and_forces_new_upload() {
         let digest = crate::texture::digest(b"authored full source");
-        let proof = ResidentSnapshot { held: 0b111, source_held: 0b111, mapped: 0b111, digest, after: 9, reusable: true };
+        let proof = ResidentSnapshot { held: 0b111, source_held: 0b111, mapped: 0b111, digest, digest_coherent: true, after: 9, reusable: true };
         let mut initialized = MipInitialization::default();
         assert!(initialized.note(0b111, 9));
         assert_eq!(proof.sampleable(0b111, initialized.completed(8), 8, false), 0);
@@ -5777,7 +5917,7 @@ void look() {
     fn cpu_b74_restore21_partial_retirement_preserves_full_source_lineage_not_reuse() {
         let digest = crate::texture::digest(b"authored original whole source");
         let full = ResidentSnapshot { held: 0b1111, source_held: 0b1111,
-            mapped: 0b1111, digest, after: 9, reusable: true };
+            mapped: 0b1111, digest, digest_coherent: true, after: 9, reusable: true };
         assert_eq!(full.replacement_digest(0b1111, 0b1111, 9, 0b1111), Some(digest));
         let reduced = full.retire(0b0011).unwrap();
         assert_eq!(reduced.replacement_digest(0b1100, 0b1100, 9, 0b1111), Some(digest));
@@ -5795,7 +5935,7 @@ void look() {
         let digest = crate::texture::digest(b"original full source");
         let changed = crate::texture::digest(b"changed full source");
         let full = ResidentSnapshot { held: 0b1111, source_held: 0b1111,
-            mapped: 0b1111, digest, after: 9, reusable: true };
+            mapped: 0b1111, digest, digest_coherent: true, after: 9, reusable: true };
         assert_eq!(full.source_sampleable(0b1111, digest, 0b1111, 0b1111, 9, false), 0b1111);
         let reduced = full.retire(0b0011).unwrap();
         assert_eq!(reduced.source_sampleable(0b1111, digest, 0b1100, 0b1100, 9, false), 0b1100);
@@ -6166,7 +6306,7 @@ void look() {
     fn virtual_tile_snapshot_reuse_requires_same_content_and_completed_residency() {
         let hash = crate::texture::digest(b"authored texture bytes");
         let changed = crate::texture::digest(b"different authored bytes");
-        let proof = ResidentSnapshot { held: 0b110, source_held: 0b110, mapped: 0b111, digest: hash, after: 5, reusable: true };
+        let proof = ResidentSnapshot { held: 0b110, source_held: 0b110, mapped: 0b111, digest: hash, digest_coherent: true, after: 5, reusable: true };
         assert!(proof.reusable(0b110, 0b111, hash, 0b111, 5, false));
         assert!(!proof.reusable(0b110, 0b111, changed, 0b111, 5, false));
         assert!(!proof.reusable(0b100, 0b111, hash, 0b111, 5, false));

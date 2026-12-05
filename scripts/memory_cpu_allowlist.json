@@ -336,6 +336,7 @@
                       "tiles::tests::cpu_b83_restore_exclusion_releases_only_its_own_claim",
                       "tiles::tests::cpu_b85_refresh_skips_unchanged_source_but_restoration_still_copies",
                       "tiles::tests::cpu_b86_refresh_copies_only_changed_resident_mips_without_remapping",
+                      "tiles::tests::cpu_b159_selected_restore_preserves_historical_digest_not_full_reuse",
                       "tiles::tests::cpu_b89_only_settled_submission_can_refresh_pinned_resident_groups",
                       "tiles::tests::cpu_b90_pending_demand_does_not_fabricate_sampleable_coverage",
                       "tiles::tests::cpu_b90_settled_expansion_preserves_every_previous_mapped_group",

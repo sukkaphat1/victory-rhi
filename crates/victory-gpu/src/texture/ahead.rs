@@ -497,29 +497,22 @@ fn selected_levels_match(coverage: u32, expected: &[super::Digest; 16],
             coverage & (1 << mip) == 0 || a == b)
 }
 
-enum RetainedRestore<R> {
-    Ready(R),
-    Changed,
-}
-
-/// Reconstruct a mapped union from fresh bytes matching its retained
-/// full-source lineage. The historical full digest remains valid for
-/// those bytes; it must not be replaced by a hash of zero-filled gaps.
-/// Changed selected blocks require the original full capture. An
-/// unreadable selected block is a refusal, not a speculative fallback.
+/// Reconstruct a mapped union from freshly captured selected bytes
+/// when the permit retains complete historical source lineage. The
+/// selected proof is never a whole-source digest. Failed selected
+/// reads are a refusal, not a speculative fallback.
 fn capture_restore_source<R>(staging: &Staging, permit: &crate::tiles::RestorePermit,
-    all: u32, accept: impl FnOnce(RestoreSource<'_>, super::Digest, Option<Box<[super::Digest; 16]>>, bool) -> Option<R>)
+    all: u32, accept: impl FnOnce(RestoreSource<'_>, crate::tiles::RestoreSourceProof) -> Option<R>)
     -> Option<R> {
     let coverage = permit.coverage();
     if coverage == 0 || coverage & !all != 0 { return None; }
-    let mut accept = Some(accept);
-    if coverage != all && let Some((digest, expected)) = permit.retained_source() {
+    if coverage != all && permit.has_retained_levels() {
         let judgement = {
             let _mapped = crate::watch::title_memory_reading();
             staging.judgement()
         };
         let capture = CompactRestorePlan::new(&staging.layout, coverage, judgement)?;
-        let selected = super::with_reserved_read(capture.bytes, |scratch| {
+        return super::with_reserved_read(capture.bytes, |scratch| {
             let actual = {
                 let _mapped = crate::watch::title_memory_reading();
                 if staging.judgement() != judgement { return None; }
@@ -532,20 +525,13 @@ fn capture_restore_source<R>(staging: &Staging, permit: &crate::tiles::RestorePe
                         crate::host::read_into(address, out).then_some(())
                     })?
             };
-            if !selected_levels_match(coverage, expected, &actual) {
-                return Some(RetainedRestore::Changed);
-            }
-            accept.take()?(RestoreSource::Selected(&capture, scratch), digest, Some(Box::new(*expected)), true)
-                .map(RetainedRestore::Ready)
-        })?;
-        match selected {
-            RetainedRestore::Ready(result) => return Some(result),
-            RetainedRestore::Changed => {}
-        }
+            accept(RestoreSource::Selected(&capture, scratch),
+                crate::tiles::RestoreSourceProof::Selected { coverage, levels: actual })
+        });
     }
     staging.capture_initial(all, |read, digest| {
         let levels = private_source_levels(&staging.layout, read);
-        accept.take()?(RestoreSource::Full(read), digest, levels, false)
+        accept(RestoreSource::Full(read), crate::tiles::RestoreSourceProof::Full { digest, levels })
     })
 }
 
@@ -621,16 +607,31 @@ fn cpu_b157_retained_restore_capture_detiles_exact_union_without_unmapped_reads(
         RestoreSource::Selected(&compact, &scratch).detile(&plan, &layout, &mut restored).unwrap();
         assert_eq!(restored, expected);
         assert!(capture(&current, &mut scratch, Some(3)).is_none());
-        // A changed retained standard mip or packed-tail block cannot
-        // reuse the historical full-source lineage.
+        // A changed selected block still supplies exact upload bytes,
+        // but cannot authorize reuse by the historical full digest.
         let mapped = 3 * slice_bytes + layout.mips[1].offset as usize;
         current[mapped] ^= 0x55;
         let actual = capture(&current, &mut scratch, None).unwrap();
         assert!(!selected_levels_match(coverage, &old_levels, &actual));
+        let proof = crate::tiles::RestoreSourceProof::Selected { coverage, levels: actual };
+        assert!(proof.full_digest().is_none());
+        assert!(restore_source_matches(coverage, all, proof.full_digest(), proof.levels(),
+            |mask| {
+                assert_eq!(mask, coverage);
+                capture(&current, &mut scratch, None)
+            }, || panic!("selected proof must not read the full source")));
+        let mut changed_expected = vec![0; plan.bytes as usize];
+        plan.detile(&layout, &current, &mut changed_expected).unwrap();
+        RestoreSource::Selected(&compact, &scratch).detile(&plan, &layout, &mut restored).unwrap();
+        assert_eq!(restored, changed_expected);
         current[mapped] ^= 0x55;
         current[2 * slice_bytes] ^= 0x55;
         let actual = capture(&current, &mut scratch, None).unwrap();
         assert!(!selected_levels_match(coverage, &old_levels, &actual));
+        assert!((tail..layout.mips.len()).all(|mip| actual[mip] != old_levels[mip]));
+        plan.detile(&layout, &current, &mut changed_expected).unwrap();
+        RestoreSource::Selected(&compact, &scratch).detile(&plan, &layout, &mut restored).unwrap();
+        assert_eq!(restored, changed_expected);
         assert!(CompactRestorePlan::new(&layout, coverage, [2, u64::MAX]).is_none());
     }
 }
@@ -713,7 +714,7 @@ fn cpu_b158_compact_capture_rebases_exact_blocks_and_refuses_missing_mips() {
 /// proof covers only the mapped union. Revalidate exactly that union
 /// before reporting background completion. Unmapped source changes are
 /// irrelevant; a failed selected read is never rescued by a full digest.
-fn restore_source_matches(coverage: u32, all: u32, digest: super::Digest,
+fn restore_source_matches(coverage: u32, all: u32, digest: Option<super::Digest>,
     levels: Option<&[super::Digest; 16]>,
     capture_levels: impl FnOnce(u32) -> Option<Box<[super::Digest; 16]>>,
     capture_full: impl FnOnce() -> Option<super::Digest>) -> bool {
@@ -721,7 +722,7 @@ fn restore_source_matches(coverage: u32, all: u32, digest: super::Digest,
     match levels {
         Some(expected) => capture_levels(coverage).is_some_and(|actual|
             selected_levels_match(coverage, expected, &actual)),
-        None => capture_full() == Some(digest),
+        None => digest.is_some_and(|expected| capture_full() == Some(expected)),
     }
 }
 
@@ -741,7 +742,7 @@ fn cpu_b156_restore_completion_validates_only_exact_mapped_union() {
     let unresident = layout.mips[0].offset as usize;
     bytes[unresident] = 1;
     let current = |bytes: &[u8], unreadable_slice: Option<usize>| {
-        restore_source_matches(coverage, all, digest, Some(&expected), |mask| {
+        restore_source_matches(coverage, all, Some(digest), Some(&expected), |mask| {
             assert_eq!(mask, coverage);
             private_level_blocks(&layout, mask, [0, u64::MAX], |start, end| {
                 // No read of mip zero in any slice, even if it is unavailable.
@@ -759,10 +760,11 @@ fn cpu_b156_restore_completion_validates_only_exact_mapped_union() {
     bytes[mapped] = 0;
     bytes[(2 * layout.slice_size) as usize] = 1;
     assert!(!current(&bytes, None));
-    assert!(restore_source_matches(coverage, all, digest, None, |_| unreachable!(), || Some(digest)));
-    assert!(!restore_source_matches(coverage, all, digest, None, |_| unreachable!(), || None));
-    assert!(!restore_source_matches(0, all, digest, Some(&expected), |_| unreachable!(), || unreachable!()));
-    assert!(!restore_source_matches(1 << 15, all, digest, Some(&expected), |_| unreachable!(), || unreachable!()));
+    assert!(restore_source_matches(coverage, all, Some(digest), None, |_| unreachable!(), || Some(digest)));
+    assert!(!restore_source_matches(coverage, all, Some(digest), None, |_| unreachable!(), || None));
+    assert!(!restore_source_matches(coverage, all, None, None, |_| unreachable!(), || unreachable!()));
+    assert!(!restore_source_matches(0, all, Some(digest), Some(&expected), |_| unreachable!(), || unreachable!()));
+    assert!(!restore_source_matches(1 << 15, all, Some(digest), Some(&expected), |_| unreachable!(), || unreachable!()));
 }
 
 #[test]
@@ -1350,8 +1352,7 @@ struct RestoreFlight {
     copy: Arc<HostTexture>,
     permit: crate::tiles::RestorePermit,
     plan: super::PrivateMipUpload,
-    digest: super::Digest,
-    levels: Option<Box<[super::Digest; 16]>>,
+    proof: Option<crate::tiles::RestoreSourceProof>,
     copied: u32,
     resource: usize,
     _charge: InitialCharge,
@@ -1391,7 +1392,8 @@ impl RestoreFlight {
         if !restored_contents_complete(self.signalled, seen,
             self.copy.host_written.load(Acquire))
             || !restore_state_matches(self.restored_state, self.copy.state.load(Acquire))
-            || !self.permit.finish(self.digest, self.levels.take(), self.copied, &self.fence, 1) {
+            || !self.proof.take().is_some_and(|proof|
+                self.permit.finish(proof, self.copied, &self.fence, 1)) {
             // The queue receipt alone is insufficient to establish
             // restored contents. A contradictory state/coverage proof
             // must not release the permit as an ordinary refusal.
@@ -1709,15 +1711,15 @@ impl InPlaceRestore {
         if staging.serial != copy.serial || !staging.on_demand || staging.buffer.is_some()
             || !staging.initial_source_current(resource)
             || staging.read as u64 > INITIAL_LIMIT { return None; }
-        let (source, digest, levels, copied, plan, charge, retained) =
-            capture_restore_source(staging, &permit, all, |read, digest, levels, retained| {
+        let (source, proof, copied, plan, charge) =
+            capture_restore_source(staging, &permit, all, |read, proof| {
             if recovery.is_some_and(|owner| !owner.still_admitted()) { return None; }
-            let copied = permit.copy_mask(digest, levels.as_deref());
+            let copied = permit.copy_mask_for(&proof)?;
             if copied == 0 {
                 // Source-only change (e.g. a nonresident finer mip) or
                 // redundant request. Preserve the completed native proof,
                 // but independently revalidate the exact backing below.
-                return Some((None, digest, levels, 0, None, None, retained));
+                return Some((None, proof, 0, None, None));
             }
             let plan = staging.private_mip_upload(copied)?;
             let bytes = permit.extra_bytes().checked_add(plan.bytes)?;
@@ -1751,13 +1753,14 @@ impl InPlaceRestore {
             if data.is_null() || !plan.source_base_valid(base, unsafe { buffer.GetDesc() }.Width) { return None; }
             let dest = unsafe { std::slice::from_raw_parts_mut(data, usize::try_from(plan.bytes).ok()?) };
             read.detile(&plan, &staging.layout, dest)?;
-            Some((Some((piece, buffer, base)), digest, levels, copied, Some(plan), Some(charge), retained))
+            Some((Some((piece, buffer, base)), proof, copied, Some(plan), Some(charge)))
         })?;
         if copied == 0 {
-            // The selected capture matched the existing historical
-            // lineage exactly. There is no metadata or native mutation
-            // to publish; mandatory readers independently check source.
-            if !retained && !copy.host_written.load(Acquire) && staging.initial_source_current(resource)
+            // A selected capture matched the existing resident levels.
+            // There is no metadata or native mutation to publish.
+            // Only a fresh full capture may update the full digest.
+            if let crate::tiles::RestoreSourceProof::Full { digest, levels } = proof
+                && !copy.host_written.load(Acquire) && staging.initial_source_current(resource)
                 && staging.capture_initial(all, |_, digest| Some(digest)) == Some(digest)
                 && staging.initial_source_current(resource) {
                 permit.finish_unchanged(digest, levels);
@@ -1863,7 +1866,7 @@ impl InPlaceRestore {
                 return None;
             }
         }
-        let mut flight = RestoreFlight { copy, permit, plan, digest, levels, copied, resource: resource as usize,
+        let mut flight = RestoreFlight { copy, permit, plan, proof: Some(proof), copied, resource: resource as usize,
             _charge: charge, _source: source, _source_piece: source_piece, quarantine: Some(quarantine),
             _command: command, _queue: queue.clone(), handoff, fence,
             signalled: false, restored_state: state.0 as u32, began: std::time::Instant::now() };
@@ -2050,10 +2053,10 @@ impl InPlaceRestore {
                     staging.serial == flight.copy.serial && staging.on_demand
                         && staging.buffer.is_none() && staging.read as u64 <= INITIAL_LIMIT
                         && staging.initial_source_current(resource)
-                        && restore_source_matches(flight.permit.coverage(), tiled.every_level(),
-                            flight.digest, flight.levels.as_deref(),
+                        && flight.proof.as_ref().is_some_and(|proof| restore_source_matches(
+                            flight.permit.coverage(), tiled.every_level(), proof.full_digest(), proof.levels(),
                             |requested| capture_private_range(staging, requested),
-                            || staging.capture_initial(tiled.every_level(), |_, digest| Some(digest)))
+                            || staging.capture_initial(tiled.every_level(), |_, digest| Some(digest))))
                         && staging.initial_source_current(resource)
                 })
             });
