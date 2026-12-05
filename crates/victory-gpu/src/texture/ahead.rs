@@ -1609,6 +1609,183 @@ pub(crate) struct InPlaceRestore {
     flight: Option<RestoreFlight>,
 }
 
+/// One issued background restore, shared by the worker and a settled
+/// mandatory reader of the same sole-native identity. Only one can
+/// consume the transfer and its permit. The worker retains the strong
+/// handle; the tile owner has only a weak registration.
+pub(crate) struct BackgroundRestore {
+    resource: usize,
+    copy: std::sync::Weak<HostTexture>,
+    state: Mutex<BackgroundLanding<InPlaceRestore>>,
+    joined: AtomicBool,
+}
+
+/// Physical coverage may drive another speculative work request, but
+/// only current source evidence may refresh the worker's use age.
+pub(crate) struct BackgroundRestoreCompletion {
+    pub(crate) coverage: u32,
+    pub(crate) source_current: bool,
+}
+
+enum BackgroundLanding<F> {
+    Issued(F),
+    Landed(Option<u32>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackgroundJoin {
+    Pending,
+    Complete(u32),
+    Uncertain,
+}
+
+impl<F> BackgroundLanding<F> {
+    fn status(&self, status: impl FnOnce(&F) -> InitialStatus) -> InitialStatus {
+        match self {
+            Self::Issued(flight) => status(flight),
+            Self::Landed(Some(_)) => InitialStatus::Complete,
+            Self::Landed(None) => InitialStatus::Failed,
+        }
+    }
+
+    /// Observe before taking ownership. A pending fence does not
+    /// release anything. A terminal observation consumes the exact
+    /// transfer once, including its quarantine path on uncertainty.
+    fn land(&mut self, status: impl FnOnce(&F) -> InitialStatus,
+        retire: impl FnOnce(F) -> Option<u32>) -> BackgroundJoin {
+        if let Self::Issued(flight) = self {
+            if status(flight) == InitialStatus::Pending { return BackgroundJoin::Pending; }
+            let Self::Issued(flight) = std::mem::replace(self, Self::Landed(None)) else {
+                unreachable!("exact background transfer");
+            };
+            *self = Self::Landed(retire(flight));
+        }
+        match self {
+            Self::Landed(Some(coverage)) => BackgroundJoin::Complete(*coverage),
+            Self::Landed(None) => BackgroundJoin::Uncertain,
+            Self::Issued(_) => unreachable!("terminal transfer"),
+        }
+    }
+}
+
+impl BackgroundRestore {
+    pub(crate) fn start(resource: This, copy: Arc<HostTexture>,
+        permit: crate::tiles::RestorePermit) -> Option<Arc<Self>> {
+        if !crate::resource::single_native_refresh_owner(resource, &copy)
+            || permit.required_restore() || permit.submission_refresh() {
+            return None;
+        }
+        let flight = InPlaceRestore::start(resource, copy.clone(), permit)?;
+        let shared = Arc::new(Self { resource: resource as usize, copy: Arc::downgrade(&copy),
+            state: Mutex::new(BackgroundLanding::Issued(flight)), joined: AtomicBool::new(false) });
+        {
+            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let BackgroundLanding::Issued(flight) = &*state else { unreachable!() };
+            // Failure to register is not permission to abandon native
+            // work. Dropping the strong handle still retires/quarantines.
+            if !flight.flight.as_ref()?.permit.register_background(&shared) { return None; }
+        }
+        Some(shared)
+    }
+
+    pub(crate) fn matches_copy(&self, copy: &Arc<HostTexture>) -> bool {
+        self.copy.ptr_eq(&Arc::downgrade(copy))
+    }
+
+    pub(crate) fn status(&self) -> InitialStatus {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).status(InPlaceRestore::status)
+    }
+
+    pub(crate) fn expired(&self) -> bool {
+        match &*self.state.lock().unwrap_or_else(|e| e.into_inner()) {
+            BackgroundLanding::Issued(flight) => flight.expired(),
+            BackgroundLanding::Landed(_) => false,
+        }
+    }
+
+    fn land(&self, resource: This, copy: &Arc<HostTexture>, mandatory: bool) -> BackgroundJoin {
+        if self.resource != resource as usize || !self.matches_copy(copy) {
+            return BackgroundJoin::Uncertain;
+        }
+        if mandatory { self.joined.store(true, Release); }
+        // No title-memory capture or guest identity lock while holding
+        // the landing mutex. Only exact native fence retirement.
+        // Do not let a contended landing slot bypass the caller's
+        // existing bounded join loop. In particular a worker may be
+        // releasing native owners after observing completion.
+        if mandatory {
+            try_background_land(&self.state, InPlaceRestore::status,
+                |flight| flight.land_native(resource))
+        } else {
+            match self.state.lock() {
+                Ok(mut state) => state.land(InPlaceRestore::status,
+                    |flight| flight.land_native(resource)),
+                Err(_) => BackgroundJoin::Uncertain,
+            }
+        }
+    }
+
+    pub(crate) fn finish(&self, resource: This, copy: &Arc<HostTexture>) -> Option<BackgroundRestoreCompletion> {
+        let BackgroundJoin::Complete(coverage) = self.land(resource, copy, false) else { return None; };
+        let tiled = copy.tiled.as_ref()?;
+        // A sealed null demand will independently check its exact
+        // requested bytes. Do not make it wait for a redundant union
+        // read, or label the physical completion as source-current.
+        if self.joined.load(Acquire) || tiled.has_pending_demand() {
+            return Some(BackgroundRestoreCompletion { coverage, source_current: false });
+        }
+        crate::resource::single_native_source_current(resource, copy, coverage)
+            .then_some(BackgroundRestoreCompletion { coverage, source_current: true })
+    }
+}
+
+fn try_background_land<F>(state: &Mutex<BackgroundLanding<F>>,
+    status: impl FnOnce(&F) -> InitialStatus,
+    retire: impl FnOnce(F) -> Option<u32>) -> BackgroundJoin {
+    match state.try_lock() {
+        Ok(mut state) => state.land(status, retire),
+        Err(std::sync::TryLockError::WouldBlock) => BackgroundJoin::Pending,
+        Err(std::sync::TryLockError::Poisoned(_)) => BackgroundJoin::Uncertain,
+    }
+}
+
+#[test]
+fn cpu_b162_background_restore_has_single_exact_retirement_owner() {
+    use BackgroundJoin::*;
+    let mut slot = BackgroundLanding::Issued(17u64);
+    assert_eq!(slot.status(|_| InitialStatus::Pending), InitialStatus::Pending);
+    assert_eq!(slot.land(|_| InitialStatus::Pending, |_| unreachable!()), Pending);
+    // A mandatory reader may retire the exact issued transfer instead
+    // of waiting for its worker. The worker sees the same physical
+    // result, never another retirement or synthesized coverage.
+    assert_eq!(slot.land(|id| {
+        assert_eq!(*id, 17);
+        InitialStatus::Complete
+    }, |id| {
+        assert_eq!(id, 17);
+        Some(0b1100)
+    }), Complete(0b1100));
+    assert_eq!(slot.status(|_| unreachable!()), InitialStatus::Complete);
+    assert_eq!(slot.land(|_| unreachable!(), |_| unreachable!()), Complete(0b1100));
+    let mut failed = BackgroundLanding::Issued(29u64);
+    assert_eq!(failed.land(|_| InitialStatus::Failed, |id| {
+        assert_eq!(id, 29);
+        None
+    }), Uncertain);
+    assert_eq!(failed.status(|_| unreachable!()), InitialStatus::Failed);
+    assert_eq!(failed.land(|_| unreachable!(), |_| unreachable!()), Uncertain);
+
+    let shared = Mutex::new(BackgroundLanding::Issued(31u64));
+    let held = shared.lock().unwrap();
+    assert_eq!(try_background_land(&shared, |_| unreachable!(),
+        |_| unreachable!()), Pending);
+    drop(held);
+    assert_eq!(try_background_land(&shared, |_| InitialStatus::Complete,
+        |id| { assert_eq!(id, 31); Some(0b1000) }), Complete(0b1000));
+    assert_eq!(try_background_land(&shared, |_| unreachable!(),
+        |_| unreachable!()), Complete(0b1000));
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SubmissionRefresh {
     Ready,
@@ -2078,6 +2255,13 @@ impl InPlaceRestore {
         while tiled.restore_in_progress() {
             if tiled.restore_uncertain() || began.elapsed().as_secs() >= 2 {
                 return Err(Uncertain);
+            }
+            if let Some(background) = tiled.background_restore() {
+                match background.land(resource, &copy, true) {
+                    BackgroundJoin::Complete(_) => continue,
+                    BackgroundJoin::Uncertain => return Err(Uncertain),
+                    BackgroundJoin::Pending => {}
+                }
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }

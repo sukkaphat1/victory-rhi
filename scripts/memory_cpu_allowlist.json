@@ -237,6 +237,7 @@
                       "texture::ahead::cpu_b158_compact_capture_rebases_exact_blocks_and_refuses_missing_mips",
                       "texture::ahead::cpu_b160_pending_commitment_checks_exact_selected_all_slice_blocks",
                       "texture::ahead::cpu_b161_eviction_capture_hashes_only_resident_slice_and_tail_blocks",
+                      "texture::ahead::cpu_b162_background_restore_has_single_exact_retirement_owner",
                       "texture::ahead::cpu_b83_restore_rejects_unproved_native_states",
                       "texture::ahead::cpu_b86_private_level_proof_tracks_every_bc_array_slice_and_console_tail",
                       "texture::ahead::cpu_b86_private_range_capture_ignores_unrequested_mips_and_requires_all_slices",

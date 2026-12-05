@@ -2279,6 +2279,9 @@ struct Given {
     refreshing: u32,
     restoring: bool,
     restore_quarantined: bool,
+    // Weak so the exact issued transfer (which retains this owner)
+    // can be joined without creating a native lifetime cycle.
+    background_restore: Option<std::sync::Weak<crate::texture::ahead::BackgroundRestore>>,
     reservation: MappingSlot,
 }
 
@@ -2654,6 +2657,15 @@ impl RestorePermit {
     pub(crate) fn changes_mapping(&self) -> bool { self.before != self.coverage }
     pub(crate) fn submission_refresh(&self) -> bool { self.submission }
     pub(crate) fn required_restore(&self) -> bool { self.required }
+    pub(crate) fn register_background(&self,
+        flight: &Arc<crate::texture::ahead::BackgroundRestore>) -> bool {
+        let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
+        if self.submission || self.required || !self.mapped || !given.restoring
+            || given.refreshing != 1 || given.background_restore.is_some()
+            || given.failed || given.restore_quarantined { return false; }
+        given.background_restore = Some(Arc::downgrade(flight));
+        true
+    }
     /// Keep this issued permit unavailable while completion is unproved.
     /// A failed signal or removed device also invalidates the owner.
     pub(crate) fn quarantine_transfer(&self, failed: bool) {
@@ -2820,6 +2832,7 @@ impl Drop for RestorePermit {
     fn drop(&mut self) {
         let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
         assert!(given.restoring, "restore owner");
+        given.background_restore = None;
         given.restoring = false;
         given.restore_quarantined = false;
         given.refreshing = given.refreshing.checked_sub(1).expect("restore permit");
@@ -3337,6 +3350,7 @@ impl Tiled {
                 refreshing: 0,
                 restoring: false,
                 restore_quarantined: false,
+                background_restore: None,
                 reservation: MappingSlot::default(),
             }),
             standard,
@@ -4078,6 +4092,18 @@ impl Tiled {
     /// can join its actual restore without waiting on unrelated work.
     pub(crate) fn restore_in_progress(&self) -> bool {
         self.given.lock().unwrap_or_else(|e| e.into_inner()).restoring
+    }
+
+    /// Acquire a temporary handle to the exact issued sole restore.
+    /// Release Given before observing or retiring its native fence.
+    pub(crate) fn background_restore(&self) -> Option<Arc<crate::texture::ahead::BackgroundRestore>> {
+        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        if !given.restoring || given.failed || given.restore_quarantined { return None; }
+        given.background_restore.as_ref()?.upgrade()
+    }
+
+    pub(crate) fn has_pending_demand(&self) -> bool {
+        self.given.lock().unwrap_or_else(|e| e.into_inner()).pending_pins.mask() != 0
     }
 
     /// Required read demand must still be owned by the sealed occurrence.
@@ -5574,7 +5600,7 @@ void look() {
             given: Mutex::new(Given { levels: vec![false], packed: false, leases: Vec::new(), failed: false,
                 initialized: MipInitialization::default(), upload_fence: None, initial_after: None, snapshot: None, private_levels: None, gpu_written: false,
                 pins: MipPins::default(), pending_pins: MipPins::default(), refreshing: 0, restoring: false,
-                restore_quarantined: false, reservation: MappingSlot::default() }),
+                restore_quarantined: false, background_restore: None, reservation: MappingSlot::default() }),
             shown: AtomicU32::new(u32::MAX), held: AtomicU32::new(0),
             card: AtomicU32::new(0), claimed: AtomicU32::new(0),
         }
@@ -6883,6 +6909,7 @@ void look() {
                 refreshing: 0,
                 restoring: false,
                 restore_quarantined: false,
+                background_restore: None,
                 reservation: MappingSlot::default(),
             }),
             shown: AtomicU32::new(u32::MAX),

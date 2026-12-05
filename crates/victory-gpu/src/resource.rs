@@ -2140,6 +2140,7 @@ struct PendingResidency {
 enum ResidencyFlight {
     Replacement(Box<crate::texture::ahead::InitialSparse>),
     Restore(Box<crate::texture::ahead::InPlaceRestore>),
+    SoleRestore(std::sync::Arc<crate::texture::ahead::BackgroundRestore>),
 }
 
 #[cfg(windows)]
@@ -2148,12 +2149,14 @@ impl ResidencyFlight {
         match self {
             Self::Replacement(flight) => flight.status(),
             Self::Restore(flight) => flight.status(),
+            Self::SoleRestore(flight) => flight.status(),
         }
     }
     fn expired(&self) -> bool {
         match self {
             Self::Replacement(flight) => flight.expired(),
             Self::Restore(flight) => flight.expired(),
+            Self::SoleRestore(flight) => flight.expired(),
         }
     }
     fn replacement(&self) -> bool { matches!(self, Self::Replacement(_)) }
@@ -3621,10 +3624,10 @@ fn sparse_work_start(work: &SparseWork) -> Option<PendingResidency> {
                 || !sparse_replaceable(&current) { return None; }
             tiled.begin_restore(requested)?
         };
-        let flight = crate::texture::ahead::InPlaceRestore::start(this, current.clone(), permit)?;
+        let flight = crate::texture::ahead::BackgroundRestore::start(this, current.clone(), permit)?;
         return Some(PendingResidency {
             replaces: Some(current.serial), sparse: true, ordinary_serial: 0,
-            requested: demand, single_native: true, flight: ResidencyFlight::Restore(Box::new(flight)),
+            requested: demand, single_native: true, flight: ResidencyFlight::SoleRestore(flight),
         });
     }
     let (current, fallback) = sparse_work_generations(r)?;
@@ -3730,7 +3733,7 @@ fn sparse_work_publish(work: &SparseWork, candidate: PendingResidency) -> Option
         let r = resource(this);
         if candidate.replaces != Some(work.generations.current)
             || work.generations.ordinary != 0 { return None; }
-        let ResidencyFlight::Restore(flight) = candidate.flight else { return None; };
+        let ResidencyFlight::SoleRestore(flight) = candidate.flight else { return None; };
         let current = {
             let made = r.host.made.try_lock().ok()?;
             let ordinary = r.host.ordinary.try_lock().ok()?;
@@ -3740,12 +3743,18 @@ fn sparse_work_publish(work: &SparseWork, candidate: PendingResidency) -> Option
                 || has_alias_target(this) { return None; }
             copy.clone()
         };
-        let coverage = flight.finish(this)?;
+        let completed = flight.finish(this, &current)?;
+        let coverage = completed.coverage;
         if !single_native_refresh_owner(this, &current)
             || !single_native_coverage(candidate.requested, coverage, current.tiled.as_ref()?.every_level()) {
             return None;
         }
-        r.host.sparse_used.store(crate::host::moment(), Relaxed);
+        // A joined transfer's physical completion only informs
+        // coalesced work scheduling; it does not certify source
+        // currency or a usable descriptor.
+        if completed.source_current {
+            r.host.sparse_used.store(crate::host::moment(), Relaxed);
+        }
         return Some(coverage);
     }
     let this = work.identity.resource();
@@ -3769,6 +3778,7 @@ fn sparse_work_publish(work: &SparseWork, candidate: PendingResidency) -> Option
             return (coverage & requested == requested).then_some(coverage);
         }
         ResidencyFlight::Replacement(flight) => flight,
+        ResidencyFlight::SoleRestore(_) => return None,
     };
     // A speculative replacement may finish after the mip observations
     // expire. Its completed flight can be safely retired instead of
