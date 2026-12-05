@@ -7284,7 +7284,7 @@ impl Host {
                         reserved_maps.iter().map(|(run, maps, writes)| (firsts[*run], (maps, writes))),
                         |range| self.queue.ExecuteCommandLists(&lists[range]),
                         |(maps, writes)| {
-                            maps.iter().for_each(crate::texture::PreludeUpload::map_reserved);
+                            maps.iter().for_each(|upload| upload.map_reserved(&self.queue));
                             writes.iter().for_each(crate::texture::PreparedReservedWrite::map);
                         });
                     from = to;
@@ -7371,7 +7371,7 @@ impl Host {
                     reserved_maps.iter().map(|(run, maps, writes)| (firsts[*run], (maps, writes))),
                     |range| self.queue.ExecuteCommandLists(&lists[range]),
                     |(maps, writes)| {
-                        maps.iter().for_each(crate::texture::PreludeUpload::map_reserved);
+                        maps.iter().for_each(|upload| upload.map_reserved(&self.queue));
                         writes.iter().for_each(crate::texture::PreparedReservedWrite::map);
                     });
                 self.card_sent();
@@ -8975,8 +8975,9 @@ impl HostList {
             u.twin.behind.store(left, Ordering::Relaxed);
         }
         drop(twins);
-        // Decide before recording any of this prelude. The handoff and
-        // direct fallback both restore COMMON before this list's states.
+        // Decide before recording any of this prelude. An admitted
+        // handoff leaves COMMON before this list's state transitions.
+        // Preflight refusal retains the ordinary DIRECT copy here.
         // A duplicate upload or twin copy cannot be split this way.
         // Stage 2 can use a GPU-writable shared source instead of an
         // immutable upload heap. Keep that source on the direct queue.

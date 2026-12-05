@@ -2369,6 +2369,7 @@ pub(crate) struct MappingReservation {
     claim: MappingClaim,
     texture: ID3D12Resource,
     device: ID3D12Device,
+    queue: ID3D12CommandQueue,
     before: u32,
 }
 
@@ -2379,15 +2380,14 @@ unsafe impl Send for MappingReservation {}
 impl MappingReservation {
     /// Only call at the serialized ordinary submission boundary.
     /// The token is consumed; failed preflight cannot later be retried.
-    pub(crate) fn map(mut self) -> RequiredMapping {
-        let Some(host) = host() else { return self.claim.owner.unavailable_mapping(); };
+    pub(crate) fn map_on(mut self, queue: &ID3D12CommandQueue) -> RequiredMapping {
         let owner = self.claim.owner.clone();
         let stamp = self.claim.stamp;
         let mut given = owner.given.lock().unwrap_or_else(|e| e.into_inner());
         if given.failed { return RequiredMapping::Uncertain; }
         if given.reservation.active != Some(stamp)
             || !owner.matches_native(&self.texture)
-            || host.device.as_raw() != self.device.as_raw()
+            || self.queue.as_raw() != queue.as_raw()
             || self.before != owner.every_level() & !owner.without_locked(&given, owner.every_level())
         {
             return RequiredMapping::Refused;
@@ -2400,7 +2400,7 @@ impl MappingReservation {
             }
         }
         let reserved = self.reserved.take();
-        let result = owner.submit_required_leases(&mut given, host.queue(), &host.device,
+        let result = owner.submit_required_leases(&mut given, queue, &self.device,
             &self.texture, self.before, stamp.requested, reserved);
         match result {
             RequiredMapping::Ready { mapped, changed } if stamp.upload_held.is_some() => {
@@ -3522,6 +3522,7 @@ impl Tiled {
             claim: MappingClaim { owner: self.clone(), stamp },
             texture: texture.clone(),
             device: host.device.clone(),
+            queue: host.queue().clone(),
             before,
         })
     }

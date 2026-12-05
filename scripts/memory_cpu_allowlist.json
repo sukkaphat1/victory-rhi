@@ -264,6 +264,7 @@
                       "texture::ahead::tests::cpu_prefetch19_retained_charge_checks_alignment_and_cap",
                       "texture::ahead::tests::cpu_reserved_copy21_failure_never_retries_or_reaches_consumer",
                       "texture::ahead::tests::cpu_reserved_copy21_orders_mapping_alias_copy_and_consumer",
+                      "texture::ahead::tests::cpu_b164_reserved_copy_requires_exact_consumer_queue_and_full_mapping",
                       "texture::ahead::tests::cpu_review55_preparation_requirement_survives_all_worker_outcomes",
                       "texture::ahead::tests::cpu_snapshot54_native_write_handoff_never_initializes_refused_copy",
                       "texture::ahead::tests::cpu_snapshot54_origin_survives_recovery_signal_landing_and_new_cache",

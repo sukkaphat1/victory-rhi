@@ -452,3 +452,18 @@ The worker consumes the same terminal result and performs no second
 retirement. CPU fixtures cover contended, pending, completed, repeated
 and uncertain slot outcomes. Native driver destruction latency remains
 unbounded by this CPU proof.
+
+B164 binds a frozen ordinary reserved-upload mapping to the exact native
+DIRECT queue retained when its tiles were reserved. Both actual host
+submission paths pass their consumer queue through the mapping callback,
+which refuses a mismatched queue before consuming the reservation. The
+reserved COPY occurrence likewise checks that queue and requires exact
+full mip coverage before issuing alias activation, mapping signal, COPY
+wait, copy, COPY signal and consumer wait. It no longer records a DIRECT
+full-upload retry for a contradictory incomplete mapping; that case is
+terminal, and ordinary DIRECT preparation remains available before
+transfer selection. The source, destination, fences and closed lists are
+still retained through the transitive consumer completion. CPU fixtures
+exercise exact queue/coverage admission and every failed send step.
+This change does not establish driver-level queue or alias correctness
+and does not open any native admission gate.

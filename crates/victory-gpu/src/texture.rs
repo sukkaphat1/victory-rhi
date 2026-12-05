@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 use crate::host::{HostList, TextureWrite, TextureWriteRegion, host};
 use crate::object::This;
@@ -2419,8 +2420,15 @@ impl PreludeUpload {
     /// Called only after the prelude has closed, immediately before its
     /// segment is sent on the ordinary host queue. Nothing is mapped from
     /// a refused/abandoned refresh or from an earlier native generation.
-    pub(crate) fn map_reserved(&self) {
+    pub(crate) fn map_reserved(&self, queue: &ID3D12CommandQueue) {
         if !self.is_reserved() { return; }
+        // The actual consumer queue is the queue that must order mapping,
+        // alias activation, and the final COPY wait. Refuse a different
+        // native queue before consuming the frozen mapping reservation.
+        if !host().is_some_and(|host| host.queue().as_raw() == queue.as_raw())
+            || self.reserved_transfer.as_ref().is_some_and(|transfer| !transfer.matches_direct(queue)) {
+            crate::host::fail(format_args!("reserved upload consumer queue changed before mapping"));
+        }
         // This callback is followed by execution of an already-closed
         // copy list. Returning silently on a bad identity, permit or
         // unknown mapping would allow that list to write anyway.
@@ -2442,7 +2450,7 @@ impl PreludeUpload {
         let mapping = mapping.lock().unwrap_or_else(|e| e.into_inner()).take()
             .unwrap_or_else(|| crate::host::fail(format_args!("reserved upload mapping occurrence reused")));
         let result = match mapping {
-            FrozenMapping::New(reservation) => reservation.map(),
+            FrozenMapping::New(reservation) => reservation.map_on(queue),
             FrozenMapping::Ordered => {
                 // Earlier segment consumed the exclusive reservation.
                 // This occurrence is forbidden from allocating new tiles.
@@ -2471,7 +2479,7 @@ impl PreludeUpload {
         tiled.invalidate_snapshot();
         published.store(mapped, std::sync::atomic::Ordering::Release);
         if let Some(transfer) = &self.reserved_transfer {
-            transfer.send(mapped == tiled.every_level());
+            transfer.send(queue, mapped, tiled.every_level());
         }
     }
 
