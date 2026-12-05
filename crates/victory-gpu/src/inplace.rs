@@ -144,6 +144,10 @@ impl SectionBytes {
         self.section == other.section
     }
 
+    pub(crate) fn contains(self, other: Self) -> bool {
+        self.same_section(other) && self.offset <= other.offset && other.end <= self.end
+    }
+
     pub(crate) fn matches_bytes(self, offset: u64, len: u64) -> bool {
         self.offset == offset && offset.checked_add(len) == Some(self.end)
     }

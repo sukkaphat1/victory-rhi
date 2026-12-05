@@ -377,6 +377,11 @@ impl HostList {
         if !to.ordered_shared() {
             deferred.native_mixed_writes.insert((std::sync::Arc::as_ptr(&to) as usize, dst, len));
         }
+        if to.ordered_section() {
+            // Only after CopyBufferRegion and the completion barrier have
+            // been emitted. The GpuWrite step retains this exact Shadow.
+            deferred.raw_section_producers.insert((std::sync::Arc::as_ptr(&to) as usize, dst, len));
+        }
         // Only a producer whose ordinary destination has an actual
         // publication declaration is eligible. This is an optional narrow
         // consumer path, not a replacement for unsupported copy-back.
@@ -680,12 +685,18 @@ impl HostList {
     }
 
     /// Address-only descriptors cannot prove an allocation by their record
-    /// words. Pin a unique live range and require the producer's exact
-    /// Shadow identity; an overlapping/replaced Resource cannot inherit it.
+    /// words. Pin a unique live range, or require an emitted copy covering
+    /// the raw constant's exact canonical physical bytes.
     pub(crate) fn native_table_constant(
         &self, address: u64, len: u64, expected: Option<&std::sync::Arc<crate::resource::NativeTitleBuffer>>,
     ) -> Option<(ID3D12Resource, u64)> {
-        let key = crate::shadow::pin_buffer(address, Some(len))?;
+        let Some(key) = crate::shadow::pin_buffer(address, Some(len)) else {
+            // No live Resource key is required when a preceding write
+            // already identifies the same exact canonical physical bytes.
+            // A captured direct-native generation may never use this path.
+            if expected.is_some() { return None; }
+            return self.raw_section_constant(address, len);
+        };
         let owner = ConstantOwner(key.resource);
         let shadow = crate::shadow::find_bound(Some(key), address, len, false)?;
         // A fresh address lookup must not acquire a native generation
@@ -701,6 +712,37 @@ impl HostList {
         }?;
         self.deferred().native_table_owners.push(owner);
         Some(snapshot)
+    }
+
+    fn raw_section_constant(&self, address: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+        if !crate::port::ordering_used() || !(1..=65536).contains(&len)
+            || !matches!(crate::resource::native_title_lease(address, len), crate::resource::NativeRange::Unknown)
+        { return None; }
+        let (at, bytes) = (usize::try_from(address).ok()?, usize::try_from(len).ok()?);
+        let reading = crate::watch::title_memory_reading_now()?;
+        let placed = crate::port::existing_canonical_view(at, bytes)?;
+        let wanted = placed.section?;
+        let backed = {
+            let deferred = self.deferred();
+            deferred.copies.iter().any(|step| match step {
+                Step::GpuWrite(shadow, from, count) if shadow.ordered_section() =>
+                    shadow.section_bytes(*from, *count).is_some_and(|produced|
+                        raw_section_producer_matches(
+                            &deferred.raw_section_producers,
+                            (std::sync::Arc::as_ptr(shadow) as usize, *from, *count),
+                            shadow.buffer.as_raw() as usize, placed.buffer.as_raw() as usize,
+                            produced, wanted)
+                        && crate::port::canonical_view_matches(
+                            *from, *count, produced, &shadow.buffer)),
+                _ => false,
+            })
+        };
+        if !backed { return None; }
+        // The current mapping and COM identity are checked again for
+        // every section access at submission; no guard crosses GPU work.
+        drop(reading);
+        let shadow = Shadow::raw_section_view(placed, address, len)?;
+        self.native_constant_view(&shadow, address, len)
     }
 
     /// Replace a root or table CBV's submission-time Fill with a command-position
@@ -814,6 +856,15 @@ impl HostList {
         self.keep(&buffer);
         Some(buffer)
     }
+}
+
+fn raw_section_producer_matches(
+    copies: &std::collections::HashSet<(usize, usize, usize)>,
+    key: (usize, usize, usize), producer_buffer: usize, consumer_buffer: usize,
+    produced: crate::inplace::SectionBytes, wanted: crate::inplace::SectionBytes,
+) -> bool {
+    producer_buffer != 0 && producer_buffer == consumer_buffer
+        && copies.contains(&key) && produced.contains(wanted)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -930,6 +981,37 @@ fn native_constant_plan(offset: u64, len: u64, remaining: u64, gpu: u64, physica
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn b154_raw_constant_requires_emitted_copy_and_exact_physical_coverage() {
+        use super::raw_section_producer_matches as matches;
+        use crate::inplace::SectionBytes;
+        let key = (9, 0x10000, 512);
+        let copy = SectionBytes::new(7, 1024, 512).unwrap();
+        let sub = SectionBytes::new(7, 1040, 48).unwrap();
+        let mut emitted = std::collections::HashSet::new();
+        // A prospective shader write does not qualify.
+        assert!(!matches(&emitted, key, 42, 42, copy, sub));
+        emitted.insert(key);
+        assert!(matches(&emitted, key, 42, 42, copy, sub));
+        assert!(matches(&emitted, key, 42, 42, copy, copy));
+        // A different guest address can be an exact physical alias but
+        // the producer's key and physical resource must still be exact.
+        assert!(!matches(&emitted, (9, 0x20000, 512), 42, 42, copy, sub));
+        assert!(!matches(&emitted, (10, 0x10000, 512), 42, 42, copy, sub));
+        assert!(!matches(&emitted, key, 42, 43, copy, sub));
+        assert!(!matches(&emitted, key, 0, 0, copy, sub));
+        for invalid in [
+            SectionBytes::new(8, 1040, 48).unwrap(),
+            SectionBytes::new(7, 1008, 32).unwrap(),
+            SectionBytes::new(7, 1520, 32).unwrap(),
+            SectionBytes::new(7, 1536, 16).unwrap(),
+        ] {
+            assert!(!matches(&emitted, key, 42, 42, copy, invalid));
+        }
+        emitted.clear();
+        assert!(!matches(&emitted, key, 42, 42, copy, sub));
+    }
+
     #[test]
     fn b151_ordered_copy_plans_mixed_backings_and_refuses_aliases() {
         use super::{ordered_copy_plan as plan, CopyBacking::*, SectionCopy};

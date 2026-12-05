@@ -1220,3 +1220,28 @@ All-busy continuation for retained/open contexts and the full
 outer-lock/wait ownership contract remain unproved; the strict pressure
 gate stays closed. Independent linked-node landing remains the existing
 checked progress path. No writable-section paths were changed in B153.
+
+### B154: bounded raw section constant producer/consumer
+
+An explicit buffer copy into an ordered shared section records its
+producer identity only after the real GPU copy and completion barrier
+are emitted. A sized address-only table CBV without a unique live
+Resource key may consume that producer when the existing canonical
+section and exact physical byte range are established, one preceding
+copy covers the entire range, and the backing COM identity matches.
+A captured direct-native generation, prospective shader-only write,
+partial coverage, missing canonical backing or stale mapping refuses.
+
+The consumer holds an exact recording-local Shadow (no address cache
+entry or new heap). It uses the existing command-position constant
+route: an aligned GPU address or a private padded GPU copy, with the
+existing barriers. The producer's guest owners and both physical
+backings remain retained by the recording until fence-confirmed
+retirement. Current physical mappings and canonical resource identities
+are checked before and after CPU preparation; existing section
+serialization and CPU/GPU hazard checks remain in force.
+
+Unknown raw root or bindless accesses, CPU writers without a proved
+ordering contract, and mapping changes after the final preflight are
+not established by this subset. Native execution remains unvalidated.
+No strict allocator pressure gate or writable-section gate was changed.

@@ -55,7 +55,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::GUID;
+use windows::core::{GUID, Interface};
 use windows_sys::Win32::System::Memory as mem;
 
 use crate::inplace::{Placed, cover, native_section_span};
@@ -279,6 +279,40 @@ fn canonical_placement(region: &Region, bias: u64, len: u64, capacity: u64) -> R
     let section = crate::inplace::SectionBytes::new(region.section, bias, len).ok_or_else(invalid)?;
     Ok(Placed { buffer: buffer.clone(), heap: region.heap.clone(), gpu, bias,
         section_backed: true, section: Some(section) })
+}
+
+/// Re-resolve an exact, already admitted canonical range. The caller
+/// holds the title mapping read guard. This never opens a new heap or
+/// creates a mirror, including when the raw range has no Resource object.
+pub(crate) fn existing_canonical_view(at: usize, len: usize) -> Option<Placed> {
+    if !ordering_used() || !wanted(at as u64, len as u64) { return None; }
+    let (first, bytes, section, offset) = native_section_span(at, len)?;
+    let capacity = crate::inplace::section_capacity(section)?;
+    let bias = exact_section_offset(at, len, first, bytes, offset, capacity)?;
+    let regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let region = regions.iter().find(|r| r.section == section && r.canonical.is_some())?;
+    canonical_placement(region, bias, len as u64, capacity).ok()
+}
+
+fn exact_section_offset(at: usize, len: usize, first: usize, bytes: usize, offset: u64, capacity: u64) -> Option<u64> {
+    if len == 0 || at.checked_add(len)? > first.checked_add(bytes)? { return None; }
+    let relative = at.checked_sub(first)?;
+    let bias = offset.checked_add(relative as u64)?;
+    (bias.checked_add(len as u64)? <= capacity).then_some(bias)
+}
+
+/// A retained GPU resource is still the exact current section, including
+/// when a numeric section handle or guest VA has been reused.
+pub(crate) fn canonical_view_matches(at: usize, len: usize,
+    expected: crate::inplace::SectionBytes, buffer: &ID3D12Resource) -> bool {
+    existing_canonical_view(at, len).is_some_and(|placed|
+        canonical_identity_matches(placed.section, placed.buffer.as_raw() as usize,
+            expected, buffer.as_raw() as usize))
+}
+
+fn canonical_identity_matches(current: Option<crate::inplace::SectionBytes>, current_buffer: usize,
+    expected: crate::inplace::SectionBytes, expected_buffer: usize) -> bool {
+    current == Some(expected) && current_buffer != 0 && current_buffer == expected_buffer
 }
 
 fn place_region(device: &ID3D12Device, region: &Region, start: u64, at: u64, end: u64)
@@ -642,6 +676,29 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn b154_raw_canonical_offset_stays_inside_exact_mapping_and_capacity() {
+        let capacity = 8 * K64;
+        let at = 0x10000usize;
+        let alias = 0x20000usize;
+        assert_eq!(exact_section_offset(at + 16, 48, at, 4096, K64, capacity), Some(K64 + 16));
+        assert_eq!(exact_section_offset(alias + 16, 48, alias, 4096, K64, capacity), Some(K64 + 16));
+        assert_eq!(exact_section_offset(at - 16, 48, at, 4096, K64, capacity), None);
+        assert_eq!(exact_section_offset(at + 4080, 32, at, 4096, K64, capacity), None);
+        assert_eq!(exact_section_offset(at, 0, at, 4096, K64, capacity), None);
+        assert_eq!(exact_section_offset(at + 16, 48, at, 4096, capacity - 32, capacity), None);
+        assert_eq!(exact_section_offset(at + 16, 48, at, 4096, u64::MAX, capacity), None);
+        assert_eq!(exact_section_offset(usize::MAX - 15, 16, at, 4096, 0, capacity), None);
+        let span = crate::inplace::SectionBytes::new(7, K64 + 16, 48).unwrap();
+        let remapped = crate::inplace::SectionBytes::new(7, K64 + 32, 48).unwrap();
+        assert!(canonical_identity_matches(Some(span), 42, span, 42));
+        assert!(!canonical_identity_matches(Some(remapped), 42, span, 42));
+        // A reused section handle does not authorize a different backing.
+        assert!(!canonical_identity_matches(Some(span), 43, span, 42));
+        assert!(!canonical_identity_matches(None, 42, span, 42));
+        assert!(!canonical_identity_matches(Some(span), 0, span, 0));
+    }
 
     #[test]
     fn b150_whole_section_aliases_use_physical_offsets() {

@@ -2903,6 +2903,9 @@ struct Deferred {
     /// same ordering contract. Match their exact deferred refresh/write.
     native_mixed_reads: std::collections::HashSet<(usize, usize, usize)>,
     native_mixed_writes: std::collections::HashSet<(usize, usize, usize)>,
+    /// Exact shared-section GPU writes produced by an emitted explicit
+    /// copy, rather than by a shader binding's prospective declaration.
+    raw_section_producers: std::collections::HashSet<(usize, usize, usize)>,
     /// Exact private copies of small native-to-ordinary GPU transfers.
     mixed_constant_copies: Vec<place::MixedConstantCopy>,
     /// The exact live title Resource behind an address-only table CBV.
@@ -3129,6 +3132,19 @@ impl Deferred {
         crate::port::ordering_used() && self.copies.iter().any(|step| match step {
             Step::Refresh(shadow, ..) | Step::GpuWrite(shadow, ..) => shadow.ordered_section(),
             _ => false,
+        })
+    }
+
+    /// Validate the current guest-to-physical identity of every retained
+    /// section read/write under the title mapping read guard. Merely
+    /// retaining the resource cannot validate a remapped raw address.
+    fn section_mappings_current(&self) -> bool {
+        self.copies.iter().all(|step| match step {
+            Step::Refresh(shadow, at, len) | Step::GpuWrite(shadow, at, len)
+                if shadow.ordered_section() && *len != 0 =>
+                    shadow.section_bytes(*at, *len).is_some_and(|expected|
+                        crate::port::canonical_view_matches(*at, *len, expected, &shadow.buffer)),
+            _ => true,
         })
     }
 
@@ -6906,6 +6922,9 @@ impl Host {
         let section_epoch = if section_access {
             let _reading = crate::watch::title_memory_reading_now()
                 .unwrap_or_else(|| fail(format_args!("section mapping is changing before CPU preparation")));
+            if runs.iter().any(|run| !run.deferred().section_mappings_current()) {
+                fail(format_args!("retained section mapping or backing changed before CPU preparation"));
+            }
             Some(crate::watch::changes())
         } else { None };
         if crate::resource::native_title_used() || crate::port::ordering_used() {
@@ -7227,7 +7246,8 @@ impl Host {
         if let Some(epoch) = section_epoch {
             let _reading = crate::watch::title_memory_reading_now()
                 .unwrap_or_else(|| fail(format_args!("section mapping is changing after CPU preparation")));
-            if crate::watch::changes() != epoch {
+            if crate::watch::changes() != epoch
+                || runs.iter().any(|run| !run.deferred().section_mappings_current()) {
                 fail(format_args!("section mapping changed during CPU preparation"));
             }
         }

@@ -4209,6 +4209,16 @@ impl Shadow {
         shadow
     }
 
+    /// A recording-local raw view of a previously admitted physical
+    /// section. Unlike loose windows this has exactly the consumer's
+    /// extent and is never published in an address cache.
+    pub(crate) fn raw_section_view(placed: crate::inplace::Placed, start: u64, len: u64) -> Option<Arc<Self>> {
+        if !placed.section_backed || placed.section.is_none() || len == 0
+            || start.checked_add(len).is_none() { return None; }
+        crate::inplace::counted(true, len);
+        Some(Arc::new(Self::placed(placed, start, len, true)))
+    }
+
     /// A title buffer whose original allocator now returns a native mapped
     /// resource. CPU and GPU already see the same bytes, so it is shaped like
     /// a Shadow for binding and lifetime but never refreshed or copied back.
