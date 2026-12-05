@@ -662,3 +662,13 @@ its independent host spare policy and available-commit logic. Retain
 our actual OS headroom rather than Hydra's speculative future pagefile
 expansion; do not copy its allocation or source-data policies. No gate
 change or physical performance claim.
+
+B157 also distinguishes deliberate growth refusal from actual native
+creation/residency failure at the staging and native placed pool boundary.
+The deferred outcome does not poison the shared 500-ms pool retry time;
+a real failure preserves that cooldown. The committed fallback reports
+its exact admission refusal to its staging caller and to speculative
+texture scheduling, so a temporary budget refusal is not treated as a
+failed resource identity. Required bounded allocation semantics and
+pool reuse rules remain unchanged. CPU fixtures exercise deferred and
+failed outcomes through the same pool handout functions.

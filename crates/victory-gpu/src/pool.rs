@@ -315,6 +315,20 @@ struct Pool<B> {
     retry_growth_at: u64,
 }
 
+/// A policy refusal did not ask the driver for backing. It must not
+/// start a native allocation failure cooldown for the whole pool.
+pub(crate) enum Growth<B> {
+    Made(B),
+    Deferred,
+    Failed,
+}
+
+impl<B> From<Option<B>> for Growth<B> {
+    fn from(value: Option<B>) -> Self {
+        value.map_or(Self::Failed, Self::Made)
+    }
+}
+
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
         Pool { blocks: Vec::new(), resting: VecDeque::new(), recovery_cursor: 0,
@@ -348,7 +362,12 @@ impl<B: Clone> Pool<B> {
 
     /// Placed buffers must not alias an older resource without a barrier.
     /// Use only never-issued bytes, and retire whole empty blocks.
+    #[cfg(test)]
     fn take_fresh(&mut self, len: u64, align: u64, now: u64, limit: usize, mut make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
+        self.take_fresh_with(len, align, now, limit, || make().into())
+    }
+
+    fn take_fresh_with(&mut self, len: u64, align: u64, now: u64, limit: usize, mut make: impl FnMut() -> Growth<B>) -> Option<(Piece, B, bool)> {
         if len == 0 || len > BLOCK / 2 || !align.is_power_of_two() || align > BLOCK {
             return None;
         }
@@ -400,6 +419,17 @@ impl<B: Clone> Pool<B> {
         now: u64,
         ripe: Ripe,
         mut make: impl FnMut() -> Option<B>,
+    ) -> Option<(Piece, B, bool)> {
+        self.take_ripe_with(len, align, now, ripe, || make().into())
+    }
+
+    fn take_ripe_with(
+        &mut self,
+        len: u64,
+        align: u64,
+        now: u64,
+        ripe: Ripe,
+        mut make: impl FnMut() -> Growth<B>,
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
@@ -454,15 +484,18 @@ impl<B: Clone> Pool<B> {
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
     }
 
-    fn grow(&mut self, now: u64, make: &mut impl FnMut() -> Option<B>) -> Option<B> {
+    fn grow(&mut self, now: u64, make: &mut impl FnMut() -> Growth<B>) -> Option<B> {
         if now < self.retry_growth_at {
             return None;
         }
-        let block = make();
-        if block.is_none() {
-            self.retry_growth_at = now.saturating_add(500);
+        match make() {
+            Growth::Made(block) => Some(block),
+            Growth::Deferred => None,
+            Growth::Failed => {
+                self.retry_growth_at = now.saturating_add(500);
+                None
+            }
         }
-        block
     }
 
     fn add(&mut self, memory: B, made: u64) -> usize {
@@ -637,6 +670,23 @@ fn cpu_b157_nonlocal_recovery_skips_busy_and_inflight_backing() {
     assert_eq!(try_retire_idle_backing(&pending, REST-1, 7), 0);
     assert_eq!(try_retire_idle_backing(&pending, REST, 7), BLOCK);
     assert_eq!(try_retire_idle_backing(&pending, REST, 7), 0);
+}
+
+#[test]
+fn cpu_b157_policy_refusal_does_not_poison_required_pool_growth() {
+    let mut staging = Pool::new(1);
+    assert!(staging.take_ripe_with(512, 512, 1, Ripe::ALL, || Growth::<u8>::Deferred).is_none());
+    assert_eq!(staging.retry_growth_at, 0);
+    assert!(staging.take(512, 512, 2, || Some(1)).is_some());
+
+    let mut native = Pool::new(1);
+    assert!(native.take_fresh_with(65536, 65536, 1, 1, || Growth::<u8>::Deferred).is_none());
+    assert_eq!(native.retry_growth_at, 0);
+    assert!(native.take_fresh_with(65536, 65536, 2, 1, || Growth::Failed).is_none());
+    assert_eq!(native.retry_growth_at, 502);
+    assert!(native.take_fresh_with(65536, 65536, 501, 1,
+        || panic!("real driver failure cooldown")).is_none());
+    assert!(native.take_fresh_with(65536, 65536, 502, 1, || Growth::Made(2)).is_some());
 }
 
 #[test]
@@ -1081,17 +1131,22 @@ fn staging_inner(host: &crate::host::Host, bytes: u64, reuse_only: bool) -> Opti
     } else {
         let mut staging = lock(&STAGING);
         if speculative && crate::tiles::optional_allocation_paused() { return None; }
-        staging.take(bytes, 512, now(), || {
+        staging.take_ripe_with(bytes, 512, now(), Ripe::ALL, || {
             // Only gate speculative bindless prefetch on staging-pool growth
             // headroom; table-bound textures and decoration bakes are sampled
             // immediately and would otherwise read uninitialized/reused VRAM.
             if speculative && (crate::tiles::optional_allocation_paused()
                 || !crate::residency::allow_staging_growth(false)) {
-                return None;
+                return Growth::Deferred;
             }
-            let (buffer, data) = host.upload_buffer(BLOCK)?;
-            crate::host::name(&buffer, || "staging of textures (a block)".into());
-            Some(Upload(buffer, data))
+            match host.upload_buffer_for_staging(BLOCK) {
+                Growth::Made((buffer, data)) => {
+                    crate::host::name(&buffer, || "staging of textures (a block)".into());
+                    Growth::Made(Upload(buffer, data))
+                }
+                Growth::Deferred => Growth::Deferred,
+                Growth::Failed => Growth::Failed,
+            }
         })?
     };
     let owned = StagingPiece(piece);
@@ -1493,13 +1548,16 @@ fn native_placed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, kind: Native
     if info.SizeInBytes == u64::MAX || info.SizeInBytes < desc.Width {
         return None;
     }
-    let (piece, heap, _) = lock(kind.pool()).take_fresh(info.SizeInBytes, info.Alignment, now(), NATIVE_BUFFER_BLOCKS, || {
+    let (piece, heap, _) = lock(kind.pool()).take_fresh_with(info.SizeInBytes, info.Alignment, now(), NATIVE_BUFFER_BLOCKS, || {
         // Account for fresh CPU-mapped backing, not every placed
         // suballocation. The actual upload allocation may be a whole
         // 64 MiB block, even when the requested resource is small.
         let _growth = match kind {
             NativeKind::Local => None,
-            _ => Some(crate::residency::begin_upload_growth(BLOCK, policy)?),
+            _ => match crate::residency::begin_upload_growth(BLOCK, policy) {
+                Some(growth) => Some(growth),
+                None => return Growth::Deferred,
+            },
         };
         let heap_desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
@@ -1510,12 +1568,15 @@ fn native_placed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, kind: Native
         let mut heap: Option<ID3D12Heap> = None;
         if let Err(error) = unsafe { device.CreateHeap(&heap_desc, &mut heap) } {
             crate::residency::allocation_error(&error);
-            return None;
+            return Growth::Failed;
         }
-        let heap = heap?;
+        let Some(heap) = heap else { return Growth::Failed; };
         kind.count(HEAPS, 1);
-        crate::host::resident(device, &heap).ok()?;
-        Some(heap)
+        if let Err(error) = crate::host::resident(device, &heap) {
+            crate::residency::allocation_error(&error);
+            return Growth::Failed;
+        }
+        Growth::Made(heap)
     })?;
     let mut buffer: Option<ID3D12Resource> = None;
     let made = unsafe {

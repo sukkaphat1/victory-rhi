@@ -7897,7 +7897,7 @@ impl RequiredUploadBudget {
         -> Option<(ID3D12Resource, *mut u8)> {
         self.allocate_with(bytes, admitted, crate::residency::required_staging_room,
             recover_required_host_memory, |oom| host.upload_buffer_impl(bytes, false,
-                crate::residency::UploadGrowth::BoundedRecovery, oom))
+                crate::residency::UploadGrowth::BoundedRecovery, oom, &mut false))
     }
 
     fn claim(&self, bytes: u64, admitted: &impl Fn() -> bool,
@@ -12101,23 +12101,34 @@ impl Host {
     }
 
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        self.upload_buffer_impl(size, true, crate::residency::upload_growth_policy(), &mut false)
+        self.upload_buffer_impl(size, true, crate::residency::upload_growth_policy(), &mut false, &mut false)
+    }
+
+    pub(crate) fn upload_buffer_for_staging(&self, size: u64) -> crate::pool::Growth<(ID3D12Resource, *mut u8)> {
+        use crate::pool::Growth;
+        let mut deferred = false;
+        match self.upload_buffer_impl(size, true, crate::residency::upload_growth_policy(), &mut false, &mut deferred) {
+            Some(buffer) => Growth::Made(buffer),
+            None if deferred => Growth::Deferred,
+            None => Growth::Failed,
+        }
     }
 
     /// Private ahead/restore workers do not inherit the title's PICKING
     /// TLS. Their optional allocation must stay speculative all the way
     /// to the actual new heap or committed resource.
     pub(crate) fn upload_buffer_speculative(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        self.upload_buffer_impl(size, true, crate::residency::UploadGrowth::Speculative, &mut false)
+        self.upload_buffer_impl(size, true, crate::residency::UploadGrowth::Speculative, &mut false, &mut false)
     }
 
     fn upload_buffer_protected_send(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        self.upload_buffer_impl(size, false, crate::residency::UploadGrowth::ReserveProtected, &mut false)
+        self.upload_buffer_impl(size, false, crate::residency::UploadGrowth::ReserveProtected, &mut false, &mut false)
     }
 
     fn upload_buffer_impl(&self, size: u64, pooled: bool, policy: crate::residency::UploadGrowth,
-        oom: &mut bool) -> Option<(ID3D12Resource, *mut u8)> {
+        oom: &mut bool, deferred: &mut bool) -> Option<(ID3D12Resource, *mut u8)> {
         *oom = false;
+        *deferred = false;
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -12142,7 +12153,13 @@ impl Host {
         }
         // The placed path charges only its actual new heap. Committed
         // fallback gets a separate exact request at its native boundary.
-        let _growth = crate::residency::begin_upload_growth(desc.Width, policy)?;
+        let Some(_growth) = crate::residency::begin_upload_growth(desc.Width, policy) else {
+            *deferred = true;
+            if matches!(policy, crate::residency::UploadGrowth::Speculative) {
+                crate::residency::note_staging_deferred();
+            }
+            return None;
+        };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of an upload buffer.
