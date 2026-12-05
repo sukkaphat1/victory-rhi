@@ -428,7 +428,10 @@
                       "tracker_submit::tests::drain_wrapped_range_fence_and_callbacks",
                       "tracker_submit::tests::empty_drain_keeps_pending_and_no_fabricated_submission",
                       "tracker_submit::tests::drain_without_fence_preserves_serial_and_transfers_only_range",
-                      "tracker_submit::tests::producer_claims_then_publishes_under_lock_and_signals_after_unlock"
+                      "tracker_submit::tests::producer_claims_then_publishes_under_lock_and_signals_after_unlock",
+                      "tracker_submit::consumer::tests::consumer_wrap_retirement_and_distinct_credits",
+                      "tracker_submit::consumer::tests::consumer_handoff_restores_ready_without_popping_or_replaying",
+                      "tracker_submit::consumer::tests::consumer_direct_frame_present_and_shutdown_contracts"
                   ]
     },
     {

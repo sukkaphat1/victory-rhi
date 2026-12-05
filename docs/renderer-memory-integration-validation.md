@@ -144,3 +144,26 @@ These are diagnostic ownership domains, not additive physical commit
 and not authority to change the guest-facing budget. NtAllocateVirtualMemoryEx,
 unobserved imports, aliasing, and complete overlap reconciliation remain
 open. The physical validation and release/install boundaries are unchanged.
+
+## B145 original submit consumer
+
+The checked submit-thread entry now has a complete source candidate for the
+close-ring records, the directly submitted present and frame-control records,
+and shutdown. It keeps separate the 96-record queue's free/ready credits and
+the close-ring packet-range credits. A record is copied before the former is
+returned; packet credits are returned only after the queue calls and exact
+retirement callbacks, with the native queue signal and issued serial following
+in original order. Neither credit nor the issued serial is a GPU completion.
+Native allocator and recording owners retain their existing landing proofs.
+
+The replacement is opt-in (`VICTORY_HOOK_TRACK_SUBMIT_CONSUMER=1`) and uses
+the existing frame pacing and device/queue ABI. Unproved records are handed
+back at a record boundary with their exact ready credit restored and their
+queue head and count untouched, never replayed after consumption. In particular
+the original retry branch can revisit a stamped callback-only packet while
+flushing a previous batch; idempotence of a non-null retirement callback there
+has not been established. This causes a permanent handoff to the original
+thread, not a reported replacement success. Contradictory queue counts are
+terminal invariant failures rather than silent lost submissions. The actual
+present/queue/callback and original-versus-replacement equivalence contracts
+still require separately authorized native validation.

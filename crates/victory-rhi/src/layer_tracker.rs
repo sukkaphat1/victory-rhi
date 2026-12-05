@@ -778,7 +778,6 @@ fn checked<R: Copy + PartialEq + std::fmt::Debug>(
         for (a, v) in &ov.regions {
             let after = super::snap::read(*a, v.len());
             let mut v = v.clone();
-            let mut after = after;
             for &(ia, il) in &plan.ignore {
                 for k in ia.max(*a)..(ia + il).min(*a + v.len()) {
                     v[k - *a] = after[k - *a];

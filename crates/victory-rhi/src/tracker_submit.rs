@@ -7,6 +7,7 @@ use super::{
     tramp::{Jump, ShadowSite},
 };
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Relaxed, SeqCst}};
+mod consumer;
 
 const CLOSE: usize = 0x75e0e98;
 const CLOSE_SIZE: usize = 0x6050;
@@ -169,6 +170,43 @@ impl Live {
         let f: extern "win64" fn(usize,u32,*mut u64)->u8 = unsafe { std::mem::transmute(self.0+helper) };
         f(self.0+sem,1,observed) != 0
     }
+    fn claim_credit(&self, sem_rva: usize) {
+        let sem=self.semaphore(sem_rva);
+        let spins=((sem.load(SeqCst) as u32>>7)&0x00ff_ffff) as usize;
+        let mut old=sem.load(SeqCst);
+        for _ in 0..spins {
+            if old as i64 >= CREDIT as i64 {
+                match sem.compare_exchange(old,old.wrapping_sub(CREDIT),SeqCst,SeqCst) {
+                    Ok(_)=>return, Err(now)=>old=now,
+                }
+            } else { std::hint::spin_loop(); old=sem.load(SeqCst); }
+        }
+        old=sem.load(SeqCst);
+        loop {
+            if old as i64 >= CREDIT as i64 {
+                match sem.compare_exchange(old,old.wrapping_sub(CREDIT),SeqCst,SeqCst) {
+                    Ok(_)=>return, Err(now)=>old=now,
+                }
+            } else if self.slow(0x6180,sem_rva,&mut old) { return; }
+        }
+    }
+    // The close range's credits and the submit queue's free/ready credits
+    // share the native semaphore ABI, but never share the same ownership.
+    fn return_credits(&self, address: usize, count: u32) {
+        if count == 0 { return; }
+        assert_eq!(address & 7, 0);
+        let sem = unsafe { &*(address as *const AtomicU64) };
+        let slow: extern "win64" fn(usize,u32,*mut u64)->u8 =
+            unsafe { std::mem::transmute(self.0+0x62d0) };
+        let mut old=sem.load(SeqCst);
+        loop {
+            if old as i64 >= 0 {
+                match sem.compare_exchange(old,old.wrapping_add((count as u64)<<32),SeqCst,SeqCst) {
+                    Ok(_)=>return, Err(now)=>old=now,
+                }
+            } else if slow(address,count,&mut old) != 0 { return; }
+        }
+    }
 }
 impl Memory for Live {
     fn byte(&self,at:usize)->u8 { self.get(at) }
@@ -187,24 +225,7 @@ impl Drain for Live {
 }
 impl Queue for Live {
     fn claim(&mut self) {
-        let sem=self.semaphore(FREE);
-        let spins=((sem.load(SeqCst) as u32>>7)&0x00ff_ffff) as usize;
-        let mut old=sem.load(SeqCst);
-        for _ in 0..spins {
-            if old as i64 >= CREDIT as i64 {
-                match sem.compare_exchange(old,old.wrapping_sub(CREDIT),SeqCst,SeqCst) {
-                    Ok(_)=>return, Err(now)=>old=now,
-                }
-            } else { std::hint::spin_loop(); old=sem.load(SeqCst); }
-        }
-        old=sem.load(SeqCst);
-        loop {
-            if old as i64 >= CREDIT as i64 {
-                match sem.compare_exchange(old,old.wrapping_sub(CREDIT),SeqCst,SeqCst) {
-                    Ok(_)=>return, Err(now)=>old=now,
-                }
-            } else if self.slow(0x6180,FREE,&mut old) { return; }
-        }
+        self.claim_credit(FREE);
     }
     fn lock(&mut self) {
         let f:extern "win64" fn(usize)=unsafe { std::mem::transmute(self.0+0x4e9b640) };
@@ -218,15 +239,7 @@ impl Queue for Live {
         self.put(self.0+SUBMIT+0x10+index as usize*0x48,args);
     }
     fn signal(&mut self) {
-        let sem=self.semaphore(READY);
-        let mut old=sem.load(SeqCst);
-        loop {
-            if old as i64 >= 0 {
-                match sem.compare_exchange(old,old.wrapping_add(CREDIT),SeqCst,SeqCst) {
-                    Ok(_)=>return, Err(now)=>old=now,
-                }
-            } else if self.slow(0x62d0,READY,&mut old) { return; }
-        }
+        self.return_credits(self.0+READY,1);
     }
 }
 
@@ -258,7 +271,14 @@ extern "win64" fn enqueue_entry(queue:usize,kind:u32,packets:usize,capacity:u32,
     }
     if enqueue(&mut Live(base),base,args) {
         ENQUEUE.stats.matches.fetch_add(1,Relaxed);
-    } else { FULL.fetch_add(1,Relaxed); }
+    } else {
+        FULL.fetch_add(1,Relaxed);
+        // The drain ABI has no failure return. Returning normally here
+        // would let it advance the packet head and strand the exact owners.
+        // A contradictory credit is not recoverable by fabricating another.
+        eprintln!("VIctory: submit queue credit/count contradiction; refusing lost submission");
+        std::process::abort();
+    }
 }
 fn matches(base:usize,size:usize,rva:usize,n:usize,hash:u64)->bool {
     rva.checked_add(n).is_some_and(|e|e<=size) &&
@@ -304,10 +324,11 @@ pub(super) fn install(base:usize,size:usize,tls:Option<StaticTlsInfo>) {
             let _=shadow::install_replacement(base,size,&ENQUEUE,enqueue_entry as *const () as usize);
         } else { eprintln!("VIctory: TRACK_SUBMIT_ENQUEUE helper mismatch; original retained"); }
     }
+    consumer::install(base,size,tls,checked);
 }
 #[cfg(feature="diagnostics")]
 pub(super) fn summary()->Option<String> {
-    let rows:Vec<_>=[&DRAIN,&ENQUEUE].into_iter().filter(|s|s.stats.installed.load(Relaxed))
+    let rows:Vec<_>=[&DRAIN,&ENQUEUE,&consumer::CONSUMER].into_iter().filter(|s|s.stats.installed.load(Relaxed))
         .map(|s|format!("{} replaced={} fallback={}",s.name,s.stats.matches.load(Relaxed),s.stats.skipped.load(Relaxed))).collect();
     (!rows.is_empty()).then(||format!("{} full_refusal={}",rows.join("; "),FULL.load(Relaxed)))
 }

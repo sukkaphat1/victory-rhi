@@ -2168,7 +2168,7 @@ extern "system" fn copy_texture_region(
         let mut from = src;
         // Both sides are the same subresource of one host texture (set below).
         let mut same = false;
-        let mut source_dimensions = None;
+        let source_dimensions;
         let _upload; // keeps the source alive while this call records it
         let mut native_source = None;
         let is_native_source = crate::resource::native_title_resource(src.resource);
@@ -2582,7 +2582,7 @@ extern "system" fn resolve(
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         // SAFETY: an open list and live textures; the region is inside both.
         let resolved = unsafe {
-            let (a, b) = (to.GetDesc(), from.GetDesc());
+            let a = to.GetDesc();
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
             if destination_dimensions.zip(source_dimensions).is_some_and(|(a, b)| a[0] == b[0] && a[1] == b[1]) {
                 list.list

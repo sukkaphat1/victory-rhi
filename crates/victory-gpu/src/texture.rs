@@ -2856,7 +2856,7 @@ fn upload_boxes(
 
 fn record_upload(
     list: &HostList,
-    resource: This,
+    _resource: This,
     copy: &std::sync::Arc<crate::resource::HostTexture>,
     staging: &Staging,
     source: &ID3D12Resource,
@@ -2893,7 +2893,7 @@ fn record_upload(
             list.note_read(
                 || {
                     format!(
-                        "texture upload {resource:?} ({}x{}x{} f{} mips {}) sub {i} of {} from staging {gpu:#x}+{:#x}: offset {:#x} {}x{}x{} pitch {}",
+                        "texture upload {_resource:?} ({}x{}x{} f{} mips {}) sub {i} of {} from staging {gpu:#x}+{:#x}: offset {:#x} {}x{}x{} pitch {}",
                         d.Width,
                         d.Height,
                         d.DepthOrArraySize,

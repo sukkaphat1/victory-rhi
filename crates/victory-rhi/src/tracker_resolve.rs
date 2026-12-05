@@ -44,7 +44,7 @@ static B: Shadow = Shadow::new("TRACK_RESOLVE_B", ShadowSite {
 // The loader rewrites both RAX TLS loads into calls to the per-register
 // thunk. Verify the exact redirected instruction and thunk (including the
 // actual OS TLS index) before restoring the original bytes for fingerprinting.
-fn normalize_load(code: &mut [u8], address: usize, index: u32,
+pub(super) fn normalize_load(code: &mut [u8], address: usize, index: u32,
                   probe: impl FnOnce(usize) -> Option<[u8; 17]>) -> bool {
     if index == 0 { return code == TLS_LOAD; }
     if code.len() != 9 || code[0] != 0xe8 || code[5..] != [0x0f,0x1f,0x40,0] {
