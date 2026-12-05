@@ -210,6 +210,7 @@
                       "shadow::cpu_b100_demand_private_pages_commit_once_and_preserve_history",
                       "shadow::cpu_b101_cold_private_reclaim_restores_exact_patterns_and_excludes_access_pins",
                       "shadow::cpu_b105_cold_nonuniform_pages_restore_exactly_and_release_backing",
+                      "shadow::cpu_b158_cold_recovery_snapshot_is_bounded_and_does_not_pin_owners",
                       "shadow::cpu_b105_required_cpu_commit_retries_only_after_real_reclamation",
                       "shadow::cpu_b115_cold_references_restore_nonuniform_repeated_page_without_new_backing",
                       "shadow::cpu_b137_uniform_batch_preserves_failed_range_and_exact_wrapped_restore",

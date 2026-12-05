@@ -1161,6 +1161,23 @@ pub(crate) fn reclaim_cold_private_cpu() {
     if crate::residency::pressured() { let _ = sweep_cold_private_cpu(); }
 }
 
+/// Bounded weak snapshot for a pressure sweep.
+fn cold_candidates<T, const N: usize>(owners: &[std::sync::Weak<T>], first: usize)
+    -> [Option<std::sync::Weak<T>>; N] {
+    // Weak cloning does not allocate or keep the underlying object live.
+    // Scan at most N registry entries, including dead entries, and never
+    // ask the process heap for recovery scratch while commit is exhausted.
+    let count = N.min(owners.len());
+    let mut at = first.checked_rem(owners.len()).unwrap_or(0);
+    std::array::from_fn(|i| {
+        if i >= count { return None; }
+        let owner = &owners[at];
+        at += 1;
+        if at == owners.len() { at = 0; }
+        (owner.strong_count() != 0).then(|| owner.clone())
+    })
+}
+
 /// Used once after a real required page commitment failure as well as
 /// by the ordinary pressure tick. All cross-owner locks are try-only.
 pub(crate) fn sweep_cold_private_cpu() -> usize {
@@ -1174,16 +1191,12 @@ pub(crate) fn sweep_cold_private_cpu() -> usize {
         if carded.is_empty() { return 0; }
         // Rotate even if an earlier owner consumes the entire scan budget.
         let first = NEXT.fetch_add(1, Ordering::Relaxed) % carded.len();
-        let count = CANDIDATES.min(carded.len());
-        let mut owners = Vec::new();
-        if owners.try_reserve_exact(count).is_err() { return 0; }
-        owners.extend((0..count).map(|i| carded[(first + i) % carded.len()].clone()));
-        owners
+        cold_candidates::<_, CANDIDATES>(&carded, first)
     };
     let now = crate::host::coarse_ms();
     let mut scan = SCAN_PAGES;
     let mut release = RELEASE_PAGES;
-    for weak in owners {
+    for weak in owners.into_iter().flatten() {
         if scan == 0 || release == 0 { break; }
         let Some(shadow) = weak.upgrade() else { continue; };
         let Some(Card { staging: CardCpu::Private(cpu), .. }) = &shadow.card else { continue; };
@@ -1200,6 +1213,25 @@ pub(crate) fn sweep_cold_private_cpu() -> usize {
         release -= released;
     }
     RELEASE_PAGES - release
+}
+
+#[test]
+fn cpu_b158_cold_recovery_snapshot_is_bounded_and_does_not_pin_owners() {
+    let owners = [Arc::new(1u8), Arc::new(2), Arc::new(3)];
+    let dead = Arc::new(4u8);
+    let registry = [Arc::downgrade(&owners[0]), Arc::downgrade(&dead),
+        Arc::downgrade(&owners[1]), Arc::downgrade(&owners[2])];
+    drop(dead);
+    let snapshot = cold_candidates::<_, 3>(&registry, 3);
+    assert_eq!(snapshot[0].as_ref().unwrap().upgrade().as_deref(), Some(&3));
+    assert_eq!(snapshot[1].as_ref().unwrap().upgrade().as_deref(), Some(&1));
+    assert!(snapshot[2].is_none());
+    assert!(owners.iter().all(|owner| Arc::strong_count(owner) == 1));
+    let all = cold_candidates::<_, 8>(&registry, usize::MAX);
+    assert_eq!(all.iter().flatten().count(), 3);
+    drop(owners);
+    assert!(all.iter().flatten().all(|owner| owner.upgrade().is_none()));
+    assert!(cold_candidates::<u8, 8>(&[], 0).iter().all(Option::is_none));
 }
 
 fn required_cpu_access(mut ensure: impl FnMut() -> bool, reclaim: impl FnOnce() -> usize) -> bool {

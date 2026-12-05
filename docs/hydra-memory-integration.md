@@ -693,3 +693,12 @@ lock remains; this change does not port Hydra's independent release
 worker, relax fence/age requirements or claim measured performance.
 CPU fixture verifies missed pressure tick, exact reuse at zero cap,
 completion watermark, no-pending-return trim and policy limits.
+
+The B158 cold-private CPU recovery sweep now snapshots up to 64 weak
+registry entries into fixed stack storage. It skips dead entries and
+never allocates the temporary owner vector while the system is already
+under commitment pressure. The weak references do not pin the underlying
+owner, the registry lock is released before page work, and the existing
+per-owner try-lock, scan, age, exact lossless page proof and release
+limits remain unchanged. Tested wrap, dead owners, empty registry and
+non-pinning lifetime. No title source memory is decommitted by this.
