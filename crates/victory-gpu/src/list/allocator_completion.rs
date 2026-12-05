@@ -21,6 +21,16 @@ struct Counts {
     sync_signalled: usize,
     landing: usize,
     poisoned: bool,
+    producer: Option<Producer>,
+}
+
+struct ProducerIdentity {
+    thread: std::thread::ThreadId,
+}
+
+struct Producer {
+    identity: Arc<ProducerIdentity>,
+    consumed: bool,
 }
 
 #[derive(Default)]
@@ -34,17 +44,34 @@ impl Owner {
         self.counts.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[cfg(test)]
     pub(super) fn begin(self: &Arc<Self>) -> Recording {
+        self.begin_checked(false).expect("valid recording")
+    }
+
+    pub(super) fn begin_checked(self: &Arc<Self>, reset_x: bool) -> Option<Recording> {
         let mut state = self.lock();
+        if state.poisoned { return None; }
+        let producer = if let Some(producer) = &mut state.producer {
+            // Only the checked cache helper's ResetX call can consume the
+            // popped slot. Ordinary Reset/CreateCommandList, another
+            // thread, and a second ResetX must not inherit the claim.
+            if !reset_x || producer.consumed || producer.identity.thread != std::thread::current().id() {
+                return None;
+            }
+            producer.consumed = true;
+            Some(producer.identity.clone())
+        } else { None };
         state.open += 1;
         state.unclaimed += 1;
         self.changed.notify_all();
-        Recording {
+        Some(Recording {
             owner: self.clone(),
             epoch: state.epoch,
             open: true,
             claim: Claim::Fresh,
-        }
+            producer,
+        })
     }
 
     /// Reset may wait on independently landing submissions, but never on
@@ -53,7 +80,7 @@ impl Owner {
     pub(super) fn reset(&self) -> bool {
         let mut state = self.lock();
         loop {
-            if state.poisoned
+            if state.poisoned || state.producer.is_some()
                 || state.open != 0
                 || state.translating != 0
                 || state.queued != 0
@@ -248,18 +275,19 @@ impl AllocatorLandingWait {
 }
 
 fn only_landing(s: &Counts) -> bool {
-    !s.poisoned && s.open == 0 && s.unclaimed == 0 && s.translating == 0
+    !s.poisoned && s.producer.is_none() && s.open == 0 && s.unclaimed == 0 && s.translating == 0
         && s.queued == 0 && s.executing == 0 && s.landing != 0
 }
 
 fn bounded_landing(s: &Counts) -> bool {
-    !s.poisoned && s.open == 0 && s.unclaimed == 0 && s.translating == 0
+    !s.poisoned && s.producer.is_none() && s.open == 0 && s.unclaimed == 0 && s.translating == 0
         && s.queued == 0 && s.executing == s.sync_signalled
         && (s.landing != 0 || s.sync_signalled != 0)
 }
 
 fn quiescent(s: &Counts) -> bool {
     !s.poisoned
+        && s.producer.is_none()
         && s.open == 0
         && s.unclaimed == 0
         && s.translating == 0
@@ -273,6 +301,7 @@ pub(super) struct Recording {
     epoch: u64,
     open: bool,
     claim: Claim,
+    producer: Option<Arc<ProducerIdentity>>,
 }
 
 enum Claim {
@@ -319,7 +348,7 @@ impl Recording {
 
     pub(super) fn submit(&self) -> Option<Arc<Ticket>> {
         let mut state = self.owner.lock();
-        if self.open || self.epoch != state.epoch || state.poisoned {
+        if self.open || self.epoch != state.epoch || state.poisoned || state.producer.is_some() {
             return None;
         }
         state.queued += 1;
@@ -604,6 +633,105 @@ pub(super) fn pool_idle(address: usize) -> bool {
     owner.counts.try_lock().is_ok_and(|s| quiescent(&s) && s.epoch < u64::MAX)
 }
 
+/// Actual checked head-CAS result, not a credit or idle observation.
+pub enum AllocatorPoolClaim {
+    Reserved(AllocatorProducer),
+    Contended,
+    Refused,
+}
+
+/// A one-use producer obligation following the successful original tagged
+/// head CAS through the synchronous list reset and provenance publication.
+/// It is deliberately not Send: only the original publishing thread may
+/// consume it. No owner/registry mutex is held across an original helper.
+pub struct AllocatorProducer {
+    owner: Arc<Owner>,
+    address: usize,
+    epoch: u64,
+    identity: Arc<ProducerIdentity>,
+    finished: bool,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+pub(super) fn reserve_pool(address: usize, claim: impl FnOnce() -> bool) -> AllocatorPoolClaim {
+    let Ok(registry) = registry().try_lock() else { return AllocatorPoolClaim::Contended; };
+    let Some(owner) = registry.get(&address).and_then(Weak::upgrade) else {
+        return AllocatorPoolClaim::Refused;
+    };
+    let Ok(mut state) = owner.counts.try_lock() else { return AllocatorPoolClaim::Contended; };
+    if !quiescent(&state) || state.epoch == u64::MAX { return AllocatorPoolClaim::Refused; }
+    // Construct before the real ownership transfer. After a successful
+    // CAS there is no fallible allocation or independent idle observation.
+    let identity = Arc::new(ProducerIdentity { thread: std::thread::current().id() });
+    if !claim() { return AllocatorPoolClaim::Contended; }
+    state.producer = Some(Producer { identity: identity.clone(), consumed: false });
+    let epoch = state.epoch;
+    owner.changed.notify_all();
+    drop(state);
+    AllocatorPoolClaim::Reserved(AllocatorProducer {
+        owner, address, epoch, identity, finished: false, _thread: Default::default(),
+    })
+}
+
+impl AllocatorProducer {
+    /// Validate the actual registered list after ResetX. Merely naming
+    /// another list of the same allocator/epoch is insufficient.
+    pub fn recording_epoch(&self, list: usize) -> Option<AllocatorEpoch> {
+        let registry = registry().try_lock().ok()?;
+        let owner = registry.get(&self.address)?.upgrade()?;
+        if !Arc::ptr_eq(&owner, &self.owner) { return None; }
+        let cell = list_registry().try_lock().ok()?.get(&list)?.upgrade()?;
+        let recording = cell.try_lock().ok()?;
+        let recording = recording.as_ref()?;
+        let state = owner.counts.try_lock().ok()?;
+        if !self.matches(recording, &state) { return None; }
+        Some(AllocatorEpoch { owner: owner.clone(), epoch: self.epoch })
+    }
+
+    fn matches(&self, recording: &Recording, state: &Counts) -> bool {
+        !state.poisoned && state.epoch == self.epoch
+            && state.producer.as_ref().is_some_and(|p| p.consumed && Arc::ptr_eq(&p.identity, &self.identity))
+            && Arc::ptr_eq(&recording.owner, &self.owner)
+            && recording.epoch == self.epoch && recording.open
+            && matches!(recording.claim, Claim::Fresh)
+            && recording.producer.as_ref().is_some_and(|p| Arc::ptr_eq(p, &self.identity))
+    }
+
+    /// Called only after the exact chain stamp was published. Transfer
+    /// the producer obligation to the real open recording. All other
+    /// owners continue to be tracked by the existing counts.
+    pub fn finish(mut self, list: usize) -> bool {
+        let success = (|| {
+            let registry = registry().try_lock().ok()?;
+            let owner = registry.get(&self.address)?.upgrade()?;
+            if !Arc::ptr_eq(&owner, &self.owner) { return None; }
+            let cell = list_registry().try_lock().ok()?.get(&list)?.upgrade()?;
+            let recording = cell.try_lock().ok()?;
+            let mut state = owner.counts.try_lock().ok()?;
+            if !self.matches(recording.as_ref()?, &state) { return None; }
+            state.producer = None;
+            owner.changed.notify_all();
+            Some(())
+        })().is_some();
+        self.finished = success;
+        success
+    }
+}
+
+impl Drop for AllocatorProducer {
+    fn drop(&mut self) {
+        if self.finished { return; }
+        // No rollback of the original head CAS and no fabricated free
+        // slot. A lost producer is terminal for this allocator.
+        let mut state = self.owner.lock();
+        if state.producer.as_ref().is_some_and(|p| Arc::ptr_eq(&p.identity, &self.identity)) {
+            state.poisoned = true;
+            state.producer = None;
+            self.owner.changed.notify_all();
+        }
+    }
+}
+
 // Store weak handles to the actual title list's recording, not a raw
 // dereference of an arbitrary COM address. Reset changes the recording in
 // the same cell; final list release removes the registry entry.
@@ -640,6 +768,90 @@ pub(super) fn capture_epoch(allocator: usize, list: usize) -> Option<AllocatorEp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn b153_free_head_claim_is_atomic_and_consumed_by_exact_reset_x() {
+        use std::sync::atomic::{AtomicU64, Ordering::*};
+        let owner = Arc::new(Owner::default());
+        let address = 0x15301;
+        register(address, &owner);
+        let head = AtomicU64::new(0x100000000);
+        let AllocatorPoolClaim::Reserved(producer) = reserve_pool(address, || {
+            assert!(owner.counts.try_lock().is_err());
+            assert!(registry().try_lock().is_err());
+            head.compare_exchange(0x100000000, 0x200000001, AcqRel, Acquire).is_ok()
+        }) else { panic!("real CAS must reserve"); };
+        assert_eq!(head.load(Acquire), 0x200000001);
+        assert!(!pool_idle(address));
+        assert!(!owner.reset());
+        assert!(owner.begin_checked(false).is_none());
+        std::thread::scope(|s| {
+            assert!(s.spawn(|| owner.begin_checked(true).is_none()).join().unwrap());
+        });
+        assert!(matches!(reserve_pool(address, || panic!("duplicate head claim")), AllocatorPoolClaim::Refused));
+        let cell = Arc::new(Mutex::new(Some(owner.begin_checked(true).unwrap())));
+        register_list(0x15311, &cell);
+        assert!(owner.begin_checked(true).is_none());
+        assert!(producer.recording_epoch(0x15312).is_none());
+        let epoch = producer.recording_epoch(0x15311).unwrap();
+        assert!(!epoch.ready_to_retire(address));
+        assert!(producer.finish(0x15311));
+        assert!(capture_epoch(address, 0x15311).unwrap().same_epoch(&epoch));
+        assert!(!pool_idle(address));
+        drop(cell);
+        assert!(epoch.try_retire(address));
+        forget_list(0x15311);
+        forget(address);
+    }
+
+    #[test]
+    fn b153_failed_cas_and_busy_owner_never_create_producer() {
+        let owner = Arc::new(Owner::default());
+        let address = 0x15302;
+        register(address, &owner);
+        assert!(matches!(reserve_pool(address, || false), AllocatorPoolClaim::Contended));
+        assert!(pool_idle(address));
+        {
+            let state = owner.lock();
+            assert!(matches!(reserve_pool(address, || panic!("contended owner")), AllocatorPoolClaim::Contended));
+            assert!(state.producer.is_none());
+        }
+        let mut recording = owner.begin();
+        assert!(matches!(reserve_pool(address, || panic!("open owner")), AllocatorPoolClaim::Refused));
+        recording.close();
+        assert!(matches!(reserve_pool(address, || panic!("unclaimed owner")), AllocatorPoolClaim::Refused));
+        let ticket = recording.claim_submission().unwrap();
+        assert!(matches!(reserve_pool(address, || panic!("queued owner")), AllocatorPoolClaim::Refused));
+        ticket.started();
+        ticket.sent_to_relay();
+        assert!(matches!(reserve_pool(address, || panic!("landing owner")), AllocatorPoolClaim::Refused));
+        ticket.completed();
+        assert!(pool_idle(address));
+        forget(address);
+    }
+
+    #[test]
+    fn b153_lost_or_wrong_producer_never_returns_free_slot() {
+        for (address, list, wrong) in [(0x15303, 0x15313, false), (0x15304, 0x15314, true)] {
+            let owner = Arc::new(Owner::default());
+            register(address, &owner);
+            let AllocatorPoolClaim::Reserved(producer) = reserve_pool(address, || true)
+                else { panic!("reserve"); };
+            if wrong {
+                let cell = Arc::new(Mutex::new(Some(owner.begin_checked(true).unwrap())));
+                register_list(list, &cell);
+                assert!(producer.recording_epoch(list).is_some());
+                assert!(!producer.finish(list + 1));
+                drop(cell);
+                forget_list(list);
+            } else { drop(producer); }
+            assert!(!pool_idle(address));
+            assert!(!owner.reset());
+            assert!(owner.begin_checked(true).is_none());
+            assert!(matches!(reserve_pool(address, || panic!("poisoned producer")), AllocatorPoolClaim::Refused));
+            forget(address);
+        }
+    }
 
     #[test]
     fn b151_allocator_reset_and_slot_publication_share_owner_transaction() {

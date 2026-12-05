@@ -1185,3 +1185,38 @@ cases retain the original child. Alias member transitions still finish
 before the root barrier append/flush. Scratch comparison and unknown
 context methods remain conservative; original barrier pressure and
 native runtime validation remain open. No new gate was enabled.
+
+### B153: atomic free-head admission and actual ResetX producer ownership
+
+The checked lazy graphics/compute publishers now perform the actual
+tagged free-head CAS under the live synthetic allocator's registration
+and owner locks. The callback revalidates the slot class, COM identity,
+current/completed serial and next index against the sampled tagged head.
+Contention retries the original head; unchanged-head identity corruption
+refuses. No successful CAS can be repeated or treated as ordinary
+contention. A one-use producer obligation is created only after the real
+CAS, and remains live after the mutexes are released.
+
+Both checked cache paths (0x2474BE0 and 0x2474C50) invoke 0x2474CC0,
+which synchronously calls the newer list ResetX slot at +0x458 with the
+actual allocator from the original slot. The reservation may be consumed
+only by ResetX on its originating thread, once; ordinary Reset/list
+creation, competing producers, allocator Reset, and submission cannot
+inherit or bypass it. The thin and direct list implementations share
+this contract. The producer verifies that the actual returned list owns
+the reserved recording, then holds the obligation until the exact chain
+stamp is captured and published. Losing that obligation poisons the
+allocator without rollback of the real head or fabricated free credit.
+B151's owner-locked retirement/publication remains in effect.
+
+The original close path 0x57300 clears L+8 only when the last list's
+node is not the current bump node (or the list was absent); the same-node
+case retains the slot for a later recording. Host quiescence therefore
+does not establish that the context released its allocator. The embedded
+cache credit helper 0x2474CA0 dispatches to 0x2474CF0/0x2474E20; its
+pressure path can reach the original close/scheduler machinery before
+ResetX. There is no new forced-close or credit-wake implementation.
+All-busy continuation for retained/open contexts and the full
+outer-lock/wait ownership contract remain unproved; the strict pressure
+gate stays closed. Independent linked-node landing remains the existing
+checked progress path. No writable-section paths were changed in B153.

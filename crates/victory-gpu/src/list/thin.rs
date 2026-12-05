@@ -740,10 +740,13 @@ extern "system" fn list_close(this: This) -> HRESULT {
     S_OK
 }
 extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HRESULT {
+    list_reset_impl(this, allocator, pipeline, false)
+}
+fn list_reset_impl(this: This, allocator: This, pipeline: This, reset_x: bool) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
     }
-    let Ok(recording) = super::allocator_recording(allocator) else { return E_INVALIDARG };
+    let Ok(recording) = super::allocator_recording_for_reset(allocator, reset_x) else { return E_INVALIDARG };
     let list = unsafe { &*this.cast::<List>() };
     let translation = recording.as_ref().map(|r| r.translating());
     let old = std::mem::replace(&mut *list.allocator_recording.lock().unwrap_or_else(|e| e.into_inner()), recording);
@@ -757,7 +760,7 @@ extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HR
     S_OK
 }
 extern "system" fn list_reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
-    list_reset(this, allocator, pipeline)
+    list_reset_impl(this, allocator, pipeline, true)
 }
 extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
     let align = usize::try_from(alignment).unwrap_or(0).max(16);

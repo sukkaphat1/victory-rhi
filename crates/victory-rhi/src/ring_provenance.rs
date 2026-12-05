@@ -655,14 +655,14 @@ unsafe fn lazy_after(l: usize) {
     let Ok(lifetime) = pool_lifetime().try_read() else {
         return;
     };
-    unsafe { lazy_after_locked(l, &lifetime) }
+    let _ = unsafe { lazy_after_locked(l, &lifetime, None) };
 }
-unsafe fn lazy_after_locked(l: usize, lifetime: &PoolLifetime) {
+unsafe fn lazy_after_locked(l: usize, lifetime: &PoolLifetime, expected: Option<&AllocatorEpoch>) -> bool {
     let base = BASE.load(Relaxed);
     let allocator = unsafe { get(l + 8) };
     let at = unsafe { get(l + 0x10) };
     let Some(node) = (unsafe { node_at(base, at) }) else {
-        return;
+        return false;
     };
     let stamp = (|| {
         let head = unsafe { get(at + 0x48) };
@@ -682,6 +682,7 @@ unsafe fn lazy_after_locked(l: usize, lifetime: &PoolLifetime) {
             || com != again.com
             || pool != again.pool
             || !epoch.same_epoch(&again.epoch)
+            || expected.is_some_and(|expected| !expected.same_epoch(&epoch))
             || unsafe { get(l + 0x10) } != at
             || unsafe { get(at + 0x48) } != head
             || unsafe { node_at(base, at) } != Some(node)
@@ -696,7 +697,19 @@ unsafe fn lazy_after_locked(l: usize, lifetime: &PoolLifetime) {
             pool,
         })
     })();
-    publish(node, stamp, false);
+    if expected.is_none() {
+        let captured = stamp.is_some();
+        publish(node, stamp, false);
+        return captured;
+    }
+    // Strict producer still owns its logical reservation. Do not block
+    // on a ledger potentially used by a caller holding other title locks.
+    let Ok(mut ledger) = ledger().try_lock() else { return false; };
+    if stamp.is_none() { return false; }
+    ledger.publish(node, stamp, false);
+    let complete = ledger.0.get(&node.at).is_some_and(|chain| chain.node == node && chain.complete);
+    if complete { CAPTURED.fetch_add(1, Relaxed); }
+    complete
 }
 
 type Original = unsafe extern "win64" fn(usize) -> usize;

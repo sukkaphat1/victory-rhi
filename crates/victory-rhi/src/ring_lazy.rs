@@ -48,14 +48,32 @@ enum Pop<T> {
     Contended,
 }
 
+enum Claim<T> {
+    Reserved(T),
+    Refused,
+    Contended,
+}
+
 /// Read only indices within the live count. The original low dword is
 /// the next index and the high dword increments on a successful pop.
 /// Re-read the exact head on every failed CAS or stale observation.
+#[cfg(test)]
 fn tagged_pop<T>(
     head: &AtomicU64,
     count: usize,
-    mut read: impl FnMut(usize) -> Option<(u32, T)>,
+    read: impl FnMut(usize) -> Option<(u32, T)>,
 ) -> Pop<T> {
+    tagged_pop_with(head, count, read, |value, commit| {
+        if commit() { Claim::Reserved(value) } else { Claim::Contended }
+    })
+}
+
+fn tagged_pop_with<T, U>(
+    head: &AtomicU64,
+    count: usize,
+    mut read: impl FnMut(usize) -> Option<(u32, T)>,
+    mut claim: impl FnMut(T, &mut dyn FnMut() -> bool) -> Claim<U>,
+) -> Pop<U> {
     for _ in 0..128 {
         let old = head.load(Acquire);
         match classify_head(old, count) {
@@ -73,8 +91,22 @@ fn tagged_pop<T>(
             return Pop::Refused;
         };
         let new = ((old & 0xffffffff00000000) | u64::from(next)).wrapping_add(1u64 << 32);
-        if head.compare_exchange(old, new, AcqRel, Acquire).is_ok() {
-            return Pop::Reserved(value);
+        let mut attempted = false;
+        let mut committed = false;
+        let result = claim(value, &mut || {
+            if attempted { return false; }
+            attempted = true;
+            committed = head.compare_exchange(old, new, AcqRel, Acquire).is_ok();
+            committed
+        });
+        match result {
+            Claim::Reserved(value) if committed => return Pop::Reserved(value),
+            Claim::Reserved(_) => return Pop::Refused,
+            // A successful CAS is irrevocable; never retry or return
+            // an apparent ordinary contention after an ownership transfer.
+            _ if committed => return Pop::Refused,
+            Claim::Refused if head.load(Acquire) == old => return Pop::Refused,
+            Claim::Refused | Claim::Contended => continue,
         }
     }
     Pop::Contended
@@ -90,13 +122,25 @@ struct Reservation {
 /// Caller owns the live pool lifetime read guard. A current serial
 /// exactly one beyond completed is necessary, not sufficient; only a
 /// registered quiescent synthetic allocator can enter the new epoch.
+#[cfg(test)]
 unsafe fn pop_slot(
     pool: PoolIdentity,
     head_at: usize,
     idle: impl Fn(usize) -> bool,
 ) -> Pop<Reservation> {
+    unsafe { pop_slot_with(pool, head_at, |reservation, commit| {
+        if !idle(reservation.com) { return Claim::Refused; }
+        if commit() { Claim::Reserved(reservation) } else { Claim::Contended }
+    }) }
+}
+
+unsafe fn pop_slot_with<T>(
+    pool: PoolIdentity,
+    head_at: usize,
+    mut claim: impl FnMut(Reservation, &mut dyn FnMut() -> bool) -> Claim<T>,
+) -> Pop<T> {
     let head = unsafe { &*(head_at as *const AtomicU64) };
-    tagged_pop(head, pool.count, |index| unsafe {
+    tagged_pop_with(head, pool.count, |index| unsafe {
         let at = pool.start.checked_add(index.checked_mul(SLOT_STRIDE)?)?;
         let slot = Slot::of(pool.start, pool.count, head_at, at, pool.class)?;
         let current = slot.current();
@@ -104,18 +148,35 @@ unsafe fn pop_slot(
             return None;
         }
         let com = get(at);
-        if com == 0 || !idle(com) {
+        if com == 0 {
             return None;
         }
         let next = (&*((at + 0x2c) as *const AtomicU32)).load(Acquire);
         Some((
             next,
-            Reservation {
+            (Reservation {
                 at,
                 com,
                 serial: current,
-            },
+            }, next),
         ))
+    }, |(reservation, next), commit| unsafe {
+        // Revalidate the original slot identity inside the actual host
+        // owner admission transaction, immediately before the head CAS.
+        let Some(slot) = Slot::of(pool.start, pool.count, head_at, reservation.at, pool.class) else {
+            return Claim::Refused;
+        };
+        let mut identity_changed = false;
+        let result = claim(reservation, &mut || {
+            identity_changed = !(get(slot.at) == reservation.com
+                && slot.current() == reservation.serial
+                && slot.completed().wrapping_add(1) == reservation.serial
+                && (&*((reservation.at + 0x2c) as *const AtomicU32)).load(Acquire) == next);
+            !identity_changed && commit()
+        });
+        // If the tagged head also changed, the outer loop will reread it.
+        // Otherwise a changed identity/link is corruption, not contention.
+        if identity_changed { Claim::Refused } else { result }
     })
 }
 
@@ -125,19 +186,23 @@ unsafe fn pop_slot(
 fn acquire(
     base: usize,
     class: PoolClass,
-) -> Option<(RwLockReadGuard<'static, PoolLifetime>, Reservation)> {
+) -> Option<(RwLockReadGuard<'static, PoolLifetime>, Reservation, victory_gpu::list::AllocatorProducer)> {
     let mut contention = 0;
     loop {
         let lease = pool_lifetime().try_read().ok()?;
         let pool = unsafe { live_pool(base, &lease, class) }?;
         match unsafe {
-            pop_slot(
+            pop_slot_with(
                 pool,
                 base + class.head(),
-                victory_gpu::list::allocator_pool_idle,
+                |reservation, commit| match victory_gpu::list::reserve_allocator_pool(reservation.com, commit) {
+                    victory_gpu::list::AllocatorPoolClaim::Reserved(producer) => Claim::Reserved((reservation, producer)),
+                    victory_gpu::list::AllocatorPoolClaim::Contended => Claim::Contended,
+                    victory_gpu::list::AllocatorPoolClaim::Refused => Claim::Refused,
+                },
             )
         } {
-            Pop::Reserved(res) => return Some((lease, res)),
+            Pop::Reserved((res, producer)) => return Some((lease, res, producer)),
             Pop::Refused => return None,
             Pop::Contended => {
                 drop(lease);
@@ -231,7 +296,7 @@ pub(super) unsafe fn create(l: usize, compute: bool) -> usize {
         if previous == record || (previous != 0 && !node.record(previous)) {
             fault("invalid previous chain head");
         }
-        let (lease, res) =
+        let (lease, res, producer) =
             acquire(base, class).unwrap_or_else(|| fault("no provably available allocator slot"));
         // No original replay past the real ring allocation or slot pop.
         // Initialize the entire record before exposing its head.
@@ -271,6 +336,8 @@ pub(super) unsafe fn create(l: usize, compute: bool) -> usize {
         if list == 0 {
             fault("original cache returned null list");
         }
+        let epoch = producer.recording_epoch(list)
+            .unwrap_or_else(|| fault("original cache did not consume the reserved allocator through exact list ResetX"));
         write(l + 0x50, entry);
         write(l + 0x48, list);
         let sideband: unsafe extern "win64" fn(usize) -> usize =
@@ -289,7 +356,9 @@ pub(super) unsafe fn create(l: usize, compute: bool) -> usize {
         let result = finish(ctx);
         // Record provenance only after the actual list/reset exists.
         // The lease protects the allocator array until this finishes.
-        lazy_after_locked(l, &lease);
+        if !lazy_after_locked(l, &lease, Some(&epoch)) || !producer.finish(list) {
+            fault("reserved allocator producer lost before exact chain publication");
+        }
         result
     }
 }
@@ -298,6 +367,67 @@ pub(super) unsafe fn create(l: usize, compute: bool) -> usize {
 mod tests {
     use super::*;
     use std::sync::Barrier;
+
+    #[test]
+    fn b153_tagged_claim_refusal_and_failed_cas_never_transfer_slot() {
+        let head = AtomicU64::new(0x100000000);
+        assert_eq!(tagged_pop_with(&head, 1, |_| Some((1, 42)), |_, _| Claim::<usize>::Refused), Pop::Refused);
+        assert_eq!(head.load(Acquire), 0x100000000);
+        assert_eq!(tagged_pop_with(&head, 1, |_| Some((1, 42)), |_, _| Claim::Reserved(42)), Pop::Refused);
+        assert_eq!(head.load(Acquire), 0x100000000);
+        // The original head changed before the owner transaction's CAS.
+        assert_eq!(tagged_pop_with(&head, 1, |_| Some((1, 42)), |_, commit| {
+            head.store(0x200000001, Release);
+            assert!(!commit());
+            Claim::<usize>::Contended
+        }), Pop::Empty);
+        assert_eq!(head.load(Acquire), 0x200000001);
+    }
+
+    #[test]
+    fn b153_successful_tagged_claim_cannot_retry_or_fake_second_slot() {
+        let head = AtomicU64::new(0x100000000);
+        let mut claims = 0;
+        assert_eq!(tagged_pop_with(&head, 2, |_| Some((1, 42)), |value, commit| {
+            claims += 1;
+            assert!(commit());
+            assert!(!commit());
+            Claim::Reserved(value)
+        }), Pop::Reserved(42));
+        assert_eq!(claims, 1);
+        assert_eq!(head.load(Acquire), 0x200000001);
+        // A claim reporting refusal after CAS is terminal, not a retry.
+        assert_eq!(tagged_pop_with(&head, 2, |_| Some((2, 43)), |_, commit| {
+            claims += 1;
+            assert!(commit());
+            Claim::<usize>::Contended
+        }), Pop::Refused);
+        assert_eq!(claims, 2);
+        assert_eq!(head.load(Acquire), 0x300000002);
+    }
+
+    #[test]
+    fn b153_free_slot_link_revalidated_inside_admission_transaction() {
+        let mut slots = [[0u64; 6]; 2];
+        slots[0][0] = 0x1234;
+        slots[0][1] = 1;
+        slots[0][5] = 1u64 << 32;
+        let pool = PoolIdentity {
+            class: PoolClass::Graphics, start: slots.as_mut_ptr() as usize, count: 2, generation: 1,
+        };
+        let head = AtomicU64::new(0x100000000);
+        let result = unsafe {
+            pop_slot_with(pool, &head as *const _ as usize, |reservation, commit| {
+                // An unexpected mutation with the same tagged head cannot
+                // authorize a new read of a corrupt free-list link.
+                (&*((reservation.at + 0x2c) as *const AtomicU32)).store(2, Release);
+                assert!(!commit());
+                Claim::<Reservation>::Contended
+            })
+        };
+        assert_eq!(result, Pop::Refused);
+        assert_eq!(head.load(Acquire), 0x100000000);
+    }
 
     #[test]
     fn acquire46_two_threads_cannot_reserve_same_slot() {

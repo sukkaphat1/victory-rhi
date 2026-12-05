@@ -25,7 +25,7 @@ pub mod fixed;
 #[cfg(windows)]
 mod enhanced;
 mod allocator_completion;
-pub use allocator_completion::{AllocatorEpoch, AllocatorLandingWait};
+pub use allocator_completion::{AllocatorEpoch, AllocatorLandingWait, AllocatorPoolClaim, AllocatorProducer};
 
 /// Capture only a registered synthetic list whose actual allocator
 /// association matches the supplied COM allocator. No title-memory reads.
@@ -44,6 +44,13 @@ pub fn allocator_completion_enabled() -> bool {
 /// free-pool pop. The caller must still reserve the slot atomically.
 pub fn allocator_pool_idle(allocator: usize) -> bool {
     allocator_completion::enabled() && allocator_completion::pool_idle(allocator)
+}
+
+/// The exact free-head CAS runs inside the current owner admission lock;
+/// only a successful CAS creates a producer obligation.
+pub fn reserve_allocator_pool(allocator: usize, claim: impl FnOnce() -> bool) -> AllocatorPoolClaim {
+    if !allocator_completion::enabled() { return AllocatorPoolClaim::Refused; }
+    allocator_completion::reserve_pool(allocator, claim)
 }
 
 pub(crate) type AllocatorTicket = std::sync::Arc<allocator_completion::Ticket>;
@@ -1508,8 +1515,12 @@ extern "system" fn allocator_reset(this: This) -> HRESULT {
 }
 
 fn allocator_recording(allocator: This) -> Result<Option<allocator_completion::Recording>, ()> {
+    allocator_recording_for_reset(allocator, false)
+}
+
+fn allocator_recording_for_reset(allocator: This, reset_x: bool) -> Result<Option<allocator_completion::Recording>, ()> {
     if !allocator_completion::enabled() { return Ok(None); }
-    allocator_completion::lookup(allocator as usize).map(|owner| Some(owner.begin())).ok_or(())
+    allocator_completion::lookup(allocator as usize).and_then(|owner| owner.begin_checked(reset_x)).map(Some).ok_or(())
 }
 
 fn close_allocator(list: &List) {
@@ -2914,7 +2925,9 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
 extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
-    reset(this, allocator, pipeline)
+    if allocator.is_null() { return E_INVALIDARG; }
+    let Ok(recording) = allocator_recording_for_reset(allocator, true) else { return E_INVALIDARG };
+    reset_recording(this, recording, pipeline)
 }
 
 #[cfg(windows)]
