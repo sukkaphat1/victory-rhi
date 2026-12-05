@@ -214,7 +214,7 @@ def summarize(text, bounds):
         result[flag] = rows[0][flag]
         if any(w[flag] != result[flag] for w in rows):
             raise ValueError("admission state changed: " + flag)
-    for flag in ("sparse_active", "sparse_copy_ready"):
+    for flag in ("sparse_active", "sparse_copy_ready", "readback_reuse_enabled"):
         if all(flag in w for w in rows):
             result[flag] = rows[0][flag]
             if any(w[flag] != result[flag] for w in rows):
@@ -226,7 +226,7 @@ def summarize(text, bounds):
                   "mirrorless_entries", "texture_pool_block_bytes", "staging_pool_block_bytes",
                   "private_card_cpu_commit_bytes", "private_card_cpu_reserved_bytes",
                   "private_card_cpu_metadata_bytes", "private_card_cpu_compressed_bytes", "logical_send_live_bytes",
-                  "logical_send_spare_bytes", "send_spare_limit_bytes"):
+                  "logical_send_spare_bytes", "send_spare_limit_bytes", "logical_readback_idle_charge_bytes"):
         if all(field in w for w in rows):
             result[field + "_max"] = max(w[field] for w in rows)
             result[field + "_mean"] = statistics.mean(w[field] for w in rows)
@@ -269,6 +269,8 @@ def summarize(text, bounds):
         "ahead_completed_payload_total", "unmeasured_copy_boxes_total",
         "mirrorless_prepared_bytes_total",
         "private_card_cpu_reclaimed_bytes_total", "private_card_cpu_restored_bytes_total",
+        "readback_reuse_hits_total", "readback_native_allocations_total",
+        "readback_idle_trimmed_charge_bytes_total",
     ):
         deltas, elapsed_ns = [], 0
         for i, w in selected:
@@ -281,7 +283,9 @@ def summarize(text, bounds):
             elapsed_ns += w["elapsed_ns"]
         if elapsed_ns:
             result[field.replace("_total", "")] = sum(deltas)
-            if field != "unmeasured_copy_boxes_total":
+            if field in ("readback_reuse_hits_total", "readback_native_allocations_total"):
+                result[field.replace("_total", "_per_second")] = sum(deltas) / (elapsed_ns / 1e9)
+            elif field != "unmeasured_copy_boxes_total":
                 result[field.replace("_total", "_MiB_per_second")] = sum(deltas) / (1 << 20) / (elapsed_ns / 1e9)
     return result
 

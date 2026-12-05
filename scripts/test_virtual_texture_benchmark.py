@@ -57,6 +57,24 @@ class BenchmarkTests(unittest.TestCase):
                          [window(100, total=1048576)])
         self.assertNotIn("reserved_submitted_bytes", summarize(data, (1, 100)))
 
+    def test_readback_reuse_requires_observed_hits_and_separate_idle_charge(self):
+        data = "\n".join([sample(i, 10_000_000) for i in range(1, 301)] + [
+            window(100) + " readback_reuse_enabled=true logical_readback_idle_charge_bytes=65536 readback_reuse_hits_total=3 readback_native_allocations_total=7 readback_idle_trimmed_charge_bytes_total=0",
+            window(200) + " readback_reuse_enabled=true logical_readback_idle_charge_bytes=131072 readback_reuse_hits_total=9 readback_native_allocations_total=8 readback_idle_trimmed_charge_bytes_total=65536",
+            window(300) + " readback_reuse_enabled=true logical_readback_idle_charge_bytes=0 readback_reuse_hits_total=12 readback_native_allocations_total=10 readback_idle_trimmed_charge_bytes_total=196608",
+        ])
+        result = summarize(data, (101, 299))
+        self.assertTrue(result["readback_reuse_enabled"])
+        self.assertEqual(result["readback_reuse_hits"], 6)
+        self.assertEqual(result["readback_native_allocations"], 1)
+        self.assertEqual(result["readback_reuse_hits_per_second"], 6)
+        self.assertEqual(result["logical_readback_idle_charge_bytes_max"], 131072)
+        self.assertEqual(result["readback_idle_trimmed_charge_bytes"], 65536)
+        self.assertNotIn("readback_reuse_hits_MiB_per_second", result)
+        self.assertNotIn("readback_reuse_hits", summarize(data, (1, 100)))
+        with self.assertRaises(ValueError):
+            summarize(data.replace("readback_reuse_hits_total=9", "readback_reuse_hits_total=2"), (101, 299))
+
     def test_sparse_comparison_requires_actual_residency_not_a_switch(self):
         common = dict(virtual_policy=True, sparse_admission_ready=True, sparse_copy_ready=True)
         baseline = dict(common, sparse_requested=False, sparse_active=False,

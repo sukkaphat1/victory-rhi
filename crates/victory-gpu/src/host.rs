@@ -12342,6 +12342,9 @@ impl Meter {
             let [logical_mirrorless_bytes, mirrorless_entries, mirrorless_prepared_bytes_total] = crate::texture::mirrorless_stats();
             let [private_card_cpu_reclaimed_bytes_total, private_card_cpu_restored_bytes_total, private_card_cpu_metadata_bytes] = crate::shadow::private_card_cpu_reclaim_stats();
             let [logical_send_live_bytes, logical_send_spare_bytes, send_spare_limit_bytes] = send::memory_stats();
+            let [logical_readback_idle_charge_bytes, readback_reuse_hits_total,
+                readback_native_allocations_total, readback_idle_trimmed_charge_bytes_total] =
+                crate::texback::reuse_stats();
             let [texture_pool_mib, staging_pool_mib] = crate::pool::memory();
             let tile_pool = crate::tiles::pool_memory_snapshot();
             let [tile_pool_capacity_bytes, tile_pool_live_bytes, tile_pool_pending_bytes, tile_pool_free_bytes] =
@@ -12381,6 +12384,9 @@ impl Meter {
                 private_card_cpu_metadata_bytes,
                 private_card_cpu_compressed_bytes = crate::shadow::private_card_cpu_compressed_bytes(),
                 logical_send_live_bytes, logical_send_spare_bytes, send_spare_limit_bytes,
+                readback_reuse_enabled = crate::texback::reuse_readbacks(),
+                logical_readback_idle_charge_bytes, readback_reuse_hits_total,
+                readback_native_allocations_total, readback_idle_trimmed_charge_bytes_total,
                 logical_mirrorless_bytes, mirrorless_entries, mirrorless_prepared_bytes_total,
                 texture_pool_block_bytes = texture_pool_mib << 20,
                 staging_pool_block_bytes = staging_pool_mib << 20,

@@ -891,3 +891,11 @@ preservation and source ownership are unchanged. CPU tests cover exact
 device/width matching, bounded accounting, overflow and refusal.
 No physical D3D12 validation or benchmark claim; general small pitched
 readbacks and split-lock tile publication remain unchanged.
+
+The presentation-window diagnostics record the reuse switch, successful
+cache hits and new native allocations, logical idle charge and cumulative
+trimmed idle charge. The benchmark parser differences counters only when
+a preceding observation exists; it reports allocation/hit counts as
+counts, not traffic bytes. A configured switch without observed hits is
+not evidence that reuse occurred. Idle charge is not summed with DXGI or
+process commitment.

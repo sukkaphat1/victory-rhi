@@ -199,6 +199,16 @@ impl<T> IdleReadbacks<T> {
 // resource widths avoid growing the allocation merely to fit a bucket.
 type IdleBuffer = (ID3D12Device, ID3D12Resource);
 static IDLE_READBACKS: Mutex<IdleReadbacks<IdleBuffer>> = Mutex::new(IdleReadbacks::new());
+static REUSE_HITS: AtomicU64 = AtomicU64::new(0);
+static NATIVE_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+static TRIMMED_CHARGE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn reuse_stats() -> [u64; 4] {
+    let idle = IDLE_READBACKS.lock().unwrap_or_else(|e| e.into_inner()).charged;
+    [idle, REUSE_HITS.load(Ordering::Relaxed), NATIVE_ALLOCATIONS.load(Ordering::Relaxed),
+        TRIMMED_CHARGE.load(Ordering::Relaxed)]
+}
 
 fn idle_blocked() -> bool {
     crate::residency::pressured() || crate::tiles::optional_allocation_paused()
@@ -214,7 +224,10 @@ pub(crate) fn trim_idle_readbacks() -> u64 {
     if !reuse_readbacks() { return 0; }
     let (retired, charge) = IDLE_READBACKS.lock().unwrap_or_else(|e| e.into_inner()).detach();
     drop(retired);
-    if charge != 0 { crate::residency::note_host_commit_changed(); }
+    if charge != 0 {
+        TRIMMED_CHARGE.fetch_add(charge, Ordering::Relaxed);
+        crate::residency::note_host_commit_changed();
+    }
     charge
 }
 
@@ -226,10 +239,13 @@ fn take_readback(host: &crate::host::Host, width: u64) -> Option<ID3D12Resource>
             .take(host.device.as_raw() as usize, width);
         if idle_blocked() { trim_idle_readbacks(); }
         if let Some((_device, buffer)) = reused {
+            REUSE_HITS.fetch_add(1, Ordering::Relaxed);
             return Some(buffer);
         }
     }
-    host.read_back_buffer(width)
+    let buffer = host.read_back_buffer(width)?;
+    NATIVE_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+    Some(buffer)
 }
 
 /// Called only once the owning recording has successfully reset and can
