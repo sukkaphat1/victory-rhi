@@ -29,11 +29,15 @@ impl Submission {
         let slot = (u64::from(self.first) + u64::from(ordinal)) % u64::from(self.capacity);
         self.packets.checked_add((slot as usize).checked_mul(PACKET_BYTES)?)
     }
-    fn consumer_supported(self, base: usize) -> bool {
+    pub(super) fn consumer_supported(self, base: usize) -> bool {
         // The close-ring and the two directly submitted, single-packet
         // producers use separate ownership protocols. Do not infer an
         // arbitrary address's lifetime from a readable memory region.
-        if self.queue == 0 { return self.kind == 0xff; }
+        if self.queue == 0 {
+            return self.kind == 0xff && self.packets == 0 && self.capacity == 0
+                && self.first == 0 && self.count == 1 && self.credits == 0
+                && self.fence == 0 && self.fence_argument == 0 && self.serial == u64::MAX;
+        }
         if self.supported(base) { return true; }
         if self.capacity != 1 || self.first != 0 || self.count != 1 || self.kind != 0 {
             return false;
@@ -73,14 +77,22 @@ fn supported_packets(host: &impl Receiver, args: Submission, base: usize) -> boo
         if args.packets == base+FRAME_PACKET && kind != 3 { return false; }
         match kind {
             0 => {
+                if host.word(at+8)==0 || host.word(at+0x18)==0 || host.word(at+0x10)==0 {
+                    return false;
+                }
                 if host.byte(at+0x28)&1 != 0 { pending = 0; }
                 pending += 1;
                 if pending == MAX_LISTS { pending = 0; }
             }
-            // The original retry branch can revisit a stamped type-1
-            // packet after flushing a prior batch. Its callback idempotence
-            // is not established; keep that entire record on the original.
+            // The normal type-1 producer sets a null list/owner. The
+            // non-null form comes from the failed-Close conversion, which
+            // sets the all-ones serial. Both renderer Close entrypoints
+            // seal successfully or stop; a failed-Close record from any
+            // other implementation remains on the original failure path
+            // if the stamped retry would invoke its callback twice.
             1 => {
+                if host.word(at+8)!=0 && (host.word(at+0x20)!=u64::MAX
+                    || host.word(at+0x18)==0 || host.word(at+0x10)==0) { return false; }
                 if host.byte(at+0x28)&1 != 0 {
                     if pending != 0 && host.word(at+8)!=0 { return false; }
                     pending = 0;
@@ -110,10 +122,19 @@ fn receive(host: &mut impl Receiver, base: usize) -> Receive {
         return Receive::Invalid;
     }
     let args=host.slot(next);
+    // The ready credit and unadvanced head protect the slot, and the
+    // separate range credits protect its packet bytes. The single consumer
+    // can validate up to 255 packets without holding the producer lock.
+    host.unlock();
     if !supported_packets(host,args,base) {
-        host.unlock();
         host.credit(base+READY,1);
         return Receive::Original;
+    }
+    host.lock();
+    let count=host.dword(base+COUNT);
+    if count==0 || count>SLOTS || host.dword(base+HEAD)!=head || host.slot(next)!=args {
+        host.unlock();
+        return Receive::Invalid;
     }
     host.put_dword(base+HEAD,next);
     host.put_dword(base+COUNT,count-1);
@@ -372,6 +393,7 @@ mod tests {
             self.put_byte(p,kind);self.put_byte(p+0x28,stamp);
             self.put_word(p+8,10+i as u64);self.put_word(p+0x18,20+i as u64);
             self.put_word(p+0x10,30+i as u64);
+            if kind==1 { self.put_word(p+0x20,u64::MAX); }
         }
     }
     impl Memory for Fake {
@@ -404,7 +426,7 @@ mod tests {
         let Receive::Record(args)=receive(&mut f,0) else {panic!("not admitted")};
         assert_eq!(f.dword(HEAD),0);assert_eq!(f.dword(COUNT),0);
         consume(&mut f,args);
-        let expected=[("claim",1),("lock",0),("unlock",0),("free",1),("execute",10),("retire",20),
+        let expected=[("claim",1),("lock",0),("unlock",0),("lock",0),("unlock",0),("free",1),("execute",10),("retire",20),
             ("marker",2),("retire",22),("execute",11),("retire",21),("special",3),
             ("execute",14),("retire",24),("packet",5),("signal",17),("serial",17)];
         let got:Vec<_>=f.events.iter().map(|(name,value)| {
@@ -435,9 +457,30 @@ mod tests {
         let frame=Submission::new(9,0,FRAME_PACKET,1,0,1,0,0,0,0);
         let mut f=Fake::new(frame);f.packet(0,3,0);
         assert!(supported_packets(&f,frame,0));
-        let stop=Submission::new(0,255,0,0,0,1,0,0,0,0);
+        let stop=Submission::new(0,255,0,0,0,1,0,0,0,u64::MAX);
         f.record=stop;f.put_dword(HEAD,7);f.put_dword(COUNT,1);
         assert!(matches!(receive(&mut f,0),Receive::Record(s) if s.queue==0));
         assert_eq!(f.events.last(),Some(&(format!("credit:{FREE}"),1)));
+    }
+    #[test]
+    fn consumer_marker_only_retry_and_direct_producer_contracts() {
+        let mut f=Fake::new(record(3));
+        f.packet(0,0,0); f.packet(1,1,1); f.packet(2,0,0);
+        let marker=f.record.packet(1).unwrap();
+        f.put_word(marker+8,0); f.put_word(marker+0x18,0); f.put_word(marker+0x20,0);
+        assert!(supported_packets(&f,f.record,0));
+        let args=f.record;
+        consume(&mut f,args);
+        assert_eq!(f.events.iter().filter(|(name,_)|name=="retire").count(),2);
+        assert_eq!(f.events.iter().filter(|(name,_)|name=="marker").count(),1);
+        f.put_word(marker+8,11);
+        assert!(!supported_packets(&f,f.record,0));
+        let mut stop=Submission::new(0,255,0,0,0,1,0,0,0,u64::MAX);
+        assert!(stop.consumer_supported(0));
+        stop.serial=0; assert!(!stop.consumer_supported(0));
+        let frame=Submission::new(9,0,FRAME_PACKET,1,0,1,0,0,0,0);
+        assert!(frame.consumer_supported(0));
+        let present=Submission::new(9,0,PRESENT_PACKET,1,0,1,PRESENT_CREDIT,12,PRESENT_RECEIPT,4);
+        assert!(present.consumer_supported(0));
     }
 }

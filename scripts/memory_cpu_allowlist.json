@@ -430,13 +430,16 @@
                       "tracker_dispatch::tests::dispatcher_nested_skip_and_callback_overflow_use_original_helpers",
                       "tracker_dispatch::tests::dispatcher_credit_loss_requires_real_wait_not_fabricated_slot",
                       "tracker_dispatch::tests::dispatcher_index_chain_and_empty_packet_callback_flush",
+                      "tracker_dispatch::producer::tests::packet_producer_transfers_all_pending_heads_and_empty_tails",
+                      "tracker_dispatch::producer::tests::packet_producer_slow_reservation_and_pre_mutation_refusal",
                       "tracker_submit::tests::drain_wrapped_range_fence_and_callbacks",
                       "tracker_submit::tests::empty_drain_keeps_pending_and_no_fabricated_submission",
                       "tracker_submit::tests::drain_without_fence_preserves_serial_and_transfers_only_range",
                       "tracker_submit::tests::producer_claims_then_publishes_under_lock_and_signals_after_unlock",
                       "tracker_submit::consumer::tests::consumer_wrap_retirement_and_distinct_credits",
                       "tracker_submit::consumer::tests::consumer_handoff_restores_ready_without_popping_or_replaying",
-                      "tracker_submit::consumer::tests::consumer_direct_frame_present_and_shutdown_contracts"
+                      "tracker_submit::consumer::tests::consumer_direct_frame_present_and_shutdown_contracts",
+                      "tracker_submit::consumer::tests::consumer_marker_only_retry_and_direct_producer_contracts"
                   ]
     },
     {

@@ -8,6 +8,7 @@ use super::{
     tramp::{Jump, ShadowSite},
 };
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Relaxed, SeqCst}};
+mod producer;
 
 const ENTRY: usize = 0x2a42d0;
 const RING: usize = 0x75e0e98;
@@ -344,9 +345,16 @@ pub(super) fn install(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
 #[cfg(feature = "diagnostics")]
 pub(super) fn summary() -> Option<String> {
     DISPATCH.stats.installed.load(Relaxed).then(|| format!(
-        "TRACK_DISPATCH replaced={} fallback={}",
-        DISPATCH.stats.matches.load(Relaxed), DISPATCH.stats.skipped.load(Relaxed)))
+        "TRACK_DISPATCH replaced={} fallback={}; packet producer installed={} replaced={} fallback={}",
+        DISPATCH.stats.matches.load(Relaxed), DISPATCH.stats.skipped.load(Relaxed),
+        producer::PRODUCER.stats.installed.load(Relaxed), producer::PRODUCER.stats.matches.load(Relaxed),
+        producer::PRODUCER.stats.skipped.load(Relaxed)))
 }
+
+// The ring lazy publisher verifies the original sideband helper's bytes.
+// Install its coordinated replacement after all original fingerprints have
+// been checked, before any title thread starts.
+pub(super) fn install_producer(base:usize,size:usize) { producer::install(base,size); }
 
 #[cfg(test)]
 mod tests {

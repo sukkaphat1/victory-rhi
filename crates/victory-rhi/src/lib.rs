@@ -212,6 +212,7 @@ pub fn install_hooks(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
     batch2::install(base, size);
     batch3::install(base, size, tls);
     batch4::install(base, size);
+    tracker_dispatch::install_producer(base, size);
 }
 
 /// The summary line of the hooks that are installed (one INFO line; nothing when none is). Registered with

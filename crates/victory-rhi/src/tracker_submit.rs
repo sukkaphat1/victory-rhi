@@ -1,6 +1,5 @@
-//! The original close-ring drain and submit-thread enqueue. The original
-//! submit consumer still owns execution and the exact packet-retirement
-//! callbacks. A producer credit is not a GPU completion.
+//! The original close-ring drain and submit-thread enqueue/consumer.
+//! A producer credit is not a GPU completion.
 use super::{
     Mode, Site, StaticTlsInfo, ring_outer::fingerprint, shadow::{self, Shadow},
     tracker_close::{read, writable}, tracker_dispatch::wait_fingerprint,
@@ -263,7 +262,7 @@ extern "win64" fn enqueue_entry(queue:usize,kind:u32,packets:usize,capacity:u32,
     let base=BASE.load(Relaxed);
     let args=Submission::new(queue,kind,packets,capacity,first,count,credits,fence,arg,serial);
     ENQUEUE.stats.calls.fetch_add(1,Relaxed);
-    if kind>255 || !args.supported(base) || !writable(base+SUBMIT,0x1b40) {
+    if kind>255 || !args.consumer_supported(base) || !writable(base+SUBMIT,0x1b40) {
         ENQUEUE.stats.skip();
         let f:SubmitFn=unsafe { std::mem::transmute(ENQUEUE.original()) };
         f(queue,kind,packets,capacity,first,count,credits,fence,arg,serial);
