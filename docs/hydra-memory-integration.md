@@ -724,3 +724,18 @@ the original small-capture cap and avoid churn at comparable sizes.
 Scratch is still exclusively borrowed throughout each callback; drop
 invalidates cached commit samples and never discards authoritative title
 or restoration source bytes. No new feature gate or native execution.
+
+B159 also adapts Hydra's separation of idle pool ownership removal from
+native destruction (pinned 60d36c72792e60643b6905947444af4ea98c0c58,
+GPL-3.0-or-later, pool.rs reclaim_evicted and host/release.rs). Periodic
+budget and fence-completion sweeps detach only wholly free blocks under
+the original pool lock, preserving the age and actual submission fence
+proof. Destroy the moved owners synchronously after unlocking, without
+an asynchronous release backlog, guessed headroom or a new worker.
+Fallible scratch allocation failure falls back to the existing inline
+release rather than preventing relief. The nonlocal retirement paths
+invalidate OS commit samples after destruction. Allocation-path trim
+and mandatory emergency one-owner relief retain their original rules.
+The CPU test uses the actual sweep and a destructor that checks the
+pool lock is available; an unfinished return remains owned until its
+real watermark. Driver release latency and FPS remain unmeasured.

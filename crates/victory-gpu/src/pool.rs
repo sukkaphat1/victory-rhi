@@ -54,34 +54,26 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let staging_limit = staging_spares(limit, staging_kept(), pressure, crate::residency::critical_commit());
     STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
     let tick = now();
+    let finished = crate::host::submissions().1;
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
-    if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, limit, true);
-    }
-    if let Ok(mut pool) = STAGING.try_lock() {
-        pool.reclaim(tick, staging_limit, true);
-    }
+    try_sweep_pool(&TEXTURES, tick, finished, Some(limit), false);
+    try_sweep_pool(&STAGING, tick, finished, Some(staging_limit), true);
     if fence_reclaim() {
-        let finished = crate::host::submissions().1;
         crate::tiles::budget_tick(memory, pressure);
         crate::tiles::completed(finished);
     }
-    if native_uploads_on()
-        && let Ok(mut pool) = NATIVE_UPLOADS.try_lock()
-    {
-        pool.reclaim(tick, 0, true);
+    if native_uploads_on() {
+        try_sweep_pool(&NATIVE_UPLOADS, tick, finished, Some(0), true);
     }
-    if native_locals_on()
-        && let Ok(mut pool) = NATIVE_LOCALS.try_lock()
-    {
-        pool.reclaim(tick, 0, true);
+    if native_locals_on() {
+        try_sweep_pool(&NATIVE_LOCALS, tick, finished, Some(0), false);
     }
-    if native_title_on() && let Ok(mut pool) = NATIVE_TITLE.try_lock() {
-        pool.reclaim(tick, 0, true);
+    if native_title_on() {
+        try_sweep_pool(&NATIVE_TITLE, tick, finished, Some(0), true);
     }
-    if native_window_on() && let Ok(mut pool) = NATIVE_WINDOWS.try_lock() {
-        pool.reclaim(tick, 0, true);
+    if native_window_on() {
+        try_sweep_pool(&NATIVE_WINDOWS, tick, finished, Some(0), true);
     }
 }
 
@@ -100,28 +92,20 @@ pub(crate) fn completed(finished: u64) {
         return;
     }
     let now = now();
-    if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.completed_at(now, finished);
-    }
-    if let Ok(mut pool) = STAGING.try_lock() {
-        pool.completed_at(now, finished);
-    }
+    try_sweep_pool(&TEXTURES, now, finished, None, false);
+    try_sweep_pool(&STAGING, now, finished, None, true);
     crate::tiles::completed(finished);
-    if native_uploads_on()
-        && let Ok(mut pool) = NATIVE_UPLOADS.try_lock()
-    {
-        pool.completed_at(now, finished);
+    if native_uploads_on() {
+        try_sweep_pool(&NATIVE_UPLOADS, now, finished, None, true);
     }
-    if native_locals_on()
-        && let Ok(mut pool) = NATIVE_LOCALS.try_lock()
-    {
-        pool.completed_at(now, finished);
+    if native_locals_on() {
+        try_sweep_pool(&NATIVE_LOCALS, now, finished, None, false);
     }
-    if native_title_on() && let Ok(mut pool) = NATIVE_TITLE.try_lock() {
-        pool.completed_at(now, finished);
+    if native_title_on() {
+        try_sweep_pool(&NATIVE_TITLE, now, finished, None, true);
     }
-    if native_window_on() && let Ok(mut pool) = NATIVE_WINDOWS.try_lock() {
-        pool.completed_at(now, finished);
+    if native_window_on() {
+        try_sweep_pool(&NATIVE_WINDOWS, now, finished, None, true);
     }
 }
 
@@ -558,9 +542,15 @@ impl<B: Clone> Pool<B> {
         self.reclaim_at(now, crate::host::submissions().1, limit, sweep);
     }
 
-    fn completed_at(&mut self, now: u64, finished: u64) {
+    fn completion_limit(&self, now: u64) -> Option<usize> {
         let limit = if self.staging { self.published_spares() } else { self.spare };
-        if limit < self.spare || self.resting.front().is_some_and(|&(ready, _, _)| ready <= now) {
+        (limit < self.spare || self.resting.front().is_some_and(|&(ready, _, _)| ready <= now))
+            .then_some(limit)
+    }
+
+    #[cfg(test)]
+    fn completed_at(&mut self, now: u64, finished: u64) {
+        if let Some(limit) = self.completion_limit(now) {
             self.reclaim_at(now, finished, limit, false);
         }
     }
@@ -571,22 +561,31 @@ impl<B: Clone> Pool<B> {
     }
 
     fn trim_empty(&mut self, limit: usize, sweep: bool) {
+        let retired = self.trim_empty_with(limit, sweep, drop);
+        if retired != 0 && self.staging { crate::residency::note_host_commit_changed(); }
+    }
+
+    fn trim_empty_with(&mut self, limit: usize, sweep: bool, mut retire: impl FnMut(B)) -> usize {
         // (Without a piece given back too, once there is less room.)
         let most = limit.min(self.most);
         let previous = std::mem::replace(&mut self.spare, most);
         if sweep || most < previous {
             let mut spare = 0;
-            let mut retired = false;
+            let mut retired = 0;
             for block in &mut self.blocks {
                 if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
                     spare += 1;
                     if spare > most {
-                        *block = None;
-                        retired = true;
+                        if let Some(owner) = block.take() {
+                            retire(owner.memory);
+                            retired += 1;
+                        }
                     }
                 }
             }
-            if retired && self.staging { crate::residency::note_host_commit_changed(); }
+            retired
+        } else {
+            0
         }
     }
 
@@ -663,6 +662,65 @@ static NATIVE_TITLE: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(0));
 // Unregistered windows and exact views must not starve registered buffers.
 static NATIVE_WINDOWS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(0));
 const NATIVE_BUFFER_BLOCKS: usize = 2;
+
+/// Detach only complete idle owners under the pool lock. Normal driver
+/// destruction happens after unlock, so an allocator can proceed even
+/// when heap teardown stalls. No asynchronous backlog or credit is
+/// created; if scratch reservation fails retain the old inline drop.
+fn try_sweep_pool<B: Clone>(pool: &Mutex<Pool<B>>, now: u64, finished: u64,
+    budget: Option<usize>, nonlocal: bool) -> usize {
+    let mut retired = Vec::new();
+    let removed = {
+        let Ok(mut pool) = pool.try_lock() else { return 0; };
+        let Some(limit) = budget.or_else(|| pool.completion_limit(now)) else { return 0; };
+        let matured = pool.mature_returns(now, finished);
+        pool.trim_empty_with(limit, budget.is_some() || matured, |owner| {
+            if retired.try_reserve(1).is_ok() {
+                retired.push(owner);
+            } else {
+                // An exhausted process heap cannot prevent reclamation.
+                drop(owner);
+            }
+        })
+    };
+    drop(retired);
+    if nonlocal && removed != 0 { crate::residency::note_host_commit_changed(); }
+    removed
+}
+
+#[test]
+fn cpu_b159_budget_sweep_drops_exact_idle_owner_outside_pool_lock() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    #[derive(Clone)]
+    struct Probe(Arc<dyn Fn()>);
+    impl Drop for Probe { fn drop(&mut self) { (self.0)(); } }
+    let pool = Arc::new(Mutex::new(Pool::<Probe>::new(0)));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let probe = || {
+        let weak = Arc::downgrade(&pool);
+        let drops = drops.clone();
+        Probe(Arc::new(move || {
+            assert!(weak.upgrade().unwrap().try_lock().is_ok());
+            drops.fetch_add(1, Ordering::Relaxed);
+        }))
+    };
+    {
+        let mut locked = pool.lock().unwrap();
+        locked.add(probe(), 0);
+        locked.add(probe(), 0);
+        // Leave the first block with one returned, unlanded piece. Do
+        // not clone its owner merely to synthesize a CPU test handout.
+        let start = locked.blocks[0].as_mut().unwrap().free.take(512, 512).unwrap();
+        locked.give_after(Piece { block: 0, start, len: 512 }, 0, 7);
+        assert_eq!(try_sweep_pool(&pool, REST, 7, Some(0), false), 0);
+    }
+    assert_eq!(try_sweep_pool(&pool, REST, 6, Some(0), false), 1);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+    assert_eq!(pool.lock().unwrap().blocks(), 1);
+    assert_eq!(try_sweep_pool(&pool, REST, 7, None, false), 1);
+    assert_eq!(drops.load(Ordering::Relaxed), 2);
+    assert_eq!(pool.lock().unwrap().blocks(), 0);
+}
 
 fn try_retire_idle_backing<B: Clone>(pool: &Mutex<Pool<B>>, tick: u64, finished: u64) -> u64 {
     let retired = pool.try_lock().ok().and_then(|mut p| p.take_idle_for_recovery(tick, finished));
