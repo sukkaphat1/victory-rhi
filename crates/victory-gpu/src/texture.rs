@@ -557,13 +557,28 @@ impl CaptureScratch {
         let before = self.bytes.capacity() as u64;
         self.bytes = Vec::new();
         self.account();
+        crate::residency::note_host_commit_changed();
         before
+    }
+
+    // Keep the common working set, not a previous capture's high-water
+    // mark. A large capture followed by another of comparable size
+    // should not repeatedly allocate under sustained pressure.
+    fn finish_capture(&mut self, used: usize, pressure: bool) {
+        if pressure {
+            let keep = if used <= CAPTURE_KEEP { CAPTURE_KEEP }
+                else { used.saturating_mul(4) };
+            self.trim(keep);
+        }
     }
 }
 
 impl Drop for CaptureScratch {
     fn drop(&mut self) {
+        let retired = self.accounted != 0;
+        self.bytes = Vec::new();
         CAPTURE_CAPACITY.fetch_sub(self.accounted as u64, std::sync::atomic::Ordering::Relaxed);
+        if retired { crate::residency::note_host_commit_changed(); }
     }
 }
 
@@ -597,16 +612,23 @@ fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
     READ.with(|read| {
         let mut read = read.borrow_mut();
         if read.bytes.len() < size {
+            // This path has an infallible caller contract. Coordinate the
+            // allocation with other commitment requests without changing
+            // that contract or treating ordinary capture as speculative.
+            let growth = if size > read.bytes.capacity() {
+                let peak = size.max(read.bytes.capacity().saturating_mul(2));
+                crate::residency::begin_upload_growth(peak as u64,
+                    crate::residency::UploadGrowth::ExistingRequired)
+            } else { None };
             read.bytes.resize(size, 0);
+            drop(growth);
         }
         read.account();
         let result = f(&mut read.bytes[..size]);
         // Avoid retaining a large historical high-water mark when the
         // current workload uses much smaller captures. Do not churn
         // equally large consecutive captures under sustained pressure.
-        if capture_trim_on() && crate::residency::pressured() && size <= CAPTURE_KEEP {
-            read.trim(CAPTURE_KEEP);
-        }
+        read.finish_capture(size, capture_trim_on() && crate::residency::pressured());
         result
     })
 }
@@ -614,23 +636,46 @@ fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
 /// Sparse arrays may require a large capture. Unlike an infallible
 /// resize, this can refuse the refresh before disturbing any live copy.
 fn reserve_read(read: &mut Vec<u8>, size: usize) -> Option<&mut [u8]> {
+    reserve_read_with(read, size, |bytes| crate::residency::begin_upload_growth(
+        bytes as u64, crate::residency::UploadGrowth::ExistingRequired))
+}
+
+fn reserve_read_with<P>(read: &mut Vec<u8>, size: usize,
+    admit: impl FnOnce(usize) -> Option<P>) -> Option<&mut [u8]> {
     if size == 0 || size > isize::MAX as usize { return None; }
     if read.len() < size {
+        // A realloc may allocate the entire new extent before freeing
+        // the old one. Account peak requested backing, not the delta.
+        // Existing capacity has already been committed or reserved.
+        let growth = if size > read.capacity() {
+            Some(admit(size)?)
+        } else { None };
         read.try_reserve_exact(size - read.len()).ok()?;
         read.resize(size, 0);
+        drop(growth);
     }
     Some(&mut read[..size])
 }
 
 fn with_reserved_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> Option<R>) -> Option<R> {
+    with_reserved_read_policy(size, crate::residency::UploadGrowth::ExistingRequired, f)
+}
+
+/// Only a caller with a safe nonpublication fallback may use this.
+/// Optional ahead work runs without the title's picking TLS.
+fn with_speculative_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> Option<R>) -> Option<R> {
+    with_reserved_read_policy(size, crate::residency::UploadGrowth::Speculative, f)
+}
+
+fn with_reserved_read_policy<R>(size: usize, policy: crate::residency::UploadGrowth,
+    f: impl FnOnce(&mut [u8]) -> Option<R>) -> Option<R> {
     READ.with(|read| {
         let mut read = read.try_borrow_mut().ok()?;
-        reserve_read(&mut read.bytes, size)?;
+        reserve_read_with(&mut read.bytes, size, |bytes|
+            crate::residency::begin_upload_growth(bytes as u64, policy))?;
         read.account();
         let result = f(&mut read.bytes[..size]);
-        if capture_trim_on() && crate::residency::pressured() && size <= CAPTURE_KEEP {
-            read.trim(CAPTURE_KEEP);
-        }
+        read.finish_capture(size, capture_trim_on() && crate::residency::pressured());
         result
     })
 }
@@ -684,6 +729,47 @@ fn cpu_b109_capture_capacity_retires_only_idle_owned_scratch() {
         assert!(read.try_borrow_mut().is_err());
         assert_eq!(trim_capture_scratch(true), 0);
     });
+}
+
+#[test]
+fn cpu_b159_capture_growth_charges_peak_and_reuses_admitted_capacity() {
+    let mut bytes = Vec::with_capacity(64);
+    bytes.extend_from_slice(&[7; 16]);
+    let cap = bytes.capacity();
+    assert!(reserve_read_with(&mut bytes, cap, |_| -> Option<()> {
+        panic!("existing capacity must not request new backing")
+    }).is_some());
+    let target = cap + 1;
+    assert!(reserve_read_with(&mut bytes, target, |charge| -> Option<()> {
+        assert_eq!(charge, target);
+        None
+    }).is_none());
+    assert_eq!(bytes.len(), cap);
+    assert_eq!(&bytes[..16], &[7; 16]);
+    assert!(reserve_read_with(&mut bytes, target, |charge| {
+        assert_eq!(charge, target);
+        Some(())
+    }).is_some());
+    assert_eq!(bytes[target - 1], 0);
+}
+
+#[test]
+fn cpu_b159_capture_retains_working_set_but_releases_historical_peak() {
+    let mut scratch = CaptureScratch::new();
+    scratch.bytes.resize(24 << 20, 1);
+    scratch.account();
+    let held = scratch.bytes.capacity();
+    scratch.finish_capture(8 << 20, true);
+    assert_eq!(scratch.bytes.capacity(), held);
+    scratch.finish_capture(5 << 20, false);
+    assert_eq!(scratch.bytes.capacity(), held);
+    scratch.finish_capture(5 << 20, true);
+    assert_eq!(scratch.bytes.capacity(), 0);
+    assert_eq!(scratch.accounted, 0);
+    scratch.bytes.resize(8 << 20, 0);
+    scratch.account();
+    scratch.finish_capture(CAPTURE_KEEP, true);
+    assert_eq!(scratch.bytes.capacity(), 0);
 }
 
 /// A kernel copy can succeed while a physical view is being replaced, or
@@ -3352,7 +3438,7 @@ impl Staging {
     /// Ahead work has no list to retry an incomplete snapshot. Only submit
     /// a fully read, successfully detiled private staging allocation.
     fn refresh_ahead(&self) -> bool {
-        with_reserved_read(self.read, |read| {
+        with_speculative_read(self.read, |read| {
             if stable_source_range(self.memory as usize, read.len(), || crate::host::read_there(self.memory, read)) != Some(read.len()) {
                 return None;
             }
@@ -3370,7 +3456,7 @@ impl Staging {
         let Some(held) = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash else {
             return false;
         };
-        with_reserved_read(self.read, |read| {
+        with_speculative_read(self.read, |read| {
             let got = stable_source_range(self.memory as usize, read.len(), || crate::host::read_there(self.memory, read));
             got.filter(|&got| ahead_snapshot_matches(read, got, held, self.read, self.read))
         }).is_some()

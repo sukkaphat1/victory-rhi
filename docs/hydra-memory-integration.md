@@ -702,3 +702,25 @@ owner, the registry lock is released before page work, and the existing
 per-owner try-lock, scan, age, exact lossless page proof and release
 limits remain unchanged. Tested wrap, dead owners, empty registry and
 non-pinning lifetime. No title source memory is decommitted by this.
+
+### B159: coordinate capture scratch growth and reclaim historical capacity
+
+Reviewed Hydra main at 60d36c72792e60643b6905947444af4ea98c0c58,
+GPLv3/GPL-3.0-or-later, texture.rs thread-local read buffer. Keep our
+fallible private capture and exact snapshot ownership instead of copying
+its infallible full-buffer path. Actual scratch growth participates in
+the shared host-commit reservation: charge the prospective new buffer
+rather than only its size delta because realloc can keep both buffers
+live temporarily. Ordinary capture preserves its existing required
+policy; the ordinary ahead worker's capture and publication recheck
+explicitly use speculative growth, with safe refusal before publication.
+Already-owned capacity requires no new admission. Required mixed sparse
+paths retain their existing allocation policy. Commit charge is a
+conservative requested backing estimate, not the OS's exact heap usage.
+The existing VICTORY_HYDRA_CAPTURE_TRIM experiment now drops historical
+capacity after smaller captures above 4 MiB too, when pressure is active
+and retained capacity exceeds four times the current request. Preserve
+the original small-capture cap and avoid churn at comparable sizes.
+Scratch is still exclusively borrowed throughout each callback; drop
+invalidates cached commit samples and never discards authoritative title
+or restoration source bytes. No new feature gate or native execution.

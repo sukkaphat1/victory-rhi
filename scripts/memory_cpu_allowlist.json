@@ -289,6 +289,8 @@
                       "texture::ahead_staging_reuse_tests::title_writes_and_remaps_invalidate_only_overlapping_host_written_ranges",
                       "texture::ahead_staging_reuse_tests::unchanged_full_snapshot_is_reused_but_changed_or_partial_is_uploaded",
                       "texture::cpu_b109_capture_capacity_retires_only_idle_owned_scratch",
+                      "texture::cpu_b159_capture_growth_charges_peak_and_reuses_admitted_capacity",
+                      "texture::cpu_b159_capture_retains_working_set_but_releases_historical_peak",
                       "texture::cpu_b78_predictive_scratch_refusal_does_not_corrupt_outer_capture",
                       "texture::cpu_b90_required_fallback_replay_revalidates_exact_owner_and_backing",
                       "texture::cpu_b98_mirrorless_only_admits_completed_strict_nonfallback_identity",
