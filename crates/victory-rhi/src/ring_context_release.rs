@@ -1,6 +1,7 @@
 //! Genuine scheduler job-end relinquishment of a retained allocator.
-//! Closed and exact open-list cases with no deferred barriers are
-//! admitted at the actual original close boundary. No host completion, free-slot
+//! Closed and exact open-list cases (including fixed-array barriers
+//! and bounded same-arena deferred chains)
+//! are admitted at the actual original close boundary. No host completion, free-slot
 //! publication, scheduler credit or additional wait is inferred.
 use super::{
     Mode, Site,
@@ -80,9 +81,56 @@ fn sideband_ready(list: usize, path: Path) -> Option<Option<usize>> {
     None
 }
 
+/// Close appends each deferred packet to the main chain before releasing
+/// the list reference. For a nonempty deferred chain, prove both complete
+/// disjoint chains are within the same currently occupied, nonwrapping
+/// recording-arena interval. The original retains opaque packet payload
+/// semantics; we validate only the exact links it mutates.
+fn deferred_ready(list: usize, path: Path) -> Option<()> {
+    let deferred = read::<usize>(list + 0x68)?;
+    let deferred_tail = read::<usize>(list + 0x70)?;
+    if deferred == 0 {
+        return (deferred_tail == list + 0x68).then_some(());
+    }
+    let arena = list.checked_sub(path.arena())?;
+    let root = read::<usize>(list.checked_sub(path.packet())?)?;
+    let base = read::<usize>(arena)?;
+    let cursor = read::<u32>(arena + 0x10)? as usize;
+    let cap = read::<u32>(arena + 8)? as usize;
+    let used_end = base.checked_add(cursor)?;
+    let first_packet = root.checked_add(0x70)?;
+    if cursor > cap || root < base || first_packet > used_end { return None; }
+    // No allocation in the common empty case. The nonempty case bounds
+    // scratch and refuses on allocation failure before any native callback.
+    let mut extents = Vec::<usize>::new();
+    for (head, tail) in [(root + 0x58, read::<usize>(list + 0x58)?),
+        (list + 0x68, deferred_tail)] {
+        let mut field = head;
+        loop {
+            let at = read::<usize>(field)?;
+            if at == 0 {
+                if field != tail || !writable(field, 8) { return None; }
+                break;
+            }
+            if extents.len() >= 4096 || at & 7 != 0 || at < first_packet
+                || at.checked_add(0x78)? > used_end
+                || !writable(at, 0x78)
+            { return None; }
+            extents.try_reserve(1).ok()?;
+            extents.push(at);
+            field = at + 0x70;
+        }
+    }
+    // Reject all aliasing, including cross-chain cycles, duplicate
+    // packets and partially overlapping records, not just equal tails.
+    extents.sort_unstable();
+    if extents.windows(2).any(|w| w[0] + 0x78 > w[1]) { return None; }
+    Some(())
+}
+
 /// The original Close derives its current packet from the tail minus
 /// 0x70, closes the exact list, and on error marks that packet. Require
-/// the list/cache association, its owner and no deferred packet chain.
+/// the list/cache association and its owner.
 fn open_packet(list: usize, packet: usize, cache_owner: usize) -> Option<()> {
     let com = read::<usize>(list + 0x48)?;
     let entry = read::<usize>(list + 0x50)?;
@@ -93,8 +141,6 @@ fn open_packet(list: usize, packet: usize, cache_owner: usize) -> Option<()> {
         || read::<usize>(packet + 0x10)? != entry
         || (owner != list + 0x20 && (cache_owner == 0 || owner != cache_owner))
         || read::<usize>(list + 0x58)? != packet + 0x70
-        || read::<usize>(list + 0x68)? != 0
-        || read::<usize>(list + 0x70)? != list + 0x68
         || !writable(packet, 0x78)
         || !writable(list + 0x18, 8)
         || !writable(list + 0x48, 8)
@@ -114,11 +160,10 @@ fn prepare(
 ) -> Option<(usize, usize)> {
     let ctx = list.checked_sub(path.offset()).filter(|&p| p != 0)?;
     let packet_field = list.checked_sub(path.packet())?;
-    list.checked_add(0x1b1a4)?;
+    list.checked_add(0x1b1b8)?;
     if read::<usize>(packet_field)? == 0
         || read::<u8>(ctx + 0xc)? != 1
         || read::<usize>(ctx + 0x12198)? == 0
-        || read::<u32>(list + 0x1b1a0)? != 0
         || !writable(list + 8, 16)
         || !writable(list + 0x58, 16)
         || !writable(list + 0x88, 20)
@@ -127,16 +172,23 @@ fn prepare(
     let node = read::<usize>(list + 0x88)?;
     let open = read::<usize>(list + 0x48)? != 0;
     let list_ref = read::<usize>(list + 0x18)?;
+    let groups = read::<u32>(list + 0x1b1a0)?;
     if allocator == 0 || node == 0 || read::<usize>(list + 0x10)? != node
         || (list_ref != 0 && (!open || table.node_for_pointer(list_ref) != Some(node)))
     { return None; }
     let packet = sideband_ready(list, path)?;
     if open {
         open_packet(list, packet?, cache_owner)?;
+        deferred_ready(list, path)?;
+        // With an existing recording, the original flush sends the
+        // exact fixed-array groups through the existing list ABI and
+        // clears counters. It cannot enter the title's lazy branch.
+        if groups != 0 && !super::batch3::job_final_flush_ready(
+            list, read::<usize>(list + 0x48)?) { return None; }
         if !ring_owner_release::can_release_after_close(table, ctx, node, list + 0x80, list_ref != 0) {
             return None;
         }
-    } else if !ring_owner_release::can_release_final(table, ctx, node, list + 0x80) {
+    } else if groups != 0 || !ring_owner_release::can_release_final(table, ctx, node, list + 0x80) {
         return None;
     }
     if !retained(node, allocator, open) { return None; }
@@ -234,6 +286,8 @@ pub(super) fn install(base: usize, size: usize) {
             (0x7270, 0xb3, 0x70522bdc185b6cc3),
             (0x4e34010, 5, 0x0a97e4ec98496a1f),
             (0x4e34020, 0xe, 0x43ad880e6727470d),
+            (0x320e0, 0x50, 0xba75fdaeb7001c42),
+            (0x4e8a3a0, 0x3b, 0x4cc1064ae92d8ef2),
             (0x4daa1c0, 0x2b, 0xd603d301fbebb4f6),
             (0x4da9e70, 0x42, 0xc08dd19a4c235f65),
             (0x4f202c0, 0x5e, 0x4363a5f1e7db1adf),
@@ -245,6 +299,8 @@ pub(super) fn install(base: usize, size: usize) {
             (0x10e0b0, 0xb3, 0x4d91aec24214ab76),
             (0x4da6190, 5, 0x0a97e4ec98496a1f),
             (0x4da61a0, 0xe, 0x05044c401f59530b),
+            (0x4da61b0, 0x44, 0x0623c1315def2968),
+            (0x555e600, 0x3a, 0xab56255565fbea7e),
             (0x4fb3be0, 0x2b, 0x4ec4be76f5c77621),
             (0x4fb3ab0, 0x20, 0x6076c18b5f7bd9a4),
             (0x52234f0, 0x10, 0x75b9ff39ca556d69),
@@ -272,6 +328,7 @@ pub(super) fn summary() -> Option<String> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     struct Fixture {
         context: Vec<u64>, nodes: Vec<u64>, storage: Vec<u64>, table: Table, path: Path,
@@ -335,6 +392,24 @@ mod tests {
                 put(list + 0x18, 0x100128);
             }
             packet
+        }
+        fn recording(&mut self, packet: usize, com: usize) {
+            let list = self.list();
+            put(list + 0x20, com);
+            put(list + 0x48, com);
+            put(packet + 8, com);
+        }
+        fn barriers(&mut self) {
+            let list = self.list();
+            put(list + 0xa0, (1usize << 32) | 2);
+            put(list + 0xa8, list + 0x11178 + 40);
+            put(list + 0xb0, (2usize << 32) | 1);
+            put(list + 0xb8, list + 0x1160 + 64);
+            put(list + 0xc0, (1usize << 32) | 2);
+            put(list + 0xc8, list + 0x11178 + 80);
+            put(list + 0x1b1a0, 3);
+            put(list + 0x1b1a8, (2usize << 32) | 2);
+            put(list + 0x1b1b0, 0x1234);
         }
     }
     #[test]
@@ -481,6 +556,227 @@ mod tests {
                 assert_eq!(relinquish(Some(f.table), list, path, 0, |_, _, _| case != 9,
                     |_| panic!("close"), |_, _| panic!("release"), |_| panic!("sideband"),
                     || 42), 42);
+                assert_eq!((f.context, f.nodes, f.storage), before);
+            }
+        }
+    }
+
+    // The same real ABI consumed by the title's existing-list flush.
+    // All work here is CPU-only; the fixture is a synthetic COM table.
+    static FLUSH_CALLS: AtomicUsize = AtomicUsize::new(0);
+    extern "win64" fn record_barriers(com: usize, count: u32, groups: usize) {
+        assert_eq!(count, 3);
+        let list = groups - 0xa0;
+        assert_eq!(read::<usize>(list + 0x48), Some(com));
+        assert_eq!(read::<usize>(groups), Some((1usize << 32) | 2));
+        assert_eq!(read::<usize>(groups + 8), Some(list + 0x11178 + 40));
+        assert_eq!(read::<usize>(groups + 16), Some((2usize << 32) | 1));
+        assert_eq!(read::<usize>(groups + 24), Some(list + 0x1160 + 64));
+        assert_eq!(read::<usize>(groups + 32), Some((1usize << 32) | 2));
+        assert_eq!(read::<usize>(groups + 40), Some(list + 0x11178 + 80));
+        assert_eq!(read::<usize>(list + 0x1b1a0), Some(3));
+        assert_eq!(read::<usize>(list + 0x1b1a8), Some((2usize << 32) | 2));
+        assert_eq!(read::<usize>(list + 0x1b1b0), Some(0x1234));
+        FLUSH_CALLS.fetch_add(1, SeqCst);
+    }
+
+    #[test]
+    fn b161_job_final_flushes_nonempty_fixed_groups_before_close_and_release() {
+        use super::super::batch3::{flush_tracker_overflow_with_lazy, TrackerFlush};
+        FLUSH_CALLS.store(0, SeqCst);
+        for path in [Path::Graphics, Path::Compute] {
+            let mut f = Fixture::new(path);
+            let packet = f.open(true);
+            let mut vt = [0usize; 0x498 / 8];
+            vt[0x490 / 8] = record_barriers as *const () as usize;
+            let com_object = [vt.as_ptr() as usize];
+            let com = com_object.as_ptr() as usize;
+            f.recording(packet, com);
+            f.barriers();
+            let (list, ctx, node) = (f.list(), f.ctx(), f.node());
+            let root = f.storage.as_ptr() as usize;
+            let calls = RefCell::new(Vec::new());
+            let before_calls = FLUSH_CALLS.load(SeqCst);
+            let result = relinquish(Some(f.table), list, path, 0,
+                |n, a, open| n == node && a == 0x2222 && open,
+                |l| {
+                    assert_eq!(l, list);
+                    assert_eq!(read::<usize>(l + 0x48), Some(com));
+                    assert_eq!(unsafe { flush_tracker_overflow_with_lazy(l, None::<fn(usize)>,
+                        |_| panic!("unexpected original tail")) }, TrackerFlush::Replaced);
+                    assert_eq!(FLUSH_CALLS.load(SeqCst), before_calls + 1);
+                    assert_eq!(read::<[usize; 3]>(l + 0x1b1a0), Some([0; 3]));
+                    assert_eq!(read::<usize>(l + 8), Some(0x2222));
+                    assert_eq!(read::<usize>(packet + 8), Some(com));
+                    // The original Close owns this transition, including
+                    // its independent reference decrement.
+                    put(l + 0x48, 0);
+                    let target = f.table.node_for_pointer(read::<usize>(l + 0x18).unwrap()).unwrap();
+                    assert_eq!(ring_owner_release::release(Some(f.table), ctx, target,
+                        || panic!("unexpected close ref fallback")), 0);
+                    put(l + 0x18, 0);
+                    calls.borrow_mut().push("flush and close");
+                },
+                |c, n| {
+                    assert_eq!(read::<u32>(node + 0x20), Some(1));
+                    assert_eq!(ring_owner_release::release(Some(f.table), c, n,
+                        || panic!("unexpected final ref fallback")), 1);
+                    calls.borrow_mut().push("release");
+                },
+                |l| {
+                    assert_eq!(read::<usize>(l + 0x80), Some(node));
+                    assert_eq!(read::<usize>(l + 8), Some(0));
+                    calls.borrow_mut().push("sideband");
+                }, || panic!("unexpected original"));
+            assert_eq!(result, root);
+            assert_eq!(calls.into_inner(), ["flush and close", "release", "sideband"]);
+            assert_eq!(read::<usize>(list + 0x58), Some(0));
+            assert_eq!(read::<u64>(node + 0x18), Some(u64::MAX - 1));
+            std::hint::black_box(&vt);
+            std::hint::black_box(&com_object);
+        }
+        assert_eq!(FLUSH_CALLS.load(SeqCst), 2);
+    }
+
+    #[test]
+    fn b161_job_final_refuses_invalid_groups_and_lazy_before_any_mutation() {
+        for path in [Path::Graphics, Path::Compute] {
+            for case in 0..11 {
+                let mut f = Fixture::new(path);
+                let packet = f.open(true);
+                let mut vt = [0usize; 0x498 / 8];
+                vt[0x490 / 8] = record_barriers as *const () as usize;
+                let com = [vt.as_ptr() as usize];
+                f.recording(packet, com.as_ptr() as usize);
+                f.barriers();
+                let list = f.list();
+                match case {
+                    0 => put(list + 0x48, 0),
+                    1 => vt[0x490 / 8] = 0,
+                    2 => put(list + 0x1b1a0, 257),
+                    3 => put(list + 0x1b1a0, (1usize << 32) | 3),
+                    4 => put(list + 0x1b1a8, (2usize << 32) | 1025),
+                    5 => put(list + 0xa0, 2),
+                    6 => put(list + 0xa8, 0),
+                    7 => put(list + 0xc8, list + 0x11178 + 40),
+                    8 => put(list + 0x1b1a8, (3usize << 32) | 2),
+                    9 => put(list + 0xa0, (1usize << 32) | 0),
+                    10 => {},
+                    _ => unreachable!(),
+                }
+                let before = (f.context.clone(), f.nodes.clone(), f.storage.clone());
+                assert_eq!(relinquish(Some(f.table), list, path, 0, |_, _, _| case != 10,
+                    |_| panic!("close"), |_, _| panic!("release"), |_| panic!("sideband"),
+                    || 42), 42, "case {case}");
+                assert_eq!((f.context, f.nodes, f.storage), before);
+                // Keep the fake table alive across the raw-pointer probes.
+                std::hint::black_box(&vt);
+                std::hint::black_box(&com);
+            }
+        }
+    }
+
+    fn deferred_fixture(path: Path) -> (Fixture, usize, usize, usize) {
+        let mut f = Fixture::new(path);
+        let packet = f.open(true);
+        let list = f.list();
+        let first = packet + 0x78;
+        let second = first + 0x78;
+        // The native Close only touches these links; retain all other
+        // payload bytes for the original dispatcher.
+        put(first, 1);
+        put(first + 0x50, 0x1234);
+        put(first + 0x70, second);
+        put(second, 1);
+        put(second + 0x60, 0x5678);
+        put(list + 0x68, first);
+        put(list + 0x70, second + 0x70);
+        put(list - path.arena() + 0x10, 0x1d8);
+        (f, packet, first, second)
+    }
+
+    #[test]
+    fn b161_job_final_preserves_deferred_chain_and_original_close_splice_order() {
+        for path in [Path::Graphics, Path::Compute] {
+            let (f, packet, first, second) = deferred_fixture(path);
+            let (list, ctx, node) = (f.list(), f.ctx(), f.node());
+            let root = f.storage.as_ptr() as usize;
+            let result = relinquish(Some(f.table), list, path, 0,
+                |n, a, open| n == node && a == 0x2222 && open,
+                |l| {
+                    // Current Close identifies the open packet before
+                    // the splice; never mistake the deferred tail for it.
+                    assert_eq!(read::<usize>(l + 0x58), Some(packet + 0x70));
+                    assert_eq!(read::<usize>(packet + 8), Some(0x123456));
+                    put(l + 0x48, 0);
+                    let mut tail = read::<usize>(l + 0x58).unwrap();
+                    let mut at = read::<usize>(l + 0x68).unwrap();
+                    while at != 0 {
+                        put(l + 0x60, tail);
+                        put(tail, at);
+                        tail = at + 0x70;
+                        put(l + 0x58, tail);
+                        at = read::<usize>(tail).unwrap();
+                    }
+                    put(l + 0x68, 0);
+                    put(l + 0x70, l + 0x68);
+                    let target = f.table.node_for_pointer(read::<usize>(l + 0x18).unwrap()).unwrap();
+                    assert_eq!(ring_owner_release::release(Some(f.table), ctx, target,
+                        || panic!("unexpected close ref fallback")), 0);
+                    put(l + 0x18, 0);
+                },
+                |c, n| {
+                    assert_eq!(read::<usize>(list + 0x58), Some(second + 0x70));
+                    assert_eq!(ring_owner_release::release(Some(f.table), c, n,
+                        || panic!("unexpected final ref fallback")), 1);
+                },
+                |l| {
+                    assert_eq!(read::<usize>(l + 0x80), Some(node));
+                    assert_eq!(read::<usize>(l + 0x68), Some(0));
+                    assert_eq!(read::<usize>(l + 0x70), Some(l + 0x68));
+                    assert_eq!(read::<usize>(l + 0x60), Some(first + 0x70));
+                    assert_eq!(read::<usize>(l + 0x58), Some(second + 0x70));
+                    assert_eq!(read::<usize>(packet + 0x70), Some(first));
+                    assert_eq!(read::<usize>(first + 0x70), Some(second));
+                    assert_eq!(read::<usize>(second + 0x70), Some(0));
+                    assert_eq!(read::<usize>(first + 0x50), Some(0x1234));
+                    assert_eq!(read::<usize>(second + 0x60), Some(0x5678));
+                    // Original final sideband uses the post-splice tail.
+                    let marker = root + 0x1d8;
+                    put(second + 0x70, marker);
+                    put(marker, 1);
+                    put(l + 0x60, second + 0x70);
+                    put(l + 0x58, marker + 0x70);
+                }, || panic!("unexpected original"));
+            assert_eq!(result, root);
+            assert_eq!(read::<usize>(second + 0x70), Some(root + 0x1d8));
+            assert_eq!(read::<usize>(list + 0x58), Some(0));
+            assert_eq!(read::<usize>(list + 0x60), Some(0));
+            assert_eq!(read::<u64>(node + 0x18), Some(u64::MAX - 1));
+        }
+    }
+
+    #[test]
+    fn b161_job_final_rejects_deferred_overlap_cycle_and_unreserved_extents() {
+        for path in [Path::Graphics, Path::Compute] {
+            for case in 0..8 {
+                let (f, packet, first, second) = deferred_fixture(path);
+                let list = f.list();
+                match case {
+                    0 => put(list + 0x70, first + 0x70),
+                    1 => put(second + 0x70, first),
+                    2 => put(list + 0x68, packet),
+                    3 => put(list + 0x68, packet + 8),
+                    4 => put(first + 0x70, second + 8),
+                    5 => put(list - path.arena() + 0x10, 0xe8),
+                    6 => put(list + 0x68, f.storage.as_ptr() as usize),
+                    7 => put(list + 0x68, usize::MAX - 7),
+                    _ => unreachable!(),
+                }
+                let before = (f.context.clone(), f.nodes.clone(), f.storage.clone());
+                assert_eq!(relinquish(Some(f.table), list, path, 0, |_, _, _| true,
+                    |_| panic!("close"), |_, _| panic!("release"), |_| panic!("sideband"),
+                    || 42), 42, "case {case}");
                 assert_eq!((f.context, f.nodes, f.storage), before);
             }
         }

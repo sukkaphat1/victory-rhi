@@ -1464,3 +1464,28 @@ range-specific mapping lease API. Do not import its range lock before
 all remap footprints are established; retain our global checked lease.
 This is not proof of arbitrary CPU writes, raw bindless descriptors,
 post-issue remapping or the full constant-ring relocation contract.
+### B161: nonempty job-final barriers and deferred packet continuation
+
+The existing genuine graphics/compute final-release entries now accept
+an already open recording with nonempty texture/buffer barrier groups.
+The exact fixed-array group coverage, counts, live list and barrier
+method must pass the existing tracker preflight. Global groups remain
+opaque and are excluded from this path. The original Close first flushes
+the groups through the existing list (no lazy initialization), then
+closes the current packet and retains its error semantics.
+
+The original list initializer sets the separate deferred head and tail.
+When nonempty, the original Close appends each deferred packet to the
+main chain before the separate list reference decrement. Admission
+requires both complete chains in the same nonwrapping occupied arena
+interval after the root and before the current cursor, exact null tails,
+writable complete packet extents, and no duplicate/overlapping records.
+Fallible bounded scratch is used only in the nonempty case. Packet
+payload interpretation remains with the original Close/dispatcher;
+the final retirement sideband follows the post-splice tail.
+
+Closed lists with nonempty groups, unknown group/storage identity,
+invalid or wrapped deferred chains, foreign node references and slow
+arena reservations still fall back before mutation. Arbitrary all-busy
+scheduler progress and outer-lock-safe waiting are not established.
+Strict pressure admission remains disabled.

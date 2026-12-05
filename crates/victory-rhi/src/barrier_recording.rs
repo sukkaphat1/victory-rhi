@@ -187,6 +187,21 @@ fn live_tracker_flush(obj: usize, groups: u32) -> Option<Flush> {
     Some(Flush { list, obj, entry, count: groups })
 }
 
+/// Job-final Close can flush existing fixed-array texture/buffer groups
+/// without initializing a new list. Unlike the general overflow ABI,
+/// require exact array ownership: the global layout is still opaque.
+/// This is only a preflight; the original Close owns the callback.
+pub(super) fn job_final_flush_ready(obj: usize, list: usize) -> bool {
+    use crate::tracker_close::read;
+    if obj.checked_add(COUNTERS + 24).is_none()
+        || read::<u32>(obj + COUNTERS + 4) != Some(0) {
+        return false;
+    }
+    tracker_group_count(obj, false)
+        .and_then(|groups| live_tracker_flush(obj, groups))
+        .is_some_and(|plan| plan.list == list)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrackerFlush {
     Refused,

@@ -60,6 +60,10 @@ pub(super) unsafe fn flush_tracker_overflow(obj: usize) -> bool {
 }
 pub(super) use barrier_recording::TrackerFlush;
 
+pub(super) fn job_final_flush_ready(obj: usize, list: usize) -> bool {
+    barrier_recording::job_final_flush_ready(obj, list)
+}
+
 pub(super) unsafe fn flush_tracker_overflow_with_lazy(
     obj: usize,
     lazy: Option<impl FnOnce(usize)>,
