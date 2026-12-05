@@ -795,3 +795,17 @@ per-owner release cap and OS decommit-success checks stay in place.
 CPU tests exercise exhausted encoding cap, exact byte restoration,
 sparse scan wrap and zero-commit skip. No guest source reclamation or
 hardware performance claim.
+
+B165 also adapts Hydra's actual shadow.rs outside_sorted_into and
+land_card batch range reuse (same pinned GPL-3.0-or-later revision).
+Coalesce the existing valid dirty/newer-send snapshot in place once;
+use binary search over exact disjoint protected ranges and reusable
+relative-piece scratch. A fully protected piece does not access or
+recommit the CPU baseline at all; preserve its existing zero-written
+trace accounting. Empty skip uses a stack slice. Keep the original
+per-piece algorithm for malformed skip metadata, existing merging
+lock and private baseline access pin for every actual byte access.
+No changed protection range, stale source allowance or new copyback
+mapping-lifetime proof. CPU regression compares actual range outputs
+with the former per-piece algorithm including adjacency, overlap,
+clipping, full protection and scratch reuse.

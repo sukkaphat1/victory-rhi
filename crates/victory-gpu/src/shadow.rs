@@ -2080,6 +2080,68 @@ fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize,
     out
 }
 
+/// Canonicalize the exact protected byte ranges once per landing batch.
+/// No gaps are joined and no second allocation is needed. An invalid
+/// ledger retains the old per-piece interpretation rather than changing
+/// its behavior as part of this optimization.
+fn join_landing_skips(skip: &mut Vec<(usize, usize)>) -> bool {
+    if skip.iter().any(|&(a, b)| a >= b) { return false; }
+    skip.sort_unstable();
+    let mut kept = 0;
+    for i in 0..skip.len() {
+        let (a, b) = skip[i];
+        if kept != 0 && a <= skip[kept - 1].1 {
+            skip[kept - 1].1 = skip[kept - 1].1.max(b);
+        } else {
+            skip[kept] = (a, b);
+            kept += 1;
+        }
+    }
+    skip.truncate(kept);
+    true
+}
+
+/// Only sorted, joined ranges reach this path. Reuse one output buffer
+/// across fetched pieces, keeping offsets relative to this piece.
+fn landing_parts(from: usize, to: usize, skip: &[(usize, usize)], out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    let first = skip.partition_point(|&(_, b)| b <= from);
+    let mut at = from;
+    for &(a, b) in &skip[first..] {
+        if a >= to { break; }
+        if a > at { out.push((at - from, a - from)); }
+        at = at.max(b);
+    }
+    if at < to { out.push((at - from, to - from)); }
+}
+
+#[test]
+fn cpu_b165_landing_skip_union_matches_exact_per_piece_ranges() {
+    let raw = vec![(150, 200), (50, 120), (110, 140), (260, 300), (20, 40), (140, 150)];
+    let mut skip = raw.clone();
+    let capacity = skip.capacity();
+    assert!(join_landing_skips(&mut skip));
+    assert_eq!(skip, [(20, 40), (50, 200), (260, 300)]);
+    assert_eq!(skip.capacity(), capacity);
+    let mut out = Vec::new();
+    for (lo, hi) in [(0, 320), (40, 260), (100, 210), (140, 150), (300, 400), (20, 40)] {
+        landing_parts(lo, hi, &skip, &mut out);
+        let expected: Vec<_> = outside(lo, hi, raw.iter().copied()
+            .filter(|&(a, b)| a < hi && b > lo).collect())
+            .into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
+        assert_eq!(out, expected);
+    }
+    assert!(out.is_empty());
+    landing_parts(0, 320, &skip, &mut out);
+    let capacity = out.capacity();
+    landing_parts(32, 48, &skip, &mut out);
+    assert_eq!(out, [(8, 16)]);
+    assert_eq!(out.capacity(), capacity);
+    let mut malformed = vec![(20, 10), (0, 8)];
+    assert!(!join_landing_skips(&mut malformed));
+    assert_eq!(malformed, [(20, 10), (0, 8)]);
+}
+
 #[cfg(test)]
 mod relay_tests {
     use super::{Flights, changed_runs, merge_piece, outside};
@@ -5993,20 +6055,39 @@ impl Shadow {
         let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
         crate::land::spent(crate::land::stat::LOCK, waiting);
         let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
-        let skip: Vec<(usize, usize)> = {
+        let mut skip: Vec<(usize, usize)> = {
             let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
             let mut skip: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < to && b > from).collect();
             sent.near(fetched_after, from, to, &mut skip);
             skip
         };
+        let joined = join_landing_skips(&mut skip);
+        let mut scratch = Vec::new();
         let mut put = 0;
         for &(lo, hi, now) in pieces {
             if lo >= hi || hi > self.len as usize {
                 continue;
             }
-            let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
-            let parts: Vec<(usize, usize)> = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
+            let whole = [(0, hi - lo)];
+            let parts = if skip.is_empty() {
+                &whole[..]
+            } else {
+                if joined {
+                    landing_parts(lo, hi, &skip, &mut scratch);
+                } else {
+                    let near = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
+                    scratch = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
+                }
+                &scratch[..]
+            };
+            // land::piece does nothing for an empty parts list. Avoid
+            // recommitting private CPU mirror pages that this landing
+            // will never read or write.
+            if parts.is_empty() {
+                self.walls_merged(hi - lo, 0);
+                continue;
+            }
             // SAFETY: inside the mapping (checked above), in a range
             // declared and not done with, which no refresh writes; the
             // title's bytes are kept out by the lock; the caller's.
@@ -6014,7 +6095,7 @@ impl Shadow {
             // the card wrote, as before.
             let access = self.data_range(lo, hi - lo);
             let merged =
-                unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, access.ptr(), &parts, true, notes, self) };
+                unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, access.ptr(), parts, true, notes, self) };
             self.walls_merged(hi - lo, merged as usize);
             if merged > 0 {
                 self.note_landing(lo, hi);
