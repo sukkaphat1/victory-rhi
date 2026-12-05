@@ -372,3 +372,53 @@ bandwidth classification. The title's original budget ABI and DXGI
 segment accounting remain intact. Direct library-internal heap
 commit/reallocation, other unobserved mappings and actual title
 coverage still require evidence.
+
+B149 measures actual native backing of eligible standalone guest-created
+heaps. The pinned Hydra revision
+60d36c72792e60643b6905947444af4ea98c0c58 (GPLv3 root license,
+GPL-3.0-or-later workspace) still uses procmem::heap_bytes(), the live
+XMemAlloc logical allocation total, in its clamped title-memory sum.
+That is not an authoritative native heap commitment measurement.
+
+The opt-in native import ledger now takes a bounded HeapLock/HeapWalk
+snapshot before publishing an eligible HeapCreate or standalone
+RtlCreateHeap handle, then at most once per requested sampling epoch
+on a successful observed allocator mutation. The native heap lock is
+never acquired while holding the bookkeeping mutex. Ordinary region
+headers and separately allocated large blocks identify distinct private
+reservations; VirtualQuery walks each reservation's actual MEM_COMMIT
+regions, cross-checks ordinary region bounds and commit sizes, and
+rejects unknown, overlapping or incomplete walks. The snapshot counts
+each allocation base once, including committed free pages and heap
+metadata. It does not sum busy block requests. Re-querying the same
+extents at reporting time rejects changed or missing backing.
+
+Allocation, realloc, free, destroy, compact and heap information
+mutations invalidate the previous observation; generation/active
+operation checks refuse overlapping observations. Process-wide
+HeapSetInformation/RtlSetHeapInformation calls invalidate all observed
+heaps, including global LFH resource optimization. Known no-serialize
+heaps or calls, unknown shared/process heaps, Rtl heaps with supplied
+storage, custom parameters or locks, unsupported flags/classes,
+incomplete walks and unknown native provider errors are not counted.
+The cross-domain check rejects any overlap with the existing private
+virtual reservation ledger; mapped sections cannot enter a private
+heap extent. Both native Win32 and NT error state survive the walk and
+the native lifecycle wrappers. Known explicit HeapCreate commitment
+limit failures use the existing refusal cooldown. Native, CRT,
+Local/Global/task and opt-in default XMem heap mutation attempts refresh
+the OS commit admission generation; no requested byte count is
+subtracted from headroom, including for failures that may have altered
+allocator internals.
+
+The separate native_heap_commitment log and benchmark summary report
+observed, eligible and measured heap counts and committed bytes.
+Unmeasured heaps are not assumed to use zero bytes. Busy heaps whose
+last sampled epoch has since become dirty may have no valid observation.
+This is not an exhaustive or simultaneous whole-title footprint:
+unobserved library heap mutations, handle reuse, shared/default/CRT
+heap backing, external storage, and physical residency cannot be
+established from this observation boundary. The existing guest-facing
+budget and DXGI/OS pressure authority remain unchanged. See Microsoft
+HeapLock, HeapWalk, PROCESS_HEAP_ENTRY and HeapSetInformation API
+contracts for the enumeration and serialization constraints.

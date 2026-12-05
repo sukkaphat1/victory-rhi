@@ -274,6 +274,43 @@ fn private_extent(at: usize, budget: &mut usize) -> Option<(PrivateOwner, usize)
     (cursor > base).then_some((PrivateOwner { base, end: cursor }, committed))
 }
 
+/// HeapWalk establishes which private allocations a standalone heap
+/// owns; VirtualQuery establishes actual committed extent, not request
+/// size. Do not assign a heap's range a second private VM charge.
+pub(super) fn heap_private_extent(at: usize, budget: &mut usize) -> Option<(usize, usize, usize)> {
+    let (owner, committed) = private_extent(at, budget)?;
+    Some((owner.base, owner.end, committed))
+}
+
+pub(super) fn heap_ranges_disjoint(ranges: &[(usize, usize)]) -> Option<bool> {
+    let private = PRIVATE.try_lock().ok()?;
+    heap_ranges_disjoint_in(&private, ranges)
+}
+
+fn heap_ranges_disjoint_in(private: &PrivateLedger, ranges: &[(usize, usize)]) -> Option<bool> {
+    if private.invalid { return None; }
+    let mut next = 0;
+    // Both collections are in address order; the caller has already
+    // rejected overlapping heap extents.
+    for &(base, end) in ranges {
+        while private.owners.get(next).is_some_and(|owner| owner.end <= base) { next += 1; }
+        if private.owners.get(next).is_some_and(|owner| owner.base < end) { return Some(false); }
+    }
+    Some(true)
+}
+
+#[test]
+fn cpu_b149_heap_extents_cannot_duplicate_private_vm_ownership() {
+    let mut ledger = PrivateLedger::default();
+    ledger.remember(PrivateOwner { base: PAGE, end: 3 * PAGE });
+    ledger.remember(PrivateOwner { base: 5 * PAGE, end: 6 * PAGE });
+    assert_eq!(heap_ranges_disjoint_in(&ledger, &[(3 * PAGE, 5 * PAGE), (6 * PAGE, 7 * PAGE)]), Some(true));
+    assert_eq!(heap_ranges_disjoint_in(&ledger, &[(3 * PAGE, 5 * PAGE), (5 * PAGE, 7 * PAGE)]), Some(false));
+    assert_eq!(heap_ranges_disjoint_in(&ledger, &[(2 * PAGE, 4 * PAGE)]), Some(false));
+    ledger.invalid = true;
+    assert_eq!(heap_ranges_disjoint_in(&ledger, &[]), None);
+}
+
 /// Serialize bookkeeping with the actual OS operation. Failure never
 /// changes the ledger, and no GPU or title-memory callbacks run under it.
 pub(super) fn private_alloc(base: *const c_void, kind: u32, make: impl FnOnce() -> *mut c_void) -> *mut c_void {

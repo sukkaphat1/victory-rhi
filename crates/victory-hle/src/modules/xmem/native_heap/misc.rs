@@ -36,6 +36,7 @@ fn snapshot(ledger: &Mutex<Option<Ledger>>) -> Option<Sample> {
 fn allocate(ledger: &Mutex<Option<Ledger>>, bytes: usize, make: impl FnOnce() -> *mut c_void) -> *mut c_void {
     let ticket = book(ledger, |l| l.begin(FAMILY, 0, Op::Alloc));
     let result = make();
+    victory_gpu::note_host_commit_changed();
     if let Some(ticket) = ticket {
         book(ledger, |l| l.finish(ticket, !result.is_null(), result as usize, bytes));
     }
@@ -46,6 +47,7 @@ fn resize(ledger: &Mutex<Option<Ledger>>, old: *mut c_void, bytes: usize, modify
     make: impl FnOnce() -> *mut c_void) -> *mut c_void {
     let ticket = book(ledger, |l| l.begin(FAMILY, 0, Op::Realloc(old as usize)));
     let result = make();
+    victory_gpu::note_host_commit_changed();
     if let Some(ticket) = ticket {
         book(ledger, |l| {
             // LMEM/GMEM_MODIFY changes flags, not the allocation size.
@@ -65,6 +67,7 @@ fn release(ledger: &Mutex<Option<Ledger>>, ptr: *mut c_void,
         book(ledger, |l| l.begin(FAMILY, 0, Op::Free(ptr as usize)))
     };
     let result = free();
+    if !ptr.is_null() { victory_gpu::note_host_commit_changed(); }
     if let Some(ticket) = ticket {
         // LocalFree/GlobalFree return NULL on success, not BOOL.
         book(ledger, |l| l.finish(ticket, result.is_null(), 0, 0));
@@ -125,6 +128,7 @@ extern "system" fn task_realloc(old: *mut c_void, bytes: usize) -> *mut c_void {
         // Documented COM allocator contract: non-null old + zero frees.
         let ticket = book(&TASK, |l| l.begin(FAMILY, 0, Op::Free(old as usize)));
         let result = unsafe { (api.realloc)(old, bytes) };
+        victory_gpu::note_host_commit_changed();
         if let Some(ticket) = ticket {
             book(&TASK, |l| {
                 if !result.is_null() { l.invalid = true; }

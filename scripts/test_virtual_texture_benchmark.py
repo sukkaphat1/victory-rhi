@@ -183,6 +183,24 @@ class BenchmarkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             summarize(data + "\nvictory_hle::crt_heap_accounting: sample_valid=true present_sample=4 crt_heap_logical_bytes=64 crt_heap_blocks=0 crt_heap_unknown_successes=0", (1, 4))
 
+    def test_native_heap_commitment_is_separate_and_missing_walk_is_not_zero(self):
+        intervals = "\n".join(sample(i, 10_000_000) for i in range(1, 5))
+        target = "victory_hle::native_heap_commitment"
+        data = "\n".join([intervals,
+            f"{target}: sample_valid=true present_sample=1 observed_heaps=3 standalone_heaps=2 measured_heaps=1 committed_bytes=65536 extents=1",
+            f"{target}: sample_valid=true present_sample=2 observed_heaps=3 standalone_heaps=2 measured_heaps=0 committed_bytes=0 extents=0",
+            f"{target}: sample_valid=false present_sample=3",
+            f"{target}: sample_valid=true present_sample=4 observed_heaps=3 standalone_heaps=2 measured_heaps=2 committed_bytes=131072 extents=3",
+        ])
+        result = summarize(data, (1, 4))
+        self.assertEqual(result["native_heap_commitment_samples"], 3)
+        self.assertEqual(result["native_heap_commitment_measured_samples"], 2)
+        self.assertEqual(result["native_heap_commitment_committed_bytes_mean"], 98304)
+        self.assertNotIn("native_heap_commitment_committed_bytes_mean", summarize(data, (2, 2)))
+        self.assertNotIn("guest_tracked_subtotal_max", result)
+        with self.assertRaises(ValueError):
+            summarize(data.replace("measured_heaps=2 committed_bytes=131072", "measured_heaps=3 committed_bytes=131072"), (1, 4))
+
     def test_misc_heap_domains_and_backing_commitment_remain_independent(self):
         data = "\n".join([sample(i, 10_000_000) for i in range(1, 5)] + [
             f"{GUEST_TARGET}: sample_valid=true present_sample=2 owned_section_capacity=8000 owned_section_committed=4000 owned_private_capacity=6000 owned_private_committed=2000 default_heap_logical_bytes=512 tracked_subtotal=6512 owned_backing_committed_bytes=6000",

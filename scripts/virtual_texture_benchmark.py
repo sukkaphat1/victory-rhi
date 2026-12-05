@@ -17,6 +17,7 @@ FIELD = re.compile(r"\b([a-z_][a-z_0-9]*)=(\d+|true|false)\b")
 TARGET = "victory_gpu::virtual_texture_benchmark"
 GUEST_TARGET = "victory_hle::title_memory_accounting"
 NATIVE_HEAP_TARGET = "victory_hle::native_heap_accounting"
+HEAP_COMMITMENT_TARGET = "victory_hle::native_heap_commitment"
 CRT_HEAP_TARGET = "victory_hle::crt_heap_accounting"
 MISC_HEAP_TARGETS = {
     domain: "victory_hle::" + domain + "_accounting"
@@ -24,25 +25,29 @@ MISC_HEAP_TARGETS = {
 }
 
 
-def parse(text, *, guest_samples=None, native_heap_samples=None, crt_heap_samples=None, misc_heap_samples=None):
+def parse(text, *, guest_samples=None, native_heap_samples=None, crt_heap_samples=None, misc_heap_samples=None,
+          heap_commitment_samples=None):
     samples, windows = {}, []
     for raw in text.splitlines():
         line = ANSI.sub("", raw)
         guest_event = guest_samples is not None and GUEST_TARGET in line
         heap_event = native_heap_samples is not None and NATIVE_HEAP_TARGET in line
+        heap_commitment_event = heap_commitment_samples is not None and HEAP_COMMITMENT_TARGET in line
         crt_event = crt_heap_samples is not None and CRT_HEAP_TARGET in line
         misc_domain = next((domain for domain, target in MISC_HEAP_TARGETS.items() if target in line), None) if misc_heap_samples is not None else None
-        if TARGET not in line and not guest_event and not heap_event and not crt_event and misc_domain is None:
+        if TARGET not in line and not guest_event and not heap_event and not heap_commitment_event and not crt_event and misc_domain is None:
             continue
         fields = {
             k: (v == "true" if v in ("true", "false") else int(v))
             for k, v in FIELD.findall(line)
         }
-        if guest_event or heap_event or crt_event or misc_domain is not None:
+        if guest_event or heap_event or heap_commitment_event or crt_event or misc_domain is not None:
             sample = fields.get("present_sample")
             if type(sample) is int and sample > 0 and fields.get("sample_valid") is True:
                 if misc_domain is not None:
                     misc_heap_samples[misc_domain].append(fields)
+                elif heap_commitment_event:
+                    heap_commitment_samples.append(fields)
                 else:
                     (guest_samples if guest_event else native_heap_samples if heap_event else crt_heap_samples).append(fields)
         elif "presentation interval" in line:
@@ -70,10 +75,12 @@ def percentile(sorted_values, fraction):
 def summarize(text, bounds):
     guest_samples = []
     native_heap_samples = []
+    heap_commitment_samples = []
     crt_heap_samples = []
     misc_heap_samples = {domain: [] for domain in MISC_HEAP_TARGETS}
     samples, windows = parse(text, guest_samples=guest_samples, native_heap_samples=native_heap_samples,
-                             crt_heap_samples=crt_heap_samples, misc_heap_samples=misc_heap_samples)
+                             crt_heap_samples=crt_heap_samples, misc_heap_samples=misc_heap_samples,
+                             heap_commitment_samples=heap_commitment_samples)
     first, last = bounds
     if first < min(samples) or last > max(samples) or first > last:
         raise ValueError("requested sample range is not fully captured")
@@ -144,6 +151,27 @@ def summarize(text, bounds):
         for field in fields:
             result[field + "_max"] = max(w[field] for w in rows)
             result[field + "_mean"] = statistics.mean(w[field] for w in rows)
+    backing_rows = [w for w in heap_commitment_samples if first <= w["present_sample"] <= last]
+    if backing_rows:
+        fields = ("observed_heaps", "standalone_heaps", "measured_heaps", "committed_bytes", "extents")
+        for w in backing_rows:
+            if not all(type(w.get(field)) is int for field in fields):
+                raise ValueError("incomplete native heap commitment sample")
+            if (not 0 <= w["measured_heaps"] <= w["standalone_heaps"] <= w["observed_heaps"]
+                    or w["extents"] < w["measured_heaps"]
+                    or (w["measured_heaps"] == 0) != (w["committed_bytes"] == 0)
+                    or (w["measured_heaps"] == 0) != (w["extents"] == 0)):
+                raise ValueError("inconsistent native heap commitment coverage")
+        result["native_heap_commitment_samples"] = len(backing_rows)
+        measured = [w for w in backing_rows if w["measured_heaps"] != 0]
+        result["native_heap_commitment_measured_samples"] = len(measured)
+        for field in fields:
+            # A missing walk is not a zero-byte measurement. Never add
+            # these spot samples to process or guest tracked totals.
+            rows = measured if field in ("committed_bytes", "extents") else backing_rows
+            if rows:
+                result["native_heap_commitment_" + field + "_max"] = max(w[field] for w in rows)
+                result["native_heap_commitment_" + field + "_mean"] = statistics.mean(w[field] for w in rows)
     for domain, observations in misc_heap_samples.items():
         rows = [w for w in observations if first <= w["present_sample"] <= last]
         if not rows:

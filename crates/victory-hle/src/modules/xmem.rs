@@ -389,6 +389,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     // reservation below 2^40 if one does.
     // SAFETY: the layout has a non-zero size.
     let block = unsafe { alloc(layout) };
+    if title_memory::enabled() { victory_gpu::note_host_commit_changed(); }
     if block.is_null() {
         tracing::warn!(size, "XMemAllocDefault: the host heap is out of memory");
         return block.cast();
@@ -426,6 +427,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
         );
+        if title_memory::enabled() { victory_gpu::note_host_commit_changed(); }
     }
 }
 
@@ -3128,6 +3130,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             let interval_before = victory_gpu::benchmark_present_sample();
             let owned = title_memory::sample();
             let native_owned = native_heap::sample();
+            let native_commitment = if on_wine() { None } else { native_heap::commitment_sample() };
             let crt_owned = if on_wine() { None } else { native_heap::crt_sample() };
             let local_owned = if on_wine() { None } else { native_heap::local_sample() };
             let global_owned = if on_wine() { None } else { native_heap::global_sample() };
@@ -3152,6 +3155,16 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             } else {
                 tracing::info!(target: "victory_hle::native_heap_accounting",
                     sample_valid = false, present_sample, "native heap ownership sample unavailable");
+            }
+            if let Some(heap) = native_commitment {
+                tracing::info!(target: "victory_hle::native_heap_commitment",
+                    sample_valid = true, present_sample, observed_heaps = heap.observed_heaps,
+                    standalone_heaps = heap.standalone_heaps, measured_heaps = heap.measured_heaps,
+                    committed_bytes = heap.committed_bytes, extents = heap.extents,
+                    "last complete observed standalone native heap walks; partial coverage, not residency");
+            } else {
+                tracing::info!(target: "victory_hle::native_heap_commitment",
+                    sample_valid = false, present_sample, "native heap backing sample unavailable");
             }
             if let Some(crt) = crt_owned {
                 tracing::info!(target: "victory_hle::crt_heap_accounting",
