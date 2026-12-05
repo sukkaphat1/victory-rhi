@@ -593,17 +593,50 @@ static NATIVE_TITLE: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(0));
 static NATIVE_WINDOWS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(0));
 const NATIVE_BUFFER_BLOCKS: usize = 2;
 
+fn try_retire_idle_backing<B: Clone>(pool: &Mutex<Pool<B>>, tick: u64, finished: u64) -> u64 {
+    let retired = pool.try_lock().ok().and_then(|mut p| p.take_idle_for_recovery(tick, finished));
+    let bytes = u64::from(retired.is_some()) * BLOCK;
+    // Destroy the owner outside the pool lock. Report logical backing,
+    // not claimed OS headroom: another native reference can still exist.
+    drop(retired);
+    bytes
+}
+
 /// Bounded host commitment relief; never trim a partial block or an
 /// allocation whose last reference is still in a private transfer.
-pub(crate) fn trim_idle_upload_for_recovery() -> u64 {
+/// The registered and window L0 pools also own CPU-visible backing.
+/// Retire at most one complete block per class, never local VRAM.
+pub(crate) fn trim_idle_nonlocal_for_recovery() -> u64 {
     let tick = now();
     let finished = crate::host::submissions().1;
-    let staging = STAGING.try_lock().ok().and_then(|mut p| p.take_idle_for_recovery(tick, finished));
-    let native = NATIVE_UPLOADS.try_lock().ok().and_then(|mut p| p.take_idle_for_recovery(tick, finished));
-    let bytes = (u64::from(staging.is_some()) + u64::from(native.is_some())) * BLOCK;
-    drop(staging);
-    drop(native);
+    let bytes = try_retire_idle_backing(&STAGING, tick, finished)
+        + try_retire_idle_backing(&NATIVE_UPLOADS, tick, finished)
+        + try_retire_idle_backing(&NATIVE_TITLE, tick, finished)
+        + try_retire_idle_backing(&NATIVE_WINDOWS, tick, finished);
+    if bytes != 0 { crate::residency::note_host_commit_changed(); }
     bytes
+}
+
+#[test]
+fn cpu_b157_nonlocal_recovery_skips_busy_and_inflight_backing() {
+    let idle = Mutex::new(Pool::new(1));
+    let pending = Mutex::new(Pool::new(1));
+    idle.lock().unwrap().add(1u8, 0);
+    let pieces = {
+        let mut pool = pending.lock().unwrap();
+        pool.add(2u8, 0);
+        [pool.take_existing(BLOCK / 2, 512, 0, 0).unwrap().0,
+         pool.take_existing(BLOCK / 2, 512, 0, 0).unwrap().0]
+    };
+    for piece in pieces { pending.lock().unwrap().give_after(piece, 0, 7); }
+    let locked = idle.lock().unwrap();
+    assert_eq!(try_retire_idle_backing(&idle, REST, 7), 0);
+    drop(locked);
+    assert_eq!(try_retire_idle_backing(&idle, REST, 6), BLOCK);
+    assert_eq!(try_retire_idle_backing(&pending, REST, 6), 0);
+    assert_eq!(try_retire_idle_backing(&pending, REST-1, 7), 0);
+    assert_eq!(try_retire_idle_backing(&pending, REST, 7), BLOCK);
+    assert_eq!(try_retire_idle_backing(&pending, REST, 7), 0);
 }
 
 #[test]
@@ -1349,11 +1382,12 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
 /// Independently mapped native upload resource (offset zero to callers).
 /// No resource aliasing in a live block; unsupported or failed placements
 /// return None so Host::upload_buffer retains its committed fallback.
-pub(crate) fn native_upload(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Resource, *mut u8)> {
+pub(crate) fn native_upload(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC,
+    policy: crate::residency::UploadGrowth) -> Option<(ID3D12Resource, *mut u8)> {
     if !native_uploads_on() || desc.Width > BLOCK / 2 || crate::residency::critical_commit() {
         return None;
     }
-    let buffer = native_placed(device, desc, NativeKind::Upload)?;
+    let buffer = native_placed(device, desc, NativeKind::Upload, policy)?;
     let mut data = std::ptr::null_mut();
     unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
     if data.is_null() {
@@ -1378,7 +1412,7 @@ pub(crate) fn native_local(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, li
     {
         return None;
     }
-    let buffer = native_placed(device, desc, NativeKind::Local)?;
+    let buffer = native_placed(device, desc, NativeKind::Local, crate::residency::UploadGrowth::ExistingRequired)?;
     // Preserve the committed UAV path's wait for the GPU mapping.
     NativeKind::Local.count(MAP_WAITS, 1);
     crate::host::mapped(device).ok()?;
@@ -1401,7 +1435,7 @@ pub(crate) fn native_title_shared(device: &ID3D12Device, desc: &D3D12_RESOURCE_D
         return None;
     }
     let kind = backing.kind();
-    let buffer = native_placed(device, desc, kind)?;
+    let buffer = native_placed(device, desc, kind, crate::residency::upload_growth_policy())?;
     kind.count(MAP_WAITS, 1);
     crate::host::mapped(device).ok()?;
     let mut data = std::ptr::null_mut();
@@ -1444,7 +1478,8 @@ fn native_allocation_info(desc: &D3D12_RESOURCE_DESC, on: bool, query: impl FnOn
 
 /// Common allocation and native final-release path for all heap classes.
 /// Fresh, disjoint physical ranges never alias earlier resources in a heap.
-fn native_placed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, kind: NativeKind) -> Option<ID3D12Resource> {
+fn native_placed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, kind: NativeKind,
+    policy: crate::residency::UploadGrowth) -> Option<ID3D12Resource> {
     // Do not hold the pool lock across the driver query. The actual take
     // rechecks capacity and exact size/alignment after a racing allocation.
     if !lock(kind.pool()).may_take_fresh(desc.Width, now(), NATIVE_BUFFER_BLOCKS) {
@@ -1464,8 +1499,7 @@ fn native_placed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, kind: Native
         // 64 MiB block, even when the requested resource is small.
         let _growth = match kind {
             NativeKind::Local => None,
-            _ => Some(crate::residency::begin_upload_growth(BLOCK,
-                crate::residency::upload_growth_policy())?),
+            _ => Some(crate::residency::begin_upload_growth(BLOCK, policy)?),
         };
         let heap_desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,

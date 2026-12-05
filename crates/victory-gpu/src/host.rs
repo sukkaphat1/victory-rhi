@@ -7969,7 +7969,7 @@ fn required_room_after_relief(bytes: u64, used: &std::cell::Cell<bool>,
 
 fn recover_required_host_memory() -> u64 {
     let sends = send::trim_for_recovery();
-    let blocks = crate::pool::trim_idle_upload_for_recovery();
+    let blocks = crate::pool::trim_idle_nonlocal_for_recovery();
     let pages = crate::shadow::sweep_cold_private_cpu() as u64 * 4096;
     let capture = crate::texture::trim_capture_scratch(true);
     tracing::debug!(retired_send_bytes = sends, retired_block_bytes = blocks,
@@ -12104,6 +12104,13 @@ impl Host {
         self.upload_buffer_impl(size, true, crate::residency::upload_growth_policy(), &mut false)
     }
 
+    /// Private ahead/restore workers do not inherit the title's PICKING
+    /// TLS. Their optional allocation must stay speculative all the way
+    /// to the actual new heap or committed resource.
+    pub(crate) fn upload_buffer_speculative(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.upload_buffer_impl(size, true, crate::residency::UploadGrowth::Speculative, &mut false)
+    }
+
     fn upload_buffer_protected_send(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         self.upload_buffer_impl(size, false, crate::residency::UploadGrowth::ReserveProtected, &mut false)
     }
@@ -12130,7 +12137,7 @@ impl Host {
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             ..Default::default()
         };
-        if pooled && let Some(buffer) = crate::pool::native_upload(&self.device, &desc) {
+        if pooled && let Some(buffer) = crate::pool::native_upload(&self.device, &desc, policy) {
             return Some(buffer);
         }
         // The placed path charges only its actual new heap. Committed

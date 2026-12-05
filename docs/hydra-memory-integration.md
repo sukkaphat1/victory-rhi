@@ -631,3 +631,34 @@ a total physical commitment ledger; arbitrary providers/driver overhead
 remain outside the accounting. CPU tests cover exact rounded private
 and concurrent upload requests, existing cooldown and refusal, native
 page reconstruction and native section ownership. No new safety gate.
+
+### B157: explicit speculative growth and complete nonlocal recovery classes
+
+The private ahead/restore workers may run without the title's PICKING TLS.
+Their reuse-first upload helper now explicitly carries Speculative into
+both placed native heap creation and committed fallback. The allocation
+boundary checks the existing optional-recovery lane before and after
+reserving actual commitment; a newly active mandatory recovery lane
+rejects optional growth and drops its pending charge. Previously admitted
+work may finish; already committed reuse and required upload semantics
+are unchanged. This closes a policy gap, not a claim of globally atomic
+OS or DXGI budget admission. The required restoration path remains
+independent, bounded and does not reset speculative OOM cooldown.
+
+The one-pass required host relief now considers a complete idle block
+in each of staging, native upload, registered title L0 and window L0
+pools. It uses try-lock and the existing completed-return/age proof,
+retiring at most one block per class (256 MiB of logical backing total)
+without touching device-local or live blocks. Native owners are dropped
+outside the pool lock; removed logical ownership is not proof of freed
+OS commitment. Existing recovery resamples the actual OS state. Send
+spare retirement and idle backing removal invalidate the commit cache
+only after the drop, without crediting presumed memory or cancelling
+cooldown. The exact CPU fixtures check recovery preemption during a
+commit query, required-policy independence, busy pool refusal, and
+fence/age-qualified release. Reviewed Hydra pinned main
+60d36c72792e60643b6905947444af4ea98c0c58 (GPL-3.0-or-later), including
+its independent host spare policy and available-commit logic. Retain
+our actual OS headroom rather than Hydra's speculative future pagefile
+expansion; do not copy its allocation or source-data policies. No gate
+change or physical performance claim.

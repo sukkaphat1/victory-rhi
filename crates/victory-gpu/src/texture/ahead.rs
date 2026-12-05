@@ -166,7 +166,7 @@ fn private_upload_source(host: &crate::host::Host, bytes: u64)
     required_upload_source(
         || crate::pool::staging_reuse_only(host, bytes)
             .map(|(piece, buffer, base, data)| (Some(piece), buffer, base, data)),
-        || host.upload_buffer(bytes).map(|(buffer, data)| (None, buffer, 0, data)),
+        || host.upload_buffer_speculative(bytes).map(|(buffer, data)| (None, buffer, 0, data)),
     )
 }
 pub(super) fn private_source_bounds(base: u64, bytes: u64, width: u64) -> bool {

@@ -167,8 +167,23 @@ static COMMIT: CommitAdmission = CommitAdmission::new();
 /// Called at the actual new native upload/CPU-mapped heap allocation,
 /// not at reuse of already allocated pool storage.
 pub(crate) fn begin_upload_growth(bytes: u64, policy: UploadGrowth) -> Option<CommitGrowth<'static>> {
-    COMMIT.begin_growth(bytes, policy, crate::host::coarse_ms(),
-        || memory_status().map(|status| status.ullAvailPageFile))
+    with_growth_priority(policy, crate::tiles::optional_allocation_paused, || {
+        COMMIT.begin_growth(bytes, policy, crate::host::coarse_ms(),
+            || memory_status().map(|status| status.ullAvailPageFile))
+    })
+}
+
+/// Recovery has priority over fresh speculative backing even when the
+/// allocator is reached from a worker without title TLS. Recheck after
+/// sampling and reserving commit; a dropped permit spends no capacity.
+/// Work admitted before a recovery lane begins may still finish.
+fn with_growth_priority<T>(policy: UploadGrowth, paused: impl Fn() -> bool,
+    reserve: impl FnOnce() -> Option<T>) -> Option<T> {
+    let speculative = matches!(policy, UploadGrowth::Speculative);
+    if speculative && paused() { return None; }
+    let permit = reserve()?;
+    if speculative && paused() { return None; }
+    Some(permit)
 }
 
 /// Private mirror backing uses native page commitments, not D3D heap
@@ -486,6 +501,35 @@ mod tests {
         assert_eq!(admission.pending_growth.load(Ordering::Acquire), 0);
         assert!(admission.refused(3));
         assert!(admission.begin_aligned_growth(1, 0, UploadGrowth::ReserveProtected, 3, || None).is_none());
+    }
+
+    #[test]
+    fn cpu_b157_worker_upload_growth_obeys_recovery_priority_at_native_boundary() {
+        use std::cell::Cell;
+        let admission = CommitAdmission::new();
+        let paused = Cell::new(true);
+        assert!(with_growth_priority(UploadGrowth::Speculative, || paused.get(),
+            || -> Option<()> { panic!("paused recovery must not allocate") }).is_none());
+        paused.set(false);
+        let refused = with_growth_priority(UploadGrowth::Speculative, || paused.get(), || {
+            admission.begin_growth(64 * MIB, UploadGrowth::Speculative, 1, || {
+                paused.set(true);
+                Some(2 * GIB)
+            })
+        });
+        assert!(refused.is_none());
+        assert_eq!(admission.pending_growth.load(Ordering::Acquire), 0);
+        let required = with_growth_priority(UploadGrowth::ExistingRequired, || paused.get(),
+            || admission.begin_growth(MIB, UploadGrowth::ExistingRequired, 2, || None)).unwrap();
+        let recovery = with_growth_priority(UploadGrowth::BoundedRecovery, || paused.get(),
+            || admission.begin_growth(MIB, UploadGrowth::BoundedRecovery, 2, || Some(2 * GIB))).unwrap();
+        drop(required);
+        drop(recovery);
+        paused.set(false);
+        let accepted = with_growth_priority(UploadGrowth::Speculative, || paused.get(),
+            || admission.begin_growth(MIB, UploadGrowth::Speculative, 3, || Some(2 * GIB))).unwrap();
+        drop(accepted);
+        assert_eq!(admission.pending_growth.load(Ordering::Acquire), 0);
     }
 
     #[test]

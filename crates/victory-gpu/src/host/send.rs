@@ -185,7 +185,9 @@ fn trim_completed(cap: u64) {
         trim_spare_locked(&mut spare, cap)
     };
     // No native resource release under the spare mutex.
+    let changed = !retired.is_empty();
     drop(retired);
+    if changed { crate::residency::note_host_commit_changed(); }
 }
 
 /// Required recovery may release already completed snapshot storage
@@ -197,6 +199,7 @@ pub(super) fn trim_for_recovery() -> u64 {
         (bytes, std::mem::take(&mut *spare))
     };
     drop(retired);
+    if bytes != 0 { crate::residency::note_host_commit_changed(); }
     bytes
 }
 
