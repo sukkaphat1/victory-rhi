@@ -224,6 +224,7 @@ pub fn install_hooks(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
     // Install the optional exact owner release only after those checks.
     ring_owner_release::install(base, size);
     ring_retire_packet::install(base, size, tls);
+    ring_context_release::install_arena_lifecycle(base, size);
 }
 
 /// The summary line of the hooks that are installed (one INFO line; nothing when none is). Registered with

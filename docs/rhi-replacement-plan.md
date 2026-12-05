@@ -1520,3 +1520,43 @@ before mutation. No extra close, wait, token, slot or credit is
 created. This is not proof of arbitrary all-busy scheduler progress
 or outer-lock-safe blocking reservations. Strict pressure admission
 remains disabled.
+
+### B164: recording-owned root allocation and actual section seal
+
+Independent default-off `RING_ARENA_ROOT_G`, `RING_ARENA_ROOT_C`
+and `RING_ARENA_SEAL` hooks (the existing `VICTORY_HOOK_` prefix)
+replace the actual graphics/compute root constructors and the shared
+section seal reached at both job final and pressure close. Installation
+checks the four sealing callers, both root paths, and the original
+slow reservation and retirement helpers, after other dependent
+fingerprint checks.
+
+The new root path requires an active recording context and an empty,
+unsealed writer section: the cursor is exactly four bytes after its
+zero header. The actual tagged reclaim frontier must have a coherent
+sequence and be outside the active header. Direct reservations are
+constructed without calling the native slow allocator. The immediate
+wrap and idle reset cases retain the native slow helper. Reset is
+admitted only when the frontier and writer sequence/offset match,
+no parked bit is registered, and the new root and reservation suffix
+fit after the native reset. The old root field remains caller-owned;
+the replacement initializes the exact new root and pending chain
+tails, consuming 0x70 of the 0x74 reserved bytes. Once the native
+slow reservation has executed, there is no original constructor replay.
+
+The seal checks the exact first root of the occupied circular section,
+its arena identity and zero unpublished token, aligned header extents,
+and coherent frontier. It writes the original circular length, clears
+the next header and advances the writer start/cursor/sequence in the
+native order, returning the exact original offset/sequence token.
+The original caller still stores that token before dispatch; native
+retirement continues to own all frontier CAS updates and wakes,
+including a real parked waiter. The seal does not manufacture a wake
+or touch the tagged frontier.
+
+The idle reset regression uses a small synthetic arena to exercise
+the exact native branch; it does not establish how often real title
+arenas take that branch. No reset is permitted for a live populated
+recording. Unknown, occupied or parked reservations retain the original
+before mutation. Arbitrary parked wait progress and scheduler outer
+lock ownership remain unproved; strict admission remains disabled.

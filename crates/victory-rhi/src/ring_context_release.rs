@@ -13,6 +13,14 @@ use super::{
 };
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed}};
 
+#[path = "ring_arena_lifecycle.rs"]
+mod arena_lifecycle;
+
+// All consumers of the original fingerprints install first.
+pub(super) fn install_arena_lifecycle(base: usize, size: usize) {
+    arena_lifecycle::install(base, size);
+}
+
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static GRAPHICS: Shadow = Shadow::new("RING_CONTEXT_RELEASE_G", ShadowSite {
     site: Site { name: "RING_CONTEXT_RELEASE_G", rva: 0x4daa110,
@@ -386,6 +394,7 @@ pub(super) fn summary() -> Option<String> {
             hook.stats.matches.load(Relaxed), hook.stats.skipped.load(Relaxed)))
         .reduce(|a, b| a + "; " + &b)
         .map(|s| format!("title retained context release: {s}"))
+        .into_iter().chain(arena_lifecycle::summary()).reduce(|a, b| a + "; " + &b)
 }
 
 #[cfg(test)]
