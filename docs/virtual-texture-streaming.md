@@ -503,3 +503,22 @@ pending or uncertain native ownership follows quarantine. The existing
 mapping registry retains uncertain mapping leases; no transfer is sent
 on a contradictory mapping. Packed-tail and all-slice initialization
 remain unchanged. No native admission gate is opened.
+
+B167 makes the actual private static SRV source check acquire a
+short-lived native mapped-union read guard. It derives each exact
+view's mip demand again from the retained native geometry, checks
+completed alias activation and read-only state, and refuses a pending
+mapping or incomplete physical initialization anywhere in that union.
+The guard pins all mapped groups and excludes the settled restore lane
+as well as quiescent mutation while source bytes are checked outside
+the tile owner lock. Source capture covers the union of demanded mips
+and all their native packed siblings; unrelated mapped mips need not
+be recaptured. Before returning, it rechecks the exact native owner,
+snapshot, private completion fence and mapped union. Existing per-view
+pins survive the check and submission; pending null descriptors retain
+their existing promotion/fallback contract. Ordinary mapping reservation,
+commit, card-write and unmapping boundaries refuse a live reader guard;
+an unexpected native-write completion invalidates the proof rather than
+concealing an already-issued operation. Reader counts and whole-union
+pins are acquired and released transactionally. This is an admission
+dependency, not physical driver proof. No hard gate is opened.

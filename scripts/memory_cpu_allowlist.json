@@ -331,6 +331,8 @@
                       "tiles::cpu_b85_refresh_keeps_existing_groups_without_allocating_tiles",
                       "tiles::cpu_b88_cross_queue_mapping_requires_exact_native_predecessor_completion",
                       "tiles::cpu_b166_initial_receipt_requires_the_bound_occurrence",
+                      "tiles::cpu_b167_private_reader_requires_complete_mapped_union_and_packed_source",
+                      "tiles::tests::cpu_b167_private_reader_pins_are_transactional_and_keep_recorded_lease",
                       "tiles::cpu_b131_mapping_collection_keeps_pending_and_overflow_owners",
                       "tiles::cpu_b132_bitmap_preserves_exact_fragmented_lease_and_pending_ownership",
                       "tiles::cpu_b133_mapping_owner_capacity_precedes_issue_and_covers_all_parts",

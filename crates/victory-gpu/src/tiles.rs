@@ -2276,6 +2276,9 @@ struct Given {
     gpu_written: bool,
     pins: MipPins,
     pending_pins: MipPins,
+    // Short-lived source validation readers exclude even the settled
+    // restore lane, which may otherwise refresh with recorded pins.
+    private_readers: u32,
     refreshing: u32,
     restoring: bool,
     restore_quarantined: bool,
@@ -2388,7 +2391,7 @@ impl MappingReservation {
         let stamp = self.claim.stamp;
         let mut given = owner.given.lock().unwrap_or_else(|e| e.into_inner());
         if given.failed { return RequiredMapping::Uncertain; }
-        if given.reservation.active != Some(stamp)
+        if given.private_readers != 0 || given.reservation.active != Some(stamp)
             || !owner.matches_native(&self.texture)
             || self.queue.as_raw() != queue.as_raw()
             || self.before != owner.every_level() & !owner.without_locked(&given, owner.every_level())
@@ -2469,6 +2472,36 @@ impl SampleablePin {
 impl Drop for SampleablePin {
     fn drop(&mut self) {
         self.owner.given.lock().unwrap_or_else(|e| e.into_inner()).pins.release(self.mask);
+    }
+}
+
+/// Freeze the complete mapped union while the static reader validates
+/// source bytes. The ordinary per-view pin survives this short guard;
+/// the guard itself never authorizes a descriptor or a pending demand.
+pub(crate) struct PrivateReadUnion {
+    owner: Arc<Tiled>,
+    mapped: u32,
+    source: u32,
+    snapshot: ResidentSnapshot,
+    fence: ID3D12Fence,
+}
+
+impl PrivateReadUnion {
+    pub(crate) fn source_mask(&self) -> u32 { self.source }
+
+    pub(crate) fn current(&self, texture: &ID3D12Resource) -> bool {
+        let given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
+        given.private_readers != 0
+            && self.owner.private_read_coverage(&given, texture, self.source) == Some((self.mapped, self.source))
+            && given.snapshot == Some(self.snapshot)
+            && given.upload_fence.as_ref().is_some_and(|fence| fence.as_raw() == self.fence.as_raw())
+    }
+}
+
+impl Drop for PrivateReadUnion {
+    fn drop(&mut self) {
+        let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
+        given.release_private_reader(self.mapped);
     }
 }
 
@@ -2881,7 +2914,7 @@ fn observe_restore_mapping(given: &mut Given, coverage: u32, changes_mapping: bo
     result
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct ResidentSnapshot {
     held: u32,
     source_held: u32,
@@ -3177,6 +3210,18 @@ pub(crate) struct Tiled {
 }
 
 impl Given {
+    fn acquire_private_reader(&mut self, mapped: u32) -> bool {
+        let Some(readers) = self.private_readers.checked_add(1) else { return false; };
+        if !self.pins.acquire(mapped, mapped) { return false; }
+        self.private_readers = readers;
+        true
+    }
+
+    fn release_private_reader(&mut self, mapped: u32) {
+        self.private_readers = self.private_readers.checked_sub(1).expect("private source reader");
+        self.pins.release(mapped);
+    }
+
     fn adopt_upload_fence(&mut self, fence: &ID3D12Fence) -> bool {
         if let Some(old) = &self.upload_fence {
             if old.as_raw() == fence.as_raw() { return true; }
@@ -3374,6 +3419,7 @@ impl Tiled {
                 gpu_written: false,
                 pins: MipPins::default(),
                 pending_pins: MipPins::default(),
+                private_readers: 0,
                 refreshing: 0,
                 restoring: false,
                 restore_quarantined: false,
@@ -3441,7 +3487,7 @@ impl Tiled {
     ) -> (bool, bool) {
         let held = held & self.every_level();
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        if given.restoring || given.reservation.active.is_some() || given.pending_pins.mask() != 0 { return (false, true); }
+        if given.restoring || given.private_readers != 0 || given.reservation.active.is_some() || given.pending_pins.mask() != 0 { return (false, true); }
         self.held.store(held, Ordering::Relaxed);
         let card = self.card.load(Ordering::Relaxed);
         let named = held | card;
@@ -3561,7 +3607,7 @@ impl Tiled {
         let Some(host) = host() else { return Err(self.unavailable_mapping()); };
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         if given.failed { return Err(RequiredMapping::Uncertain); }
-        if given.restoring || given.reservation.active.is_some() || given.pending_pins.mask() != 0 || !self.matches_native(texture) {
+        if given.restoring || given.private_readers != 0 || given.reservation.active.is_some() || given.pending_pins.mask() != 0 || !self.matches_native(texture) {
             return Err(RequiredMapping::Refused);
         }
         if let Some(held) = upload_held {
@@ -3643,7 +3689,7 @@ impl Tiled {
         recovery: Option<&RecoveryCapacity>, mandatory_restore: bool) -> RequiredMapping {
         *allocation_refused = false;
         if given.failed { return RequiredMapping::Uncertain; }
-        if given.reservation.active.is_some() || !self.matches_native(texture) {
+        if given.private_readers != 0 || given.reservation.active.is_some() || !self.matches_native(texture) {
             return RequiredMapping::Refused;
         }
         let before = self.every_level() & !self.without_locked(given, self.every_level());
@@ -3803,7 +3849,7 @@ impl Tiled {
     ) -> bool {
         let levels = levels & self.every_level();
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        if given.restoring || given.reservation.active.is_some() || given.pending_pins.mask() != 0 { return false; }
+        if given.restoring || given.private_readers != 0 || given.reservation.active.is_some() || given.pending_pins.mask() != 0 { return false; }
         let prev = self.card.load(Ordering::Relaxed);
         let changed = self.give_locked(
             &mut given,
@@ -3963,6 +4009,14 @@ impl Tiled {
     /// signal, and do not make it a title-source snapshot.
     pub(crate) fn note_written_initialized(&self, mask: u32, fence: &ID3D12Fence, after: u64) -> bool {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        if given.private_readers != 0 {
+            // An already-issued native write cannot be undone. Never
+            // leave the reader with the previous source proof.
+            given.gpu_written = true;
+            given.snapshot = None;
+            given.private_levels = None;
+            return false;
+        }
         if given.failed || given.restoring || mask == 0 || mask & !self.every_level() != 0
             || self.without_locked(&given, mask) != 0 || after == 0 || after == u64::MAX
         { return false; }
@@ -3979,6 +4033,13 @@ impl Tiled {
     /// coverage, even if their numeric value happens to be higher.
     pub(crate) fn note_initialized(&self, mask: u32, held: u32, digest: crate::texture::Digest, fence: &ID3D12Fence, after: u64) -> bool {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        if given.private_readers != 0 {
+            // A foreign completion cannot replace the private proof
+            // underneath source validation, even for the same mask.
+            given.snapshot = None;
+            given.private_levels = None;
+            return false;
+        }
         if given.failed || given.restoring || mask == 0 || mask & !self.every_level() != 0
             || self.without_locked(&given, mask) != 0 || after == 0 || after == u64::MAX
         {
@@ -4118,6 +4179,44 @@ impl Tiled {
         proof.sampleable(mapped, given.initialized.completed(finished), finished, given.gpu_written)
     }
 
+    fn private_read_coverage(&self, given: &Given, texture: &ID3D12Resource, requested: u32)
+        -> Option<(u32, u32)> {
+        let all = self.every_level();
+        if !self.matches_native(texture) || given.failed || given.gpu_written
+            || given.refreshing != 0 || given.restoring || given.restore_quarantined
+            || given.initial_receipt.is_some() || given.reservation.active.is_some()
+            || self.held.load(Ordering::Relaxed) != all
+            || self.card.load(Ordering::Relaxed) != 0 || self.claimed.load(Ordering::Relaxed) != 0 {
+            return None;
+        }
+        let snapshot = given.snapshot?;
+        let fence = given.upload_fence.as_ref()?;
+        if given.initial_after != Some(1) || snapshot.after != 1 || snapshot.source_held != all
+            || unsafe { fence.GetCompletedValue() } != 1 || !native_mapping_idle(self.native) {
+            return None;
+        }
+        let mapped = all & !self.without_locked(given, all);
+        let completed = self.sampleable_locked(given);
+        let source = private_reader_source_mask(all, self.standard.len() as u32,
+            requested, mapped, completed, given.pins.mask() | given.pending_pins.mask())?;
+        // Every mapped group must be wholly initialized, including all
+        // native packed siblings. Never infer this from a single SRV.
+        if self.private_coverage(mapped).map(|(mask, _)| mask) != Some(mapped) {
+            return None;
+        }
+        Some((mapped, source))
+    }
+
+    pub(crate) fn pin_private_read_union(self: &Arc<Self>, texture: &ID3D12Resource,
+        requested: u32) -> Option<PrivateReadUnion> {
+        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let (mapped, source) = self.private_read_coverage(&given, texture, requested)?;
+        let snapshot = given.snapshot?;
+        let fence = given.upload_fence.as_ref()?.clone();
+        if !given.acquire_private_reader(mapped) { return None; }
+        Some(PrivateReadUnion { owner: self.clone(), mapped, source, snapshot, fence })
+    }
+
     /// Acquire coverage and a mapping lifetime pin atomically under Given.
     /// No refcount or mask may be fabricated for incomplete upload proof.
     pub(crate) fn pin_sampleable(self: &Arc<Self>, requested: u32) -> Option<SampleablePin> {
@@ -4249,7 +4348,7 @@ impl Tiled {
         _proof: &crate::host::SettledPrivateSubmission<'_>) -> Option<RestorePermit> {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         if requested == 0 || requested & !self.every_level() != 0
-            || given.refreshing != 0 || given.reservation.active.is_some()
+            || given.refreshing != 0 || given.private_readers != 0 || given.reservation.active.is_some()
             || given.failed || given.gpu_written || !self.native_attached.load(Ordering::Acquire)
             || self.held.load(Ordering::Relaxed) != self.every_level()
             || self.card.load(Ordering::Relaxed) != 0 || self.claimed.load(Ordering::Relaxed) != 0
@@ -4443,7 +4542,7 @@ impl Tiled {
     fn retire_groups_locked(&self, given: &mut Given, queue: &ID3D12CommandQueue,
         device: &ID3D12Device, texture: &ID3D12Resource, groups: &[(u32, u32)],
         preserve_source: bool) -> ActiveEviction {
-        if groups.is_empty() || !self.matches_native(texture) { return ActiveEviction::Refused; }
+        if given.private_readers != 0 || groups.is_empty() || !self.matches_native(texture) { return ActiveEviction::Refused; }
         let group_tiles = |mip| self.standard.get(mip as usize).copied().unwrap_or(self.packed);
         let Some(actual) = retirement_tiles(&given.leases, groups,
             |mip| u64::from(group_tiles(mip)) * u64::from(self.layers)) else {
@@ -4545,7 +4644,7 @@ impl Tiled {
         may: u32,
         required: u32,
     ) -> bool {
-        if given.failed || given.restoring || given.reservation.active.is_some() || given.pending_pins.mask() != 0 { return false; }
+        if given.failed || given.restoring || given.private_readers != 0 || given.reservation.active.is_some() || given.pending_pins.mask() != 0 { return false; }
         let has = |level: u32| level < 32 && named & (1 << level) != 0;
         let now = |level: u32| level < 32 && named & may & (1 << level) != 0;
         let first_packed = self.standard.len() as u32;
@@ -4675,6 +4774,32 @@ impl Tiled {
 
 fn initial_receipt_matches<T>(bound: Option<&std::sync::Weak<T>>, receipt: &Arc<T>) -> bool {
     bound.is_some_and(|bound| std::sync::Weak::ptr_eq(bound, &Arc::downgrade(receipt)))
+}
+
+// Only the exact SRV demand needs a fresh source capture, but native
+// packed siblings share one physical mapping and must be captured as a
+// group. The complete mapped union must already have landed.
+fn private_reader_source_mask(all: u32, first_packed: u32, requested: u32,
+    mapped: u32, completed: u32, leased: u32) -> Option<u32> {
+    if all == 0 || first_packed > 16 || requested == 0 || requested & !all != 0
+        || mapped == 0 || mapped & !all != 0 || completed != mapped
+        || requested & !(leased & mapped) != 0 { return None; }
+    let packed = all & !((1u32 << first_packed) - 1);
+    if mapped & packed != 0 && mapped & packed != packed { return None; }
+    Some(if requested & packed != 0 { requested | packed } else { requested })
+}
+
+#[test]
+fn cpu_b167_private_reader_requires_complete_mapped_union_and_packed_source() {
+    let all = 0b11111;
+    assert_eq!(private_reader_source_mask(all, 2, 0b00100, 0b11110, 0b11110, 0b00100), Some(0b11100));
+    assert_eq!(private_reader_source_mask(all, 2, 0b00010, 0b11110, 0b11110, 0b00010), Some(0b00010));
+    assert_eq!(private_reader_source_mask(all, 2, 0b00110, 0b11110, 0b11110, 0b00110), Some(0b11110));
+    assert_eq!(private_reader_source_mask(all, 2, 0b00100, 0b01100, 0b01100, 0b00100), None);
+    assert_eq!(private_reader_source_mask(all, 2, 0b00100, 0b11110, 0b11100, 0b00100), None);
+    assert_eq!(private_reader_source_mask(all, 2, 0b00100, 0b11110, 0b11110, 0b00010), None);
+    assert_eq!(private_reader_source_mask(all, 2, 0b00001, 0b11110, 0b11110, 0b00001), None);
+    assert_eq!(private_reader_source_mask(all, 5, 0b00010, 0b10010, 0b10010, 0b00010), Some(0b00010));
 }
 
 #[test]
@@ -5681,11 +5806,36 @@ void look() {
             standard: vec![1], standard_widths: vec![1], packed: 0, levels: 1, layers: 1, full: TILE,
             given: Mutex::new(Given { levels: vec![false], packed: false, leases: Vec::new(), failed: false,
                 initialized: MipInitialization::default(), upload_fence: None, initial_after: None, snapshot: None, private_levels: None, gpu_written: false,
-                pins: MipPins::default(), pending_pins: MipPins::default(), refreshing: 0, restoring: false,
+                pins: MipPins::default(), pending_pins: MipPins::default(), private_readers: 0, refreshing: 0, restoring: false,
                 restore_quarantined: false, background_restore: None, initial_receipt: None, reservation: MappingSlot::default() }),
             shown: AtomicU32::new(u32::MAX), held: AtomicU32::new(0),
             card: AtomicU32::new(0), claimed: AtomicU32::new(0),
         }
+    }
+
+    #[test]
+    fn cpu_b167_private_reader_pins_are_transactional_and_keep_recorded_lease() {
+        let owner = ownership_fixture();
+        let mut given = owner.given.lock().unwrap();
+        assert!(given.pins.acquire(0b0010, 0b0010));
+        assert!(given.acquire_private_reader(0b1110));
+        assert!(given.acquire_private_reader(0b1110));
+        assert_eq!(given.private_readers, 2);
+        assert_eq!(given.pins.mask(), 0b1110);
+        given.release_private_reader(0b1110);
+        assert_eq!(given.private_readers, 1);
+        assert_eq!(given.pins.mask(), 0b1110);
+        given.release_private_reader(0b1110);
+        assert_eq!(given.private_readers, 0);
+        assert_eq!(given.pins.mask(), 0b0010);
+        assert!(!given.acquire_private_reader(0));
+        assert_eq!(given.private_readers, 0);
+        given.pins.0[2] = u32::MAX;
+        assert!(!given.acquire_private_reader(0b1110));
+        assert_eq!(given.private_readers, 0);
+        assert_eq!(given.pins.0[1], 1);
+        assert_eq!(given.pins.0[2], u32::MAX);
+        assert_eq!(given.pins.0[3], 0);
     }
 
     #[test]
@@ -6999,6 +7149,7 @@ void look() {
                 gpu_written: false,
                 pins: MipPins::default(),
                 pending_pins: MipPins::default(),
+                private_readers: 0,
                 refreshing: 0,
                 restoring: false,
                 restore_quarantined: false,

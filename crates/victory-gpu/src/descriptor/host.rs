@@ -163,12 +163,48 @@ impl TextureDescriptorPin {
     /// A SampleablePin protects physical tile reuse, not title-memory writes
     /// that occur after this descriptor was recorded.
     pub(crate) fn source_current(&self) -> bool {
-        if self.pending() && !self.pending_owner_current() { return false; }
-        self.sparse() && if self.single_native {
-            crate::resource::single_native_source_current(self.resource(), &self.copy, self.range_mask())
-        } else {
-            crate::resource::sparse_source_current(self.resource(), &self.copy, self.range_mask())
+        self.exact_read_lease() && self.read_source_union_current(self.requested)
+    }
+
+    fn exact_read_lease(&self) -> bool {
+        let Some(tiled) = self.copy.tiled.as_ref() else { return false; };
+        if self._identity.is_none() { return false; }
+        // Re-derive the visible range from the actual native shape, not
+        // just the cached requested mask in the recording metadata.
+        let own = unsafe { self.copy.texture.GetDesc() };
+        let mut desc = self.desc.as_ref().map(srv_desc);
+        if u32::from(own.MipLevels) == 0
+            || u32::from(own.DepthOrArraySize) != tiled.layers()
+            || sparse_srv_range(&own, None) != Some(tiled.every_level())
+            || !fits(&self.copy.texture, desc.as_mut().map(|d| &mut d.Format), false)
+            || sparse_srv_range(&own, desc.as_ref()) != Some(self.requested) {
+            return false;
         }
+        if self.pending() {
+            self.pending_owner_current()
+        } else {
+            self.range.as_ref().is_some_and(|range|
+                range.belongs_to(tiled) && private_srv_lease(self.requested, range.mask(), tiled.every_level()))
+        }
+    }
+
+    fn read_source_union_current(&self, requested: u32) -> bool {
+        let Some(tiled) = self.copy.tiled.as_ref() else { return false; };
+        let native_ready = || self.copy.aliasing_done.load(Ordering::Acquire)
+            && !self.copy.host_written.load(Ordering::Acquire)
+            && matches!(self.copy.state.load(Ordering::Acquire), 0 | 0x40 | 0x80 | 0xc0);
+        if !native_ready() { return false; }
+        // Pin the entire mapped physical union across the source check.
+        // Only the exact requested groups (expanded for native packed
+        // siblings) need fresh source bytes. No new native read is
+        // admitted while a mapping/alias/restore occurrence is pending.
+        let Some(guard) = tiled.pin_private_read_union(&self.copy.texture, requested) else { return false; };
+        let current = if self.single_native {
+            crate::resource::single_native_source_current(self.resource(), &self.copy, guard.source_mask())
+        } else {
+            crate::resource::sparse_source_current(self.resource(), &self.copy, guard.source_mask())
+        };
+        current && native_ready() && guard.current(&self.copy.texture)
     }
 
     /// One validation for the union of exact pinned ranges of a single
@@ -176,25 +212,14 @@ impl TextureDescriptorPin {
     /// submissions or across separate validation boundaries.
     pub(crate) fn source_group_current(pins: &[std::sync::Arc<Self>]) -> bool {
         let Some(first) = pins.first() else { return false; };
-        let Some(tiled) = first.copy.tiled.as_ref() else { return false; };
         let mut requested = 0;
         for pin in pins {
             if pin.resource != first.resource || pin.single_native != first.single_native
                 || !std::sync::Arc::ptr_eq(&pin.copy, &first.copy)
-                || pin._identity.is_none() { return false; }
-            if pin.pending() {
-                if !pin.pending_owner_current() { return false; }
-            } else if !pin.range.as_ref().is_some_and(|range|
-                range.belongs_to(tiled) && private_srv_lease(pin.requested, range.mask(), tiled.every_level())) {
-                return false;
-            }
+                || !pin.exact_read_lease() { return false; }
             requested |= pin.requested;
         }
-        if first.single_native {
-            crate::resource::single_native_source_current(first.resource(), &first.copy, requested)
-        } else {
-            crate::resource::sparse_source_current(first.resource(), &first.copy, requested)
-        }
+        first.read_source_union_current(requested)
     }
 
     fn pending_owner_current(&self) -> bool {
