@@ -724,18 +724,20 @@ impl HostList {
         let wanted = placed.section?;
         let backed = {
             let deferred = self.deferred();
-            deferred.copies.iter().any(|step| match step {
-                Step::GpuWrite(shadow, from, count) if shadow.ordered_section() =>
-                    shadow.section_bytes(*from, *count).is_some_and(|produced|
-                        raw_section_producer_matches(
-                            &deferred.raw_section_producers,
-                            (std::sync::Arc::as_ptr(shadow) as usize, *from, *count),
-                            shadow.buffer.as_raw() as usize, placed.buffer.as_raw() as usize,
-                            produced, wanted)
-                        && crate::port::canonical_view_matches(
-                            *from, *count, produced, &shadow.buffer)),
-                _ => false,
-            })
+            raw_section_union(wanted, || deferred.copies.iter().filter_map(|step| {
+                let Step::GpuWrite(shadow, from, count) = step else { return None; };
+                if !shadow.ordered_section()
+                    || !raw_section_producer_emitted(
+                        &deferred.raw_section_producers,
+                        (std::sync::Arc::as_ptr(shadow) as usize, *from, *count),
+                        shadow.buffer.as_raw() as usize, placed.buffer.as_raw() as usize)
+                { return None; }
+                let produced = shadow.section_bytes(*from, *count)?;
+                if !produced.overlaps(wanted)
+                    || !crate::port::canonical_view_matches(*from, *count, produced, &shadow.buffer)
+                { return None; }
+                Some(produced)
+            }))
         };
         if !backed { return None; }
         // The current mapping and COM identity are checked again for
@@ -858,13 +860,55 @@ impl HostList {
     }
 }
 
+fn raw_section_producer_emitted(
+    copies: &std::collections::HashSet<(usize, usize, usize)>,
+    key: (usize, usize, usize), producer_buffer: usize, consumer_buffer: usize,
+) -> bool {
+    producer_buffer != 0 && producer_buffer == consumer_buffer
+        && copies.contains(&key)
+}
+
+#[cfg(test)]
 fn raw_section_producer_matches(
     copies: &std::collections::HashSet<(usize, usize, usize)>,
     key: (usize, usize, usize), producer_buffer: usize, consumer_buffer: usize,
     produced: crate::inplace::SectionBytes, wanted: crate::inplace::SectionBytes,
 ) -> bool {
-    producer_buffer != 0 && producer_buffer == consumer_buffer
-        && copies.contains(&key) && produced.contains(wanted)
+    raw_section_producer_emitted(copies, key, producer_buffer, consumer_buffer)
+        && raw_section_union(wanted, || std::iter::once(produced))
+}
+
+/// The command-position consumer may follow several emitted copies
+/// of the same canonical buffer (including different guest aliases).
+/// Every byte must have a qualified producer. No new backing, CPU
+/// read, or inference about shader-only writes is permitted.
+fn raw_section_union<I: Iterator<Item = crate::inplace::SectionBytes>>(
+    wanted: crate::inplace::SectionBytes, producers: impl Fn() -> I,
+) -> bool {
+    // Fast path retains the previous single covering producer behavior.
+    // Cache a bounded set of overlapping physical extents on the stack. If
+    // the bound is exceeded, refuse the new multi-copy case.
+    let mut spans = [None; 32];
+    let mut count = 0;
+    let mut overflow = false;
+    for span in producers() {
+        if span.contains(wanted) { return true; }
+        if !span.overlaps(wanted) { continue; }
+        if count == spans.len() { overflow = true; continue; }
+        spans[count] = Some(span);
+        count += 1;
+    }
+    if overflow { return false; }
+    let mut prefix = 0;
+    for _ in 0..count {
+        let before = prefix;
+        for span in spans[..count].iter().flatten() {
+            prefix = wanted.extend_covered_prefix(prefix, *span);
+        }
+        if prefix == wanted.len() { return true; }
+        if prefix == before { return false; }
+    }
+    false
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1010,6 +1054,25 @@ mod tests {
         }
         emitted.clear();
         assert!(!matches(&emitted, key, 42, 42, copy, sub));
+    }
+
+    #[test]
+    fn b161_raw_constant_union_requires_complete_physical_producer_coverage() {
+        use super::raw_section_union as covers;
+        use crate::inplace::SectionBytes;
+        let span = |offset, len| SectionBytes::new(7, offset, len).unwrap();
+        let wanted = span(1024, 256);
+        let pieces = [span(1200, 80), span(1088, 120), span(1000, 88)];
+        assert!(covers(wanted, || pieces.into_iter()));
+        assert!(covers(wanted, || [span(1000, 512)].into_iter()));
+        assert!(!covers(wanted, || [span(1024, 64), span(1089, 191)].into_iter()));
+        assert!(!covers(wanted, || [span(1024, 128),
+            SectionBytes::new(8, 1152, 128).unwrap()].into_iter()));
+        assert!(!covers(wanted, || [span(1025, 255)].into_iter()));
+        assert!(!covers(wanted, || [span(1024, 255)].into_iter()));
+        assert!(!covers(wanted, || [span(1024, 64); 33].into_iter()));
+        assert!(covers(wanted, || [span(1024, 64); 33].into_iter().chain([wanted])));
+        assert!(covers(wanted, || [span(4096, 8); 33].into_iter().chain(pieces)));
     }
 
     #[test]

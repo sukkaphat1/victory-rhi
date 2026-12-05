@@ -148,11 +148,22 @@ impl SectionBytes {
         self.same_section(other) && self.offset <= other.offset && other.end <= self.end
     }
 
+    /// A producer can extend a contiguous prefix of this exact
+    /// physical range, but cannot bridge an unwritten byte or section.
+    pub(crate) fn extend_covered_prefix(self, prefix: u64, producer: Self) -> u64 {
+        let Some(cursor) = self.offset.checked_add(prefix) else { return prefix; };
+        if !self.same_section(producer) || cursor >= self.end
+            || producer.offset > cursor || producer.end <= cursor { return prefix; }
+        producer.end.min(self.end) - self.offset
+    }
+
+    pub(crate) fn len(self) -> u64 { self.end - self.offset }
+
     pub(crate) fn matches_bytes(self, offset: u64, len: u64) -> bool {
         self.offset == offset && offset.checked_add(len) == Some(self.end)
     }
 
-    fn overlaps(self, other: Self) -> bool {
+    pub(crate) fn overlaps(self, other: Self) -> bool {
         self.section == other.section && self.offset < other.end && other.offset < self.end
     }
 }

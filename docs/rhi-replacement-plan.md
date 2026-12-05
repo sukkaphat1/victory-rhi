@@ -1442,3 +1442,25 @@ original before mutation. This extends actual supported job-final
 ownership release but does not establish arbitrary all-busy scheduler
 progress, cross-context forced closure or the outer-lock wait contract.
 The strict admission gate remains closed.
+
+### B161: composed raw constant producers in canonical section memory
+
+The existing recording-local raw table CBV path required one emitted
+CopyBufferRegion producer to cover its entire physical range. Accept
+complete coverage from up to 32 overlapping/adjacent qualified copies
+in the same canonical buffer, including distinct guest aliases. Each
+producer still requires its exact emitted-copy ledger key, retained COM
+identity and fresh canonical mapping match under the mapping read lease.
+Unwritten bytes, mismatched sections, stale identities and oversized
+multi-copy proof sets refuse; the original single-cover fast path stays.
+The bounded stack proof is order-independent and does not allocate a
+RAM mirror or new physical backing. Existing direct/aligned and padded
+GPU-copy paths, submission mapping validation and fallback remain
+unchanged. Tests exercise adjacency, overlap, reversed order, gaps,
+foreign section, overflow of the proof bound, irrelevant spans and
+single-cover fallback. Reviewed Hydra pinned main
+60d36c72792e60643b6905947444af4ea98c0c58, GPL-3.0-or-later, watch.rs
+range-specific mapping lease API. Do not import its range lock before
+all remap footprints are established; retain our global checked lease.
+This is not proof of arbitrary CPU writes, raw bindless descriptors,
+post-issue remapping or the full constant-ring relocation contract.
