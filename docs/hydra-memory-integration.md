@@ -568,3 +568,34 @@ must equal the reservation base byte-for-byte. Whole releases resolve
 the first host page, known Win32 ledger owners use the pre-call query,
 NT owners use exact returned extent, and the diagnostic census uses the
 resolved range only after success. No caller argument is rewritten.
+
+### B155: preserve exact texture snapshots across unrelated private frees
+
+Reviewed the pinned Hydra rangelock.rs and watch.rs at
+60d36c72792e60643b6905947444af4ea98c0c58 (GPLv3 root, GPL-3.0-or-later
+workspace). Hydra replaces the single mapping lock with a writer-range
+registry and shared readers. That wholesale change is not admitted here:
+our existing HLE map/unmap, section lifetime, allocator and source
+consumers still rely on the global lease and odd/even sequence. Instead,
+use a bounded completion history only for the exact kernel snapshot paths.
+
+A successful by-value Win32 private release/decommit with a proven
+page-rounded native extent and no logical physical views publishes its
+range before the global mapping sequence becomes even. The fixed history
+is checked only if a source read saw a changed sequence; each intervening
+epoch must be present, complete and disjoint from the exact read span.
+Unknown physical remaps, placeholder restoration, pointer-based NT frees,
+failed/unproved frees, missing/overwritten history, sequence wrap and
+concurrent active mapping changes preserve rejection. The history mutex
+is acquired nonblocking on both sides, so it cannot add a blocking lock
+edge under existing staging/owner locks. No GPU source/descriptor gate,
+physical mapping serialization, or section submission epoch is relaxed.
+
+Applied to ahead refresh, worker snapshot validation, unlocked whole
+texture capture and worker publication digest reads. The partial read and
+compound metadata paths retain their original conservative check. This
+prevents avoidable snapshot retries from an unrelated, successfully
+released private reservation; it is not evidence that ordinary writes or
+unsynchronized native providers are excluded, nor measured speedup.
+CPU tests exercise actual private decommit during an exact source read,
+overlap, unknown mutation, in-progress mutation, journal gaps and wrap.

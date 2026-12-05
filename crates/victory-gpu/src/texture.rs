@@ -701,6 +701,18 @@ fn stable_source<R>(read: impl FnOnce() -> R) -> Option<R> {
     (crate::watch::changes() == before).then_some(value)
 }
 
+/// A kernel snapshot of one exact contiguous source need not be thrown
+/// away merely because another private allocation was released. All
+/// physical remaps and any unknown/overlapping native change still
+/// invalidate it. Keep the generic stable_source for compound reads.
+fn stable_source_range<R>(at: usize, len: usize, read: impl FnOnce() -> R) -> Option<R> {
+    at.checked_add(len).filter(|&end| end > at)?;
+    let before = crate::watch::changes();
+    if !before.is_multiple_of(2) { return None; }
+    let value = read();
+    crate::watch::private_changes_disjoint(before, at, len).then_some(value)
+}
+
 /// Each partial attempt overwrites the scratch bytes. Return only metadata
 /// from the last attempt, never metadata for a discarded earlier buffer.
 fn stable_partial<R>(mut read: impl FnMut() -> R, enough: impl Fn(&R) -> bool) -> Option<R> {
@@ -3330,7 +3342,7 @@ impl Staging {
     /// a fully read, successfully detiled private staging allocation.
     fn refresh_ahead(&self) -> bool {
         with_reserved_read(self.read, |read| {
-            if stable_source(|| crate::host::read_there(self.memory, read)) != Some(read.len()) {
+            if stable_source_range(self.memory as usize, read.len(), || crate::host::read_there(self.memory, read)) != Some(read.len()) {
                 return None;
             }
             if !self.detile_snapshot(read) {
@@ -3348,7 +3360,7 @@ impl Staging {
             return false;
         };
         with_reserved_read(self.read, |read| {
-            let got = stable_source(|| crate::host::read_there(self.memory, read));
+            let got = stable_source_range(self.memory as usize, read.len(), || crate::host::read_there(self.memory, read));
             got.filter(|&got| ahead_snapshot_matches(read, got, held, self.read, self.read))
         }).is_some()
     }
@@ -3659,7 +3671,7 @@ impl Staging {
 
     fn read_whole_unlocked(&self, last: &mut Last, size: usize) -> Option<bool> {
         with_read(size, |read| {
-            let hash = stable_source(|| {
+            let hash = stable_source_range(self.memory as usize, read.len(), || {
                 if !crate::host::read_into(self.memory, read) {
                     return None;
                 }
@@ -3923,6 +3935,49 @@ fn unchanged_snapshot(read: &[u8], got: usize, held: Digest, span: Option<(u64, 
 #[cfg(test)]
 mod recheck_snapshot_tests {
     use super::*;
+
+    #[test]
+    fn cpu_b155_exact_snapshot_survives_only_proven_disjoint_private_free() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+            VirtualAlloc, VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        let raw = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE,
+            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!raw.is_null());
+        unsafe { std::ptr::write_bytes(raw, 0x5a, 3 * PAGE) };
+        let at = raw as usize;
+        let free = |offset: usize, certify: bool| {
+            let mut permit = crate::watch::title_memory_preparing_free(at + offset, PAGE, MEM_DECOMMIT);
+            assert_eq!(permit.span(), Some((at + offset, PAGE)));
+            assert_ne!(unsafe { VirtualFree(raw.wrapping_add(offset).cast(), PAGE, MEM_DECOMMIT) }, 0);
+            if certify { permit.certify_private_free(); }
+        };
+        let mut bytes = [0; PAGE];
+        let value = stable_source_range(at, PAGE, || {
+            assert!(crate::host::read_into(raw, &mut bytes));
+            free(2 * PAGE, true);
+            digest(&bytes)
+        });
+        assert_eq!(value, Some(digest(&[0x5a; PAGE])));
+        // Unknown pointer-based/free mutation remains global.
+        assert_eq!(stable_source_range(at, PAGE, || {
+            assert!(crate::host::read_into(raw, &mut bytes));
+            free(PAGE, false);
+            1
+        }), None);
+        // An overlapping certified change cannot authorize old bytes.
+        assert_eq!(stable_source_range(at, PAGE, || {
+            assert!(crate::host::read_into(raw, &mut bytes));
+            free(0, true);
+            1
+        }), None);
+        let permit = crate::watch::title_memory_preparing_free(at, 0, MEM_RELEASE);
+        assert_eq!(stable_source_range(at, PAGE, || panic!("active mutation")), None::<()>);
+        assert_ne!(unsafe { VirtualFree(raw.cast(), 0, MEM_RELEASE) }, 0);
+        drop(permit);
+    }
 
     #[test]
     fn texture_source21_remap_interleaving() {
@@ -4909,7 +4964,7 @@ pub(crate) fn worker_publication_current(resource: This, copy: &crate::resource:
         return false;
     }
     let current = with_reserved_read(size, |read| {
-        stable_source(|| crate::host::read_there(memory, read))
+        stable_source_range(memory as usize, read.len(), || crate::host::read_there(memory, read))
             .filter(|&got| ahead_snapshot_matches(read, got, held, size, size))
     }).is_some();
     if crate::resource::has_alias_target(resource) { return false; }

@@ -503,13 +503,14 @@ extern "system" fn free_ex(process: HANDLE, base: *mut c_void, size: usize, kind
     let scope = process_scope(process, false);
     // Native Ex is observational for remote/unknown handles. Only an
     // established current-process mutation owns the GPU mapping lease.
-    let changing = (scope == ProcessScope::Current && native_free_notification(kind))
+    let mut changing = (scope == ProcessScope::Current && native_free_notification(kind))
         .then(|| victory_gpu::title_memory_preparing_free(base as usize, size, kind));
     unsafe { SetLastError(input_error) };
     let ok = private_free_in(&PRIVATE, scope, base as usize, size, kind,
         || unsafe { VirtualFreeEx(process, base, size, kind) });
     let output_error = unsafe { GetLastError() };
     note_commit_release(ok, kind);
+    if ok != 0 && let Some(free) = changing.as_mut() { free.certify_private_free(); }
     drop(changing);
     unsafe { SetLastError(output_error) };
     ok

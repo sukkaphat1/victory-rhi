@@ -3265,7 +3265,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     materialize_for(address as usize, size, Touch::TitleCall);
     // A committed private replacement restored to a placeholder does
     // release data; pure reservation splitting/coalescing does not.
-    let changing = title_memory::native_free_notification(kind)
+    let mut changing = title_memory::native_free_notification(kind)
         .then(|| victory_gpu::title_memory_preparing_free(address as usize, size, kind));
     unsafe { SetLastError(input_error) };
     // SAFETY: the title's own arguments.
@@ -3275,6 +3275,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // Do not report a rejected free as a released allocation. Keep the
     // write lease across native mutation and accounting publication.
     if result != 0 {
+        if let Some(free) = changing.as_mut() { free.certify_private_free(); }
         let (at, bytes) = changing.as_ref().and_then(|free| free.span())
             .map(|(at, bytes)| (at, if kind == MEM_RELEASE && size == 0 { 0 } else { bytes }))
             .unwrap_or((address as usize, size));

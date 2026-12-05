@@ -2636,13 +2636,61 @@ static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// What the runtime holds while it changes what title memory shows
 /// ([`title_memory_remapping`]).
-pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+pub struct Remapping {
+    _guard: std::sync::RwLockWriteGuard<'static, ()>,
+    // Only a by-value, successful native private free can certify its
+    // exact byte span. Every other mapping mutation remains global.
+    private_free: Option<(usize, usize)>,
+}
+
+const PRIVATE_HISTORY_CAPACITY: usize = 256;
+
+struct PrivateChangeHistory {
+    // Each entry names a completed even CHANGES epoch and its exact
+    // half-open native private range. A gap is never proof of disjointness.
+    entries: [(u64, usize, usize); PRIVATE_HISTORY_CAPACITY],
+}
+
+impl PrivateChangeHistory {
+    const fn new() -> Self {
+        Self { entries: [(0, 0, 0); PRIVATE_HISTORY_CAPACITY] }
+    }
+
+    fn record(&mut self, epoch: u64, at: usize, len: usize) {
+        if epoch == 0 || !epoch.is_multiple_of(2) { return; }
+        let Some(end) = at.checked_add(len).filter(|&end| end > at) else { return; };
+        self.entries[(epoch / 2 % PRIVATE_HISTORY_CAPACITY as u64) as usize] = (epoch, at, end);
+    }
+
+    fn disjoint(&self, before: u64, after: u64, at: usize, len: usize) -> bool {
+        let Some(end) = at.checked_add(len).filter(|&end| end > at) else { return false; };
+        let Some(delta) = after.checked_sub(before) else { return false; };
+        if !before.is_multiple_of(2) || !after.is_multiple_of(2)
+            || delta / 2 > PRIVATE_HISTORY_CAPACITY as u64 { return false; }
+        for step in 1..=delta / 2 {
+            let epoch = before + 2 * step;
+            let (recorded, lo, hi) = self.entries[(epoch / 2 % PRIVATE_HISTORY_CAPACITY as u64) as usize];
+            if recorded != epoch || (at < hi && lo < end) { return false; }
+        }
+        true
+    }
+}
+
+static PRIVATE_HISTORY: Mutex<PrivateChangeHistory> = Mutex::new(PrivateChangeHistory::new());
 
 impl Drop for Remapping {
     fn drop(&mut self) {
         // The change is done: what is there now may be guarded.
         if CHANGING.replace((false, false)).1 {
             guards().changing.clear();
+        }
+        // Publish the exact completed receipt before the even sequence.
+        // A missing entry (including lock failure) is a global change.
+        if let Some((at, len)) = self.private_free
+            && let Ok(mut history) = PRIVATE_HISTORY.try_lock()
+            && let Some(epoch) = changes().checked_add(1)
+        {
+            history.record(epoch, at, len);
         }
         CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
@@ -2661,6 +2709,18 @@ thread_local! {
 /// For [`again_after_change`]: to be asked before what may fail.
 pub(crate) fn changes() -> u64 {
     CHANGES.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Only for kernel reads of one known contiguous source range. Ordinary
+/// title writes remain outside this contract. Never take a blocking lock
+/// here: callers may hold a staging mutex while a mapping writer retires
+/// cached texture owners. Unknown physical remaps, overwritten history,
+/// wrap, and active mutations all retain the original rejection.
+pub(crate) fn private_changes_disjoint(before: u64, at: usize, len: usize) -> bool {
+    let after = changes();
+    if before == after && before.is_multiple_of(2) { return true; }
+    let Ok(history) = PRIVATE_HISTORY.try_lock() else { return false; };
+    history.disjoint(before, after, at, len) && changes() == after
 }
 
 /// `f` failed to read or write title memory, at some time since [`changes`]
@@ -2796,7 +2856,7 @@ pub fn title_memory_remapping() -> Remapping {
     let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
-    Remapping(changing)
+    Remapping { _guard: changing, private_free: None }
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).
@@ -2986,17 +3046,30 @@ fn native_free_span(at: usize, len: usize, kind: u32) -> Option<(usize, usize)> 
 pub struct PreparedNativeFree {
     _mapping: Remapping,
     span: Option<(usize, usize)>,
+    certifiable: bool,
 }
 
 impl PreparedNativeFree {
     /// Exact pre-mutation extent, for success-only accounting.
     pub fn span(&self) -> Option<(usize, usize)> { self.span }
+
+    /// Call only after a successful native free whose address and size
+    /// were passed by value. Pointer-based NT inputs may be mutated by a
+    /// different caller and are deliberately not certified here.
+    pub fn certify_private_free(&mut self) {
+        if self.certifiable { self._mapping.private_free = self.span; }
+    }
 }
 
 pub fn title_memory_preparing_free(at: usize, len: usize, kind: u32) -> PreparedNativeFree {
     use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, MEM_RELEASE};
     let changing = title_memory_remapping();
     let span = native_free_span(at, len, kind);
+    // A logically mapped view may still be represented by a native
+    // placeholder. Never classify that, or a placeholder restoration,
+    // as an unrelated private-only mutation.
+    let certifiable = matches!(kind, MEM_RELEASE | MEM_DECOMMIT)
+        && span.is_some_and(|(at, len)| crate::inplace::shown_runs(at, len).is_empty());
     if let Some((start, bytes)) = span {
         crate::shadow::write_combined_freed(start, bytes);
         crate::texback::remapped(start, bytes);
@@ -3018,7 +3091,7 @@ pub fn title_memory_preparing_free(at: usize, len: usize, kind: u32) -> Prepared
         // not retire an adjacent texture/readback on a rejected call.
         forget_freed_guards(at, len);
     }
-    PreparedNativeFree { _mapping: changing, span }
+    PreparedNativeFree { _mapping: changing, span, certifiable }
 }
 
 #[cfg(test)]
@@ -3801,6 +3874,26 @@ mod tests {
                 VirtualFree((p + block * BLOCK) as *mut _, 0, MEM_RELEASE);
             }
         }
+    }
+
+    #[test]
+    fn cpu_b155_private_change_history_refuses_gaps_overlap_and_overflow() {
+        let mut history = PrivateChangeHistory::new();
+        history.record(2, 0x1000, 0x1000);
+        history.record(4, 0x3000, 0x1000);
+        assert!(history.disjoint(0, 4, 0x2000, 0x1000));
+        assert!(!history.disjoint(0, 4, 0x1fff, 2));
+        assert!(!history.disjoint(0, 4, 0x2fff, 2));
+        assert!(!history.disjoint(0, 6, 0x5000, 1));
+        assert!(!history.disjoint(0, 5, 0x5000, 1));
+        assert!(!history.disjoint(4, 2, 0x5000, 1));
+        assert!(!history.disjoint(0, 4, usize::MAX, 2));
+        for step in 3..=PRIVATE_HISTORY_CAPACITY as u64 + 2 {
+            history.record(step * 2, 0x1000, 0x1000);
+        }
+        let after = (PRIVATE_HISTORY_CAPACITY as u64 + 2) * 2;
+        assert!(!history.disjoint(0, after, 0x5000, 1));
+        assert!(history.disjoint(after - 2 * PRIVATE_HISTORY_CAPACITY as u64, after, 0x5000, 1));
     }
 
     #[test]
