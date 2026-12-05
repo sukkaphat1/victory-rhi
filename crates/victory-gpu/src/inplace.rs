@@ -393,9 +393,32 @@ pub(crate) fn section_cpu_conflict(spans: &[SectionBytes], at: usize, len: usize
     section_cpu_conflict_in(&views().views, spans, at, len)
 }
 
+/// Recording-local producer evidence may be scanned directly without
+/// allocating an intermediate vector. None denotes an unprovable write
+/// extent, not an absent write. Iteration must use retained metadata
+/// only, with no external locks or callbacks under the view registry.
+pub(crate) fn section_write_conflict(
+    spans: impl Iterator<Item = Option<SectionBytes>> + Clone, at: usize, len: usize,
+) -> bool {
+    if len == 0 { return false; }
+    let mut check = spans.clone();
+    let Some(first) = check.next() else { return false; };
+    if first.is_none() || check.any(|span| span.is_none()) { return true; }
+    section_cpu_conflict_matching(&views().views, at, len,
+        |view| spans.clone().any(|span| span.is_none_or(|span| span.overlaps(view))))
+}
+
 fn section_cpu_conflict_in(
     views: &BTreeMap<usize, (usize, usize, u64)>,
     spans: &[SectionBytes], at: usize, len: usize,
+) -> bool {
+    section_cpu_conflict_matching(views, at, len,
+        |view| spans.iter().any(|&span| span.overlaps(view)))
+}
+
+fn section_cpu_conflict_matching(
+    views: &BTreeMap<usize, (usize, usize, u64)>,
+    at: usize, len: usize, mut overlaps: impl FnMut(SectionBytes) -> bool,
 ) -> bool {
     if len == 0 { return false; }
     let Some(end) = at.checked_add(len) else { return true; };
@@ -410,7 +433,7 @@ fn section_cpu_conflict_in(
             .and_then(|offset| SectionBytes::new(section, offset, (hi - lo) as u64)) else {
             return true;
         };
-        spans.iter().any(|&span| span.overlaps(view))
+        overlaps(view)
     })
 }
 
@@ -1517,6 +1540,29 @@ pub(crate) mod tests {
         assert!(!no_shown_views_in(&views, 0x20000, 0));
         views.insert(usize::MAX - 4, (8, 10, 0));
         assert!(!no_shown_views_in(&views, usize::MAX - 2, 1));
+    }
+
+    #[test]
+    fn b162_recorded_section_write_scan_refuses_unknown_and_finds_alias() {
+        let base = 0x7ff2_0000_0000usize;
+        let alias = base + 4 * K64;
+        title_memory_view(base, K64, 91, 0);
+        title_memory_view(alias, K64, 91, 0);
+        let span = SectionBytes::new(91, 32, 32).unwrap();
+        let known = [Some(span)];
+        let unknown = [Some(span), None];
+        let empty: [Option<SectionBytes>; 0] = [];
+        let results = [
+            section_write_conflict(known.into_iter(), alias + 31, 2),
+            !section_write_conflict(known.into_iter(), alias + 64, 1),
+            !section_write_conflict(known.into_iter(), base + 2 * K64, 1),
+            section_write_conflict(unknown.into_iter(), base + 2 * K64, 1),
+            !section_write_conflict(empty.into_iter(), alias, K64),
+            !section_write_conflict(unknown.into_iter(), alias, 0),
+        ];
+        views_gone(base, K64);
+        views_gone(alias, K64);
+        assert!(results.into_iter().all(|result| result));
     }
 
     #[test]

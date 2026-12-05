@@ -654,10 +654,11 @@ impl HostList {
         let (Ok(at), Ok(bytes)) = (usize::try_from(address), usize::try_from(len)) else { return true; };
         let deferred = self.deferred();
         let section_writes = deferred.copies.iter().filter_map(|step| match step {
-            Step::GpuWrite(shadow, at, len) if shadow.ordered_section() => shadow.section_bytes(*at, *len),
+            Step::GpuWrite(shadow, at, len) if shadow.ordered_section() && *len != 0 =>
+                Some(shadow.section_bytes(*at, *len)),
             _ => None,
-        }).collect::<Vec<_>>();
-        crate::inplace::section_cpu_conflict(&section_writes, at, bytes)
+        });
+        crate::inplace::section_write_conflict(section_writes, at, bytes)
             || super::native_order::dependent_range(at, bytes,
             deferred.native_mixed_writes.iter().map(|&(_, at, len)| (at, len))
                 .chain(deferred.copies.iter().filter_map(|step| match step {

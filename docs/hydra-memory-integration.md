@@ -751,3 +751,11 @@ contract and does not relax the global mapping lock or certify any
 physical remap. No guest source is discarded by this change. The pinned
 Hydra range-specific mapping lease (60d36c72792e60643b6905947444af4ea98c0c58,
 GPL-3.0-or-later) remains a reference, not a wholesale port.
+
+B162 also removes the temporary section-write vector from the
+recording-local native GPU dependency query. The view registry is
+examined against retained write metadata directly; malformed nonempty
+physical write extents now conservatively block an early CPU snapshot.
+Existing mapping lock order, alias conflict tests and descriptor fallback
+remain intact. No new CPU/GPU ordering admission. Regression fixtures
+cover distinct aliases, disjoint ranges, unknown writes and zero sizes.
