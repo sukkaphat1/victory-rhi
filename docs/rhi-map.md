@@ -901,6 +901,13 @@ arguments; not needed while the inline path stays closed).
   Scheduler phase `0x43C3D41..75` iterates the job table `0x9C3BE60` with stride 0x30 and calls `0x55ACF10`
   on each X before launching the jobs: atomic add of 0x02000000, then wake if the previous high nibble was nonzero.
   It is a phase publication, not a synthetic credit or allocator-slot completion.
+- The worker entry `0x43C4140` publishes its class in static TLS at +0x1294. It releases the scheduler queue lock before
+  invoking `0x43C4370`, which binds the graphics and optional compute contexts to the same job X. This establishes
+  a single dequeued job's execution path, but not exclusive ownership of every X (particularly the default X).
+- The waiter `0x37A50` has two predicates: the phase-only path returns when bit 25 is set; the credit path returns
+  when B is below the value masked by the low-byte capacity and the caller's optional phase bit. Otherwise it
+  registers the class in the parked nibble and waits. The original OR registration cannot represent arbitrary
+  simultaneous waiters; there is no allocator-pool credit in either predicate.
 - The class semaphores `0x75DEFC0`..`E0` (`CreateSemaphoreExW`, made by `0x5CABC40`, closed by `0x2483AD0`) are waited on
   in `0x37A50` -> `0x2A1BE0` -> `0x569F0`. Wake leaf `0x19CE0` clears the parked nibble, selects
   semaphore index (old nibble - 1), and tail-calls `0x4DAA220` -> `0x7330` (ReleaseSemaphore, count 1).
@@ -908,6 +915,14 @@ arguments; not needed while the inline path stays closed).
   when a parked class can proceed. Callers `0x4DEB5A0` (job finish) and `0x50BB3F0` (queue drain callback through
   `0x50BB280`) take that lock; the scheduler phase call is a separate path. Multiple waiter encodings and complete
   outer-lock ownership remain unproved. Neither credit redistribution nor a class wake establishes allocator completion.
+- The allocator initializer `0x161CEF0` uses the original ring count for each pool. Both lazy publishers allocate a
+  ring-chain record before the unchecked tagged pool pop; allocating from the current block need not return any
+  slot. The slow ring path can drain or wait for node credits, but a context close can itself require a lazy list
+  (`0x56F60` -> `0x570C0` -> `0x188430`). Therefore an empty-pool hook cannot assume it may close the context.
+- The ring lock's original fast path uses the initialized TLS owner at +0x1454, an idle owner/count word and a
+  recursion depth at lock +0x10. A single uncontended CAS can acquire this exact lock without joining the original
+  waiter queue or increasing recursion depth; the original unlock still handles any waiter arriving afterwards.
+  Optional pressure probes may refuse a busy lock rather than acquiring another blocking dependency.
 
 ### 12.5 Read-back rings
 

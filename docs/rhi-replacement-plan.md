@@ -1003,3 +1003,28 @@ gate remains hard-disabled.
 ### Compute producer and class-selected dispatch integration
 
 The existing TRACK_DISPATCH switch also installs the fingerprinted compute packet body and alternate class dispatcher when their complete checked prerequisites match. TRACK_DRAIN, TRACK_SUBMIT_ENQUEUE and TRACK_SUBMIT_CONSUMER recognize the five initialized close-ring identities, requiring the exact class, queue, packet extent, credit cell, fence and receipt. A mismatch transfers to the original before dequeue; no pending record is replayed. This covers a previously missing production route, not an admission proof for untraced classes, failed Close callback retry semantics, arbitrary cross-thread writers or the complete tracker milestone. Native validation is still required.
+### B149: nonblocking original ring-lock acquisition for pressure assistance
+
+The optional pool replenishment and landing-discovery scans now use the
+original lock's exact uncontended acquisition protocol instead of its
+blocking acquisition routine. The checked loader TLS index identifies the
+initialized owner, a single CAS claims the exact idle word, and the original
+unlock releases that ownership. Contention, recursion and an unknown or
+uninitialized owner refuse the scan before changing lock state. The normal
+original hand-out retains its existing locking behavior. This removes an
+unbounded lock-acquisition dependency from the optional pressure path; it
+does not establish a hard wall-clock bound on fence polling, the scan or
+original release when another waiter arrives.
+
+The original allocator pool count equals the ring node count. A lazy
+publisher can allocate its record in an existing block and then encounter
+an exhausted allocator pool without running node retirement. The scheduler's
+node credit drain and wait predicates do not reserve an allocator slot.
+Forcing a close inside a lazy publisher also risks requiring that same lazy
+publisher recursively. The observed worker releases its scheduler queue
+lock before the job body, but arbitrary callers' outer locks and shared
+default-X waiter exclusivity remain unproved. No speculative close, drain,
+synthetic credit, allocator pop or new switch is added. Strict admission
+remains closed for all-busy open/held work and unchecked original pop races.
+The five-region writable backing and section-backed serialization remain
+unchanged pending complete consumer and physical GPU validation.

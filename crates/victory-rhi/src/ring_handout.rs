@@ -5,7 +5,7 @@ use super::{
     shadow::{self, Shadow},
     tramp::{Jump, ShadowSite},
 };
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, AcqRel, Relaxed}};
 
 static SITE: Shadow = Shadow::new(
     "RING_HANDOUT",
@@ -33,6 +33,9 @@ const TAKE_LOCK: usize = 0x4B40;
 const DROP_LOCK: usize = 0x4D9DAB0;
 const FENCE_DONE: usize = 0x4DAD000;
 static BASE: AtomicUsize = AtomicUsize::new(0);
+static LOCK_TLS_INDEX: AtomicUsize = AtomicUsize::new(usize::MAX);
+const LOCK_IDLE: u64 = 0xffffffff00000000;
+const TLS_LOCK_OWNER: usize = 0x1454;
 static SELECTED: AtomicU64 = AtomicU64::new(0);
 static NO_NODE: AtomicU64 = AtomicU64::new(0);
 static FALLBACK: AtomicU64 = AtomicU64::new(0);
@@ -251,10 +254,54 @@ impl Drop for Locked {
     }
 }
 
+/// The checked original lock has a fast path from the exact idle word
+/// to the current TLS owner with count one. Never join its waiter queue,
+/// initialize a thread owner, or recursively acquire it for an optional
+/// pressure scan. Those operations would add dependencies on locks
+/// potentially held by the lazy publisher.
+fn claim_idle_lock(word: &AtomicU64, owner: u32) -> bool {
+    owner != u32::MAX
+        && word.compare_exchange(LOCK_IDLE, (u64::from(owner) << 32) | 1, AcqRel, Acquire).is_ok()
+}
+
+fn current_lock_owner() -> Option<u32> {
+    let index = LOCK_TLS_INDEX.load(Relaxed);
+    let array: usize;
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let array = 0usize;
+    if index == usize::MAX || array == 0 { return None; }
+    let block = super::tracker_close::read::<usize>(array.checked_add(index.checked_mul(8)?)?)?;
+    if block == 0 { return None; }
+    super::tracker_close::read::<u32>(block.checked_add(TLS_LOCK_OWNER)?)
+}
+
+/// SAFETY: caller supplies the live, fingerprinted original lock and
+/// unlock routine. This owns the same lock word and depth as the original
+/// fast path, so the original release still services arriving waiters.
+unsafe fn try_lock_uncontended(addr: usize, owner: u32, unlock: Lock) -> Option<Locked> {
+    if addr == 0 || addr % 8 != 0 || addr.checked_add(0x14).is_none() {
+        return None;
+    }
+    let word = unsafe { &*(addr as *const AtomicU64) };
+    if !claim_idle_lock(word, owner) { return None; }
+    unsafe { (&*((addr + 0x10) as *const AtomicU32)).store(1, Relaxed) };
+    Some(Locked { addr, unlock })
+}
+
+fn try_pressure_lock(base: usize) -> Option<Locked> {
+    if base == 0 { return None; }
+    let owner = current_lock_owner()?;
+    let addr = base.checked_add(LOCK)?;
+    let unlock: Lock = unsafe { std::mem::transmute(base + DROP_LOCK) };
+    unsafe { try_lock_uncontended(addr, owner, unlock) }
+}
+
 /// Independent pressure progress for a lazy publisher that had space in
 /// its current ring block but no free allocator. No pool-lifetime read
-/// guard may be held by this caller. Use the same original recursive CPU
-/// lock and checked topology as selection; never acquire or unlink a node.
+/// guard may be held by this caller. Use only the uncontended original
+/// CPU lock and checked topology; never acquire or unlink a node.
 pub(super) fn replenish_for_lazy(class: super::ring_provenance::PoolClass) -> bool {
     use super::ring_provenance::{self as provenance, PoolHead};
     if !provenance::pressure_progress_enabled() || provenance::pool_head(class) != PoolHead::Empty {
@@ -265,14 +312,8 @@ pub(super) fn replenish_for_lazy(class: super::ring_provenance::PoolClass) -> bo
         return false;
     }
     unsafe {
-        let lock: Lock = std::mem::transmute(base + TAKE_LOCK);
-        let unlock: Lock = std::mem::transmute(base + DROP_LOCK);
+        let Some(_guard) = try_pressure_lock(base) else { return false; };
         let done: Done = std::mem::transmute(base + FENCE_DONE);
-        lock(base + LOCK);
-        let _guard = Locked {
-            addr: base + LOCK,
-            unlock,
-        };
         let count = ((base + COUNT) as *const u32).read_unaligned() as usize;
         let Some(ring) = Ring::new(base + HEAD, get(base + TABLE), count).filter(|r| r.validate())
         else {
@@ -335,14 +376,7 @@ fn find_pool_landing(
     let base = BASE.load(Relaxed);
     if base == 0 { return None; }
     unsafe {
-        let lock: Lock = std::mem::transmute(base + TAKE_LOCK);
-        let unlock: Lock = std::mem::transmute(base + DROP_LOCK);
-        lock(base + LOCK);
-        let _guard = Locked { addr: base + LOCK, unlock };
-        // Original 0x4B40/0x4D9DAB0 own this recursive depth dword.
-        if ((base + LOCK + 0x10) as *const u32).read_unaligned() != 1 {
-            return None;
-        }
+        let _guard = try_pressure_lock(base)?;
         let count = ((base + COUNT) as *const u32).read_unaligned() as usize;
         let ring = Ring::new(base + HEAD, get(base + TABLE), count).filter(|r| r.validate())?;
         let mut p = get(ring.head + 8);
@@ -509,6 +543,10 @@ pub(super) fn install(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
         return;
     }
     BASE.store(base, Relaxed);
+    // lock_checked above validated the actual loader TLS slot, its thunk
+    // and the full original acquisition function. The optional pressure
+    // path refuses uninitialized owners without invoking title helpers.
+    LOCK_TLS_INDEX.store(tls.unwrap().index as usize, Relaxed);
     let _ = shadow::install_replacement(base, size, &SITE, replace as *const () as usize);
 }
 
@@ -528,6 +566,52 @@ pub(super) fn summary() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[repr(C)]
+    struct TestLock {
+        word: AtomicU64,
+        padding: u64,
+        depth: AtomicU32,
+    }
+    unsafe extern "win64" fn test_release(addr: usize) {
+        let lock = unsafe { &*(addr as *const TestLock) };
+        assert_eq!(lock.depth.swap(0, Relaxed), 1);
+        assert_eq!(lock.word.swap(LOCK_IDLE, AcqRel) as u32, 1);
+    }
+    #[test]
+    fn b149_pressure_lock_refuses_waiters_recursion_and_unknown_owner() {
+        let lock = TestLock { word: AtomicU64::new(LOCK_IDLE), padding: 0, depth: AtomicU32::new(0) };
+        let addr = &lock as *const TestLock as usize;
+        assert!(unsafe { try_lock_uncontended(addr, u32::MAX, test_release) }.is_none());
+        assert_eq!(lock.word.load(Acquire), LOCK_IDLE);
+        for word in [(3u64 << 32) | 1, (7u64 << 32) | 2, LOCK_IDLE | 1] {
+            lock.word.store(word, Relaxed);
+            lock.depth.store(9, Relaxed);
+            assert!(unsafe { try_lock_uncontended(addr, 3, test_release) }.is_none());
+            assert_eq!(lock.word.load(Acquire), word);
+            assert_eq!(lock.depth.load(Relaxed), 9);
+        }
+        lock.word.store(LOCK_IDLE, Relaxed);
+        lock.depth.store(0, Relaxed);
+        let guard = unsafe { try_lock_uncontended(addr, 3, test_release) }.unwrap();
+        assert_eq!(lock.word.load(Acquire), (3u64 << 32) | 1);
+        assert_eq!(lock.depth.load(Relaxed), 1);
+        assert!(unsafe { try_lock_uncontended(addr, 3, test_release) }.is_none());
+        drop(guard);
+        assert_eq!(lock.word.load(Acquire), LOCK_IDLE);
+        assert_eq!(lock.depth.load(Relaxed), 0);
+    }
+    #[test]
+    fn b149_pressure_lock_exactly_one_concurrent_claim() {
+        let word = AtomicU64::new(LOCK_IDLE);
+        std::thread::scope(|s| {
+            let a = s.spawn(|| claim_idle_lock(&word, 5));
+            let b = s.spawn(|| claim_idle_lock(&word, 9));
+            let a = a.join().unwrap();
+            let b = b.join().unwrap();
+            assert_ne!(a, b);
+            assert_eq!(word.load(Acquire), (u64::from(if a { 5u32 } else { 9u32 }) << 32) | 1);
+        });
+    }
     struct Fixture {
         head: Box<[usize; 2]>,
         nodes: Box<[[usize; 11]]>,
