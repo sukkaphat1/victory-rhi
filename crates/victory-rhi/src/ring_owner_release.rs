@@ -73,6 +73,16 @@ impl Table {
         let expected = self.backing.checked_add((delta / STRIDE).checked_mul(self.block)?)?;
         (read::<usize>(at.checked_add(0x10)?)? == expected).then_some(())
     }
+    /// The original pointer-release adapter translates an address
+    /// within ring backing to its descriptor, not a descriptor pointer.
+    pub(super) fn node_for_pointer(self, pointer: usize) -> Option<usize> {
+        if !self.valid() { return None; }
+        let index = pointer.checked_sub(self.backing)?.checked_div(self.block)?;
+        if index >= self.count { return None; }
+        let at = self.start.checked_add(index.checked_mul(STRIDE)?)?;
+        self.node(at)?;
+        Some(at)
+    }
 }
 
 /// Validate the actual pending chain, not merely a writable arbitrary
@@ -139,12 +149,28 @@ fn prepare(t: Table, ctx: usize, node: usize) -> Option<Release> {
 }
 
 pub(super) fn can_release_final(t: Table, ctx: usize, node: usize, head: usize) -> bool {
-    match prepare(t, ctx, node) {
-        Some(Release::Last { tail, count, .. }) =>
-            head.checked_sub(ctx).is_some_and(|off| HEADS.contains(&off)
-                && tail_matches_head(t, ctx, node, tail, count - 1, off)),
-        _ => false,
-    }
+    can_release_after_close(t, ctx, node, head, false)
+}
+
+/// The genuine open-list close may first drop one reference to this
+/// same node. Prove both decrements and the eventual last-reference
+/// publication before allowing either one. No reference is reserved
+/// or modified here.
+pub(super) fn can_release_after_close(t: Table, ctx: usize, node: usize, head: usize, first: bool) -> bool {
+    let refs = if first { 2 } else { 1 };
+    let plan = prepare(t, ctx, node);
+    if !matches!((&plan, first),
+        (Some(Release::Nonfinal { refs: 1, .. }), true) | (Some(Release::Last { .. }), false))
+        || read::<u32>(node + REFS) != Some(refs) { return false; }
+    let Some(tail) = read::<usize>(ctx + RETIRE_TAIL) else { return false; };
+    let Some(count) = read::<u32>(ctx + RETIRE_COUNT) else { return false; };
+    read::<usize>(node + NEXT) == Some(0)
+        && tail_matches(t, ctx, node, tail, count)
+        && head.checked_sub(ctx).is_some_and(|off| HEADS.contains(&off)
+            && tail_matches_head(t, ctx, node, tail, count, off))
+        && writable(node + OWNER, 8)
+        && writable(tail, 8)
+        && writable(ctx + RETIRE_TAIL, 12)
 }
 
 pub(super) fn release(

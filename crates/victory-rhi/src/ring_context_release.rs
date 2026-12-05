@@ -1,6 +1,6 @@
 //! Genuine scheduler job-end relinquishment of a retained allocator.
-//! Only the closed-list case is admitted: the original close is a no-op
-//! and cannot recursively allocate. No host completion, free-slot
+//! Closed and exact open-list cases with no deferred barriers are
+//! admitted at the actual original close boundary. No host completion, free-slot
 //! publication, scheduler credit or additional wait is inferred.
 use super::{
     Mode, Site,
@@ -39,7 +39,7 @@ impl Path {
 // Verify the unpublished root/packet chain and the existing sideband
 // producer's fast reservation. The recording caller owns the cursor and
 // chain; the original producer remains authoritative for reclamation.
-fn sideband_ready(list: usize, path: Path) -> Option<()> {
+fn sideband_ready(list: usize, path: Path) -> Option<Option<usize>> {
     let arena = list.checked_sub(path.arena())?;
     let root = read::<usize>(list.checked_sub(path.packet())?)?;
     let base = read::<usize>(arena)?;
@@ -65,17 +65,42 @@ fn sideband_ready(list: usize, path: Path) -> Option<()> {
     let tail = read::<usize>(list + 0x58)?;
     let mut field = root + 0x58;
     let mut previous = 0;
+    let mut last = None;
     for _ in 0..4096 {
         let packet = read::<usize>(field)?;
         if packet == 0 {
             return (field == tail && writable(field, 8)
-                && (previous == 0 || read::<usize>(list + 0x60)? == previous)).then_some(());
+                && (previous == 0 || read::<usize>(list + 0x60)? == previous)).then_some(last);
         }
         if !extent(packet, 0x78) || packet == root || packet + 0x70 == field { return None; }
         previous = field;
+        last = Some(packet);
         field = packet + 0x70;
     }
     None
+}
+
+/// The original Close derives its current packet from the tail minus
+/// 0x70, closes the exact list, and on error marks that packet. Require
+/// the list/cache association, its owner and no deferred packet chain.
+fn open_packet(list: usize, packet: usize, cache_owner: usize) -> Option<()> {
+    let com = read::<usize>(list + 0x48)?;
+    let entry = read::<usize>(list + 0x50)?;
+    let owner = read::<usize>(packet + 0x18)?;
+    if com == 0 || entry == 0 || read::<usize>(entry)? != com
+        || read::<u8>(packet)? != 0
+        || read::<usize>(packet + 8)? != com
+        || read::<usize>(packet + 0x10)? != entry
+        || (owner != list + 0x20 && (cache_owner == 0 || owner != cache_owner))
+        || read::<usize>(list + 0x58)? != packet + 0x70
+        || read::<usize>(list + 0x68)? != 0
+        || read::<usize>(list + 0x70)? != list + 0x68
+        || !writable(packet, 0x78)
+        || !writable(list + 0x18, 8)
+        || !writable(list + 0x48, 8)
+        || !writable(list + 0x68, 16)
+    { return None; }
+    Some(())
 }
 
 /// The caller at job finish owns the live context. Require an actual
@@ -84,7 +109,8 @@ fn sideband_ready(list: usize, path: Path) -> Option<()> {
 /// acquire an outer scheduler lock. Every unsupported case is refused
 /// before the first callback or mutation.
 fn prepare(
-    table: Table, list: usize, path: Path, retained: impl FnOnce(usize, usize) -> bool,
+    table: Table, list: usize, path: Path, cache_owner: usize,
+    retained: impl FnOnce(usize, usize, bool) -> bool,
 ) -> Option<(usize, usize)> {
     let ctx = list.checked_sub(path.offset()).filter(|&p| p != 0)?;
     let packet_field = list.checked_sub(path.packet())?;
@@ -92,20 +118,28 @@ fn prepare(
     if read::<usize>(packet_field)? == 0
         || read::<u8>(ctx + 0xc)? != 1
         || read::<usize>(ctx + 0x12198)? == 0
-        || read::<usize>(list + 0x48)? != 0
         || read::<u32>(list + 0x1b1a0)? != 0
-        || read::<usize>(list + 0x18)? != 0
         || !writable(list + 8, 16)
         || !writable(list + 0x58, 16)
         || !writable(list + 0x88, 20)
     { return None; }
     let allocator = read::<usize>(list + 8)?;
     let node = read::<usize>(list + 0x88)?;
+    let open = read::<usize>(list + 0x48)? != 0;
+    let list_ref = read::<usize>(list + 0x18)?;
     if allocator == 0 || node == 0 || read::<usize>(list + 0x10)? != node
-        || !ring_owner_release::can_release_final(table, ctx, node, list + 0x80)
-        || !retained(node, allocator)
+        || (list_ref != 0 && (!open || table.node_for_pointer(list_ref) != Some(node)))
     { return None; }
-    sideband_ready(list, path)?;
+    let packet = sideband_ready(list, path)?;
+    if open {
+        open_packet(list, packet?, cache_owner)?;
+        if !ring_owner_release::can_release_after_close(table, ctx, node, list + 0x80, list_ref != 0) {
+            return None;
+        }
+    } else if !ring_owner_release::can_release_final(table, ctx, node, list + 0x80) {
+        return None;
+    }
+    if !retained(node, allocator, open) { return None; }
     Some((ctx, node))
 }
 
@@ -114,16 +148,17 @@ fn put(at: usize, value: usize) {
 }
 
 /// Match the original final (flag-false graphics or compute) sequence.
-/// The original close was proven to be an empty no-op; the actual
-/// release leaf and sideband finalizer stay at their original positions.
+/// The original close is either an empty no-op or closes the exact open
+/// recording and drops its separate reference. The actual release leaf
+/// and sideband finalizer stay at their original positions.
 /// No fallback or duplicate release is possible past the first write.
 fn relinquish(
-    table: Option<Table>, list: usize, path: Path,
-    retained: impl FnOnce(usize, usize) -> bool,
+    table: Option<Table>, list: usize, path: Path, cache_owner: usize,
+    retained: impl FnOnce(usize, usize, bool) -> bool,
     close: impl FnOnce(usize), release: impl FnOnce(usize, usize),
     sideband: impl FnOnce(usize), original: impl FnOnce() -> usize,
 ) -> usize {
-    let Some((ctx, node)) = table.and_then(|t| prepare(t, list, path, retained)) else {
+    let Some((ctx, node)) = table.and_then(|t| prepare(t, list, path, cache_owner, retained)) else {
         path.hook().stats.skip();
         return original();
     };
@@ -152,8 +187,14 @@ fn run(list: usize, path: Path, original: impl FnOnce() -> usize) -> usize {
     let close: extern "win64" fn(usize) = unsafe { std::mem::transmute(base + path.close()) };
     let release: extern "win64" fn(usize, usize) = unsafe { std::mem::transmute(base + 0x4d9f4f0) };
     let sideband: extern "win64" fn(usize) = unsafe { std::mem::transmute(base + path.sideband()) };
-    relinquish(Table::live(base), list, path,
-        |node, allocator| ring_provenance::retained_slot(path.class(), node, allocator),
+    let cache_rva = match path { Path::Graphics => 0x75e7360, Path::Compute => 0x75e7370 };
+    let cache_owner = read::<usize>(base + cache_rva).unwrap_or(0);
+    relinquish(Table::live(base), list, path, cache_owner,
+        |node, allocator, open| if open {
+            ring_provenance::retained_open_slot(path.class(), list, node, allocator)
+        } else {
+            ring_provenance::retained_slot(path.class(), node, allocator)
+        },
         |l| close(l), |ctx, node| release(ctx, node), |l| sideband(l), original)
 }
 
@@ -170,7 +211,8 @@ extern "win64" fn compute(list: usize) -> usize {
 }
 
 pub(super) fn install(base: usize, size: usize) {
-    if base == 0 || base.checked_add(size).is_none() || !ring_provenance::enabled() { return; }
+    if base == 0 || base.checked_add(size).is_none() || size < 0x75e7378
+        || !ring_provenance::enabled() { return; }
     let checked = |checks: &[(usize, usize, u64)]| checks.iter().all(|&(rva, n, hash)| {
         rva.checked_add(n).is_some_and(|end| end <= size)
             && super::ring_outer::fingerprint(unsafe {
@@ -179,7 +221,9 @@ pub(super) fn install(base: usize, size: usize) {
     });
     if !checked(&[
         (0x4d9f4f0, 5, 0x99badebf88fba97d),
+        (0x4da9f50, 0x25, 0x9d73e7d2452de1b9),
         (0x4da9f80, 0x35, 0x64152ec2fec07a34),
+        (0x55ac620, 4, 0xbb3d1fda605ed9f7),
         (0x43c45ef, 0x1b, 0xc8ec16c9af20cdab),
     ]) { return; }
     BASE.store(base, Relaxed);
@@ -267,6 +311,31 @@ mod tests {
         fn ctx(&self) -> usize { self.context.as_ptr() as usize }
         fn list(&self) -> usize { self.ctx() + self.path.offset() }
         fn node(&self) -> usize { self.nodes.as_ptr() as usize }
+        fn open(&mut self, separate_ref: bool) -> usize {
+            let list = self.list();
+            let root = self.storage.as_ptr() as usize;
+            let packet = root + 0x70;
+            let entry = list + 0x20;
+            let com = 0x123456;
+            put(entry, com);
+            put(list + 0x48, com);
+            put(list + 0x50, entry);
+            put(root + 0x58, packet);
+            put(list + 0x60, root + 0x58);
+            put(list + 0x58, packet + 0x70);
+            put(list + 0x70, list + 0x68);
+            put(packet + 8, com);
+            put(packet + 0x10, entry);
+            put(packet + 0x18, list + 0x20);
+            put(list - self.path.arena() + 0x10, 0xe8);
+            if separate_ref {
+                self.nodes[0x20 / 8] = 2;
+                // The real Close passes this backing pointer to its
+                // pointer-to-node adapter, not the descriptor address.
+                put(list + 0x18, 0x100128);
+            }
+            packet
+        }
     }
     #[test]
     fn b159_context_relinquishment_orders_actual_release_and_sideband() {
@@ -275,8 +344,8 @@ mod tests {
             let (list, ctx, node) = (f.list(), f.ctx(), f.node());
             let calls = RefCell::new(Vec::new());
             let read_word = |off| read::<usize>(list + off).unwrap();
-            let result = relinquish(Some(f.table), list, path,
-                |n, a| n == node && a == 0x2222,
+            let result = relinquish(Some(f.table), list, path, 0,
+                |n, a, open| n == node && a == 0x2222 && !open,
                 |l| { assert_eq!(l, list); assert_eq!(read_word(8), 0x2222); calls.borrow_mut().push("close"); },
                 |c, n| {
                     assert_eq!((c, n), (ctx, node));
@@ -329,10 +398,89 @@ mod tests {
                 }
                 let before = (f.context.clone(), f.nodes.clone(), f.storage.clone());
                 let mut fallback = 0;
-                assert_eq!(relinquish(Some(f.table), list, path, |_, _| case != 6,
+                assert_eq!(relinquish(Some(f.table), list, path, 0, |_, _, _| case != 6,
                     |_| panic!("close"), |_, _| panic!("release"), |_| panic!("sideband"),
                     || { fallback += 1; 42 }), 42);
                 assert_eq!(fallback, 1);
+                assert_eq!((f.context, f.nodes, f.storage), before);
+            }
+        }
+    }
+
+    #[test]
+    fn b160_open_context_closes_exact_packet_then_releases_final_reference() {
+        for path in [Path::Graphics, Path::Compute] {
+            for separate_ref in [false, true] {
+                let mut f = Fixture::new(path);
+                let packet = f.open(separate_ref);
+                let (list, ctx, node) = (f.list(), f.ctx(), f.node());
+                let root = f.storage.as_ptr() as usize;
+                let calls = RefCell::new(Vec::new());
+                let result = relinquish(Some(f.table), list, path, 0,
+                    |n, a, open| n == node && a == 0x2222 && open,
+                    |l| {
+                        assert_eq!(l, list);
+                        assert_eq!(read::<usize>(l + 0x48), Some(0x123456));
+                        assert_eq!(read::<usize>(l + 0x58), Some(packet + 0x70));
+                        assert_eq!(read::<usize>(packet + 8), Some(0x123456));
+                        put(l + 0x48, 0);
+                        if separate_ref {
+                            let ptr = read::<usize>(l + 0x18).unwrap();
+                            let target = f.table.node_for_pointer(ptr).unwrap();
+                            assert_eq!(target, node);
+                            assert_eq!(ring_owner_release::release(Some(f.table), ctx, target,
+                                || panic!("unexpected close ref fallback")), 0);
+                            put(l + 0x18, 0);
+                        }
+                        calls.borrow_mut().push("close");
+                    },
+                    |c, n| {
+                        assert_eq!(read::<usize>(list + 0x48), Some(0));
+                        assert_eq!(read::<u32>(node + 0x20), Some(1));
+                        assert_eq!(ring_owner_release::release(Some(f.table), c, n,
+                            || panic!("unexpected final ref fallback")), 1);
+                        calls.borrow_mut().push("release");
+                    },
+                    |l| {
+                        assert_eq!(read::<usize>(l + 8), Some(0));
+                        assert_eq!(read::<usize>(l + 0x80), Some(node));
+                        assert_eq!(read::<usize>(packet + 0x70), Some(0));
+                        assert_eq!(read::<usize>(l + 0x58), Some(packet + 0x70));
+                        calls.borrow_mut().push("sideband");
+                    }, || panic!("unexpected original"));
+                assert_eq!(result, root);
+                assert_eq!(calls.into_inner(), ["close", "release", "sideband"]);
+                assert_eq!(read::<u64>(node + 0x18), Some(u64::MAX - 1));
+                assert_eq!(read::<usize>(node + 0x48), Some(0x100100));
+                assert_eq!(read::<usize>(list + 0x58), Some(0));
+            }
+        }
+    }
+
+    #[test]
+    fn b160_open_context_refuses_unknown_packet_cache_pointer_or_epoch_before_close() {
+        for path in [Path::Graphics, Path::Compute] {
+            for case in 0..10 {
+                let mut f = Fixture::new(path);
+                let packet = f.open(true);
+                let list = f.list();
+                match case {
+                    0 => put(packet + 8, 0x123457),
+                    1 => put(packet + 0x10, 0),
+                    2 => put(packet + 0x18, 0x123457),
+                    3 => put(list + 0x18, f.node()),
+                    4 => put(list + 0x18, 0x101000),
+                    5 => put(list + 0x68, packet),
+                    6 => put(list + 0x70, 0),
+                    7 => f.nodes[0x20 / 8] = 3,
+                    8 => put(list - path.arena() + 0x10, 0xff0),
+                    9 => {},
+                    _ => unreachable!(),
+                }
+                let before = (f.context.clone(), f.nodes.clone(), f.storage.clone());
+                assert_eq!(relinquish(Some(f.table), list, path, 0, |_, _, _| case != 9,
+                    |_| panic!("close"), |_, _| panic!("release"), |_| panic!("sideband"),
+                    || 42), 42);
                 assert_eq!((f.context, f.nodes, f.storage), before);
             }
         }

@@ -352,6 +352,29 @@ pub(super) fn retained_slot(class: PoolClass, node: usize, allocator: usize) -> 
         && unsafe { slot.current() == serial && slot.completed().wrapping_add(1) == serial }
 }
 
+/// At the original job-end open-list close, match the actual recording
+/// against the previously captured chain head, pool generation and serial.
+/// All observation locks are nonblocking and dropped before Close.
+pub(super) fn retained_open_slot(class: PoolClass, l: usize, at: usize, allocator: usize) -> bool {
+    let base = BASE.load(Relaxed);
+    let Ok(lifetime) = pool_lifetime().try_read() else { return false; };
+    let Some(captured) = (unsafe { sample_locked(&lifetime, l, allocator) }) else { return false; };
+    if captured.pool.class != class { return false; }
+    let Some(node) = (unsafe { node_at(base, at) }) else { return false; };
+    let Some(head) = super::tracker_close::read::<usize>(at + 0x48) else { return false; };
+    let Some(link) = (unsafe { read_link(node, head) }) else { return false; };
+    let Some(slot) = (unsafe { Slot::of(captured.pool.start, captured.pool.count,
+        base + class.head(), allocator, class) }) else { return false; };
+    if link.allocator != allocator || link.serial != captured.serial
+        || unsafe { slot.current() != captured.serial || slot.completed().wrapping_add(1) != captured.serial }
+    { return false; }
+    let Ok(ledger) = ledger().try_lock() else { return false; };
+    ledger.0.get(&at).is_some_and(|chain| chain.node == node && chain.complete
+        && chain.links.first().is_some_and(|stamp| stamp.link == link
+            && stamp.com == captured.com && stamp.pool == captured.pool
+            && stamp.epoch.same_epoch(&captured.epoch)))
+}
+
 unsafe fn live_pool_for(base: usize, lifetime: &PoolLifetime, at: usize) -> Option<PoolIdentity> {
     PoolClass::ALL
         .into_iter()

@@ -484,6 +484,8 @@
                       "ring_owner_release::tests::b157_owner_release_unknown_owner_tail_and_duplicate_ref_fall_back_atomically",
                       "ring_context_release::tests::b159_context_relinquishment_orders_actual_release_and_sideband",
                       "ring_context_release::tests::b159_context_relinquishment_refuses_before_any_callback_or_write",
+                      "ring_context_release::tests::b160_open_context_closes_exact_packet_then_releases_final_reference",
+                      "ring_context_release::tests::b160_open_context_refuses_unknown_packet_cache_pointer_or_epoch_before_close",
                       "ring_retire_packet::tests::b158_packet_retirement_appends_exact_token_and_preserves_serial_chains",
                       "ring_retire_packet::tests::b158_packet_retirement_refuses_cycles_live_owners_and_replay_before_writes",
                       "ring_provenance::tests::b158_selected_retirement_requires_exact_handoff_fence_and_chain_record",

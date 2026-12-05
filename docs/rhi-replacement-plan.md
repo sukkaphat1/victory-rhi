@@ -1414,3 +1414,31 @@ fence/serial completion still own subsequent allocator retirement.
 Other contexts may be open or held behind an outer scheduler lock,
 and progress for an arbitrary all-busy pool remains unproved.
 The strict admission gate remains closed.
+
+### B160: original job-end open recording relinquishment
+
+The same genuine final graphics/compute entries now admit a live
+open recording when deferred barrier groups and the deferred packet
+chain are empty. The original Close uses the last packet (tail minus
+0x70); its type, COM list, cache entry and cache owner must match
+the current list. The recorded allocator epoch must match the
+actual chain head, current serial, pool generation and registered
+list association. Observation locks are nonblocking and dropped
+before invoking the original Close.
+
+The separate list reference, when present, is a pointer into ring
+backing, not a node descriptor. It must resolve to the current bump
+node with exactly two references; both the first decrement during
+Close and the final decrement into the class-specific pending
+retirement chain are validated beforehand. The no-separate-reference
+case requires exactly one reference. The original Close retains its
+error marking and close semantics. Final release and the original
+sideband reservation/finalization then occur in their original order,
+without replaying the outer original after mutation.
+
+Unknown packet/cache identity, epoch, deferred barrier/packet state,
+foreign node references or slow sideband reservation use the
+original before mutation. This extends actual supported job-final
+ownership release but does not establish arbitrary all-busy scheduler
+progress, cross-context forced closure or the outer-lock wait contract.
+The strict admission gate remains closed.
