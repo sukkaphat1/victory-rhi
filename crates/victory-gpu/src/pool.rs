@@ -40,6 +40,9 @@ const SPARE_KEPT: usize = 64;
 const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+// A CPU-visible staging cache must not regain the texture pool's much
+// larger spare allowance merely because room() could not take its lock.
+static STAGING_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
@@ -48,6 +51,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
     SPARES.store(limit, Ordering::Relaxed);
+    let staging_limit = staging_spares(limit, staging_kept(), pressure, crate::residency::critical_commit());
+    STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
@@ -55,13 +60,6 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         pool.reclaim(tick, limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
-            0
-        } else if pressure {
-            1
-        } else {
-            limit.min(staging_kept())
-        };
         pool.reclaim(tick, staging_limit, true);
     }
     if fence_reclaim() {
@@ -85,6 +83,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if native_window_on() && let Ok(mut pool) = NATIVE_WINDOWS.try_lock() {
         pool.reclaim(tick, 0, true);
     }
+}
+
+fn staging_spares(texture_limit: usize, configured: usize, pressure: bool, critical: bool) -> usize {
+    if critical { 0 }
+    else if pressure { configured.min(1) }
+    else { texture_limit.min(configured) }
 }
 
 /// A completion can make a resting piece reusable even while the allocator
@@ -313,6 +317,7 @@ struct Pool<B> {
     spare: usize,
     most: usize,
     retry_growth_at: u64,
+    staging: bool,
 }
 
 /// A policy refusal did not ask the driver for backing. It must not
@@ -331,8 +336,21 @@ impl<B> From<Option<B>> for Growth<B> {
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
+        Self::with_kind(most, false)
+    }
+
+    const fn with_kind(most: usize, staging: bool) -> Self {
         Pool { blocks: Vec::new(), resting: VecDeque::new(), recovery_cursor: 0,
-            spare: 0, most, retry_growth_at: 0 }
+            spare: 0, most, retry_growth_at: 0, staging }
+    }
+
+    const fn new_staging() -> Self {
+        Self::with_kind(STAGING_KEPT, true)
+    }
+
+    fn published_spares(&self) -> usize {
+        if self.staging { STAGING_SPARES.load(Ordering::Relaxed) }
+        else { SPARES.load(Ordering::Relaxed) }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -436,7 +454,16 @@ impl<B: Clone> Pool<B> {
         if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
             return None;
         }
-        self.rested(now);
+        // At zero spare budget a staging allocation must still be able
+        // to take a completed idle block rather than drop it and grow
+        // a new one. Collect returns first; trim after the handout has
+        // made that block live. Texture ripening keeps its old policy.
+        let matured = if self.staging {
+            self.mature_returns(now, crate::host::submissions().1)
+        } else {
+            self.rested(now);
+            false
+        };
         let mut found = None;
         for (i, block) in self.blocks.iter_mut().enumerate() {
             if let Some(block) = block
@@ -453,6 +480,9 @@ impl<B: Clone> Pool<B> {
                 self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+        }
+        if self.staging {
+            self.trim_empty(self.published_spares(), matured);
         }
         // A failed 64 MiB block must not trigger another driver call for each
         // small texture. Existing free ranges remain usable during backoff.
@@ -521,7 +551,7 @@ impl<B: Clone> Pool<B> {
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past [`SPARE`].
     fn rested(&mut self, now: u64) {
-        self.reclaim(now, SPARES.load(Ordering::Relaxed), false);
+        self.reclaim(now, self.published_spares(), false);
     }
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
@@ -529,26 +559,34 @@ impl<B: Clone> Pool<B> {
     }
 
     fn completed_at(&mut self, now: u64, finished: u64) {
-        if self.resting.front().is_some_and(|&(ready, _, _)| ready <= now) {
-            self.reclaim_at(now, finished, self.spare, false);
+        let limit = if self.staging { self.published_spares() } else { self.spare };
+        if limit < self.spare || self.resting.front().is_some_and(|&(ready, _, _)| ready <= now) {
+            self.reclaim_at(now, finished, limit, false);
         }
     }
 
     fn reclaim_at(&mut self, now: u64, finished: u64, limit: usize, sweep: bool) {
         let any = self.mature_returns(now, finished);
+        self.trim_empty(limit, sweep || any);
+    }
+
+    fn trim_empty(&mut self, limit: usize, sweep: bool) {
         // (Without a piece given back too, once there is less room.)
         let most = limit.min(self.most);
         let previous = std::mem::replace(&mut self.spare, most);
-        if sweep || any || most < previous {
+        if sweep || most < previous {
             let mut spare = 0;
+            let mut retired = false;
             for block in &mut self.blocks {
                 if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
                     spare += 1;
                     if spare > most {
                         *block = None;
+                        retired = true;
                     }
                 }
             }
+            if retired && self.staging { crate::residency::note_host_commit_changed(); }
         }
     }
 
@@ -617,7 +655,7 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new_staging());
 // Dedicated heap class, same allocator and completed-return mechanism.
 static NATIVE_UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(0));
 static NATIVE_LOCALS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(0));
@@ -687,6 +725,42 @@ fn cpu_b157_policy_refusal_does_not_poison_required_pool_growth() {
     assert!(native.take_fresh_with(65536, 65536, 501, 1,
         || panic!("real driver failure cooldown")).is_none());
     assert!(native.take_fresh_with(65536, 65536, 502, 1, || Growth::Made(2)).is_some());
+}
+
+#[test]
+fn cpu_b158_staging_pressure_limit_survives_allocation_and_completion() {
+    // The exact CPU suite serializes tests. Restore the published policy
+    // even on panic; no GPU or device is created.
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) { STAGING_SPARES.store(self.0, Ordering::Relaxed); }
+    }
+    let _restore = Restore(STAGING_SPARES.swap(8, Ordering::Relaxed));
+    assert_eq!(staging_spares(64, 2, false, false), 2);
+    assert_eq!(staging_spares(64, 8, true, false), 1);
+    assert_eq!(staging_spares(64, 0, true, false), 0);
+    assert_eq!(staging_spares(64, 8, false, true), 0);
+    let mut pool = Pool::new_staging();
+    for id in 1u8..=4 { pool.add(id, 0); }
+    pool.reclaim_at(0, 0, 8, true);
+    // Simulate a budget tick unable to take the staging lock.
+    STAGING_SPARES.store(0, Ordering::Relaxed);
+    let (piece, backing, _) = pool.take(512, 512, 1, || panic!("idle block must be reused")).unwrap();
+    assert_eq!(backing, 1);
+    assert_eq!(pool.blocks(), 1);
+    assert_eq!(pool.spare, 0);
+    pool.give_after(piece, 1, 7);
+    pool.completed_at(REST + 1, 6);
+    assert_eq!(pool.blocks(), 1);
+    pool.completed_at(REST + 1, 7);
+    assert_eq!(pool.blocks(), 0);
+    // A missed tick with no pending returns still applies on completion.
+    STAGING_SPARES.store(8, Ordering::Relaxed);
+    pool.add(9, 0);
+    pool.reclaim_at(0, 0, 8, true);
+    STAGING_SPARES.store(0, Ordering::Relaxed);
+    pool.completed_at(0, 0);
+    assert_eq!(pool.blocks(), 0);
 }
 
 #[test]

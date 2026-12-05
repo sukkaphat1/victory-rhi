@@ -672,3 +672,24 @@ texture scheduling, so a temporary budget refusal is not treated as a
 failed resource identity. Required bounded allocation semantics and
 pool reuse rules remain unchanged. CPU fixtures exercise deferred and
 failed outcomes through the same pool handout functions.
+
+### B158: persist the independent CPU staging spare budget
+
+Reviewed Hydra pinned main 60d36c72792e60643b6905947444af4ea98c0c58,
+GPLv3/GPL-3.0-or-later, pool.rs independent staging spare publication
+and host_spares. Our room() already computed an independent limit, but
+ordinary Pool::rested() overwrote it from the texture/VRAM spare limit.
+A busy staging allocator could also miss the pressure update. Publish the
+CPU staging limit before attempting its mutex, and use that limit on
+allocation and completion, even if the prior budget tick missed the pool.
+Preserve the existing configurable idle cap and 0/1 pressure limits;
+never trim a live or unlanded range. An ordinary staging allocation first
+claims any safe existing range before trimming empty blocks, avoiding
+zero-cap discard/reallocate churn. Required reuse-only paths remain
+reuse-only. Texture ripening and native placed ownership are unchanged.
+Normal staging idle retirement invalidates cached OS commitment samples
+without crediting guessed bytes. Existing native release under the pool
+lock remains; this change does not port Hydra's independent release
+worker, relax fence/age requirements or claim measured performance.
+CPU fixture verifies missed pressure tick, exact reuse at zero cap,
+completion watermark, no-pending-return trim and policy limits.

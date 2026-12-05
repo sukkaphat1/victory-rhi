@@ -133,6 +133,7 @@
                       "pool::cpu_b120_emergency_trim_resumes_past_a_long_unlanded_prefix",
                       "pool::cpu_b157_nonlocal_recovery_skips_busy_and_inflight_backing",
                       "pool::cpu_b157_policy_refusal_does_not_poison_required_pool_growth",
+                      "pool::cpu_b158_staging_pressure_limit_survives_allocation_and_completion",
                       "pool::cpu_b120_required_staging_takes_matured_block_before_spare_trim",
                       "pool::cpu_b123_return_collection_preserves_pending_order_and_age",
                       "pool::cpu_b96_staging_reuse_never_grows_or_changes_backoff",
