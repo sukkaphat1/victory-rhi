@@ -4,50 +4,17 @@
 //! The alternate native submission path keeps the original release
 //! leaf. The native writer still owns parking.
 use super::{Mode, matches, read, writable};
+use crate::ring_arena_tagged::{WAITER, cas, snapshot};
+#[cfg(test)]
+use crate::ring_arena_tagged::Tagged;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, SeqCst}};
 
 const MARK: u32 = 1 << 31;
-const WAITER: u64 = 1 << 32;
 const ROOT_SIZE: usize = 0x70;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static RETIRED: AtomicU64 = AtomicU64::new(0);
 static FALLBACK: AtomicU64 = AtomicU64::new(0);
 static WAKES: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Tagged { head: u64, tag: u64 }
-impl Tagged {
-    fn bits(self) -> u128 { u128::from(self.head) | (u128::from(self.tag) << 64) }
-    fn from_bits(bits: u128) -> Self { Self { head: bits as u64, tag: (bits >> 64) as u64 } }
-    fn advanced(self, offset: usize, seq: u32) -> Self {
-        // Low dword counts successful releases modulo 2^32. The
-        // head CAS consumes the parked bit but preserves other flags.
-        let count = (self.tag as u32).wrapping_add(1);
-        Self { head: (u64::from(seq) << 32) | offset as u64,
-            tag: (self.tag & 0xffff_fffe_0000_0000) | u64::from(count) }
-    }
-    fn marked(self) -> Self {
-        // A nonhead publication increments only the low dword, even
-        // when it wraps. It never consumes a native waiter.
-        Self { head: self.head,
-            tag: (self.tag & 0xffff_ffff_0000_0000) | u64::from((self.tag as u32).wrapping_add(1)) }
-    }
-    fn relative(self, token: u64) -> i32 {
-        ((token >> 32) as u32).wrapping_sub((self.head >> 32) as u32) as i32
-    }
-}
-
-// The native release and slow writer both use the same aligned
-// cmpxchg16b cell. A 0->0 comparison supplies a coherent snapshot.
-fn cas(cell: usize, expected: Tagged, desired: Tagged) -> Tagged {
-    let old = unsafe { std::arch::x86_64::cmpxchg16b(
-        cell as *mut u128, expected.bits(), desired.bits(), SeqCst, SeqCst) };
-    Tagged::from_bits(old)
-}
-fn snapshot(cell: usize) -> Tagged {
-    let zero = Tagged { head: 0, tag: 0 };
-    cas(cell, zero, zero)
-}
 
 struct Section {
     base: usize,
@@ -176,6 +143,12 @@ fn retire(root: usize, arena: usize, token: u64,
         }
         state = observed;
     }
+}
+
+#[cfg(test)]
+pub(crate) fn retire_for_test(root: usize, arena: usize, token: u64,
+    wake: impl FnOnce(usize)) -> bool {
+    retire(root, arena, token, |_| {}, wake)
 }
 
 pub(super) fn configure(base: usize, size: usize) {

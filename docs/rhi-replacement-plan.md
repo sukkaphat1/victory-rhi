@@ -1636,3 +1636,54 @@ dispatcher ownership boundary; it does not add an independent reset
 epoch or prove arbitrary idle-reset/reuse races, all-busy scheduler
 progress, or outer-lock-safe parking. Strict pressure admission remains
 disabled; title and hardware parity remain untested.
+
+### B167: exact empty-root parked writer progress
+
+The original graphics and compute root constructors both request
+0x74 bytes through the native slow allocator when the aligned
+reservation has insufficient room. Static inspection confirms that
+both native blocked branches register the waiter by an aligned
+128-bit CAS preserving the entire head and tag except bit 32, then
+call the original semaphore wait wrapper with the arena handle and
+count one. The wrapper waits indefinitely once and ignores its result;
+the allocator subsequently reloads the frontier and checks room again.
+
+The independent default-off `RING_ARENA_PARK` switch extends the
+checked `RING_ARENA_ROOT_G` and `RING_ARENA_ROOT_C` hooks at those
+same original writer-owned entry points. Installation requires the
+existing root, seal and allocator fingerprints plus the original
+wait and release wrapper chains. Unsupported root ownership, backing,
+reservation geometry, semaphore or tagged state retains the original
+constructor before waiter registration. No other slow allocator
+callers are intercepted.
+
+The writer and dispatcher retirement now share the native aligned
+tagged-cell operations. A failed park CAS reloads the complete
+observed state and checks strict room before attempting another
+registration. Only a successful registration invokes the original
+wait wrapper, exactly once per success; an early native wake is
+retained in that semaphore. On a return without room the writer
+retries the original park protocol, including preserving a still-set
+waiter bit. Every return verifies the same backing, empty active
+header, writer fields and handle before inspecting the new frontier.
+No replacement lock, synthetic wake or credit, additional close,
+or original constructor replay after registration is introduced.
+
+Once the actual frontier admits a reservation, the existing checked
+root construction completes it. Native immediate wrap and idle reset
+retain the original allocator, with the same post-reservation checks
+as B164. The new path neither invents space from a wake nor changes
+the native reset epoch. Exact CPU regressions couple the real
+dispatcher retirement implementation to the parked writer for strict
+direct-room equality, a lost CAS with no wait, a nonhead tag change
+followed by a no-progress return and wrapped reservation, and an actual
+head wake followed by the original idle reset callback. Unknown
+ownership and malformed input are refused before mutation.
+
+This closes the parked registration/wake/reservation loop for the
+admitted empty-root constructor path. It does not establish progress
+for arbitrary populated sections or all-busy scheduling, prove that
+outer locks never block the native consumer, or resolve a delayed
+nonhead release across the original idle reset/reuse epoch. Strict
+pressure admission stays disabled; native title and hardware parity
+remain untested.

@@ -1,13 +1,16 @@
 //! Recording-owned root allocation and seal, the actual scheduler and
-//! pressure-close boundaries. Native reclamation and parked wait/wake
-//! remain authoritative. No new lock or inferred scheduler credit.
+//! pressure-close boundaries. Native reclamation and semaphore
+//! notification remain authoritative. No new lock or inferred credit.
 use super::{Path, Section, read, writable, put};
 use crate::{Mode, Site, shadow::{self, Shadow}, tramp::{Jump, ShadowSite}};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Release, Relaxed}};
+use crate::ring_arena_tagged::{Tagged, WAITER, cas, snapshot};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Release, Relaxed}};
 
 const ROOT_BYTES: usize = 0x70;
 const RESERVE: usize = ROOT_BYTES + 4;
 static BASE: AtomicUsize = AtomicUsize::new(0);
+static PARK_ENABLED: AtomicBool = AtomicBool::new(false);
+static PARK_WAITS: AtomicU64 = AtomicU64::new(0);
 static ROOT_G: Shadow = Shadow::new("RING_ARENA_ROOT_G", ShadowSite {
     site: Site { name: "RING_ARENA_ROOT_G", rva: 0x4e8a560,
         expected: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28] },
@@ -28,12 +31,6 @@ fn dword(at: usize, value: u32) {
     unsafe { (at as *mut u32).write_unaligned(value) }
 }
 
-fn tagged(at: usize) -> Option<u64> {
-    if at & 7 != 0 { return None; }
-    read::<u64>(at)?;
-    Some(unsafe { (&*(at as *const AtomicU64)).load(Acquire) })
-}
-
 fn align8(at: usize) -> Option<usize> { Some(at.checked_add(7)? & !7) }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,15 +46,27 @@ struct RootPlan {
     kind: RootReservation,
 }
 
+struct RootWriter {
+    arena: usize,
+    base: usize,
+    cap: usize,
+    start: usize,
+    cursor: usize,
+    sequence: u32,
+}
+
+enum RootStep { Ready(RootPlan), Park }
+
 /// This entry creates a new root after the original job initializer or
 /// pressure-close dispatch. Only an empty, unsealed writer section is
 /// admissible here. The old root field may still contain a consumed
 /// pointer; it is the caller's responsibility to replace it.
-fn root_plan(list: usize, path: Path) -> Option<RootPlan> {
+fn root_writer(list: usize, path: Path) -> Option<RootWriter> {
     let ctx = list.checked_sub(path.offset())?;
     let arena = list.checked_sub(path.arena())?;
     list.checked_add(0x80)?;
-    if arena & 15 != 0 || read::<u8>(ctx.checked_add(0xc)?)? != 1
+    if !std::is_x86_feature_detected!("cmpxchg16b") || arena & 15 != 0
+        || read::<u8>(ctx.checked_add(0xc)?)? != 1
         || !writable(arena, 0x58) {
         return None;
     }
@@ -69,40 +78,68 @@ fn root_plan(list: usize, path: Path) -> Option<RootPlan> {
         || read::<u32>(base.checked_add(start)?)? != 0
     { return None; }
     base.checked_add(cap)?;
-    let state = tagged(arena + 0x20)?;
-    let frontier = state as u32 as usize;
-    let age = sequence.wrapping_sub((state >> 32) as u32) as i32;
-    if frontier & 3 != 0 || frontier.checked_add(4)? > cap || age < 0
-        || ((age == 0) != (frontier == start))
-        || (frontier > start && frontier <= cursor)
-    { return None; }
-    let next = align8(base.checked_add(cursor)?)?;
-    let end = next.checked_sub(base)?.checked_add(RESERVE)?;
-    let (at, kind) = if end <= cap && (frontier > end || cursor >= frontier) {
-        (next, RootReservation::Direct)
-    } else if end > cap && frontier <= start {
-        let wrap = align8(base)?;
-        let wrap_end = wrap.checked_sub(base)?.checked_add(RESERVE)?;
-        if wrap_end < frontier {
-            (wrap, RootReservation::NativeWrap)
-        } else {
-            // The native slow reset is allowed only when all sealed
-            // sections have actually retired, the active section is
-            // exactly its four-byte header, and no waiter is registered.
-            // Let the original own the tagged reset itself.
-            let tag = tagged(arena + 0x28)?;
-            if age != 0 || frontier != start || tag & (1 << 32) != 0
-                || tagged(arena + 0x20)? != state { return None; }
-            let fresh = align8(base.checked_add(4)?)?;
-            if fresh.checked_sub(base)?.checked_add(RESERVE)? > cap
-                || !writable(base, 4) { return None; }
-            (fresh, RootReservation::NativeReset)
-        }
-    } else { return None; };
-    if at.checked_sub(base)?.checked_add(RESERVE)? > cap || !writable(at, RESERVE) {
-        return None;
+    Some(RootWriter { arena, base, cap, start, cursor, sequence })
+}
+
+impl RootWriter {
+    fn cell(&self) -> usize { self.arena + 0x20 }
+
+    fn still_owned(&self, handle: usize) -> bool {
+        read::<usize>(self.arena) == Some(self.base)
+            && read::<[u32; 4]>(self.arena + 8) == Some([
+                self.cap as u32, self.start as u32, self.cursor as u32, self.sequence])
+            && read::<u32>(self.base + self.start) == Some(0)
+            && read::<usize>(self.arena + 0x30) == Some(handle)
     }
-    Some(RootPlan { arena, base, cap, at, start, sequence, kind })
+
+    // Both original slow branches use strict room before the oldest
+    // header. The writer owns this still-zero section continuously,
+    // including while asleep; readers cannot advance past its start.
+    fn step(&self, state: Tagged) -> Option<RootStep> {
+        let Self { arena, base, cap, start, cursor, sequence } = *self;
+        let frontier = state.head as u32 as usize;
+        let age = sequence.wrapping_sub((state.head >> 32) as u32) as i32;
+        if frontier & 3 != 0 || frontier.checked_add(4)? > cap || age < 0
+            || ((age == 0) != (frontier == start))
+            || (frontier > start && frontier <= cursor)
+        { return None; }
+        let preceding = if start >= frontier { start - frontier } else { cap - frontier + start };
+        if (age as usize).checked_mul(4)? > preceding { return None; }
+        let next = align8(base.checked_add(cursor)?)?;
+        let end = next.checked_sub(base)?.checked_add(RESERVE)?;
+        let (at, kind) = if end <= cap && (frontier > end || cursor >= frontier) {
+            (next, RootReservation::Direct)
+        } else if end > cap && frontier <= start {
+            let wrap = align8(base)?;
+            let wrap_end = wrap.checked_sub(base)?.checked_add(RESERVE)?;
+            if wrap_end < frontier {
+                (wrap, RootReservation::NativeWrap)
+            } else {
+                // The native slow reset is allowed only when all sealed
+                // sections have actually retired, the active section is
+                // exactly its four-byte header, and no waiter is registered.
+                // Let the original own the tagged reset itself.
+                if age != 0 { return Some(RootStep::Park); }
+                if state.tag & WAITER != 0 { return None; }
+                let fresh = align8(base.checked_add(4)?)?;
+                if fresh.checked_sub(base)?.checked_add(RESERVE)? > cap
+                    || !writable(base, 4) { return None; }
+                (fresh, RootReservation::NativeReset)
+            }
+        } else { return Some(RootStep::Park); };
+        if at.checked_sub(base)?.checked_add(RESERVE)? > cap || !writable(at, RESERVE) {
+            return None;
+        }
+        Some(RootStep::Ready(RootPlan { arena, base, cap, at, start, sequence, kind }))
+    }
+}
+
+fn root_plan(list: usize, path: Path) -> Option<RootPlan> {
+    let writer = root_writer(list, path)?;
+    match writer.step(snapshot(writer.cell()))? {
+        RootStep::Ready(plan) => Some(plan),
+        RootStep::Park => None,
+    }
 }
 
 /// Original slow allocator owns both wrap and the exact idle reset.
@@ -113,6 +150,11 @@ fn root_plan(list: usize, path: Path) -> Option<RootPlan> {
 fn construct_root(list: usize, path: Path,
     slow: impl FnOnce(usize, u32) -> usize) -> Option<usize> {
     let p = root_plan(list, path)?;
+    Some(complete_root(list, p, slow))
+}
+
+fn complete_root(list: usize, p: RootPlan,
+    slow: impl FnOnce(usize, u32) -> usize) -> usize {
     let end = p.at - p.base + RESERVE;
     if p.kind != RootReservation::Direct {
         let at = slow(p.arena, RESERVE as u32);
@@ -130,7 +172,68 @@ fn construct_root(list: usize, path: Path,
     put(p.at, p.arena);
     put(p.arena + 0x48, list + 0x78);
     put(p.arena + 0x50, list + 0x80);
-    Some(p.at)
+    p.at
+}
+
+/// The checked root constructor inherits the native single recording
+/// writer. It may park at the same slow allocation boundary, with
+/// precisely the original tagged CAS and semaphore wait. No lock is
+/// acquired by the replacement, and no credit is inferred from wake.
+fn construct_parked_root(list: usize, path: Path,
+    mut before_cas: impl FnMut(usize), mut wait: impl FnMut(usize),
+    slow: impl FnOnce(usize, u32) -> usize) -> Option<usize> {
+    let writer = root_writer(list, path)?;
+    let mut state = snapshot(writer.cell());
+    if state.tag & WAITER != 0 { return None; }
+    // All possible root placements, including an eventual native idle
+    // reset, must fit before publishing the first waiter. The backing
+    // cannot change while the original writer owns the active arena.
+    let fresh = align8(writer.base.checked_add(4)?)?;
+    if fresh.checked_sub(writer.base)?.checked_add(RESERVE)? > writer.cap
+        || !writable(writer.base, writer.cap) { return None; }
+    let handle = read::<usize>(writer.arena + 0x30)?;
+    if handle == 0 || handle == usize::MAX { return None; }
+    let mut registered = false;
+    loop {
+        if !registered && state.tag & WAITER != 0 { return None; }
+        match writer.step(state) {
+            Some(RootStep::Ready(plan)) => {
+                // Native head advancement clears the writer's waiter.
+                // A ready reservation with that bit still set is not
+                // admissible under the unique writer contract.
+                if state.tag & WAITER != 0 {
+                    if registered { std::process::abort(); }
+                    return None;
+                }
+                return Some(complete_root(list, plan, slow));
+            }
+            Some(RootStep::Park) => {
+                let desired = state.parked();
+                before_cas(writer.cell());
+                let observed = cas(writer.cell(), state, desired);
+                if observed != state {
+                    // A concurrent release changed the frontier or tag.
+                    // Re-evaluate actual room before entering any wait.
+                    state = observed;
+                    continue;
+                }
+                registered = true;
+                // Exactly the original semaphore and one wait per
+                // successful registration. An early native wake stays
+                // queued in the semaphore until this wait consumes it.
+                wait(handle);
+                // A wake is not ownership or free space. Confirm that
+                // the same unpublished section and writer state survived
+                // the wait, then classify the actual tagged frontier.
+                if !writer.still_owned(handle) { std::process::abort(); }
+                state = snapshot(writer.cell());
+            }
+            None => {
+                if registered { std::process::abort(); }
+                return None;
+            }
+        }
+    }
 }
 
 /// The original callers (job final and pressure close for both classes)
@@ -167,11 +270,21 @@ fn seal(arena: usize) -> Option<u64> {
 fn root_live(list: usize, path: Path, hook: &'static Shadow) -> usize {
     hook.stats.calls.fetch_add(1, Relaxed);
     let base = BASE.load(Relaxed);
-    if let Some(root) = construct_root(list, path, |arena, size| {
+    let slow = |arena, size| {
         let slow: extern "win64" fn(usize, u32) -> usize =
             unsafe { std::mem::transmute(base + 0xa370) };
         slow(arena, size)
-    }) {
+    };
+    let root = construct_root(list, path, slow).or_else(|| {
+        if !PARK_ENABLED.load(Relaxed) { return None; }
+        construct_parked_root(list, path, |_| {}, |handle| {
+            let wait: extern "win64" fn(usize, u32) =
+                unsafe { std::mem::transmute(base + 0x2a1be0) };
+            wait(handle, 1);
+            PARK_WAITS.fetch_add(1, Relaxed);
+        }, slow)
+    });
+    if let Some(root) = root {
         hook.stats.matches.fetch_add(1, Relaxed);
         root
     } else {
@@ -222,6 +335,16 @@ pub(super) fn install(base: usize, size: usize) {
         (0x4e8a560, 0xd3, 0x6ae4b2f068cc1007),
         (0x4e89e00, 0xc7, 0x4010c4138c71d543),
     ]) { return; }
+    // Keep the existing B164 nonblocking paths available if the
+    // independent parked-writer fingerprint contract is unavailable.
+    let park_ok = Mode::of("RING_ARENA_PARK") == Mode::On
+        && std::is_x86_feature_detected!("cmpxchg16b")
+        && check(&[
+            (0x2a1be0, 5, 0x8a933feb2e0df9eb),
+            (0x569f0, 0x29, 0xc356eee1595cfdb7),
+            (0x4daa220, 5, 0xa13d9ced7e7a8d98),
+            (0x7330, 0xa, 0xc39c99f52998791a),
+        ]);
     BASE.store(base, Relaxed);
     for (hook, entry) in [(&ROOT_G, root_g as *const () as usize),
         (&ROOT_C, root_c as *const () as usize), (&SEAL, seal_live as *const () as usize)] {
@@ -229,15 +352,20 @@ pub(super) fn install(base: usize, size: usize) {
             let _ = shadow::install_replacement(base, size, hook, entry);
         }
     }
+    PARK_ENABLED.store(park_ok && [&ROOT_G, &ROOT_C].iter()
+        .any(|hook| hook.stats.installed.load(Relaxed)), Relaxed);
 }
 
 #[cfg(feature = "diagnostics")]
 pub(super) fn summary() -> Option<String> {
-    [&ROOT_G, &ROOT_C, &SEAL].into_iter()
+    let summary = [&ROOT_G, &ROOT_C, &SEAL].into_iter()
         .filter(|hook| hook.stats.installed.load(Relaxed))
         .map(|hook| format!("{}: replaced={} original={}", hook.name,
             hook.stats.matches.load(Relaxed), hook.stats.skipped.load(Relaxed)))
-        .reduce(|a, b| a + "; " + &b)
+        .reduce(|a, b| a + "; " + &b);
+    summary.map(|s| if PARK_ENABLED.load(Relaxed) {
+        format!("{s}; arena parked root waits={}", PARK_WAITS.load(Relaxed))
+    } else { s })
 }
 
 #[cfg(test)]
@@ -276,6 +404,19 @@ mod tests {
         fn base(&self) -> usize { self.storage.as_ptr() as usize }
         fn list(&self) -> usize { self.context.as_ptr() as usize + self.path.offset() }
         fn arena(&self) -> usize { self.list() - self.path.arena() }
+        fn cell(&self) -> usize { self.arena() + 0x20 }
+        fn old_root(&self, start: usize, seq: u32, length: u32) -> (usize, u64) {
+            let base = self.base();
+            let direct = align8(base + start + 4).unwrap();
+            let cap = read::<u32>(self.arena() + 8).unwrap() as usize;
+            let root = if direct + RESERVE <= base + cap { direct } else { align8(base).unwrap() };
+            let token = (u64::from(seq) << 32) | start as u64;
+            dword(base + start, length);
+            put(root, self.arena());
+            put(root + 8, token as usize);
+            put(self.arena() + 0x30, 0x1234);
+            (root, token)
+        }
         fn snap(&self) -> (Vec<Aligned>, Vec<Aligned>) {
             (self.context.clone(), self.storage.clone())
         }
@@ -419,6 +560,159 @@ mod tests {
                 assert_eq!(seal(arena), None, "case {case}");
                 assert_eq!(f.snap(), before);
             }
+        }
+    }
+
+    #[test]
+    fn b167_parked_direct_root_uses_actual_retirement_and_exact_wake() {
+        for path in [Path::Graphics, Path::Compute] {
+            // An older section wraps over the desired direct root.
+            // The exact frontier equals the reservation end, which
+            // is not sufficient space under the native comparison.
+            let f = Fixture::new(path, 0x1000, 0x100, 5, 0x17c, 4);
+            let (old_root, token) = f.old_root(0x17c, 4, 0xf84);
+            let mut waits = 0;
+            let mut wakes = 0;
+            let root = construct_parked_root(f.list(), path, |_| {}, |handle| {
+                waits += 1;
+                assert_eq!(handle, 0x1234);
+                let parked = snapshot(f.cell());
+                assert_eq!(parked, Tagged { head: token, tag: 0x123 | WAITER });
+                assert_eq!(read::<u32>(f.arena() + 0x10), Some(0x104));
+                // Run the actual B166 replacement against the same
+                // backing and tag; the wake callback represents the
+                // original semaphore release, not a scheduler credit.
+                assert!(crate::tracker_dispatch::retire_for_test(old_root, f.arena(), token, |h| {
+                    wakes += 1;
+                    assert_eq!(h, handle);
+                    assert_eq!(snapshot(f.cell()), Tagged { head: (5u64 << 32) | 0x100, tag: 0x124 });
+                }));
+            }, |_, _| panic!("direct root must not re-enter native allocator")).unwrap();
+            assert_eq!((waits, wakes), (1, 1));
+            assert_eq!(root, f.base() + 0x108);
+            f.check_root(root);
+            put(f.arena() + 0x40, root);
+            assert_eq!(seal(f.arena()), Some((5u64 << 32) | 0x100));
+        }
+    }
+
+    #[test]
+    fn b167_park_cas_lost_to_real_retirement_rechecks_without_waiting() {
+        let f = Fixture::new(Path::Graphics, 0x1000, 0x100, 5, 0x17c, 4);
+        let (old_root, token) = f.old_root(0x17c, 4, 0xf84);
+        let mut attempts = 0;
+        let root = construct_parked_root(f.list(), f.path, |cell| {
+            attempts += 1;
+            assert_eq!(attempts, 1);
+            assert_eq!(snapshot(cell), Tagged { head: token, tag: 0x123 });
+            assert!(crate::tracker_dispatch::retire_for_test(old_root, f.arena(), token,
+                |_| panic!("no waiter registered yet")));
+        }, |_| panic!("lost CAS must not wait"), |_, _| panic!("direct root")).unwrap();
+        assert_eq!(attempts, 1);
+        assert_eq!(snapshot(f.cell()), Tagged { head: (5u64 << 32) | 0x100, tag: 0x124 });
+        f.check_root(root);
+    }
+
+    #[test]
+    fn b167_parked_wrap_retries_tag_and_waits_until_actual_room() {
+        // Equality at the prefix reservation end must park as well.
+        let f = Fixture::new(Path::Compute, 0x1000, 0xfe0, 10, 0x74, 8);
+        let (old_root, token) = f.old_root(0x74, 8, 0x18c);
+        let (later_root, later_token) = f.old_root(0x200, 9, 0xde0);
+        let mut attempts = 0;
+        let mut waits = 0;
+        let mut wakes = 0;
+        let mut slow_calls = 0;
+        let root = construct_parked_root(f.list(), f.path, |cell| {
+            attempts += 1;
+            if attempts == 1 {
+                // A real nonhead completion wins the first park CAS.
+                assert_eq!(snapshot(cell), Tagged { head: token, tag: 0x123 });
+                assert!(crate::tracker_dispatch::retire_for_test(later_root, f.arena(), later_token,
+                    |_| panic!("nonhead cannot wake")));
+            }
+        }, |handle| {
+            waits += 1;
+            assert_eq!(handle, 0x1234);
+            assert_eq!(snapshot(f.cell()), Tagged { head: token, tag: 0x124 | WAITER });
+            assert_eq!(read::<u32>(f.arena() + 0x10), Some(0xfe4));
+            if waits == 2 {
+                // The first return has no progress (as the native wait
+                // wrapper ignores its result). The same bit is retained
+                // and the actual head release authorizes the only wake.
+                assert!(crate::tracker_dispatch::retire_for_test(old_root, f.arena(), token, |h| {
+                    wakes += 1;
+                    assert_eq!(h, handle);
+                }));
+            }
+        }, |arena, size| {
+            slow_calls += 1;
+            assert_eq!((arena, size), (f.arena(), RESERVE as u32));
+            assert_eq!(snapshot(f.cell()), Tagged { head: (10u64 << 32) | 0xfe0, tag: 0x125 });
+            dword(arena + 0x10, RESERVE as u32);
+            f.base()
+        }).unwrap();
+        assert_eq!((attempts, waits, wakes, slow_calls), (3, 2, 1, 1));
+        assert_eq!(root, f.base());
+        f.check_root(root);
+        put(f.arena() + 0x40, root);
+        assert_eq!(seal(f.arena()), Some((10u64 << 32) | 0xfe0));
+    }
+
+    #[test]
+    fn b167_parked_root_can_reach_original_idle_reset_after_real_wake() {
+        // The preceding root is wrapped. After its real retirement,
+        // neither the tail nor the prefix before the active header
+        // can fit another root without the original idle reset.
+        let f = Fixture::new(Path::Graphics, 0xe0, 0x70, 7, 0x90, 6);
+        let (old_root, token) = f.old_root(0x90, 6, 0xc0);
+        let mut waits = 0;
+        let mut wakes = 0;
+        let mut resets = 0;
+        let root = construct_parked_root(f.list(), f.path, |_| {}, |handle| {
+            waits += 1;
+            assert_eq!(handle, 0x1234);
+            assert_eq!(snapshot(f.cell()), Tagged { head: token, tag: 0x123 | WAITER });
+            assert!(crate::tracker_dispatch::retire_for_test(old_root, f.arena(), token, |h| {
+                wakes += 1;
+                assert_eq!(h, handle);
+            }));
+        }, |arena, size| {
+            resets += 1;
+            assert_eq!((arena, size), (f.arena(), RESERVE as u32));
+            assert_eq!(snapshot(f.cell()), Tagged { head: (7u64 << 32) | 0x70, tag: 0x124 });
+            put(arena + 0x20, 0);
+            put(arena + 0x28, 0);
+            dword(arena + 0xc, 0);
+            dword(arena + 0x14, 0);
+            dword(f.base(), 0);
+            dword(arena + 0x10, 0x7c);
+            f.base() + 8
+        }).unwrap();
+        assert_eq!((waits, wakes, resets), (1, 1, 1));
+        f.check_root(root);
+        put(f.arena() + 0x40, root);
+        assert_eq!(seal(f.arena()), Some(0));
+    }
+
+    #[test]
+    fn b167_park_refuses_unowned_or_impossible_writer_before_registration() {
+        for case in 0..6 {
+            let f = Fixture::new(Path::Graphics, 0x1000, 0x100, 5, 0x17c, 4);
+            put(f.arena() + 0x30, 0x1234);
+            match case {
+                0 => put(f.arena() + 0x30, 0),
+                1 => put(f.arena() + 0x28, 0x123 | WAITER as usize),
+                2 => dword(f.arena() + 0x10, 0x108),
+                3 => dword(f.base() + 0x100, 0x78),
+                4 => put(f.arena() + 0x20, (5usize << 32) | 0x17c),
+                5 => dword(f.arena() + 8, 0x104),
+                _ => unreachable!(),
+            }
+            let before = f.snap();
+            assert_eq!(construct_parked_root(f.list(), f.path, |_| panic!("unexpected CAS"),
+                |_| panic!("unexpected wait"), |_, _| panic!("unexpected native slow")), None);
+            assert_eq!(f.snap(), before, "case {case}");
         }
     }
 }

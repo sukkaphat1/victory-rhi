@@ -31,6 +31,7 @@ mod ring_provenance;
 mod ring_pressure;
 mod ring_owner_release;
 mod ring_context_release;
+mod ring_arena_tagged;
 mod ring_retire_packet;
 pub mod shadow;
 pub mod snap;

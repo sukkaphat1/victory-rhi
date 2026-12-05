@@ -10,6 +10,8 @@ use super::{
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Relaxed, SeqCst}};
 mod producer;
 mod arena_retire;
+#[cfg(test)]
+pub(crate) use arena_retire::retire_for_test;
 
 const ENTRY: usize = 0x2a42d0;
 const RING: usize = 0x75e0e98;
