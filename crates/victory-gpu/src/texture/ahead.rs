@@ -336,7 +336,7 @@ fn initial_identity_matches(expected: usize, actual: usize, coverage: u32, mappe
     expected != 0 && expected == actual && coverage != 0 && coverage == mapped
 }
 
-fn initial_resource_on_device(resource: &ID3D12Resource, device: &ID3D12Device) -> bool {
+pub(crate) fn resource_on_device(resource: &ID3D12Resource, device: &ID3D12Device) -> bool {
     let mut owner: Option<ID3D12Device> = None;
     (unsafe { resource.GetDevice(&mut owner).is_ok() })
         && owner.is_some_and(|owner| owner.as_raw() == device.as_raw())
@@ -1258,8 +1258,8 @@ impl InitialSparse {
         }).as_ref()?.0.lock().unwrap_or_else(|e| e.into_inner());
         if INITIAL_DISABLED.load(Acquire) || !crate::tiles::private_candidate_room() { return None; }
         if !queue_on_device(&queue, &host.device, D3D12_COMMAND_LIST_TYPE_DIRECT)
-            || !initial_resource_on_device(&copy.texture, &host.device)
-            || !initial_resource_on_device(&source, &host.device) { return None; }
+            || !resource_on_device(&copy.texture, &host.device)
+            || !resource_on_device(&source, &host.device) { return None; }
         let record_copy = |list: &ID3D12GraphicsCommandList| {
             if let Some(plan) = &mip_upload {
                 plan.record_at(list, &copy.texture, &source, source_base);
@@ -1530,7 +1530,7 @@ fn restore_fences_distinct(prepared: usize, copied: usize, restored: usize) -> b
         && prepared != copied && prepared != restored && copied != restored
 }
 
-fn queue_on_device(queue: &ID3D12CommandQueue, device: &ID3D12Device,
+pub(crate) fn queue_on_device(queue: &ID3D12CommandQueue, device: &ID3D12Device,
     kind: D3D12_COMMAND_LIST_TYPE) -> bool {
     let mut owner: Option<ID3D12Device> = None;
     // SAFETY: query the actual retained queue's type and parent device.

@@ -163,7 +163,7 @@ impl TextureDescriptorPin {
     /// A SampleablePin protects physical tile reuse, not title-memory writes
     /// that occur after this descriptor was recorded.
     pub(crate) fn source_current(&self) -> bool {
-        self.exact_read_lease() && self.read_source_union_current(self.requested)
+        self.exact_read_lease() && self.read_source_union(self.requested).is_some()
     }
 
     fn exact_read_lease(&self) -> bool {
@@ -188,38 +188,54 @@ impl TextureDescriptorPin {
         }
     }
 
-    fn read_source_union_current(&self, requested: u32) -> bool {
-        let Some(tiled) = self.copy.tiled.as_ref() else { return false; };
-        let native_ready = || self.copy.aliasing_done.load(Ordering::Acquire)
+    fn native_read_ready(&self) -> bool {
+        self.copy.aliasing_done.load(Ordering::Acquire)
             && !self.copy.host_written.load(Ordering::Acquire)
-            && matches!(self.copy.state.load(Ordering::Acquire), 0 | 0x40 | 0x80 | 0xc0);
-        if !native_ready() { return false; }
+            && matches!(self.copy.state.load(Ordering::Acquire), 0 | 0x40 | 0x80 | 0xc0)
+    }
+
+    fn read_source_union(&self, requested: u32) -> Option<crate::tiles::PrivateReadUnion> {
+        let tiled = self.copy.tiled.as_ref()?;
+        if !self.native_read_ready() { return None; }
         // Pin the entire mapped physical union across the source check.
         // Only the exact requested groups (expanded for native packed
         // siblings) need fresh source bytes. No new native read is
         // admitted while a mapping/alias/restore occurrence is pending.
-        let Some(guard) = tiled.pin_private_read_union(&self.copy.texture, requested) else { return false; };
+        let guard = tiled.pin_private_read_union(&self.copy.texture, requested)?;
         let current = if self.single_native {
             crate::resource::single_native_source_current(self.resource(), &self.copy, guard.source_mask())
         } else {
             crate::resource::sparse_source_current(self.resource(), &self.copy, guard.source_mask())
         };
-        current && native_ready() && guard.current(&self.copy.texture)
+        (current && self.native_read_ready() && guard.current(&self.copy.texture)).then_some(guard)
     }
 
     /// One validation for the union of exact pinned ranges of a single
     /// native identity. This is occurrence-local, never a cache across
     /// submissions or across separate validation boundaries.
     pub(crate) fn source_group_current(pins: &[std::sync::Arc<Self>]) -> bool {
-        let Some(first) = pins.first() else { return false; };
+        Self::source_group_union(pins).is_some()
+    }
+
+    fn source_group_union(pins: &[std::sync::Arc<Self>]) -> Option<crate::tiles::PrivateReadUnion> {
+        let first = pins.first()?;
         let mut requested = 0;
         for pin in pins {
             if pin.resource != first.resource || pin.single_native != first.single_native
                 || !std::sync::Arc::ptr_eq(&pin.copy, &first.copy)
-                || !pin.exact_read_lease() { return false; }
+                || !pin.exact_read_lease() { return None; }
             requested |= pin.requested;
         }
-        first.read_source_union_current(requested)
+        first.read_source_union(requested)
+    }
+
+    /// Final static-reader validation returns its actual physical owner.
+    /// Keep every exact descriptor and the entire mapped union, rather
+    /// than dropping the union at the CPU validation boundary.
+    pub(crate) fn acquire_read_group(pins: Vec<std::sync::Arc<Self>>) -> Option<PrivateReadGroup> {
+        if pins.iter().any(|pin| pin.pending()) { return None; }
+        let union = Self::source_group_union(&pins)?;
+        Some(PrivateReadGroup { pins, union })
     }
 
     fn pending_owner_current(&self) -> bool {
@@ -262,6 +278,190 @@ impl TextureDescriptorPin {
                 _ => false,
             }
     }
+}
+
+pub(crate) struct PrivateReadGroup {
+    pins: Vec<std::sync::Arc<TextureDescriptorPin>>,
+    union: crate::tiles::PrivateReadUnion,
+}
+
+impl PrivateReadGroup {
+    fn current(&self) -> bool {
+        let first = &self.pins[0];
+        first.native_read_ready() && self.union.current(&first.copy.texture)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadIssuePhase {
+    Prepared,
+    Issued(u64),
+    Signalled(u64),
+    Landed(u64),
+}
+
+struct ReadIssueState {
+    queue: usize,
+    fence: usize,
+    phase: ReadIssuePhase,
+}
+
+impl ReadIssueState {
+    fn begin(&mut self, queue: usize, fence: usize, target: u64, seen: u64) -> bool {
+        let previous = match self.phase {
+            ReadIssuePhase::Prepared => 0,
+            ReadIssuePhase::Landed(previous) => previous,
+            _ => return false,
+        };
+        if self.queue == 0 || self.fence == 0 || self.queue != queue || self.fence != fence
+            || target == u64::MAX || seen == u64::MAX || target <= seen || target <= previous {
+            return false;
+        }
+        self.phase = ReadIssuePhase::Issued(target);
+        true
+    }
+
+    fn signal(&mut self, queue: usize, fence: usize, target: u64) -> bool {
+        if self.queue != queue || self.fence != fence || self.phase != ReadIssuePhase::Issued(target) {
+            return false;
+        }
+        self.phase = ReadIssuePhase::Signalled(target);
+        true
+    }
+
+    fn land(&mut self, fence: usize, target: u64, seen: u64) -> bool {
+        if self.fence != fence || self.phase != ReadIssuePhase::Signalled(target)
+            || seen == u64::MAX || seen < target {
+            return false;
+        }
+        self.phase = ReadIssuePhase::Landed(target);
+        true
+    }
+
+    fn releasable(&self, seen: u64) -> bool {
+        match self.phase {
+            ReadIssuePhase::Prepared | ReadIssuePhase::Landed(_) => true,
+            ReadIssuePhase::Signalled(target) => seen != u64::MAX && seen >= target,
+            ReadIssuePhase::Issued(_) => false,
+        }
+    }
+}
+
+struct PrivateReadOwnership {
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    groups: Vec<PrivateReadGroup>,
+}
+
+/// One actual host submission owns these already-validated readers.
+/// A synchronous timed submission may send successive groups on its
+/// same queue; an asynchronous submission moves this exact owner into
+/// its flight. Neither recording reuse nor a numeric unrelated fence
+/// can release the mapped union before native completion.
+pub(crate) struct PrivateSubmissionReads {
+    owner: Option<PrivateReadOwnership>,
+    issue: ReadIssueState,
+}
+
+// SAFETY: retained D3D12 objects are free-threaded. This move-only
+// owner is transferred to the landing thread after successful signal;
+// its tile pin release uses the same Given lock as every other reader.
+unsafe impl Send for PrivateSubmissionReads {}
+
+impl PrivateSubmissionReads {
+    pub(crate) fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, fence: &ID3D12Fence,
+        groups: Vec<PrivateReadGroup>) -> Option<Self> {
+        use windows::core::Interface;
+        let mut parent: Option<ID3D12Device> = None;
+        if groups.is_empty()
+            || !crate::texture::ahead::queue_on_device(queue, device, D3D12_COMMAND_LIST_TYPE_DIRECT)
+            || unsafe { fence.GetDevice(&mut parent) }.is_err()
+            || !parent.is_some_and(|parent| parent.as_raw() == device.as_raw())
+            || groups.iter().any(|group| !crate::texture::ahead::resource_on_device(
+                &group.pins[0].copy.texture, device)) {
+            return None;
+        }
+        let issue = ReadIssueState { queue: queue.as_raw() as usize, fence: fence.as_raw() as usize,
+            phase: ReadIssuePhase::Prepared };
+        Some(Self { owner: Some(PrivateReadOwnership { queue: queue.clone(),
+            fence: fence.clone(), groups }), issue })
+    }
+
+    pub(crate) fn conflicts(&self, copy: &crate::resource::HostTexture) -> bool {
+        use windows::core::Interface;
+        self.owner.as_ref().is_some_and(|owner| owner.groups.iter().any(|group|
+            group.pins[0].copy.texture.as_raw() == copy.texture.as_raw()))
+    }
+
+    pub(crate) fn begin(&mut self, queue: &ID3D12CommandQueue, fence: &ID3D12Fence, target: u64) -> bool {
+        use windows::core::Interface;
+        let Some(owner) = &self.owner else { return false; };
+        if owner.queue.as_raw() != queue.as_raw() || owner.fence.as_raw() != fence.as_raw()
+            || owner.groups.iter().any(|group| !group.current()) { return false; }
+        self.issue.begin(queue.as_raw() as usize, fence.as_raw() as usize, target,
+            unsafe { owner.fence.GetCompletedValue() })
+    }
+
+    /// Called only after the actual queue's Signal returned success.
+    pub(crate) fn signal(&mut self, queue: &ID3D12CommandQueue, fence: &ID3D12Fence, target: u64) -> bool {
+        use windows::core::Interface;
+        self.issue.signal(queue.as_raw() as usize, fence.as_raw() as usize, target)
+    }
+
+    /// Native completion, not CPU copyback or an unrelated logical
+    /// submission number, retires this reader's physical exclusion.
+    pub(crate) fn land(&mut self, fence: &ID3D12Fence, target: u64) -> bool {
+        use windows::core::Interface;
+        let Some(owner) = &self.owner else { return false; };
+        self.issue.land(fence.as_raw() as usize, target, unsafe { owner.fence.GetCompletedValue() })
+    }
+}
+
+impl Drop for PrivateSubmissionReads {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner.take() {
+            // The host's failed-send/wait path is terminal. If an
+            // unexpected unwind nevertheless drops an issued occurrence,
+            // deliberately retain its actual owners rather than unpin
+            // native storage which might still be sampled by the GPU.
+            // This is a terminal fail-closed leak, not recoverable
+            // quarantine; normal synchronous/late landing reaps it.
+            let seen = if matches!(self.issue.phase, ReadIssuePhase::Signalled(_)) {
+                unsafe { owner.fence.GetCompletedValue() }
+            } else { 0 };
+            if !self.issue.releasable(seen) { std::mem::forget(owner); }
+        }
+    }
+}
+
+#[test]
+fn cpu_b168_static_reader_retirement_requires_exact_native_issue_and_signal() {
+    let mut issue = ReadIssueState { queue: 7, fence: 9, phase: ReadIssuePhase::Prepared };
+    assert!(issue.releasable(0));
+    assert!(!issue.begin(8, 9, 11, 10));
+    assert!(!issue.begin(7, 8, 11, 10));
+    assert!(!issue.begin(7, 9, 10, 10));
+    assert!(!issue.begin(7, 9, 11, u64::MAX));
+    assert!(!issue.begin(7, 9, u64::MAX, 10));
+    assert!(issue.begin(7, 9, 11, 10));
+    assert!(!issue.releasable(11));
+    assert!(!issue.begin(7, 9, 12, 10));
+    assert!(!issue.land(9, 11, 11));
+    assert!(!issue.signal(8, 9, 11));
+    assert!(!issue.signal(7, 9, 12));
+    assert!(issue.signal(7, 9, 11));
+    assert!(!issue.signal(7, 9, 11));
+    assert!(!issue.land(8, 11, 11));
+    assert!(!issue.land(9, 12, 12));
+    assert!(!issue.land(9, 11, 10));
+    assert!(!issue.land(9, 11, u64::MAX));
+    assert!(!issue.releasable(u64::MAX));
+    assert!(!issue.releasable(10));
+    assert!(issue.releasable(11));
+    assert!(issue.land(9, 11, 11));
+    assert!(!issue.begin(7, 9, 11, 10));
+    assert!(issue.begin(7, 9, 12, 11));
+    assert!(!issue.releasable(12));
 }
 
 #[derive(Default)]

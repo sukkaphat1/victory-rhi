@@ -522,3 +522,21 @@ an unexpected native-write completion invalidates the proof rather than
 concealing an already-issued operation. Reader counts and whole-union
 pins are acquired and released transactionally. This is an admission
 dependency, not physical driver proof. No hard gate is opened.
+
+B168 transfers the B167 mapped-union guard out of final static SRV
+validation into the actual native submission. Every exact sealed
+descriptor group retains its recorded pins, native texture and
+whole mapped union until the consumer's DIRECT queue signal lands.
+The occurrence verifies the queue, fence and texture parent device,
+rechecks the exact mapped proof before native issue and excludes
+conflicting reserved mapping callbacks. Successful issue, signal and
+completion are separate phases; repeated timed synchronous groups
+must each use a new fence value. The late path moves the same owner
+into its flight, and both native landing lanes retire it before table
+release. An unexpectedly dropped, unproved issued reader deliberately
+leaks its actual owners on the terminal failure path instead of unpinning
+storage. This is not a recoverable quarantine; normal landing releases
+the ownership after exact completion. No title-memory
+mapping lock is held across a fence wait. This does not make the guest
+source immutable or qualify runtime alias/COPY behavior. The original
+fallback and hard gates remain unchanged.

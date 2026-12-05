@@ -13,6 +13,7 @@
                       "descriptor::host::ahead_descriptor_admission_tests::list_local_cache_hit_rejects_replaced_copy_then_dynamic_fallback_can_recover",
                       "descriptor::host::changed_records_tests::changed_records_are_those_that_differ_one_by_one",
                       "descriptor::host::cpu_b89_private_srv_lease_is_exact_demand",
+                      "descriptor::host::cpu_b168_static_reader_retirement_requires_exact_native_issue_and_signal",
                       "descriptor::host::cpu_b97_interleaved_unpublished_ranges_compact_without_losing_coverage",
                       "descriptor::host::cpu_b97_remap_journal_independent_readers_do_not_lose_extensions",
                       "descriptor::host::cpu_b97_remap_journal_overflow_requires_laggard_rescan",

@@ -3610,6 +3610,7 @@ struct Sent {
     texture_back_ranges: Vec<(usize, usize)>,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
+    private_reads: Option<crate::descriptor::host::PrivateSubmissionReads>,
 }
 
 /// Distinguish a synchronously completed submission from a successful
@@ -3634,6 +3635,7 @@ struct Flight {
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
     texture_back_ranges: Vec<(usize, usize)>,
+    private_reads: Option<crate::descriptor::host::PrivateSubmissionReads>,
 }
 
 /// Exact one-flight receipt, published only after a real host send and
@@ -6276,6 +6278,10 @@ impl Host {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
+                    if let Some(mut reads) = flight.private_reads.take()
+                        && !reads.land(&self.fence, flight.fence) {
+                        fail(format_args!("private static readers lost their exact native landing"));
+                    }
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
                     }
@@ -6625,6 +6631,7 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                private_reads: sent.private_reads,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             if let Some(receipt)=&receipt {items.push(Late::Complete(receipt.clone()));}
@@ -6689,6 +6696,7 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                private_reads: sent.private_reads,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
@@ -6831,6 +6839,10 @@ impl Host {
                 match item {
                     Late::Run(mut flight) => {
                         last = flight.number;
+                        if let Some(mut reads) = flight.private_reads.take()
+                            && !reads.land(&self.fence, flight.fence) {
+                            fail(format_args!("private static readers lost their exact native landing"));
+                        }
                         for &i in &flight.order {
                             read_backs(flight.lists[i].host());
                         }
@@ -7239,9 +7251,30 @@ impl Host {
         // the exact sealed owners and current initialized ranges once more
         // after deferred fills, ordinary preparation and heap sync, before
         // any main command list is issued. Never silently sample a hole.
-        if crate::descriptor::host::reserved_view_admission()
-            && runs.iter().any(|run| !run.pending_private_ready()) {
-            fail(format_args!("sealed pending texture demand is not ready at submission"));
+        let mut private_reads = None;
+        if crate::descriptor::host::reserved_view_admission() {
+            let mut groups = Vec::new();
+            for run in runs {
+                let mut readers = run.pending_private_ready().unwrap_or_else(||
+                    fail(format_args!("sealed pending texture demand is not ready at submission")));
+                if groups.try_reserve(readers.len()).is_err() {
+                    fail(format_args!("private static reader ownership allocation failed"));
+                }
+                groups.append(&mut readers);
+            }
+            if !groups.is_empty() {
+                let reads = crate::descriptor::host::PrivateSubmissionReads::new(
+                    &self.device, &self.queue, &self.fence, groups).unwrap_or_else(||
+                    fail(format_args!("private static readers have no exact native queue/fence owner")));
+                // Never send a mapping callback for an allocation which
+                // this occurrence has admitted as a static read.
+                if reserved_maps.iter().any(|(_, maps, writes)|
+                    maps.iter().any(|upload| reads.conflicts(&upload.copy))
+                        || writes.iter().any(|write| reads.conflicts(&write.copy))) {
+                    fail(format_args!("private static reader conflicts with reserved mapping callback"));
+                }
+                private_reads = Some(reads);
+            }
         }
         split.part(15);
         // Reserved mapping callbacks have a separate lock/ownership
@@ -7277,6 +7310,10 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            if let Some(reads) = private_reads.as_mut()
+                && !reads.begin(&self.queue, &self.fence, *submitted) {
+                fail(format_args!("private static reader native issue refused"));
+            }
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
@@ -7299,6 +7336,10 @@ impl Host {
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
+            }
+            if let Some(reads) = private_reads.as_mut()
+                && !reads.signal(&self.queue, &self.fence, *submitted) {
+                fail(format_args!("private static reader native signal mismatch"));
             }
             for (_, maps, writes) in &reserved_maps {
                 maps.iter().for_each(|upload| upload.note_reserved_submitted(&self.fence, *submitted));
@@ -7330,6 +7371,7 @@ impl Host {
                 own,
                 texture_back_ranges,
                 writes,
+                private_reads,
             };
             batch.give_back();
             working(was_working);
@@ -7356,6 +7398,11 @@ impl Host {
             // preparation and diagnostics work; drop before arbitrary
             // completion callbacks and the GPU wait. This does NOT claim
             // ownership of an arbitrary remap after commands are queued.
+            if let Some(reads) = private_reads.as_mut()
+                && !reads.begin(&self.queue, &self.fence, (*submitted).checked_add(1)
+                    .unwrap_or_else(|| fail(format_args!("private static reader fence exhausted")))) {
+                fail(format_args!("private static reader native issue refused"));
+            }
             let issue_mapping = if let Some(epoch) = section_epoch && reserved_maps.is_empty() {
                 let reading = crate::watch::title_memory_reading_at_epoch(epoch)
                     .unwrap_or_else(|| fail(format_args!("section mapping changed before native issue")));
@@ -7380,6 +7427,10 @@ impl Host {
                     fail(format_args!("host submission could not be followed by a signal ({e})"));
                 }
                 drop(issue_mapping);
+                if let Some(reads) = private_reads.as_mut()
+                    && !reads.signal(&self.queue, &self.fence, *submitted) {
+                    fail(format_args!("private static reader native signal mismatch"));
+                }
                 for (run, maps, writes) in &reserved_maps {
                     if group.contains(&firsts[*run]) {
                         maps.iter().for_each(|upload| upload.note_reserved_submitted(&self.fence, *submitted));
@@ -7408,6 +7459,10 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(*submitted));
                 wait_for_submission(&self.fence, *submitted, self.event);
+                if let Some(reads) = private_reads.as_mut()
+                    && !reads.land(&self.fence, *submitted) {
+                    fail(format_args!("private static reader native completion unproved"));
+                }
                 stood(started);
                 working(true);
             }
@@ -7437,6 +7492,10 @@ impl Host {
             }
             let _ = (i, started);
         }
+        // The synchronous native fence is confirmed; the physical
+        // guard no longer needs to exclude background restore/eviction
+        // during copyback or arbitrary CPU callbacks.
+        drop(private_reads);
         let _ = &firsts;
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
@@ -10388,12 +10447,12 @@ impl HostList {
         true
     }
 
-    fn pending_private_ready(&self) -> bool {
+    fn pending_private_ready(&self) -> Option<Vec<crate::descriptor::host::PrivateReadGroup>> {
         let (spans, expected, pairs) = {
             let deferred = self.deferred();
             if deferred.sparse_descriptor_pins.iter().any(|(&key, pin)|
                 key != Arc::as_ptr(pin) as usize || !deferred.descriptor_pins.contains_key(&key)
-                    || pin.pending()) { return false; }
+                    || pin.pending()) { return None; }
             let pins = deferred.sparse_descriptor_pins.values().cloned().collect::<Vec<_>>();
             (deferred.private_spans.clone(), pins, deferred.sparse_fallback_states.clone())
         };
@@ -10404,11 +10463,11 @@ impl HostList {
                 let host = heap.host()?;
                 if host.id() != span.heap_id { return None; }
                 host.sparse_slots_in_span(span.first, span.count, span.version)
-            }) else { return false; };
-            if observed.try_reserve(pins.len()).is_err() { return false; }
+            }) else { return None; };
+            observed.try_reserve(pins.len()).ok()?;
             observed.extend(pins.iter().map(|(index, pin)| (span.heap_id, *index, Arc::as_ptr(pin) as usize)));
         }
-        if !sealed_sparse_slots_match(&keys, observed) { return false; }
+        if !sealed_sparse_slots_match(&keys, observed) { return None; }
         let mut groups = std::collections::BTreeMap::<u64, Vec<_>>::new();
         for pin in expected {
             groups.entry(pin.serial()).or_default().push(pin);
@@ -10416,7 +10475,9 @@ impl HostList {
         // Both paired and single-native readers must retain current source
         // proof through the last pre-send boundary. Paired fallback owners
         // also have to remain exact and free of intervening native writes.
-        groups.iter().all(|(&serial, pins)| {
+        let mut readers = Vec::new();
+        readers.try_reserve_exact(groups.len()).ok()?;
+        for (serial, pins) in groups {
             let pair = pairs.get(&serial);
             let paired = if pins[0].single_native() {
                 pair.is_none()
@@ -10427,9 +10488,10 @@ impl HostList {
                     && pair.copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
                     && self.ordinary_fallback_read_state(pair).is_some())
             };
-            paired && self.can_release_sparse_descriptor_pins(serial)
-                && crate::descriptor::host::TextureDescriptorPin::source_group_current(pins)
-        })
+            if !paired || !self.can_release_sparse_descriptor_pins(serial) { return None; }
+            readers.push(crate::descriptor::host::TextureDescriptorPin::acquire_read_group(pins)?);
+        }
+        Some(readers)
     }
 
     fn prelude_uploads(&self, batch: &mut Batch, snapshots: &mut crate::texture::SnapshotPlan,
