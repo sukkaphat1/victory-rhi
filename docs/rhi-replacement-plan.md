@@ -1108,3 +1108,16 @@ callbacks, just as in the original traversal. Aliasing and barrier
 overflow, original all-busy progress, full callback equivalence and
 runtime state/white-flash comparisons are not closed by this candidate.
 The existing default-off switch and strict admission gates are retained.
+### B151 submit consumer: direct producer identity and callback retry
+
+The audited direct enqueue callers are present, frame-control, shutdown,
+and the two branches of the close-ring drain. The drain publishes only
+nonempty modulo-256 occupancy. Direct producers are separately fingerprinted;
+present and frame control use the actual frame queue, and present also uses
+the primary close-ring fence and a 56-bit serial. Unknown records retain the
+original consumer at the unpopped record boundary. Stamped list retries now
+flush and revisit the same packet after retirement callbacks, rereading its
+stamp rather than retaining the pre-callback value. The ambiguous non-null
+failed-Close retry still refuses admission; contradictory post-pop ownership
+is terminal rather than replayed. This is a bounded checked replacement,
+not proof of every concurrent writer or physical runtime behavior.

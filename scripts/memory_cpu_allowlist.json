@@ -445,6 +445,8 @@
                       "tracker_resolve::tests::b150_resolver_inverse_preserves_exact_array_mip_and_plane_fields",
                       "tracker_resolve::tests::b150_resolver_preflight_refuses_invalid_record_without_mutation",
                       "tracker_resolve::tests::b150_fixup_finish_clears_before_recursive_close_only_once",
+                      "tracker_submit::consumer::tests::b151_direct_producers_require_exact_live_queue_and_present_fence",
+                      "tracker_submit::consumer::tests::b151_stamped_retry_rereads_packet_after_retirement_callbacks",
                       "tracker_dispatch::tests::dispatcher_resolves_before_credit_and_publishes_after_enqueue",
                       "tracker_dispatch::tests::class_dispatch_preserves_tagged_serial_and_skips_graphics_fixups",
                       "tracker_dispatch::tests::dispatcher_nested_skip_and_callback_overflow_use_original_helpers",

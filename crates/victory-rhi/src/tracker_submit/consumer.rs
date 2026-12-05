@@ -7,6 +7,7 @@ use super::*;
 const HEAD: usize = SUBMIT + 0x1b2c;
 const FRAME_TOKEN: usize = 0x75e0e88;
 const FRAME_DEVICE: usize = 0x8759d00;
+const FRAME_QUEUE: usize = 0x8759ff8;
 const FRAME_BASE: usize = 0xa94390c;
 const FRAME_TABLE: usize = 0x75de4b0;
 const PRESENT_PACKET: usize = 0x75e0dd8;
@@ -15,6 +16,30 @@ const PRESENT_RECEIPT: usize = 0x75e0ec0;
 const FRAME_PACKET: usize = 0x75e0e28;
 const PACKET_BYTES: usize = 0x50;
 const MAX_LISTS: usize = 256;
+static DIRECT_CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[derive(Clone, Copy, Default)]
+pub(super) struct Direct {
+    checked: bool,
+    queue: usize,
+}
+pub(super) fn check_direct(base: usize, size: usize) {
+    // The actual direct producers use a specific queue global; the
+    // present wrapper passes the primary close ring's fence and serial.
+    // Check all three producer families before admitting their records.
+    let ok = size >= FRAME_QUEUE+8 &&
+        [(0xcd72b0,0x6c,0x985bb3c009b02f73),
+         (0xcd7320,0x249,0x29b6007ccfbfc9f8),
+         (0x24844d0,0x5e,0x86caac557aae5acb),
+         (0x2472ff0,0x53,0xd29b03ef9e8d12fc)]
+        .into_iter().all(|(r,n,h)|matches(base,size,r,n,h));
+    DIRECT_CHECKED.store(ok,Relaxed);
+}
+pub(super) fn live_direct(base: usize) -> Direct {
+    let checked=DIRECT_CHECKED.load(Relaxed);
+    Direct { checked, queue: if checked {
+        read::<usize>(base+FRAME_QUEUE).unwrap_or(0)
+    } else { 0 } }
+}
 pub(super) static CONSUMER: Shadow = Shadow::new("TRACK_SUBMIT_CONSUMER", ShadowSite {
     site: Site { name: "TRACK_SUBMIT_CONSUMER", rva: 0x2481e90,
         expected: &[0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x56,0x57,0x55,0x53] },
@@ -29,21 +54,23 @@ impl Submission {
         let slot = (u64::from(self.first) + u64::from(ordinal)) % u64::from(self.capacity);
         self.packets.checked_add((slot as usize).checked_mul(PACKET_BYTES)?)
     }
-    pub(super) fn consumer_supported(self, base: usize, ring: Option<CloseRing>) -> bool {
+    pub(super) fn consumer_supported(self, base: usize, ring: Option<CloseRing>, direct: Direct) -> bool {
         // The close-ring and the two directly submitted, single-packet
         // producers use separate ownership protocols. Do not infer an
         // arbitrary address's lifetime from a readable memory region.
         if self.queue == 0 {
-            return self.kind == 0xff && self.packets == 0 && self.capacity == 0
+            return direct.checked && self.kind == 0xff && self.packets == 0 && self.capacity == 0
                 && self.first == 0 && self.count == 1 && self.credits == 0
                 && self.fence == 0 && self.fence_argument == 0 && self.serial == u64::MAX;
         }
         if ring.is_some_and(|r|self.supported(r)) { return true; }
-        if self.capacity != 1 || self.first != 0 || self.count != 1 || self.kind != 0 {
+        if !direct.checked || self.queue != direct.queue || self.capacity != 1
+            || self.first != 0 || self.count != 1 || self.kind != 0 {
             return false;
         }
         (self.packets == base+PRESENT_PACKET && self.credits == base+PRESENT_CREDIT
-            && self.fence_argument == base+PRESENT_RECEIPT)
+            && self.fence_argument == base+PRESENT_RECEIPT && self.serial <= MASK
+            && ring.is_some_and(|r|r.kind==0 && r.at==base+CLOSE && self.fence==r.fence))
             || (self.packets == base+FRAME_PACKET && self.credits == 0
                 && self.fence == 0 && self.fence_argument == 0 && self.serial == 0)
     }
@@ -51,6 +78,7 @@ impl Submission {
 
 trait Receiver: Memory {
     fn close_ring(&self, kind:u8) -> Option<CloseRing>;
+    fn direct(&self) -> Direct;
     fn claim_ready(&mut self);
     fn lock(&mut self);
     fn unlock(&mut self);
@@ -68,7 +96,8 @@ trait Receiver: Memory {
 // refusal restore that same ready credit and transfer the thread to the
 // original loop at a clean record boundary. Never replay a popped record.
 fn supported_packets(host: &impl Receiver, args: Submission, base: usize) -> bool {
-    if !args.consumer_supported(base,host.close_ring(args.kind)) { return false; }
+    let direct=if args.queue==0 || args.capacity==1 {host.direct()} else {Direct::default()};
+    if !args.consumer_supported(base,host.close_ring(args.kind),direct) { return false; }
     if args.queue == 0 { return true; }
     let mut pending = 0;
     for i in 0..args.count {
@@ -168,25 +197,58 @@ impl Batch {
 
 fn consume(host: &mut impl Receiver, args: Submission) {
     let mut batch=Batch::new();
-    for i in 0..args.count {
+    let mut i=0;
+    while i<args.count {
         let at=args.packet(i).expect("admitted packet range");
         let kind=host.byte(at);
         let last=i+1==args.count;
         if kind<=1 {
             let stamp=host.byte(at+0x28);
-            if stamp&1!=0 { batch.flush(host,args.queue); }
+            if stamp&1!=0 && batch.len!=0 {
+                // The original flushes and revisits this same packet,
+                // reading its fields again after the batch callbacks.
+                // The only supported type-one retry is marker-only.
+                if kind==1 && host.word(at+8)!=0 {
+                    fatal("non-null callback retry changed after admission");
+                }
+                batch.flush(host,args.queue);
+                if host.byte(at)!=kind || (kind==1 && host.word(at+8)!=0) {
+                    fatal("retry ownership changed during callbacks");
+                }
+                continue;
+            }
+            let callback_list=if kind==1 {host.word(at+8)} else {0};
             if kind==0 {
-                batch.push(host.word(at+8) as usize, host.word(at+0x18) as usize,host.word(at+0x10) as usize);
+                let list=host.word(at+8) as usize;
+                let owner=host.word(at+0x18) as usize;
+                let arg=host.word(at+0x10) as usize;
+                if list==0 || owner==0 || arg==0 { fatal("list ownership changed after admission"); }
+                batch.push(list,owner,arg);
             }
             if stamp!=0 { host.marker(args.queue,args.kind); }
             if last || batch.len==MAX_LISTS { batch.flush(host,args.queue); }
-            if kind==1 && host.word(at+8)!=0 {
-                host.retire(host.word(at+0x18) as usize,host.word(at+0x10) as usize);
+            if kind==1 {
+                if host.byte(at)!=1 || host.word(at+8)!=callback_list {
+                    fatal("callback identity changed during batch retirement");
+                }
+                if callback_list!=0 {
+                    let owner=host.word(at+0x18) as usize;
+                    let arg=host.word(at+0x10) as usize;
+                    if host.word(at+0x20)!=u64::MAX || owner==0 || arg==0 {
+                        fatal("callback ownership changed after admission");
+                    }
+                    host.retire(owner,arg);
+                }
             }
         } else {
+            if kind>3 { fatal("packet kind changed after admission"); }
             batch.flush(host,args.queue);
+            if host.byte(at)!=kind || (kind==2 && host.dword(at+0x38)>2) {
+                fatal("special packet changed during batch retirement");
+            }
             host.special(args.queue,args.kind,at);
         }
+        i+=1;
     }
     debug_assert_eq!(batch.len,0);
     // The native signal is a queue operation, not physical completion.
@@ -297,6 +359,7 @@ fn fatal(message:&str)->! {
 }
 impl Receiver for Live {
     fn close_ring(&self,kind:u8)->Option<CloseRing>{live_close_ring(self.0,kind)}
+    fn direct(&self)->Direct {live_direct(self.0)}
     fn claim_ready(&mut self) { self.claim_credit(READY); }
     fn lock(&mut self) { Queue::lock(self); }
     fn unlock(&mut self) { Queue::unlock(self); }
@@ -386,15 +449,23 @@ pub(super) fn install(base:usize,size:usize,tls:Option<StaticTlsInfo>,producer_c
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
-    struct Fake { mem:BTreeMap<usize,u8>, record:Submission, events:Vec<(String,u64)>, locked:bool }
+    struct Fake { mem:BTreeMap<usize,u8>, record:Submission, events:Vec<(String,u64)>, locked:bool,
+        retire_mutation:Option<(usize,u8)> }
     impl Fake {
         fn new(record:Submission)->Self {
-            let mut f=Self {mem:BTreeMap::new(),record,events:Vec::new(),locked:false};
+            let mut f=Self {mem:BTreeMap::new(),record,events:Vec::new(),locked:false,retire_mutation:None};
             if record.capacity==256 {
                 let at=record.packets-0x38;
                 f.put_word(CLOSE_TABLE+usize::from(record.kind)*8,at as u64);
                 f.put_word(at,record.queue as u64);f.put_byte(at+8,record.kind);
                 f.put_word(at+0x10,record.fence as u64);
+            } else if record.capacity==1 {
+                f.put_word(FRAME_QUEUE,record.queue as u64);
+                if record.packets==PRESENT_PACKET {
+                    f.put_word(CLOSE_TABLE,CLOSE as u64);
+                    f.put_word(CLOSE,record.queue as u64);
+                    f.put_word(CLOSE+0x10,record.fence as u64);
+                }
             }
             f
         }
@@ -419,13 +490,17 @@ mod tests {
         fn close_ring(&self,kind:u8)->Option<CloseRing>{
             close_ring_identity(0,kind,true,|a|Some(self.word(a) as usize),|a|Some(self.byte(a)))
         }
+        fn direct(&self)->Direct {Direct {checked:true,queue:self.word(FRAME_QUEUE) as usize}}
         fn claim_ready(&mut self){self.event("claim",1);}
         fn lock(&mut self){assert!(!self.locked);self.locked=true;self.event("lock",0);}
         fn unlock(&mut self){assert!(self.locked);self.locked=false;self.event("unlock",0);}
         fn slot(&self,_:u32)->Submission{assert!(self.locked);self.record}
         fn credit(&mut self,a:usize,n:u32){assert!(!self.locked);self.event(&format!("credit:{a}"),n as u64);}
         fn execute(&mut self,_:usize,lists:&[usize]){assert!(!self.locked);for &l in lists {self.event("execute",l as u64);}}
-        fn retire(&mut self,owner:usize,_:usize){self.event("retire",owner as u64);}
+        fn retire(&mut self,owner:usize,_:usize){
+            self.event("retire",owner as u64);
+            if let Some((at,b))=self.retire_mutation.take() {self.put_byte(at,b);}
+        }
         fn marker(&mut self,_:usize,kind:u8){self.event("marker",kind as u64);}
         fn special(&mut self,_:usize,_:u8,p:usize){self.event("special",self.byte(p) as u64);}
         fn signal_fence(&mut self,_:usize,_:usize,s:u64){self.event("signal",s);}
@@ -491,12 +566,13 @@ mod tests {
         f.put_word(marker+8,11);
         assert!(!supported_packets(&f,f.record,0));
         let mut stop=Submission::new(0,255,0,0,0,1,0,0,0,u64::MAX);
-        assert!(stop.consumer_supported(0,None));
-        stop.serial=0; assert!(!stop.consumer_supported(0,None));
+        let direct=Direct {checked:true,queue:9};
+        assert!(stop.consumer_supported(0,None,direct));
+        stop.serial=0; assert!(!stop.consumer_supported(0,None,direct));
         let frame=Submission::new(9,0,FRAME_PACKET,1,0,1,0,0,0,0);
-        assert!(frame.consumer_supported(0,None));
+        assert!(frame.consumer_supported(0,None,direct));
         let present=Submission::new(9,0,PRESENT_PACKET,1,0,1,PRESENT_CREDIT,12,PRESENT_RECEIPT,4);
-        assert!(present.consumer_supported(0,None));
+        assert!(present.consumer_supported(0,Some(CloseRing {at:CLOSE,kind:0,queue:9,fence:12}),direct));
     }
 
     #[test]
@@ -511,5 +587,42 @@ mod tests {
             f.put_word(address,old);
         }
         assert!(supported_packets(&f,f.record,0));
+    }
+    #[test]
+    fn b151_direct_producers_require_exact_live_queue_and_present_fence() {
+        let present=Submission::new(9,0,PRESENT_PACKET,1,0,1,PRESENT_CREDIT,12,PRESENT_RECEIPT,4);
+        let mut f=Fake::new(present);
+        f.packet(0,2,0);f.put_dword(PRESENT_PACKET+0x38,2);
+        assert!(supported_packets(&f,present,0));
+        for bad in [Submission {queue:10,..present}, Submission {fence:13,..present},
+            Submission {fence:0,..present}, Submission {serial:MASK+1,..present}] {
+            assert!(!supported_packets(&f,bad,0));
+        }
+        assert!(!present.consumer_supported(0,f.close_ring(0),Direct {checked:false,queue:9}));
+        f.put_word(CLOSE+0x10,13);
+        assert!(!supported_packets(&f,present,0));
+        let frame=Submission::new(9,0,FRAME_PACKET,1,0,1,0,0,0,0);
+        let mut f=Fake::new(frame);f.packet(0,3,0);
+        assert!(supported_packets(&f,frame,0));
+        f.put_word(FRAME_QUEUE,11);
+        assert!(!supported_packets(&f,frame,0));
+        let stop=Submission::new(0,255,0,0,0,1,0,0,0,u64::MAX);
+        assert!(!stop.consumer_supported(0,None,Direct {checked:false,queue:0}));
+    }
+    #[test]
+    fn b151_stamped_retry_rereads_packet_after_retirement_callbacks() {
+        let mut f=Fake::new(record(2));
+        f.packet(0,0,0);f.packet(1,0,1);
+        let at=f.record.packet(1).unwrap();
+        f.retire_mutation=Some((at+0x28,0));
+        assert!(supported_packets(&f,f.record,0));
+        let args=f.record;
+        consume(&mut f,args);
+        // The original does not retain the pre-flush stamp across the
+        // callback and the retry. Both lists and owners still run once.
+        assert!(!f.events.iter().any(|(name,_)|name=="marker"));
+        let relevant:Vec<_>=f.events.iter().filter(|(name,_)|name=="execute"||name=="retire")
+            .map(|(name,n)|(name.as_str(),*n)).collect();
+        assert_eq!(relevant,vec![("execute",10),("retire",20),("execute",11),("retire",21)]);
     }
 }

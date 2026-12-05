@@ -307,7 +307,8 @@ extern "win64" fn enqueue_entry(queue:usize,kind:u32,packets:usize,capacity:u32,
     let base=BASE.load(Relaxed);
     let args=Submission::new(queue,kind,packets,capacity,first,count,credits,fence,arg,serial);
     ENQUEUE.stats.calls.fetch_add(1,Relaxed);
-    if kind>255 || !args.consumer_supported(base,live_close_ring(base,args.kind)) || !writable(base+SUBMIT,0x1b40) {
+    let direct=if queue==0 || capacity==1 {consumer::live_direct(base)} else {consumer::Direct::default()};
+    if kind>255 || !args.consumer_supported(base,live_close_ring(base,args.kind),direct) || !writable(base+SUBMIT,0x1b40) {
         ENQUEUE.stats.skip();
         let f:SubmitFn=unsafe { std::mem::transmute(ENQUEUE.original()) };
         f(queue,kind,packets,capacity,first,count,credits,fence,arg,serial);
@@ -352,6 +353,7 @@ pub(super) fn install(base:usize,size:usize,tls:Option<StaticTlsInfo>) {
     if base==0 || base.checked_add(size).is_none() || size<CLOSE+CLOSE_SIZE { return; }
     BASE.store(base,Relaxed);
     check_close_rings(base,size);
+    consumer::check_direct(base,size);
     // The consumer's exact packet ABI is a dependency of either entry.
     let checked=matches(base,size,0x1f6330,0x260,0x295a3bb796a3dfc7) &&
         matches(base,size,0x2481e90,0x7c3,0xb944d4ec235ddc4c);
