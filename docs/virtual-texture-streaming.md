@@ -467,3 +467,21 @@ still retained through the transitive consumer completion. CPU fixtures
 exercise exact queue/coverage admission and every failed send step.
 This change does not establish driver-level queue or alias correctness
 and does not open any native admission gate.
+
+B165 makes the actual same-native restore a single retained queue receipt.
+Both the DIRECT fallback and optional prepare/COPY/restore chain retain
+the mapping device and exact DIRECT queue; queue type and parent device
+are checked before issue. The optional chain also requires distinct COPY
+ownership, the selected same/separate DIRECT restore queue, and three
+distinct private fences. The exclusive permit binds that receipt before
+native mapping, consumes the mapping phase once, and refuses issue until
+the exact mapped union is established. Only that receipt can issue the
+closed command lists, route the final restore to the retained queue, and
+publish the final fence after successful issue and all exact observations.
+The mapping ledger still owns any queued or uncertain native mappings;
+an uncertain mapping invalidates previous initialization and cannot
+issue a transfer. A partial command issue still retains all owners in
+quarantine. Source proof and full-union copy on alias activation are
+unchanged. CPU fixtures cover role and fence identity, one-use mapping
+and issue, refusal, and failed transfer/mapping. Physical native behavior
+remains unproved; no admission gate is opened.

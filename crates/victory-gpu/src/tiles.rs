@@ -2607,6 +2607,7 @@ pub(crate) struct RestorePermit {
     prior_digest_coherent: bool,
     prior_levels: Option<Box<[crate::texture::Digest; 16]>>,
     mapped: bool,
+    receipt: Option<Arc<crate::texture::ahead::RestoreQueueReceipt>>,
     // Only the serialized, settled private submission may refresh
     // or expand mapped coverage while recorded descriptor leases survive.
     // A background restore always requires zero pins.
@@ -2770,7 +2771,7 @@ impl RestorePermit {
         Arc::ptr_eq(&self.owner, owner)
     }
 
-    pub(crate) fn map(&mut self, queue: &ID3D12CommandQueue, device: &ID3D12Device,
+    pub(crate) fn map(&mut self, receipt: &Arc<crate::texture::ahead::RestoreQueueReceipt>,
         texture: &ID3D12Resource, allocation_refused: &mut bool,
         recovery: Option<&RecoveryCapacity>) -> RequiredMapping {
         let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
@@ -2780,22 +2781,35 @@ impl RestorePermit {
             || self.mapped || !given.restoring || given.refreshing != 1 || !self.pins_allowed(given.pins.mask(), given.pending_pins.mask())
             || given.gpu_written || given.failed || given.reservation.active.is_some()
             || !self.owner.matches_native(texture)
-            || self.owner.sampleable_locked(&given) != self.before {
+            || self.owner.sampleable_locked(&given) != self.before
+            || self.receipt.is_some() || !receipt.begin_mapping() {
             return RequiredMapping::Refused;
         }
+        // Bind before the first possible native mapping, even if that
+        // mapping refuses or its queue signal becomes uncertain.
+        self.receipt = Some(receipt.clone());
         let result = if self.changes_mapping() {
-            self.owner.map_required_locked_report(&mut given, queue, device, texture,
+            self.owner.map_required_locked_report(&mut given, receipt.mapping_queue(), receipt.device(), texture,
                 self.coverage, 0, true, allocation_refused, recovery, self.required)
         } else {
             RequiredMapping::Ready { mapped: self.before, changed: false }
         };
         let result = observe_restore_mapping(&mut given, self.coverage, self.changes_mapping(), result);
-        self.mapped = matches!(result, RequiredMapping::Ready { .. });
+        if matches!(result, RequiredMapping::Ready { .. }) {
+            if !receipt.mark_mapped() {
+                given.failed = true;
+                return RequiredMapping::Uncertain;
+            }
+            self.mapped = true;
+        }
         result
     }
 
     pub(crate) fn finish(&self, proof: RestoreSourceProof, copied: u32,
-        fence: &ID3D12Fence, after: u64) -> bool {
+        receipt: &Arc<crate::texture::ahead::RestoreQueueReceipt>) -> bool {
+        if !self.receipt.as_ref().is_some_and(|bound| Arc::ptr_eq(bound, receipt)) { return false; }
+        let Some(fence) = receipt.completed_fence() else { return false; };
+        let after = 1;
         let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
         let all = self.owner.every_level();
         if !self.mapped || !given.restoring || given.refreshing != 1 || given.failed || given.gpu_written
@@ -2808,7 +2822,7 @@ impl RestorePermit {
             || all & !self.owner.without_locked(&given, all) != self.coverage
             || copied == 0 || copied & !self.coverage != 0
             || self.copy_mask_for(&proof) != Some(copied)
-            || after != 1 || unsafe { fence.GetCompletedValue() } != 1 {
+            || unsafe { fence.GetCompletedValue() } != 1 {
             return false;
         }
         let Some((digest, digest_coherent, levels)) = self.completed_lineage(proof) else { return false; };
@@ -2841,6 +2855,16 @@ impl Drop for RestorePermit {
 
 fn observe_restore_mapping(given: &mut Given, coverage: u32, changes_mapping: bool,
     result: RequiredMapping) -> RequiredMapping {
+    if matches!(result, RequiredMapping::Uncertain) {
+        // The mapping ledger retains the native texture and its possibly
+        // mapped leases. No transfer command was issued, so do not publish
+        // previous contents or treat those leases as unissued on refusal.
+        given.failed = true;
+        given.snapshot = None;
+        given.private_levels = None;
+        given.initialized = MipInitialization::default();
+        return result;
+    }
     let RequiredMapping::Ready { mapped, changed } = result else { return result; };
     // A ready result has reached the transfer boundary. Invalidate the
     // previous contents before accepting or rejecting its exact geometry.
@@ -4171,7 +4195,7 @@ impl Tiled {
         given.restoring = true;
         Some(RestorePermit { owner: self.clone(), before, coverage, extra_bytes, prior_digest,
             prior_digest_coherent: prior.digest_coherent, prior_levels,
-            mapped: false, submission: false, required })
+            mapped: false, receipt: None, submission: false, required })
     }
 
     /// A private read-only recording is about to execute after every
@@ -4206,7 +4230,7 @@ impl Tiled {
         given.restoring = true;
         Some(RestorePermit { owner: self.clone(), before, coverage, extra_bytes,
             prior_digest: proof.digest, prior_digest_coherent: proof.digest_coherent,
-            prior_levels, mapped: false, submission: true, required: true })
+            prior_levels, mapped: false, receipt: None, submission: true, required: true })
     }
 
     /// At the renderer's existing idle sweep boundary only. The caller
@@ -5620,7 +5644,7 @@ void look() {
             given.refreshing = 1;
         }
         let permit = RestorePermit { owner: owner.clone(), before: 1, coverage: 3,
-            extra_bytes: TILE, prior_digest: crate::texture::digest(b"prior"), prior_digest_coherent: true, prior_levels: None, mapped: false, submission: false, required: false };
+            extra_bytes: TILE, prior_digest: crate::texture::digest(b"prior"), prior_digest_coherent: true, prior_levels: None, mapped: false, receipt: None, submission: false, required: false };
         assert!(owner.begin_refresh(1).is_none());
         assert!(owner.begin_restore(1).is_none());
         assert!(owner.pin_sampleable(1).is_none());
@@ -5643,7 +5667,7 @@ void look() {
         }
         let mut permit = RestorePermit { owner: owner.clone(), before: 1, coverage: 1,
             extra_bytes: 0, prior_digest: crate::texture::digest(b"prior"),
-            prior_digest_coherent: true, prior_levels: None, mapped: false, submission: true, required: true };
+            prior_digest_coherent: true, prior_levels: None, mapped: false, receipt: None, submission: true, required: true };
         // Preissue refusal can use the ordinary DIRECT preparation.
         permit.quarantine_transfer(true);
         assert!(!owner.restore_uncertain());
@@ -5684,7 +5708,7 @@ void look() {
         }
         let permit = RestorePermit { owner: owner.clone(), before: 1, coverage: 1,
             extra_bytes: 0, prior_digest: crate::texture::digest(b"prior"), prior_digest_coherent: true, prior_levels: None,
-            mapped: true, submission: true, required: true };
+            mapped: true, receipt: None, submission: true, required: true };
         assert!(!owner.restore_uncertain());
         assert!(!owner.permits_ordinary_recovery());
         permit.quarantine_transfer(false);
@@ -5715,6 +5739,17 @@ void look() {
         }
         assert!(owner.restore_uncertain());
         assert!(!owner.permits_ordinary_recovery());
+        let uncertain = ownership_fixture();
+        {
+            let mut given = uncertain.given.lock().unwrap();
+            given.initialized.note(1, 1);
+            assert!(matches!(observe_restore_mapping(&mut given, 1, true,
+                RequiredMapping::Uncertain), RequiredMapping::Uncertain));
+            assert_eq!(given.initialized.ordered(), 0);
+            assert!(given.failed);
+        }
+        assert!(uncertain.restore_uncertain());
+        assert!(!uncertain.permits_ordinary_recovery());
     }
 
     #[test]
@@ -5727,7 +5762,7 @@ void look() {
         }
         let prior_digest = crate::texture::digest(b"prior");
         let mut permit = RestorePermit { owner: owner.clone(), before: 1, coverage: 1,
-            extra_bytes: 0, prior_digest, prior_digest_coherent: true, prior_levels: None, mapped: false, submission: false, required: false };
+            extra_bytes: 0, prior_digest, prior_digest_coherent: true, prior_levels: None, mapped: false, receipt: None, submission: false, required: false };
         assert!(!permit.changes_mapping());
         assert!(!permit.needs_copy(prior_digest));
         assert!(permit.needs_copy(crate::texture::digest(b"changed")));
@@ -5747,7 +5782,7 @@ void look() {
         let old = crate::texture::digest(b"old");
         let new = crate::texture::digest(b"new");
         let mut permit = RestorePermit { owner: owner.clone(), before: 0b1110, coverage: 0b1110,
-            extra_bytes: 0, prior_digest: old, prior_digest_coherent: true, prior_levels: Some(Box::new([old;16])), mapped: false, submission: false, required: false };
+            extra_bytes: 0, prior_digest: old, prior_digest_coherent: true, prior_levels: Some(Box::new([old;16])), mapped: false, receipt: None, submission: false, required: false };
         let mut levels = [old;16];
         levels[0] = new;
         assert_eq!(permit.copy_mask(new, Some(&levels)), 0);
@@ -5775,7 +5810,7 @@ void look() {
         let changed = crate::texture::digest(b"new level");
         let mut permit = RestorePermit { owner: owner.clone(), before: 0b11100, coverage: 0b11100,
             extra_bytes: 0, prior_digest: digest, prior_digest_coherent: true,
-            prior_levels: Some(Box::new([old; 16])), mapped: false, submission: false, required: false };
+            prior_levels: Some(Box::new([old; 16])), mapped: false, receipt: None, submission: false, required: false };
         let coverage = permit.coverage;
         let mut levels = [crate::texture::digest(&[]); 16];
         levels[2] = old;
@@ -5837,7 +5872,7 @@ void look() {
         drop(given);
         let permit = RestorePermit { owner: owner.clone(), before: 0b1110, coverage: 0b1110,
             extra_bytes: 0, prior_digest: crate::texture::digest(b"old"), prior_digest_coherent: true, prior_levels: None,
-            mapped: false, submission: true, required: true };
+            mapped: false, receipt: None, submission: true, required: true };
         assert!(permit.pins_allowed(0b0010, 0b0001));
         assert!(owner.pin_sampleable(0b0100).is_none());
         assert!(owner.begin_restore(0b0001).is_none());
@@ -5881,7 +5916,7 @@ void look() {
         }
         let mut permit = RestorePermit { owner: owner.clone(), before: 1, coverage: 1,
             extra_bytes: 0, prior_digest: crate::texture::digest(b"prior"),
-            prior_digest_coherent: true, prior_levels: None, mapped: true, submission: false, required: false };
+            prior_digest_coherent: true, prior_levels: None, mapped: true, receipt: None, submission: false, required: false };
         let demand = owner.pin_pending(1).expect("existing restore accepts null demand");
         assert_eq!(demand.source_scope(), Some(PendingSourceScope::Whole));
         assert!(owner.restore_in_progress());

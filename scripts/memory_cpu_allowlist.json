@@ -249,6 +249,7 @@
                       "texture::ahead::cpu_b95_sole_eviction_requires_bounded_worst_case_reconstruction",
                       "texture::ahead::cpu_b99_in_place_copy_needs_every_exact_fence_and_successful_signal",
                       "texture::ahead::cpu_b99_in_place_copy_orders_mapping_activation_transfer_and_restoration",
+                      "texture::ahead::cpu_b165_restore_issue_is_single_use_and_requires_mapping",
                       "texture::ahead::cpu_sparse_initial_publication_requires_completed_exact_current_source",
                       "texture::ahead::tests::cpu_b78_predictive_array_worker_requires_opt_in_and_supported_shape",
                       "texture::ahead::tests::cpu_cross_consumer_callbacks_drain_and_preserve_terminal_result",

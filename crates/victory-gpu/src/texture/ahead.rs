@@ -1390,6 +1390,69 @@ struct RestoreCopyHandoff {
     copied: ID3D12Fence,
 }
 
+// A restore's mapping, commands and fence chain are one occurrence.
+// It is created before mapping, retained by the exact exclusive permit
+// and the flight, and cannot issue twice or publish an unrelated fence.
+pub(crate) struct RestoreQueueReceipt {
+    device: ID3D12Device,
+    mapping_queue: ID3D12CommandQueue,
+    command: ClosedTransferList,
+    handoff: Option<RestoreCopyHandoff>,
+    final_fence: ID3D12Fence,
+    phase: RestoreIssuePhase,
+}
+
+// SAFETY: all native objects are free-threaded and lists are closed,
+// never reset; the issue phase and mapping queue lock exclude reissue.
+unsafe impl Send for RestoreQueueReceipt {}
+unsafe impl Sync for RestoreQueueReceipt {}
+
+const RESTORE_PREPARED: u8 = 0;
+const RESTORE_MAPPING: u8 = 1;
+const RESTORE_MAPPED: u8 = 2;
+const RESTORE_ISSUING: u8 = 3;
+const RESTORE_SIGNALLED: u8 = 4;
+const RESTORE_FAILED: u8 = 5;
+
+struct RestoreIssuePhase(AtomicU8);
+
+impl RestoreIssuePhase {
+    fn new() -> Self { Self(AtomicU8::new(RESTORE_PREPARED)) }
+    fn begin_mapping(&self) -> bool {
+        self.0.compare_exchange(RESTORE_PREPARED, RESTORE_MAPPING, AcqRel, Acquire).is_ok()
+    }
+    fn mapped(&self) -> bool {
+        self.0.compare_exchange(RESTORE_MAPPING, RESTORE_MAPPED, AcqRel, Acquire).is_ok()
+    }
+    fn issue(&self, send: impl FnOnce() -> bool) -> bool {
+        if self.0.compare_exchange(RESTORE_MAPPED, RESTORE_ISSUING, AcqRel, Acquire).is_err() {
+            return false;
+        }
+        let sent = send();
+        self.0.store(if sent { RESTORE_SIGNALLED } else { RESTORE_FAILED }, Release);
+        sent
+    }
+    fn signalled(&self) -> bool { self.0.load(Acquire) == RESTORE_SIGNALLED }
+}
+
+fn restore_queue_roles_valid(mapping: usize, copy: usize, restore: usize, separate: bool) -> bool {
+    mapping != 0 && copy != 0 && restore != 0 && mapping != copy && restore != copy
+        && (mapping != restore) == separate
+}
+
+fn restore_fences_distinct(prepared: usize, copied: usize, restored: usize) -> bool {
+    prepared != 0 && copied != 0 && restored != 0
+        && prepared != copied && prepared != restored && copied != restored
+}
+
+fn queue_on_device(queue: &ID3D12CommandQueue, device: &ID3D12Device,
+    kind: D3D12_COMMAND_LIST_TYPE) -> bool {
+    let mut owner: Option<ID3D12Device> = None;
+    // SAFETY: query the actual retained queue's type and parent device.
+    (unsafe { queue.GetDevice(&mut owner).is_ok() && queue.GetDesc().Type == kind })
+        && owner.is_some_and(|owner| owner.as_raw() == device.as_raw())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RestoreCopyStep {
     Prepare,
@@ -1433,6 +1496,96 @@ fn send_restore_copy<E>(mut step: impl FnMut(RestoreCopyStep) -> Result<(), E>) 
 fn restore_copy_completion(prepared: u64, copied: u64, restored: u64) -> u64 {
     if [prepared, copied, restored].iter().any(|&seen| seen > 1) { return u64::MAX; }
     if prepared == 1 && copied == 1 && restored == 1 { 1 } else { 0 }
+}
+
+impl RestoreQueueReceipt {
+    pub(crate) fn device(&self) -> &ID3D12Device { &self.device }
+    pub(crate) fn mapping_queue(&self) -> &ID3D12CommandQueue { &self.mapping_queue }
+    pub(crate) fn begin_mapping(&self) -> bool { self.phase.begin_mapping() }
+    pub(crate) fn mark_mapped(&self) -> bool { self.phase.mapped() }
+
+    fn issue(&self, locked_mapping_queue: &ID3D12CommandQueue) -> bool {
+        if self.mapping_queue.as_raw() != locked_mapping_queue.as_raw() { return false; }
+        self.phase.issue(|| {
+            if let Some(handoff) = &self.handoff {
+                let separate = self.mapping_queue.as_raw() != handoff.restore_queue.as_raw();
+                send_restore_copy(|step| unsafe {
+                    let target = match restore_queue_role(step, separate) {
+                        RestoreQueueRole::Prepare => &self.mapping_queue,
+                        RestoreQueueRole::Copy => &handoff.queue,
+                        RestoreQueueRole::Restore => &handoff.restore_queue,
+                    };
+                    match step {
+                        RestoreCopyStep::Prepare => target.ExecuteCommandLists(&[Some(handoff.prepare.list.clone())]),
+                        RestoreCopyStep::SignalPrepared => target.Signal(&handoff.prepared, 1)?,
+                        RestoreCopyStep::WaitPrepared => target.Wait(&handoff.prepared, 1)?,
+                        RestoreCopyStep::Copy => target.ExecuteCommandLists(&[Some(self.command.list.clone())]),
+                        RestoreCopyStep::SignalCopied => target.Signal(&handoff.copied, 1)?,
+                        RestoreCopyStep::WaitCopied => target.Wait(&handoff.copied, 1)?,
+                        RestoreCopyStep::RestoreState => target.ExecuteCommandLists(&[Some(handoff.restore.list.clone())]),
+                        RestoreCopyStep::SignalComplete => target.Signal(&self.final_fence, 1)?,
+                    }
+                    Ok::<(), windows::core::Error>(())
+                }).is_ok()
+            } else {
+                unsafe {
+                    self.mapping_queue.ExecuteCommandLists(&[Some(self.command.list.clone())]);
+                    self.mapping_queue.Signal(&self.final_fence, 1).is_ok()
+                }
+            }
+        })
+    }
+
+    fn signalled(&self) -> bool { self.phase.signalled() }
+    fn completion_seen(&self) -> u64 {
+        let final_seen = private_fence_seen(unsafe { self.final_fence.GetCompletedValue() });
+        self.handoff.as_ref().map_or(final_seen, |handoff| {
+            restore_copy_completion(unsafe { handoff.prepared.GetCompletedValue() },
+                unsafe { handoff.copied.GetCompletedValue() }, final_seen)
+        })
+    }
+
+    fn retirement_seen(&self) -> u64 {
+        private_retirement_seen(self.signalled(), self.completion_seen())
+    }
+
+    pub(crate) fn completed_fence(&self) -> Option<&ID3D12Fence> {
+        (self.retirement_seen() == 1).then_some(&self.final_fence)
+    }
+}
+
+#[test]
+fn cpu_b165_restore_issue_is_single_use_and_requires_mapping() {
+    let phase = RestoreIssuePhase::new();
+    assert!(!phase.issue(|| panic!("must map first")));
+    assert!(!phase.mapped());
+    assert!(phase.begin_mapping());
+    assert!(!phase.begin_mapping());
+    assert!(!phase.issue(|| panic!("must finish mapping first")));
+    assert!(phase.mapped());
+    assert!(!phase.mapped());
+    assert!(phase.issue(|| true));
+    assert!(phase.signalled());
+    assert!(!phase.issue(|| panic!("must not reissue")));
+    let failed = RestoreIssuePhase::new();
+    assert!(failed.begin_mapping());
+    assert!(failed.mapped());
+    assert!(!failed.issue(|| false));
+    assert!(!failed.signalled());
+    assert!(!failed.mapped());
+    assert!(!failed.issue(|| panic!("must not retry uncertain issue")));
+    assert!(restore_queue_roles_valid(1, 2, 1, false));
+    assert!(restore_queue_roles_valid(1, 2, 3, true));
+    assert!(!restore_queue_roles_valid(1, 2, 1, true));
+    assert!(!restore_queue_roles_valid(1, 2, 3, false));
+    assert!(!restore_queue_roles_valid(1, 1, 3, true));
+    assert!(!restore_queue_roles_valid(1, 2, 2, true));
+    assert!(!restore_queue_roles_valid(0, 2, 3, true));
+    assert!(restore_fences_distinct(1, 2, 3));
+    assert!(!restore_fences_distinct(1, 2, 2));
+    assert!(!restore_fences_distinct(1, 1, 3));
+    assert!(!restore_fences_distinct(1, 2, 1));
+    assert!(!restore_fences_distinct(1, 0, 3));
 }
 
 #[test]
@@ -1522,11 +1675,7 @@ struct RestoreFlight {
     // including uncertain transfers held by quarantine.
     _source_piece: Option<crate::pool::StagingPiece>,
     quarantine: Option<QuarantineSlot<RestoreFlight>>,
-    _command: ClosedTransferList,
-    _queue: ID3D12CommandQueue,
-    handoff: Option<RestoreCopyHandoff>,
-    fence: ID3D12Fence,
-    signalled: bool,
+    receipt: Arc<RestoreQueueReceipt>,
     restored_state: u32,
     began: std::time::Instant,
 }
@@ -1537,23 +1686,19 @@ unsafe impl Send for RestoreFlight {}
 
 impl RestoreFlight {
     fn completion_seen(&self) -> u64 {
-        let final_seen = private_fence_seen(unsafe { self.fence.GetCompletedValue() });
-        self.handoff.as_ref().map_or(final_seen, |handoff| {
-            restore_copy_completion(unsafe { handoff.prepared.GetCompletedValue() },
-                unsafe { handoff.copied.GetCompletedValue() }, final_seen)
-        })
+        self.receipt.completion_seen()
     }
 
     fn retirement_seen(&self) -> u64 {
-        private_retirement_seen(self.signalled, self.completion_seen())
+        self.receipt.retirement_seen()
     }
 
     fn record_completed_contents(&mut self, seen: u64) -> bool {
-        if !restored_contents_complete(self.signalled, seen,
+        if !restored_contents_complete(self.receipt.signalled(), seen,
             self.copy.host_written.load(Acquire))
             || !restore_state_matches(self.restored_state, self.copy.state.load(Acquire))
             || !self.proof.take().is_some_and(|proof|
-                self.permit.finish(proof, self.copied, &self.fence, 1)) {
+                self.permit.finish(proof, self.copied, &self.receipt)) {
             // The queue receipt alone is insufficient to establish
             // restored contents. A contradictory state/coverage proof
             // must not release the permit as an ordinary refusal.
@@ -1572,7 +1717,7 @@ impl RestoreFlight {
     fn retire(mut self) -> Option<u32> {
         let seen = self.retirement_seen();
         if seen != 1 {
-            let failed = !self.signalled || seen == u64::MAX;
+            let failed = !self.receipt.signalled() || seen == u64::MAX;
             if failed { INITIAL_DISABLED.store(true, Release); }
             self.permit.quarantine_transfer(failed);
             self.quarantine.take().expect("preissued quarantine slot").park(self);
@@ -2121,6 +2266,7 @@ impl InPlaceRestore {
         // quiescent restore permit may use this path. The existing private DIRECT path remains the fallback
         // if this preflight fails. The queue lock serializes issue of
         // each exact mapping/prepare/COPY/restore chain, not its execution.
+        if !queue_on_device(&queue, &host.device, D3D12_COMMAND_LIST_TYPE_DIRECT) { return None; }
         let private_transfer = if IN_PLACE_COPY_QUEUE && private_copy_requested()
             && immutable_copy_source(&source, source_base, plan.bytes) {
             (|| {
@@ -2138,6 +2284,12 @@ impl InPlaceRestore {
                         }).ok().map(|queue| Queue(Mutex::new(queue)))
                     }).as_ref()?.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
                 } else { queue.clone() };
+                if !restore_queue_roles_valid(queue.as_raw() as usize, copy_queue.as_raw() as usize,
+                    restore_queue.as_raw() as usize, BATCH_SUBMISSION_RESTORE)
+                    || !queue_on_device(&copy_queue, &host.device, D3D12_COMMAND_LIST_TYPE_COPY)
+                    || !queue_on_device(&restore_queue, &host.device, D3D12_COMMAND_LIST_TYPE_DIRECT) {
+                    return None;
+                }
                 let prepare = ClosedTransferList::record(&host.device, D3D12_COMMAND_LIST_TYPE_DIRECT, |list| {
                     unsafe {
                         if permit.changes_mapping() {
@@ -2183,7 +2335,16 @@ impl InPlaceRestore {
                 D3D12_RESOURCE_STATE_COPY_DEST, state)]) };
             }).ok()?, None)
         };
-        let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()? };
+        let final_fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()? };
+        if handoff.as_ref().is_some_and(|handoff| !restore_fences_distinct(
+            handoff.prepared.as_raw() as usize, handoff.copied.as_raw() as usize,
+            final_fence.as_raw() as usize)) {
+            return None;
+        }
+        let receipt = Arc::new(RestoreQueueReceipt {
+            device: host.device.clone(), mapping_queue: queue.clone(), command, handoff,
+            final_fence, phase: RestoreIssuePhase::new(),
+        });
         let quarantine = QuarantineSlot::reserve(&RESTORE_QUARANTINE)?;
         if INITIAL_DISABLED.load(Acquire)
             || (!required && !crate::tiles::private_candidate_room())
@@ -2193,7 +2354,7 @@ impl InPlaceRestore {
             return None;
         }
         use crate::tiles::RequiredMapping;
-        match permit.map(&queue, &host.device, &copy.texture, allocation_refused, recovery) {
+        match permit.map(&receipt, &copy.texture, allocation_refused, recovery) {
             RequiredMapping::Ready { mapped, changed }
                 if mapped == permit.coverage() && changed == permit.changes_mapping() => {}
             RequiredMapping::Refused => return None,
@@ -2203,36 +2364,10 @@ impl InPlaceRestore {
                 return None;
             }
         }
-        let mut flight = RestoreFlight { copy, permit, plan, proof: Some(proof), copied, resource: resource as usize,
+        let flight = RestoreFlight { copy, permit, plan, proof: Some(proof), copied, resource: resource as usize,
             _charge: charge, _source: source, _source_piece: source_piece, quarantine: Some(quarantine),
-            _command: command, _queue: queue.clone(), handoff, fence,
-            signalled: false, restored_state: state.0 as u32, began: std::time::Instant::now() };
-        flight.signalled = if let Some(handoff) = &flight.handoff {
-            send_restore_copy(|step| unsafe {
-                let target = match restore_queue_role(step, BATCH_SUBMISSION_RESTORE) {
-                    RestoreQueueRole::Prepare => &*queue,
-                    RestoreQueueRole::Copy => &handoff.queue,
-                    RestoreQueueRole::Restore => &handoff.restore_queue,
-                };
-                match step {
-                    RestoreCopyStep::Prepare => target.ExecuteCommandLists(&[Some(handoff.prepare.list.clone())]),
-                    RestoreCopyStep::SignalPrepared => target.Signal(&handoff.prepared, 1)?,
-                    RestoreCopyStep::WaitPrepared => target.Wait(&handoff.prepared, 1)?,
-                    RestoreCopyStep::Copy => target.ExecuteCommandLists(&[Some(flight._command.list.clone())]),
-                    RestoreCopyStep::SignalCopied => target.Signal(&handoff.copied, 1)?,
-                    RestoreCopyStep::WaitCopied => target.Wait(&handoff.copied, 1)?,
-                    RestoreCopyStep::RestoreState => target.ExecuteCommandLists(&[Some(handoff.restore.list.clone())]),
-                    RestoreCopyStep::SignalComplete => target.Signal(&flight.fence, 1)?,
-                }
-                Ok::<(), windows::core::Error>(())
-            }).is_ok()
-        } else {
-            unsafe {
-                queue.ExecuteCommandLists(&[Some(flight._command.list.clone())]);
-                queue.Signal(&flight.fence, 1).is_ok()
-            }
-        };
-        if !flight.signalled {
+            receipt, restored_state: state.0 as u32, began: std::time::Instant::now() };
+        if !flight.receipt.issue(&queue) {
             INITIAL_DISABLED.store(true, Release);
             // A partial cross-queue chain cannot be retried or exposed.
             // Quarantine owns the source, destination, permit and queues.
@@ -2372,7 +2507,7 @@ impl InPlaceRestore {
 
     pub(crate) fn status(&self) -> InitialStatus {
         let Some(flight) = &self.flight else { return InitialStatus::Failed; };
-        initial_status(flight.signalled, flight.completion_seen(),
+        initial_status(flight.receipt.signalled(), flight.completion_seen(),
             flight.began.elapsed().as_secs() >= 2)
     }
 
