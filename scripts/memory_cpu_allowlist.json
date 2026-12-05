@@ -7,6 +7,7 @@
                      ],
         "tests":  [
                       "descriptor::host::ahead_descriptor_admission_tests::dynamic_descriptor_requires_the_exact_serial_and_this_lists_preparation",
+                      "host::cpu_b148_retirement_preserves_startup_lag_and_exact_prefix",
                       "descriptor::host::ahead_descriptor_admission_tests::list_local_cache_hit_rejects_replaced_copy_then_dynamic_fallback_can_recover",
                       "descriptor::host::changed_records_tests::changed_records_are_those_that_differ_one_by_one",
                       "descriptor::host::cpu_b89_private_srv_lease_is_exact_demand",

@@ -685,7 +685,7 @@ pub(crate) fn submissions() -> (u64, u64) {
 pub(crate) fn retire<T: 'static>(object: T) {
     // (Those the title made and the host has not begun get the next numbers.)
     let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
+    let started = STARTED.load(Ordering::Acquire).saturating_add(queued);
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
@@ -701,7 +701,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
 /// [`retire`] for a resource.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
     let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
+    let started = STARTED.load(Ordering::Acquire).saturating_add(queued);
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
@@ -729,16 +729,51 @@ fn bury_lag() -> u64 {
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
-    let cutoff = finished.saturating_sub(bury_lag());
-    let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        let n = retired.iter().take_while(|(at, _)| *at <= cutoff).count();
-        retired.drain(..n).collect()
-    };
-    drop(done);
+    // A startup retirement tagged zero is still subject to the full lag.
+    // No cutoff exists until that many submissions have actually landed.
+    if let Some(cutoff) = finished.checked_sub(bury_lag()) {
+        loop {
+            let done = {
+                let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+                detach_retired::<_, 128>(&mut retired, cutoff)
+            };
+            let full = done.iter().all(Option::is_some);
+            // Native Release may reenter the retirement path. Never hold
+            // the queue mutex across it or allocate another vector under
+            // pressure merely to release already-landed owners.
+            drop(done);
+            if !full { break; }
+        }
+    }
     // The pool already retains its own rest interval and ownership rules.
     // Pass the real completed watermark, not the retirement lag cutoff.
     crate::pool::completed(finished);
+}
+
+fn detach_retired<T, const N: usize>(
+    retired: &mut std::collections::VecDeque<(u64, T)>, cutoff: u64,
+) -> [Option<(u64, T)>; N] {
+    std::array::from_fn(|_| {
+        if retired.front().is_some_and(|(at, _)| *at <= cutoff) {
+            retired.pop_front()
+        } else {
+            None
+        }
+    })
+}
+
+#[test]
+fn cpu_b148_retirement_preserves_startup_lag_and_exact_prefix() {
+    use std::collections::VecDeque;
+    assert_eq!(0u64.checked_sub(16), None);
+    assert_eq!(15u64.checked_sub(16), None);
+    let cutoff = 16u64.checked_sub(16).unwrap();
+    let mut pending = VecDeque::from([(0, 1), (0, 2), (1, 3), (0, 4)]);
+    assert_eq!(detach_retired::<_, 1>(&mut pending, cutoff), [Some((0, 1))]);
+    assert_eq!(detach_retired::<_, 3>(&mut pending, cutoff), [Some((0, 2)), None, None]);
+    assert_eq!(pending, VecDeque::from([(1, 3), (0, 4)]));
+    assert_eq!(detach_retired::<_, 3>(&mut pending, 1), [Some((1, 3)), Some((0, 4)), None]);
+    assert!(pending.is_empty());
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
