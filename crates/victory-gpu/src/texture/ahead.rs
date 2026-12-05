@@ -388,21 +388,81 @@ pub(crate) fn private_range_current(resource: This, copy: &HostTexture, requeste
         || !staging.initial_source_current(resource) || staging.read as u64 > INITIAL_LIMIT {
         return Some(false);
     }
-    let levels = {
-        let _mapped = crate::watch::title_memory_reading();
-        private_level_blocks(&staging.layout, requested, staging.judgement(), |start, end| {
-            let bytes = end.checked_sub(start)?;
-            let address = (staging.memory as usize).checked_add(start)?;
-            address.checked_add(bytes)?;
-            let address = address as *const u8;
-            if !super::committed(address, bytes) { return None; }
-            super::with_reserved_read(bytes, |out| {
-                crate::host::read_into(address, out).then(|| super::digest(out))
-            })
-        })
-    };
+    let levels = capture_private_range(staging, requested);
     Some(levels.is_some_and(|levels| staging.initial_source_current(resource)
         && tiled.private_level_current(requested, &levels)))
+}
+
+fn capture_private_range(staging: &Staging, requested: u32)
+    -> Option<Box<[super::Digest; 16]>> {
+    let _mapped = crate::watch::title_memory_reading();
+    private_level_blocks(&staging.layout, requested, staging.judgement(), |start, end| {
+        let bytes = end.checked_sub(start)?;
+        let address = (staging.memory as usize).checked_add(start)?;
+        address.checked_add(bytes)?;
+        let address = address as *const u8;
+        if !super::committed(address, bytes) { return None; }
+        super::with_reserved_read(bytes, |out| {
+            crate::host::read_into(address, out).then(|| super::digest(out))
+        })
+    })
+}
+
+/// An issued restore has a frozen full source snapshot, but its native
+/// proof covers only the mapped union. Revalidate exactly that union
+/// before reporting background completion. Unmapped source changes are
+/// irrelevant; a failed selected read is never rescued by a full digest.
+fn restore_source_matches(coverage: u32, all: u32, digest: super::Digest,
+    levels: Option<&[super::Digest; 16]>,
+    capture_levels: impl FnOnce(u32) -> Option<Box<[super::Digest; 16]>>,
+    capture_full: impl FnOnce() -> Option<super::Digest>) -> bool {
+    if coverage == 0 || all & !0xffff != 0 || coverage & !all != 0 { return false; }
+    match levels {
+        Some(expected) => capture_levels(coverage).is_some_and(|actual|
+            expected.iter().zip(actual.iter()).enumerate().all(|(mip, (a, b))|
+                coverage & (1 << mip) == 0 || a == b)),
+        None => capture_full() == Some(digest),
+    }
+}
+
+#[test]
+fn cpu_b156_restore_completion_validates_only_exact_mapped_union() {
+    use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    let layout = Layout::new(&Desc { dimension: Dimension::Tex2d,
+        width: 1024, height: 1024, depth: 4, mips: 11,
+        element_bytes: 16, block: 4, samples: 1, swizzle: Swizzle::SW_64KB_S }).unwrap();
+    let tail = layout.first_tail_mip as usize;
+    assert!(tail > 1 && tail < 11);
+    let all = super::mip_mask(layout.mips.len()).unwrap();
+    let coverage = (1 << 1) | (all & !((1 << tail) - 1));
+    let mut bytes = vec![0u8; layout.size as usize];
+    let digest = super::digest(&bytes);
+    let expected = private_source_levels(&layout, &bytes).unwrap();
+    let unresident = layout.mips[0].offset as usize;
+    bytes[unresident] = 1;
+    let current = |bytes: &[u8], unreadable_slice: Option<usize>| {
+        restore_source_matches(coverage, all, digest, Some(&expected), |mask| {
+            assert_eq!(mask, coverage);
+            private_level_blocks(&layout, mask, [0, u64::MAX], |start, end| {
+                // No read of mip zero in any slice, even if it is unavailable.
+                assert!(end <= start / layout.slice_size as usize * layout.slice_size as usize + unresident);
+                if unreadable_slice == Some(start / layout.slice_size as usize) { return None; }
+                Some(super::digest(&bytes[start..end]))
+            })
+        }, || panic!("selected proof cannot fall back to the full chain"))
+    };
+    assert!(current(&bytes, None));
+    assert!(!current(&bytes, Some(3)));
+    let mapped = (3 * layout.slice_size + layout.mips[1].offset) as usize;
+    bytes[mapped] = 1;
+    assert!(!current(&bytes, None));
+    bytes[mapped] = 0;
+    bytes[(2 * layout.slice_size) as usize] = 1;
+    assert!(!current(&bytes, None));
+    assert!(restore_source_matches(coverage, all, digest, None, |_| unreachable!(), || Some(digest)));
+    assert!(!restore_source_matches(coverage, all, digest, None, |_| unreachable!(), || None));
+    assert!(!restore_source_matches(0, all, digest, Some(&expected), |_| unreachable!(), || unreachable!()));
+    assert!(!restore_source_matches(1 << 15, all, digest, Some(&expected), |_| unreachable!(), || unreachable!()));
 }
 
 #[test]
@@ -1683,8 +1743,13 @@ impl InPlaceRestore {
         let current = resource as usize == flight.resource
             && flight.copy.sparse_source.as_ref().is_some_and(|staging| {
                 flight.copy.tiled.as_ref().is_some_and(|tiled| {
-                    staging.initial_source_current(resource)
-                        && staging.capture_initial(tiled.every_level(), |_, digest| Some(digest)) == Some(flight.digest)
+                    staging.serial == flight.copy.serial && staging.on_demand
+                        && staging.buffer.is_none() && staging.read as u64 <= INITIAL_LIMIT
+                        && staging.initial_source_current(resource)
+                        && restore_source_matches(flight.permit.coverage(), tiled.every_level(),
+                            flight.digest, flight.levels.as_deref(),
+                            |requested| capture_private_range(staging, requested),
+                            || staging.capture_initial(tiled.every_level(), |_, digest| Some(digest)))
                         && staging.initial_source_current(resource)
                 })
             });
