@@ -2868,14 +2868,23 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // MEM_RELEASE with size zero is a whole allocation, not an empty
+    // notification. Resolve its extent before consulting guard records:
+    // a texture readback or alias can exist without a single guard.
+    let len = if len == 0 { allocation_end(at, at).saturating_sub(at) } else { len };
     crate::shadow::write_combined_freed(at, len);
     // Address-backed textures and pending readbacks can exist without any
     // guard notes. Invalidate their exact freed range before that early return.
-    // An unknown extent (len == 0) is left to the original guard-only path.
+    // An unprovable extent is left to the original guard-only path.
     if len != 0 && at.checked_add(len).is_some() {
         crate::texback::remapped(at, len);
         crate::resource::forget_address_aliases(at, len);
+        crate::descriptor::host::remapped(at, len);
     }
+    forget_freed_guards(at, len);
+}
+
+fn forget_freed_guards(at: usize, len: usize) {
     let mut g = guards();
     let first = at / BLOCK;
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
@@ -2906,6 +2915,99 @@ pub fn title_memory_freed(at: usize, len: usize) {
     open(&mut g, at, end * BLOCK);
 }
 
+/// Resolve the actual native private pages before VirtualFree changes
+/// their identity. A partial decommit is rounded to host page boundaries,
+/// not console allocation granularity. Whole releases and zero-size
+/// decommits must start at the reservation base. No invented extent on
+/// a failed query, mapped section, invalid flags, or arithmetic overflow.
+fn native_free_span(at: usize, len: usize, kind: u32) -> Option<(usize, usize)> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_PRESERVE_PLACEHOLDER, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE,
+        MEMORY_BASIC_INFORMATION, VirtualQuery,
+    };
+    use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+    static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let preserve = kind == (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+    if at == 0 || (!matches!(kind, MEM_RELEASE | MEM_DECOMMIT) && !preserve)
+        || (preserve && len == 0)
+        || (kind == MEM_RELEASE && len != 0) { return None; }
+    let page = *PAGE_SIZE.get_or_init(|| {
+        let mut info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
+        unsafe { GetSystemInfo(&mut info) };
+        info.dwPageSize as usize
+    });
+    if !page.is_power_of_two() { return None; }
+    if preserve && (at % page != 0 || len % page != 0) { return None; }
+    let (start, requested_end) = if len == 0 {
+        (at, None)
+    } else {
+        (at & !(page - 1), Some(at.checked_add(len)?.checked_next_multiple_of(page)?))
+    };
+    let mut cursor = start;
+    let mut allocation = None;
+    let mut committed = false;
+    // The bounded walk is needed only across distinct protection/state
+    // runs, not one call per page. Unknown extents stay unadmitted.
+    for _ in 0..65536 {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(cursor as *const _, &mut info, size_of_val(&info)) }
+            != size_of_val(&info) { return None; }
+        let base = info.AllocationBase as usize;
+        // Free-page AllocationBase is unspecified. A different allocation
+        // or free region is the end, but an unexpected state/type inside
+        // this allocation is not a proven boundary.
+        if info.State == MEM_FREE || allocation.is_some_and(|old| old != base) {
+            return (requested_end.is_none() && cursor > start).then_some((start, cursor - start));
+        }
+        if !matches!(info.State, MEM_COMMIT | MEM_RESERVE) || info.Type != MEM_PRIVATE
+            || base == 0 || (len == 0 && base != start) || info.BaseAddress as usize != cursor
+            || info.RegionSize == 0 { return None; }
+        allocation = Some(base);
+        committed |= info.State == MEM_COMMIT;
+        let next = cursor.checked_add(info.RegionSize)?;
+        if let Some(end) = requested_end {
+            if end <= next {
+                // Splitting a reservation-only placeholder is not freeing
+                // visible source bytes. Do not invalidate its logical views.
+                return (!preserve || committed).then_some((start, end.checked_sub(start)?));
+            }
+        }
+        cursor = next;
+    }
+    None
+}
+
+/// The direct native free import owns this write lease through the OS
+/// operation. Existing snapshot/readback readers must finish before any
+/// address ownership is invalidated, and new readers cannot start until
+/// the OS has returned. The native return value remains authoritative.
+pub fn title_memory_preparing_free(at: usize, len: usize, kind: u32) -> Remapping {
+    use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, MEM_RELEASE};
+    let changing = title_memory_remapping();
+    if let Some((start, bytes)) = native_free_span(at, len, kind) {
+        crate::shadow::write_combined_freed(start, bytes);
+        crate::texback::remapped(start, bytes);
+        crate::resource::forget_address_aliases(start, bytes);
+        // Unlike a logical resource release, actual private VM mutation
+        // also retires in-place lookups and journals descriptor staleness.
+        // Keep their recorded owners alive through the existing fences.
+        let mut g = title_memory_changed(start, bytes);
+        let end = start + bytes;
+        open(&mut g, start, end);
+        let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+        CHANGING.set((true, true));
+        g.changing.push((first, last));
+    } else if at != 0 && at.checked_add(len).is_some() && matches!(kind, MEM_RELEASE | MEM_DECOMMIT)
+        && !(kind == MEM_RELEASE && len != 0) {
+        // A failed free of a mapped view must not leave its old guard
+        // protections, but it is not an established private identity
+        // change. An invalid cross-allocation decommit must likewise
+        // not retire an adjacent texture/readback on a rejected call.
+        forget_freed_guards(at, len);
+    }
+    changing
+}
+
 #[cfg(test)]
 pub(crate) fn no_guard_notes(at: usize, len: usize) -> bool {
     let g = guards();
@@ -2918,22 +3020,29 @@ pub(crate) fn no_guard_notes(at: usize, len: usize) -> bool {
 
 /// The end of the allocation at `at`, if `inside` lies in it; else `at`.
 fn allocation_end(at: usize, inside: usize) -> usize {
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
-    let ask = |address: usize| {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let ask = |address: usize| -> Option<Option<usize>> {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
         let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
-        (n != 0 && info.AllocationBase as usize == at)
-            .then(|| (info.BaseAddress as usize).saturating_add(info.RegionSize))
+        if n != size_of_val(&info) { return None; }
+        if at == 0 || info.AllocationBase as usize != at
+            || !matches!(info.State, MEM_COMMIT | MEM_RESERVE) { return Some(None); }
+        Some(Some((info.BaseAddress as usize).checked_add(info.RegionSize)
+            .filter(|&end| end > address)?))
     };
     let mut end = at;
-    let mut next = ask(inside.max(at));
-    while let Some(to) = next {
-        end = to;
-        next = ask(to);
+    let mut address = inside.max(at);
+    for _ in 0..65536 {
+        match ask(address) {
+            Some(Some(to)) => { end = to; address = to; }
+            Some(None) => return end,
+            None => return at,
+        }
     }
-    end
+    // Do not turn a bounded, incomplete walk into an exact extent.
+    at
 }
 
 /// Tells what keeps track of what title memory shows; the guards, with no
@@ -3679,6 +3788,90 @@ mod tests {
                 VirtualFree((p + block * BLOCK) as *mut _, 0, MEM_RELEASE);
             }
         }
+    }
+
+    #[test]
+    fn cpu_b154_native_free_invalidates_exact_unguarded_readbacks_before_mutation() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE,
+            VirtualAlloc, VirtualFree,
+        };
+        // A single reservation with a reserved gap and two different
+        // committed runs. No real GPU device, queue or readback is made.
+        let raw = unsafe { VirtualAlloc(std::ptr::null(), 3 * BLOCK, MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!raw.is_null());
+        let at = raw as usize;
+        for offset in [0, 2 * BLOCK] {
+            assert_eq!(unsafe { VirtualAlloc((at + offset) as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE) } as usize, at + offset);
+        }
+        assert_eq!(native_free_span(at, 0, MEM_RELEASE), Some((at, 3 * BLOCK)));
+        assert_eq!(native_free_span(at, 0, MEM_DECOMMIT), Some((at, 3 * BLOCK)));
+        assert!(native_free_span(at + BLOCK, 0, MEM_RELEASE).is_none());
+        assert!(native_free_span(at, 1, MEM_RELEASE).is_none());
+        assert!(native_free_span(at + 2 * BLOCK, 2 * BLOCK, MEM_DECOMMIT).is_none());
+        assert!(native_free_span(usize::MAX, 2, MEM_DECOMMIT).is_none());
+        assert!(no_guard_notes(at, 3 * BLOCK));
+        let first = crate::texback::test_ticket_validity(15401, at, at + BLOCK);
+        let tail = crate::texback::test_ticket_validity(15402, at + 2 * BLOCK, at + 3 * BLOCK);
+        let adjacent = crate::texback::test_ticket_validity(15403, at + 3 * BLOCK, at + 4 * BLOCK);
+        let changing = title_memory_preparing_free(at + 2 * BLOCK, 2 * BLOCK, MEM_DECOMMIT);
+        assert!(first() && tail() && adjacent());
+        assert_eq!(unsafe { VirtualFree((at + 2 * BLOCK) as *mut _, 2 * BLOCK, MEM_DECOMMIT) }, 0);
+        drop(changing);
+        let changing = title_memory_preparing_free(at + 2 * BLOCK + 1, 1, MEM_DECOMMIT);
+        assert!(title_memory_reading_now().is_none());
+        assert!(first() && !tail() && adjacent());
+        assert_ne!(unsafe { VirtualFree((at + 2 * BLOCK + 1) as *mut _, 1, MEM_DECOMMIT) }, 0);
+        drop(changing);
+        assert!(title_memory_reading_now().is_some());
+        assert_eq!(unsafe { VirtualAlloc((at + 2 * BLOCK) as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE) } as usize, at + 2 * BLOCK);
+        let new_tail = crate::texback::test_ticket_validity(15404, at + 2 * BLOCK, at + 3 * BLOCK);
+        let changing = title_memory_preparing_free(at, 0, MEM_RELEASE);
+        assert!(!first() && !new_tail() && adjacent());
+        assert!(title_memory_reading_now().is_none());
+        assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
+        drop(changing);
+        assert!(no_guard_notes(at, 3 * BLOCK));
+        assert!(adjacent());
+    }
+
+    #[test]
+    fn cpu_b154_placeholder_restore_invalidates_only_committed_private_range() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, MEM_RESERVE_PLACEHOLDER,
+            MEM_REPLACE_PLACEHOLDER, MEM_PRESERVE_PLACEHOLDER, PAGE_NOACCESS,
+            PAGE_READWRITE, VirtualAlloc2, VirtualFree,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let process = unsafe { GetCurrentProcess() };
+        let size = 3 * BLOCK;
+        let raw = unsafe { VirtualAlloc2(process, std::ptr::null(), size,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0) };
+        assert!(!raw.is_null());
+        let at = raw as usize;
+        let restore = MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER;
+        assert!(native_free_span(at + BLOCK, BLOCK, restore).is_none());
+        assert_eq!(unsafe { VirtualAlloc2(process, raw, size,
+            MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE,
+            std::ptr::null_mut(), 0) }, raw);
+        let left = crate::texback::test_ticket_validity(15405, at, at + BLOCK);
+        let middle = crate::texback::test_ticket_validity(15406, at + BLOCK, at + 2 * BLOCK);
+        let right = crate::texback::test_ticket_validity(15407, at + 2 * BLOCK, at + size);
+        assert_eq!(native_free_span(at + BLOCK, BLOCK, restore), Some((at + BLOCK, BLOCK)));
+        let changing = title_memory_preparing_free(at + BLOCK, BLOCK, restore);
+        assert!(left() && !middle() && right());
+        assert_ne!(unsafe { VirtualFree((at + BLOCK) as *mut _, BLOCK, restore) }, 0);
+        drop(changing);
+        assert!(native_free_span(at + BLOCK, BLOCK, restore).is_none());
+        // The neighbors have independent identities after the split.
+        for (offset, expected) in [(0, BLOCK), (2 * BLOCK, BLOCK)] {
+            assert_eq!(native_free_span(at + offset, 0, MEM_RELEASE), Some((at + offset, expected)));
+            let changing = title_memory_preparing_free(at + offset, 0, MEM_RELEASE);
+            assert_ne!(unsafe { VirtualFree((at + offset) as *mut _, 0, MEM_RELEASE) }, 0);
+            drop(changing);
+        }
+        assert_ne!(unsafe { VirtualFree((at + BLOCK) as *mut _, 0, MEM_RELEASE) }, 0);
+        assert!(!left() && !right());
     }
 
     /// A write between another thread's asking about a range and the second

@@ -517,3 +517,45 @@ before its call returns. This is not global reservation of arbitrary OS
 or device-local allocations, nor a complete title physical-memory budget.
 CPU tests exercise overlapping reservations, cached sample invalidation,
 alignment, native refusal, and mandatory recovery under cooldown.
+
+### B154: native private release and source-identity retirement
+
+Reviewed pinned Hydra 60d36c72792e60643b6905947444af4ea98c0c58,
+GPLv3 root / GPL-3.0-or-later workspace, specifically its watch.rs
+native free, in-place retirement and GPU-readonly invalidation.
+Adapted the release lifecycle to our existing address-alias, readback,
+remap-journal and native section ownership. No GPU-only/raw CPU contract
+or speculative source-page removal is imported from Hydra.
+
+The title's standard VirtualFree and the opted-in current-process
+VirtualFreeEx/NtFreeVirtualMemory imports hold the existing mapping write
+lease across the actual native operation. For a proven private extent,
+a bounded VirtualQuery walk resolves a zero-size whole release/decommit
+or an exact host-page-rounded subrange, without depending on a guard
+record. It invalidates overlapping readback tickets, address aliases,
+write-combined claims and descriptor remap records, retires in-place
+lookups through existing ownership/fence mechanisms, and opens guards
+before the native mutation. Committed private replacement restored to a
+placeholder is handled; reservation-only splits/coalesces are not
+claimed as content release. Invalid/unproved requests retain only the
+conservative guard-opening fallback rather than retiring neighboring
+source identities. Native status and Win32 error outputs are preserved;
+the census no longer counts a rejected VirtualFree as a release. The
+NT path probes in/out pointers with the existing guarded native reads,
+then retains the mapping-before-private-ledger lock order. Remote and
+unknown process handles do not acquire current-process ownership.
+
+CPU validation covers actual private reservations with gaps, partial
+unaligned decommit, invalid cross-allocation decommit, whole release,
+placeholder restoration, neighboring readback tickets, and native
+Win32/NT results. Valid-looking frees may conservatively retire cached
+identities even if the OS subsequently rejects the call. Unobserved
+native providers, unusual mappings/AWE, concurrent unsynchronized raw
+caller pointer mutation, and complete runtime lock/performance parity
+remain unproved. No GPU tests or gate overrides.
+
+Native contract references:
+https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-virtualfree
+https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-virtualfreeex
+https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-virtualquery
+https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwfreevirtualmemory

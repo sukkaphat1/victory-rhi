@@ -334,6 +334,11 @@ fn note_commit_release(ok: i32, kind: u32) {
     }
 }
 
+pub(super) fn native_free_notification(kind: u32) -> bool {
+    use windows_sys::Win32::System::Memory::MEM_DECOMMIT;
+    matches!(kind, MEM_RELEASE | MEM_DECOMMIT) || kind == (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
+}
+
 /// Called after a native VM allocation, with its actual result. Do not
 /// infer host-wide commit pressure from address-space or parameter errors.
 pub(super) fn observe_native_allocation_result(at: *mut c_void) -> *mut c_void {
@@ -478,9 +483,19 @@ extern "system" fn alloc2(process: HANDLE, base: *const c_void, size: usize, kin
 }
 
 extern "system" fn free_ex(process: HANDLE, base: *mut c_void, size: usize, kind: u32) -> i32 {
-    let ok = private_free_in(&PRIVATE, process_scope(process, false), base as usize, size, kind,
+    let input_error = unsafe { GetLastError() };
+    let scope = process_scope(process, false);
+    // Native Ex is observational for remote/unknown handles. Only an
+    // established current-process mutation owns the GPU mapping lease.
+    let changing = (scope == ProcessScope::Current && native_free_notification(kind))
+        .then(|| victory_gpu::title_memory_preparing_free(base as usize, size, kind));
+    unsafe { SetLastError(input_error) };
+    let ok = private_free_in(&PRIVATE, scope, base as usize, size, kind,
         || unsafe { VirtualFreeEx(process, base, size, kind) });
+    let output_error = unsafe { GetLastError() };
     note_commit_release(ok, kind);
+    drop(changing);
+    unsafe { SetLastError(output_error) };
     ok
 }
 
@@ -759,6 +774,32 @@ fn cpu_b144_native_private_ex_and_alloc2_share_exact_owner_lifetime() {
     assert_eq!(ledger.lock().unwrap().sample(), Some((0, 0)));
     assert_ne!(unsafe { CloseHandle(limited) }, 0);
     assert_ne!(unsafe { CloseHandle(real) }, 0);
+}
+
+#[test]
+fn cpu_b154_native_free_ex_preserves_native_errors_and_scope() {
+    use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, PAGE_READWRITE};
+    let process = unsafe { GetCurrentProcess() };
+    let a = unsafe { VirtualAllocEx(process, std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    let b = unsafe { VirtualAllocEx(process, std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!a.is_null() && !b.is_null());
+    for (size, kind) in [(1, MEM_RELEASE), (1, MEM_DECOMMIT), (0, MEM_RELEASE)] {
+        unsafe { SetLastError(0x154) };
+        let expected = unsafe { VirtualFreeEx(process, a, size, kind) };
+        let expected_error = unsafe { GetLastError() };
+        unsafe { SetLastError(0x154) };
+        let actual = free_ex(process, b, size, kind);
+        let actual_error = unsafe { GetLastError() };
+        assert_eq!((actual, actual_error), (expected, expected_error));
+    }
+    // Unknown handle does not acquire the current-process write lease.
+    let _reading = victory_gpu::title_memory_reading();
+    unsafe { SetLastError(0x154) };
+    let expected = unsafe { VirtualFreeEx(std::ptr::null_mut(), a, 0, MEM_RELEASE) };
+    let expected_error = unsafe { GetLastError() };
+    unsafe { SetLastError(0x154) };
+    let actual = free_ex(std::ptr::null_mut(), a, 0, MEM_RELEASE);
+    assert_eq!((actual, unsafe { GetLastError() }), (expected, expected_error));
 }
 
 #[test]

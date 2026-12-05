@@ -147,6 +147,8 @@
                       "residency::tests::cpu_b148_native_commit_lifecycle_invalidates_inflight_and_cached_samples",
                       "residency::tests::cpu_b153_growth_reserves_actual_new_backing_across_allocators",
                       "residency::tests::cpu_b153_growth_refusal_preserves_required_policy_and_releases_charge",
+                      "watch::tests::cpu_b154_native_free_invalidates_exact_unguarded_readbacks_before_mutation",
+                      "watch::tests::cpu_b154_placeholder_restore_invalidates_only_committed_private_range",
                       "residency::tests::cpu_b145_native_commit_refusal_uses_monotonic_upload_cooldown",
                       "residency::tests::bake_and_lookahead_leave_room_for_live_game_allocations",
                       "residency::tests::either_constraint_enters_pressure_and_both_must_recover",
@@ -503,6 +505,9 @@
                      ],
         "tests":  [
                       "modules::xmem::title_memory::cpu_b116_owned_sections_count_commit_once_and_retain_until_last_owner",
+                      "modules::xmem::tests::cpu_b154_virtual_free_preserves_native_result_and_last_error",
+                      "modules::xmem::title_memory::cpu_b154_native_free_ex_preserves_native_errors_and_scope",
+                      "modules::xmem::title_memory::nt::cpu_b154_nt_free_preserves_outputs_and_native_thread_errors",
                       "modules::xmem::title_memory::cpu_b116_private_extent_counts_real_commit_not_repeated_requests",
                       "modules::xmem::title_memory::cpu_b121_existing_commit_never_claims_untracked_reservation",
                       "modules::xmem::title_memory::cpu_b121_sample_requires_both_ledgers_and_keeps_domains_separate",

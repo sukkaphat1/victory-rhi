@@ -207,9 +207,21 @@ fn cpu_b145_guest_commit_limit_forwarding_preserves_native_errors() {
 
 extern "system" fn free(process: HANDLE, base: *mut *mut c_void, size: *mut usize, kind: u32) -> i32 {
     let api = api().expect("registered native VM provider");
+    let input = ThreadErrors::capture(api);
+    let scope = process_scope(process, false);
+    // Never dereference raw native in/out slots to decide invalidation.
+    // Take the mapping lease before the private-ledger transaction, in
+    // the same lock order as the Win32 import.
+    let changing = (scope == ProcessScope::Current && native_free_notification(kind))
+        .then(|| probe_range(base, size)).flatten()
+        .map(|range| victory_gpu::title_memory_preparing_free(range.base, range.size, kind));
+    input.restore(api);
     let status = transaction(api, &PRIVATE, process, base, size, Operation::Free(kind),
         || unsafe { (api.free)(process, base, size, kind) });
+    let output = ThreadErrors::capture(api);
     if status >= 0 && kind & (MEM_RELEASE | MEM_DECOMMIT) != 0 { victory_gpu::note_host_commit_changed(); }
+    drop(changing);
+    output.restore(api);
     status
 }
 
@@ -342,6 +354,33 @@ fn cpu_b144_nt_private_roundtrip_preserves_native_outputs_and_errors() {
     assert!(transaction(api, &ledger, process, b, s, Operation::Free(MEM_RELEASE),
         || unsafe { (api.free)(process, b, s, MEM_RELEASE) }) >= 0);
     assert_eq!(ledger.lock().unwrap().sample(), Some((0, 0)));
+}
+
+#[test]
+fn cpu_b154_nt_free_preserves_outputs_and_native_thread_errors() {
+    use windows_sys::Win32::System::Memory::{VirtualAlloc, PAGE_READWRITE};
+    let api = api().unwrap();
+    let process = unsafe { GetCurrentProcess() };
+    let a = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    let b = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!a.is_null() && !b.is_null());
+    let errors = ThreadErrors { win32: 0x154, nt: 0xc000000du32 as i32 };
+    for (offset, size, kind) in [(4096, 0, MEM_RELEASE), (1, 1, MEM_DECOMMIT), (0, 0, MEM_RELEASE)] {
+        let mut left = a.wrapping_byte_add(offset);
+        let mut right = b.wrapping_byte_add(offset);
+        let mut left_size = size;
+        let mut right_size = size;
+        errors.restore(api);
+        let expected = unsafe { (api.free)(process, &raw mut left, &raw mut left_size, kind) };
+        let expected_errors = ThreadErrors::capture(api);
+        assert_eq!(expected >= 0, offset == 0 || kind == MEM_DECOMMIT);
+        errors.restore(api);
+        let actual = free(process, &raw mut right, &raw mut right_size, kind);
+        assert_eq!(ThreadErrors::capture(api), expected_errors);
+        assert_eq!(actual, expected);
+        assert_eq!(right_size, left_size);
+        assert_eq!(right as usize - b as usize, left as usize - a as usize);
+    }
 }
 
 #[test]

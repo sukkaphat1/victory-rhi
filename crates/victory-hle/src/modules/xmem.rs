@@ -3258,18 +3258,26 @@ extern "system" fn title_virtual_alloc(address: *const c_void, size: usize, kind
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
-    const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    let input_error = unsafe { GetLastError() };
     // A lazy view there is a view to the title (whose calls on it then fail
     // as they did), not the placeholder the host has.
     materialize_for(address as usize, size, Touch::TitleCall);
-    // Splitting and joining placeholders changes nothing they show.
-    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
-        victory_gpu::title_memory_freed(address as usize, size);
-    }
-    census::virtual_free(address as usize, size, kind);
+    // A committed private replacement restored to a placeholder does
+    // release data; pure reservation splitting/coalescing does not.
+    let changing = title_memory::native_free_notification(kind)
+        .then(|| victory_gpu::title_memory_preparing_free(address as usize, size, kind));
+    unsafe { SetLastError(input_error) };
     // SAFETY: the title's own arguments.
-    title_memory::private_free(address as usize, size, kind,
-        || unsafe { VirtualFree(address, size, kind) })
+    let result = title_memory::private_free(address as usize, size, kind,
+        || unsafe { VirtualFree(address, size, kind) });
+    let output_error = unsafe { GetLastError() };
+    // Do not report a rejected free as a released allocation. Keep the
+    // write lease across native mutation and accounting publication.
+    if result != 0 { census::virtual_free(address as usize, size, kind); }
+    drop(changing);
+    unsafe { SetLastError(output_error) };
+    result
 }
 
 /// The title's own `VirtualQuery`, while views are kept in the books alone
@@ -3358,6 +3366,24 @@ pub(crate) fn task_heap_module() -> Option<HleModule> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_b154_virtual_free_preserves_native_result_and_last_error() {
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+        use windows_sys::Win32::System::Memory::MEM_DECOMMIT;
+        let a = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let b = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!a.is_null() && !b.is_null());
+        for (size, kind) in [(1, MEM_RELEASE), (1, MEM_DECOMMIT), (0, MEM_RELEASE)] {
+            unsafe { SetLastError(0x154) };
+            let expected = unsafe { VirtualFree(a, size, kind) };
+            let expected_error = unsafe { GetLastError() };
+            unsafe { SetLastError(0x154) };
+            let actual = title_virtual_free(b, size, kind);
+            let actual_error = unsafe { GetLastError() };
+            assert_eq!((actual, actual_error), (expected, expected_error));
+        }
+    }
 
     fn query(address: *const c_void) -> BasicInformation {
         // SAFETY: plain data; zero is a valid value.
