@@ -823,3 +823,12 @@ consume the same sorted exact ranges, existing upload lifetime/pins and
 queue order remain. No new CPU mirror or GPU source data is retained.
 CPU regression proves identical allocation for joining, shared Arc
 identity, independent older snapshot and exact later-send filtering.
+
+B166 frozen send now retains a proven committed-page interval under
+one continuous private mirror access pin, avoiding repeated page ledger
+queries for separate dirty dwords in the same page. Only exact touched
+page ranges are ensured; holes remain uncommitted. Backwards ranges
+establish their own commitment proof. Required recommit failure retains
+the existing bounded reclaim/retry policy; no source bytes are omitted.
+CPU fixture uses actual Windows reservation, decommit and recommit to
+verify historical contents, exact touched page count and gap exclusion.

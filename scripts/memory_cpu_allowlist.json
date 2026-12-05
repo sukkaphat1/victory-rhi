@@ -222,6 +222,7 @@
                       "shadow::cpu_b165_cold_mirror_budget_and_sparse_scan_preserve_exact_contents",
                       "shadow::cpu_b165_landing_skip_union_matches_exact_per_piece_ranges",
                       "shadow::cpu_b166_dirty_send_shares_immutable_ranges_and_retains_exact_history",
+                      "shadow::cpu_b166_frozen_send_recommits_each_touched_page_once_without_holes",
                       "shadow::cpu_b94_hydra_window_policy_scales_with_budget_without_extending_ram_retention",
                       "shadow::cpu_b94_hydra_window_reclamation_excludes_every_unproved_source_or_owner",
                       "shadow::cpu_b99_private_card_backing_requires_immutable_send_and_no_gpu_checker",

@@ -1313,6 +1313,74 @@ fn required_cpu_access(mut ensure: impl FnMut() -> bool, reclaim: impl FnOnce() 
     ensure() || (reclaim() != 0 && ensure())
 }
 
+/// A frozen send may name many separate dirty dwords in a single
+/// committed page. Under one continuous access pin, the last successfully
+/// ensured contiguous page range cannot disappear. Avoid repeated page
+/// ledger locks for those bytes, without recommitting intervening holes.
+fn ensure_send_pages(size: usize, ranges: &[(usize, usize)],
+    mut ensure: impl FnMut(usize, usize) -> bool) -> bool {
+    let mut known = (0, 0);
+    for &(a, b) in ranges {
+        if a > b || b > size { return false; }
+        if a == b { continue; }
+        let first = a & !(KERNEL_PAGE - 1);
+        let Some(end) = b.checked_next_multiple_of(KERNEL_PAGE).filter(|&end| end <= size)
+            else { return false; };
+        // A gap or a backwards range establishes a new proof only after
+        // its own ensure succeeds. Never infer commitment from a later
+        // address alone.
+        let (begin, missing) = if first >= known.0 && first < known.1 {
+            (known.0, known.1)
+        } else { (first, first) };
+        if end <= missing { continue; }
+        if !ensure(missing, end - missing) { return false; }
+        known = (begin, end);
+    }
+    true
+}
+
+#[test]
+fn cpu_b166_frozen_send_recommits_each_touched_page_once_without_holes() {
+    let before = private_card_cpu_bytes();
+    let page = KERNEL_PAGE;
+    {
+        let cpu = PrivateCardCpu::allocate_with_policy((4 * page) as u64, true, true, false).unwrap();
+        let pin = cpu.pin().unwrap();
+        for (i, word) in [(0, 0x13579bdf), (3, 0x2468ace0)] {
+            assert!(cpu.ensure(i * page, page));
+            unsafe {
+                std::slice::from_raw_parts_mut(cpu.data().add(i * page).cast::<u32>(), page / 4)
+                    .fill(word);
+            }
+        }
+        drop(pin);
+        let now = cpu.last_access.load(Ordering::Relaxed) + 6000;
+        assert_eq!(cpu.reclaim_cold(now, 4, 4), (4, 2));
+        let _pin = cpu.pin().unwrap();
+        let mut calls = Vec::new();
+        assert!(ensure_send_pages(4 * page,
+            &[(0, 4), (32, 40), (page - 4, page + 4),
+              (page + 8, page + 12), (3 * page + 12, 3 * page + 16)],
+            |at, len| { calls.push((at, len)); cpu.ensure(at, len) }));
+        assert_eq!(calls, [(0, page), (page, page), (3 * page, page)]);
+        assert_eq!(cpu.committed.load(Ordering::Acquire), 3 * page);
+        for (i, word) in [(0, 0x13579bdf), (1, 0), (3, 0x2468ace0)] {
+            assert!(unsafe {
+                std::slice::from_raw_parts(cpu.data().add(i * page).cast::<u32>(), page / 4)
+            }.iter().all(|&actual| actual == word));
+        }
+        calls.clear();
+        assert!(ensure_send_pages(4 * page, &[(3 * page, 3 * page + 4), (0, 4)],
+            |at, len| { calls.push((at, len)); true }));
+        assert_eq!(calls, [(3 * page, page), (0, page)]);
+        assert!(!ensure_send_pages(4 * page, &[(0, 4), (page, page + 4)],
+            |_, _| false));
+        assert!(!ensure_send_pages(4 * page, &[(4 * page, 4 * page + 4)],
+            |_, _| panic!("invalid range cannot commit")));
+    }
+    assert_eq!(private_card_cpu_bytes(), before);
+}
+
 #[test]
 fn cpu_b105_required_cpu_commit_retries_only_after_real_reclamation() {
     use std::cell::Cell;
@@ -5766,10 +5834,9 @@ impl Shadow {
     pub(crate) fn card_data(&self, ranges: &[(usize, usize)]) -> CpuAccess<'_> {
         let pin = if let Some(Card { staging: CardCpu::Private(cpu), .. }) = &self.card {
             let pin = cpu.pin();
-            for &(a, b) in ranges {
-                if !required_cpu_access(|| cpu.ensure(a, b - a), sweep_cold_private_cpu) {
-                    crate::host::fail(format_args!("required CPU mirror send commitment failed at {a:#x}..{b:#x}"));
-                }
+            if !ensure_send_pages(cpu.size, ranges, |at, len|
+                required_cpu_access(|| cpu.ensure(at, len), sweep_cold_private_cpu)) {
+                crate::host::fail(format_args!("required CPU mirror send commitment failed"));
             }
             pin
         } else { None };
