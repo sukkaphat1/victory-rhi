@@ -2013,9 +2013,6 @@ pub(crate) struct HostTexture {
     /// A late required ordinary consumer has requested recovery. Keep
     /// the private generation through failed allocation/source attempts.
     single_native_fallback_requested: std::sync::atomic::AtomicBool,
-    /// An issued same-native restore did not establish its completion.
-    /// Do not reinterpret a quarantined flight as a recoverable miss.
-    single_native_restore_uncertain: std::sync::atomic::AtomicBool,
     /// A newly recreated ordinary generation must finish its required
     /// recovery before a raw reader receives an untracked native borrow.
     single_native_recovery: bool,
@@ -2967,8 +2964,7 @@ fn make_ordinary_fallback(r: &Resource, single_native: bool) -> Option<Made> {
 
 #[cfg(windows)]
 fn single_native_fallback_permitted(copy: &HostTexture) -> bool {
-    !copy.single_native_restore_uncertain.load(std::sync::atomic::Ordering::Acquire)
-        && copy.tiled.as_ref().is_some_and(|tiled| tiled.permits_ordinary_recovery())
+    copy.tiled.as_ref().is_some_and(|tiled| tiled.permits_ordinary_recovery())
 }
 
 /// Finish a one-way ordinary recovery only after its exact initialization
@@ -3276,9 +3272,9 @@ fn cpu_b89_single_native_coverage_accepts_only_complete_requested_groups() {
 fn single_native_owner_ready(copy: &HostTexture) -> bool {
     use std::sync::atomic::Ordering::Acquire;
     SINGLE_NATIVE_ADMISSION && copy.single_native_private
-        && copy.sparse_fallback_serial.is_none() && copy.tiled.is_some()
+        && copy.sparse_fallback_serial.is_none()
+        && copy.tiled.as_ref().is_some_and(|tiled| !tiled.restore_uncertain())
         && copy.sparse_source.is_some() && !copy.raw_exposed.load(Acquire)
-        && !copy.single_native_restore_uncertain.load(Acquire)
         && copy.base == 0 && !copy.pooled && copy.flags() & 0xf == 0
         && !copy.host_written.load(Acquire)
         && copy.ahead.load(Acquire) == crate::texture::ahead::DONE
@@ -3963,14 +3959,10 @@ fn sparse_worker(receiver: SparseQueueOwner) {
             let coverage = if status == InitialStatus::Complete {
                 sparse_work_publish(&work, candidate)
             } else {
-                if candidate.single_native
-                    && let ResidencyFlight::Restore(flight) = &candidate.flight
-                    && let Some(copy) = existing_sparse_copy(work.identity.resource())
-                    && flight.matches_copy(&copy)
-                {
-                    copy.single_native_restore_uncertain.store(true,
-                        std::sync::atomic::Ordering::Release);
-                }
+                // The restore flight owns the exact mutation exclusion.
+                // Drop quarantines pending work and permanently invalidates
+                // failed signals. A bounded timeout alone must not poison
+                // a generation whose exact chain later completes.
                 drop(candidate);
                 None
             };
@@ -4373,8 +4365,7 @@ fn exact_single_native_pending(r: &Resource, serial: u64) -> bool {
 #[cfg(windows)]
 fn require_private_restore_certain(copy: &HostTexture) {
     if copy.single_native_private
-        && (copy.single_native_restore_uncertain.load(std::sync::atomic::Ordering::Acquire)
-            || copy.tiled.as_ref().is_some_and(|tiled| tiled.restore_uncertain()))
+        && copy.tiled.as_ref().is_none_or(|tiled| tiled.restore_uncertain())
     {
         crate::host::fail(format_args!(
             "sole-native restore has unproved completion (serial {})", copy.serial));
@@ -5878,7 +5869,7 @@ fn issue_required_self_relief(this: This, target: &std::sync::Arc<HostTexture>,
     let Some(tiled) = &target.tiled else { return Refused; };
     if requested == 0 || requested & !tiled.every_level() != 0
         || remaining == 0 { return Refused; }
-    if target.single_native_restore_uncertain.load(Acquire) || tiled.restore_uncertain() {
+    if tiled.restore_uncertain() {
         return Uncertain;
     }
     if !single_native_refresh_owner(this, target)
@@ -5890,7 +5881,7 @@ fn issue_required_self_relief(this: This, target: &std::sync::Arc<HostTexture>,
     let Ok(made) = r.host.made.try_lock() else { return Refused; };
     let Ok(ordinary) = r.host.ordinary.try_lock() else { return Refused; };
     let Ok(claim) = r.host.sparse_demand.try_lock() else { return Refused; };
-    if target.single_native_restore_uncertain.load(Acquire) || tiled.restore_uncertain() {
+    if tiled.restore_uncertain() {
         return Uncertain;
     }
     if !self_pressure_eligible(made.as_ref().is_some_and(|(current, twin)|
@@ -6053,7 +6044,7 @@ fn relieve_required_pressure_inner(resource: This, target: &std::sync::Arc<HostT
     let Some(_identity) = pin_texture_identity_live(resource) else { return Refused; };
     let exclude_serial = target.serial;
     let Some(tiled) = &target.tiled else { return Refused; };
-    if target.single_native_restore_uncertain.load(Acquire) || tiled.restore_uncertain() {
+    if tiled.restore_uncertain() {
         return Uncertain;
     }
     if requested.is_some_and(|mask| mask & !tiled.every_level() != 0) || !single_native_refresh_owner(resource, target)
@@ -6392,7 +6383,6 @@ impl HostTexture {
             sparse_fallback_serial: None,
             single_native_private: false,
             single_native_fallback_requested: std::sync::atomic::AtomicBool::new(false),
-            single_native_restore_uncertain: std::sync::atomic::AtomicBool::new(false),
             single_native_recovery: false,
             raw_exposed: std::sync::atomic::AtomicBool::new(false),
             sparse_source: None,
@@ -6431,7 +6421,6 @@ impl HostTexture {
             sparse_fallback_serial: None,
             single_native_private: false,
             single_native_fallback_requested: std::sync::atomic::AtomicBool::new(false),
-            single_native_restore_uncertain: std::sync::atomic::AtomicBool::new(false),
             single_native_recovery: false,
             raw_exposed: std::sync::atomic::AtomicBool::new(false),
             sparse_source: None,

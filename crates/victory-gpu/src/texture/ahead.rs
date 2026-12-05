@@ -779,7 +779,7 @@ impl InitialSparse {
 
     fn finish_inner(mut self, resource: This, origin: Option<ReplacementOrigin>) -> Option<HostTexture> {
         if self.status() != InitialStatus::Complete { return None; }
-        let mut flight = self.flight.take()?;
+        let flight = self.flight.as_ref()?;
         if flight.origin != origin || flight.resource != resource as usize { return None; }
         let all = super::mip_mask(flight.staging.mips as usize)?;
         let ordinary = flight.copy.tiled.is_none();
@@ -789,6 +789,11 @@ impl InitialSparse {
             (flight.digest, flight.raw_digest), actual, same) {
             return None;
         }
+        // Source capture can take time. Keep the flight in its owning
+        // wrapper until a fresh exact queue receipt is observed; a failed
+        // or removed device must follow its normal quarantine path.
+        if self.status() != InitialStatus::Complete { return None; }
+        let mut flight = self.flight.take()?;
         if let Some(tiled) = &flight.copy.tiled {
             if !tiled.accept_private_snapshot_levels(flight.coverage, flight.digest,
                 flight.levels.take(), &flight.fence, 1) { return None; }
@@ -821,7 +826,9 @@ impl Drop for InitialSparse {
         if let Some(mut flight) = self.flight.take() {
             // A failed signal, device removal or pending fence is not
             // proof of completion. Transfer every actual owner together.
-            if fence_state(flight.retirement_seen(), 1) != FenceState::Complete {
+            let seen = flight.retirement_seen();
+            if seen == u64::MAX { INITIAL_DISABLED.store(true, Release); }
+            if seen != 1 {
                 flight.quarantine.take().expect("preissued quarantine slot").park(flight);
             }
         }
@@ -843,7 +850,7 @@ fn collect_initial_quarantine() {
         // Preserve the exact copied-byte proof, not a claim that the
         // guest still contains those bytes. Future readers independently
         // revalidate backing, requested source ranges and current owner.
-        flight.record_completed_contents();
+        flight.record_completed_contents(1);
     }
 }
 
@@ -999,6 +1006,7 @@ struct RestoreFlight {
     handoff: Option<RestoreCopyHandoff>,
     fence: ID3D12Fence,
     signalled: bool,
+    restored_state: u32,
     began: std::time::Instant,
 }
 
@@ -1019,20 +1027,46 @@ impl RestoreFlight {
         private_retirement_seen(self.signalled, self.completion_seen())
     }
 
-    fn record_completed_contents(&mut self) -> bool {
-        if !restored_contents_complete(self.signalled, self.completion_seen(),
+    fn record_completed_contents(&mut self, seen: u64) -> bool {
+        if !restored_contents_complete(self.signalled, seen,
             self.copy.host_written.load(Acquire))
+            || !restore_state_matches(self.restored_state, self.copy.state.load(Acquire))
             || !self.permit.finish(self.digest, self.levels.take(), self.copied, &self.fence, 1) {
+            // The queue receipt alone is insufficient to establish
+            // restored contents. A contradictory state/coverage proof
+            // must not release the permit as an ordinary refusal.
+            self.permit.quarantine_transfer(true);
+            INITIAL_DISABLED.store(true, Release);
             return false;
         }
         COMPLETED_UPLOAD_BYTES.fetch_add(self.plan.bytes, Relaxed);
         self.plan.traffic().publish(&COMPLETED_UPLOAD_PAYLOAD);
         true
     }
+
+    /// Consume an issued flight only after an exact completion receipt.
+    /// A timeout is not a permanent identity failure; keep the exclusive
+    /// permit in quarantine until the collector lands this same chain.
+    fn retire(mut self) -> Option<u32> {
+        let seen = self.retirement_seen();
+        if seen != 1 {
+            let failed = !self.signalled || seen == u64::MAX;
+            if failed { INITIAL_DISABLED.store(true, Release); }
+            self.permit.quarantine_transfer(failed);
+            self.quarantine.take().expect("preissued quarantine slot").park(self);
+            return None;
+        }
+        let coverage = self.permit.coverage();
+        self.record_completed_contents(seen).then_some(coverage)
+    }
 }
 
 fn restored_contents_complete(signalled: bool, seen: u64, written: bool) -> bool {
-    signalled && !written && fence_state(seen, 1) == FenceState::Complete
+    signalled && !written && seen == 1
+}
+
+fn restore_state_matches(expected: u32, actual: u32) -> bool {
+    expected == actual && restore_state(expected).is_some()
 }
 
 #[test]
@@ -1040,8 +1074,13 @@ fn cpu_b87_restore_retains_only_exact_completed_native_contents() {
     assert!(restored_contents_complete(true, 1, false));
     assert!(!restored_contents_complete(false, 1, false));
     assert!(!restored_contents_complete(true, 0, false));
+    assert!(!restored_contents_complete(true, 2, false));
     assert!(!restored_contents_complete(true, u64::MAX, false));
     assert!(!restored_contents_complete(true, 1, true));
+    assert!(restore_state_matches(0xc0, 0xc0));
+    assert!(restore_state_matches(0, 0));
+    assert!(!restore_state_matches(0xc0, 0));
+    assert!(!restore_state_matches(0x400, 0x400));
     // Source-currentness is separate from proof of physical contents.
     // A stale source never becomes a current sparse read by completing
     // an upload, but the exact copied bytes are reusable on a later
@@ -1119,7 +1158,9 @@ impl RequiredRestoreAttempt {
             // Land the actual copied bytes first. The exact requested
             // source check below is sufficient for a mandatory reader;
             // do not reread the whole texture just to discard its result.
-            let _ = flight.land_native(resource);
+            if flight.land_native(resource).is_none() {
+                return (Uncertain, false, false);
+            }
         }
         if copy.tiled.as_ref().is_some_and(|tiled| tiled.restore_uncertain()) {
             return (Uncertain, false, false);
@@ -1461,7 +1502,7 @@ impl InPlaceRestore {
         let mut flight = RestoreFlight { copy, permit, plan, digest, levels, copied, resource: resource as usize,
             _charge: charge, _source: source, _source_piece: source_piece, quarantine: Some(quarantine),
             _command: command, _queue: queue.clone(), handoff, fence,
-            signalled: false, began: std::time::Instant::now() };
+            signalled: false, restored_state: state.0 as u32, began: std::time::Instant::now() };
         flight.signalled = if let Some(handoff) = &flight.handoff {
             send_restore_copy(|step| unsafe {
                 let target = match restore_queue_role(step, BATCH_SUBMISSION_RESTORE) {
@@ -1631,16 +1672,14 @@ impl InPlaceRestore {
     /// Record physical contents from the completed immutable transfer.
     /// This alone never authorizes a source-current descriptor.
     fn land_native(mut self, resource: This) -> Option<u32> {
-        if self.status() != InitialStatus::Complete { return None; }
-        let mut flight = self.flight.take()?;
+        let flight = self.flight.take()?;
         let exact = resource as usize == flight.resource;
-        let completed = flight.record_completed_contents();
-        (exact && completed).then_some(flight.permit.coverage())
+        flight.retire().filter(|_| exact)
     }
 
     pub(crate) fn finish(mut self, resource: This) -> Option<u32> {
         if self.status() != InitialStatus::Complete { return None; }
-        let mut flight = self.flight.take()?;
+        let flight = self.flight.as_ref()?;
         let current = resource as usize == flight.resource
             && flight.copy.sparse_source.as_ref().is_some_and(|staging| {
                 flight.copy.tiled.as_ref().is_some_and(|tiled| {
@@ -1652,25 +1691,14 @@ impl InPlaceRestore {
         // Record what the completed GPU operation actually copied even
         // if the source changed in flight. No caller can sample it solely
         // from this proof: current source and range checks are mandatory.
-        let completed = flight.record_completed_contents();
-        (current && completed).then_some(flight.permit.coverage())
+        self.flight.take()?.retire().filter(|_| current)
     }
 }
 
 impl Drop for InPlaceRestore {
     fn drop(&mut self) {
-        if let Some(mut flight) = self.flight.take() {
-            let seen = flight.retirement_seen();
-            let failed = !flight.signalled || seen == u64::MAX;
-            if failed {
-                INITIAL_DISABLED.store(true, Release);
-            }
-            if fence_state(seen, 1) != FenceState::Complete {
-                flight.permit.quarantine_transfer(failed);
-                flight.quarantine.take().expect("preissued quarantine slot").park(flight);
-            } else {
-                flight.record_completed_contents();
-            }
+        if let Some(flight) = self.flight.take() {
+            let _ = flight.retire();
         }
     }
 }

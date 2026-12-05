@@ -2643,7 +2643,7 @@ impl RestorePermit {
             || all & !self.owner.without_locked(&given, all) != self.coverage
             || copied == 0 || copied & !self.coverage != 0
             || copied != self.copy_mask(digest, levels.as_deref())
-            || !mapping_landed(unsafe { fence.GetCompletedValue() }, after) {
+            || after != 1 || unsafe { fence.GetCompletedValue() } != 1 {
             return false;
         }
         given.upload_fence = Some(fence.clone());
@@ -3591,7 +3591,7 @@ impl Tiled {
             || given.pins.mask() != 0 || given.pending_pins.mask() != 0 || self.card.load(Ordering::Relaxed) != 0
             || self.claimed.load(Ordering::Relaxed) != 0 || self.held.load(Ordering::Relaxed) != 0
             || all & !self.without_locked(&given, all) != held
-            || !mapping_landed(unsafe { fence.GetCompletedValue() }, after)
+            || after != 1 || unsafe { fence.GetCompletedValue() } != 1
         {
             return false;
         }
