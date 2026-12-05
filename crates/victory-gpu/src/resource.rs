@@ -2971,6 +2971,25 @@ fn single_native_fallback_permitted(copy: &HostTexture) -> bool {
         && copy.tiled.as_ref().is_some_and(|tiled| tiled.permits_ordinary_recovery())
 }
 
+/// Finish a one-way ordinary recovery only after its exact initialization
+/// has landed and the old private native identity is no longer borrowed.
+/// Caller holds both generation locks; extra local clones are explicit.
+#[cfg(windows)]
+fn recovered_ordinary_pair(this: This, old: &Made, new: &Made, extra: usize, finished: u64) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    let (sparse, twin) = old;
+    let (ordinary, ordinary_twin) = new;
+    SINGLE_NATIVE_ADMISSION && twin.is_none() && ordinary_twin.is_none()
+        && sparse.single_native_private && sparse.single_native_fallback_requested.load(Acquire)
+        && sparse.serial != ordinary.serial && !sparse.raw_exposed.load(Acquire)
+        && !sparse.host_written.load(Acquire) && !has_alias_target(this)
+        && single_native_fallback_permitted(sparse)
+        && ordinary_fallback_ready(ordinary) && ordinary.snapshot_after.load(Acquire) <= finished
+        && std::sync::Arc::strong_count(sparse) == 1 + extra
+        && crate::host::references(&sparse.texture) == 1
+        && sparse.tiled.as_ref().is_some_and(|tiled| std::sync::Arc::strong_count(tiled) == 2)
+}
+
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OrdinaryFallbackFailure {
@@ -4013,14 +4032,9 @@ fn hosted_candidate_mode(this: This, make: bool, access: TextureAccess) -> Optio
                     // ordinary allocation and initialization. Only once
                     // recovery has landed and no private native consumer
                     // remains may the exact ordinary owner replace it.
-                    if current.0.single_native_private && ordinary_fallback_ready(&fallback.0)
-                        && fallback.0.snapshot_after.load(std::sync::atomic::Ordering::Acquire)
-                            <= crate::host::submissions().1
-                        && std::sync::Arc::strong_count(&current.0) == 2
-                        && crate::host::references(&current.0.texture) == 1
-                        && current.0.tiled.as_ref().is_some_and(|tiled| std::sync::Arc::strong_count(tiled) == 2)
-                    {
-                        let retired = promote_ordinary(&mut made, &mut ordinary, |_, _| Some(()));
+                    if current.0.single_native_private {
+                        let retired = promote_ordinary(&mut made, &mut ordinary, |old, new|
+                            recovered_ordinary_pair(this, old, new, 1, crate::host::submissions().1).then_some(()));
                         drop(ordinary);
                         drop(made);
                         drop(current);
@@ -5362,6 +5376,10 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
+    // Recovery publication is not idle eviction. A texture may be hot,
+    // or never requested again after the last sparse recording releases
+    // its pin. Neither case should keep two native generations forever.
+    finish_ordinary_recoveries();
     const IDLE_FRAMES: u64 = 4;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
@@ -5534,6 +5552,49 @@ pub(crate) fn let_go_idle() {
                 first.unwrap_or(0)
             )
         });
+    }
+}
+
+/// Bounded completion-driven recovery of private/ordinary pairs. Never
+/// evict the replacement or claim memory credit before native retirement.
+/// Registry membership pins the guest object; all destruction is outside
+/// the registry and generation locks.
+#[cfg(windows)]
+fn finish_ordinary_recoveries() {
+    use std::sync::atomic::{AtomicUsize, Ordering::{Acquire, Relaxed}};
+    if !SINGLE_NATIVE_ADMISSION { return; }
+    const SCAN: usize = 512;
+    const LIMIT: usize = 8;
+    static FROM: AtomicUsize = AtomicUsize::new(0);
+    let Ok(all) = TEXTURES.try_lock() else { return; };
+    let mut candidates: [Option<TextureIdentityPin>; LIMIT] = std::array::from_fn(|_| None);
+    let mut count = 0;
+    let mut next = FROM.load(Relaxed);
+    for &at in all.range(next..).take(SCAN) {
+        next = at.saturating_add(1);
+        let r = unsafe { &*(at as *const Resource) };
+        let Ok(made) = r.host.made.try_lock() else { continue; };
+        if made.as_ref().is_some_and(|(old, _)| old.single_native_private
+            && old.single_native_fallback_requested.load(Acquire))
+            && unsafe { object::try_add_live_ref(at as This) } {
+            candidates[count] = Some(TextureIdentityPin(at));
+            count += 1;
+            if count == LIMIT { break; }
+        }
+    }
+    if all.range(next..).next().is_none() { next = 0; }
+    FROM.store(next, Relaxed);
+    drop(all);
+    for pin in candidates.into_iter().flatten() {
+        let this = pin.resource();
+        let r = resource(this);
+        let Ok(mut made) = r.host.made.try_lock() else { continue; };
+        let Ok(mut ordinary) = r.host.ordinary.try_lock() else { continue; };
+        let retired = promote_ordinary(&mut made, &mut ordinary, |old, new|
+            recovered_ordinary_pair(this, old, new, 0, crate::host::submissions().1).then_some(()));
+        drop(ordinary);
+        drop(made);
+        if let Some((retired, ())) = retired { crate::host::retire(retired); }
     }
 }
 

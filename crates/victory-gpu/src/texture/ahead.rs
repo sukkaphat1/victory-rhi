@@ -120,11 +120,17 @@ impl<T> FlightQuarantine<T> {
         self.pending.push(flight);
     }
     fn landed<const N: usize>(&mut self, mut seen: impl FnMut(&T) -> u64) -> [Option<T>; N] {
+        self.landed_exact(|flight| (seen(flight), 1))
+    }
+    fn landed_exact<const N: usize>(&mut self, mut fence: impl FnMut(&T) -> (u64, u64)) -> [Option<T>; N] {
         let mut complete = std::array::from_fn(|_| None);
         let mut at = 0;
         for slot in &mut complete {
-            while at < self.pending.len()
-                && fence_state(seen(&self.pending[at]), 1) != FenceState::Complete { at += 1; }
+            while at < self.pending.len() {
+                let (seen, wanted) = fence(&self.pending[at]);
+                if fence_state(seen, wanted) == FenceState::Complete { break; }
+                at += 1;
+            }
             if at == self.pending.len() { break; }
             *slot = Some(self.pending.swap_remove(at));
         }
@@ -2088,7 +2094,7 @@ pub(crate) fn send(job: &Arc<Job>) {
     let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
     if DISABLED.load(Acquire) || job.copy.ahead.load(Acquire) != PENDING {
         drop(queue);
-        reject(vec![job.clone()]);
+        reject(std::slice::from_ref(&job));
     } else {
         queue.push_back(job.clone());
         QUEUE.1.notify_one();
@@ -2272,13 +2278,13 @@ pub(crate) fn listed(copy: &HostTexture) -> bool {
 
 fn stop_admissions() {
     DISABLED.store(true, Release);
-    let queued = {
+    let mut queued = {
         let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
-        let queued = queue.drain(..).collect();
+        let queued = std::mem::take(&mut *queue);
         QUEUE.1.notify_all();
         queued
     };
-    reject(queued);
+    reject(queued.make_contiguous());
 }
 
 /// The copy queue and its threads, made on first use.
@@ -2358,22 +2364,7 @@ struct Quarantined {
     value: u64,
 }
 
-static QUARANTINE: Mutex<Vec<Quarantined>> = Mutex::new(Vec::new());
-static QUARANTINED: AtomicBool = AtomicBool::new(false);
-
-fn take_completed<T>(pending: &mut Vec<T>, mut fence: impl FnMut(&T) -> (u64, u64)) -> Vec<T> {
-    let mut complete = Vec::new();
-    let mut i = 0;
-    while i < pending.len() {
-        let (seen, wanted) = fence(&pending[i]);
-        if fence_state(seen, wanted) == FenceState::Complete {
-            complete.push(pending.swap_remove(i));
-        } else {
-            i += 1;
-        }
-    }
-    complete
-}
+static QUARANTINE: Mutex<FlightQuarantine<Quarantined>> = Mutex::new(FlightQuarantine::new());
 
 /// Called by the ordinary renderer's sweep, even if the worker was disabled
 /// or no further ahead jobs can be admitted. A removed device is not a
@@ -2381,16 +2372,13 @@ fn take_completed<T>(pending: &mut Vec<T>, mut fence: impl FnMut(&T) -> (u64, u6
 /// Release may acquire resource/descriptor registry locks.
 pub(crate) fn collect_quarantine() {
     collect_initial_quarantine();
-    if !QUARANTINED.load(Acquire) { return; }
     let completed = {
         let mut pending = QUARANTINE.lock().unwrap_or_else(|e| e.into_inner());
-        let completed = take_completed(&mut pending, |entry| {
+        pending.landed_exact::<8>(|entry| {
             (unsafe { entry.worker.fence.GetCompletedValue() }, entry.value)
-        });
-        QUARANTINED.store(!pending.is_empty(), Release);
-        completed
+        })
     };
-    for entry in completed {
+    for entry in completed.into_iter().flatten() {
         let charge = entry.jobs.iter().map(|job| job.charge).sum::<u64>();
         // Destroy the closed command list/allocator and their job owners
         // only after the exact fence has landed. Their ABANDONED states
@@ -2416,9 +2404,13 @@ impl Worker {
     }
 
     fn work(self) {
-        let mut value = 0;
+        let mut value = 0u64;
         loop {
             let mut jobs = Vec::new();
+            if jobs.try_reserve_exact(BATCH.1).is_err() {
+                stop_admissions();
+                return;
+            }
             {
                 let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
                 while queue.is_empty() && !DISABLED.load(Acquire) {
@@ -2435,27 +2427,40 @@ impl Worker {
                     jobs.push(job);
                 }
             }
-            let (valid, invalid): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|job| {
-                job.copy.ahead.load(Acquire) == PENDING
+            jobs.retain(|job| {
+                let valid = job.copy.ahead.load(Acquire) == PENDING
                     && job.staging.initial_source_current(job.resource as This)
-                    && job.staging.refresh_ahead()
+                    && job.staging.refresh_ahead();
+                if !valid { reject(std::slice::from_ref(job)); }
+                valid
             });
-            reject(invalid);
-            let jobs = valid;
             if jobs.is_empty() {
                 continue;
             }
             if DISABLED.load(Acquire) {
-                reject(jobs);
+                reject(&jobs);
                 return;
             }
-            value += 1;
+            // All owners must fit in the failure-retention pool before a
+            // copy can be issued. In particular, never allocate its slot
+            // while handling an uncertain Signal or device removal.
+            let Some(quarantine) = QuarantineSlot::reserve(&QUARANTINE) else {
+                stop_admissions();
+                reject(&jobs);
+                return;
+            };
+            let Some(next) = value.checked_add(1u64).filter(|v| *v != u64::MAX) else {
+                stop_admissions();
+                reject(&jobs);
+                return;
+            };
+            value = next;
             match self.copy(&jobs, value) {
                 Ok(()) => finish(jobs),
                 Err(CopyFailure::BeforeSubmit(error)) => {
                     tracing::warn!(%error, "uploads ahead refused before submission");
                     stop_admissions();
-                    reject(jobs);
+                    reject(&jobs);
                     return;
                 }
                 Err(CopyFailure::Uncertain(error)) => {
@@ -2466,9 +2471,7 @@ impl Worker {
                         set_callbacks(job, false);
                     }
                     retire(&jobs, false);
-                    let mut pending = QUARANTINE.lock().unwrap_or_else(|e| e.into_inner());
-                    pending.push(Quarantined { worker: self, jobs, value });
-                    QUARANTINED.store(true, Release);
+                    quarantine.park(Quarantined { worker: self, jobs, value });
                     return;
                 }
             }
@@ -2516,8 +2519,8 @@ impl Job {
 
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>) {
-    let mut publishable = Vec::with_capacity(jobs.len());
-    for job in &jobs {
+    let mut publishable = [false; BATCH.1];
+    for (job, publish) in jobs.iter().zip(&mut publishable) {
         COMPLETED_UPLOAD_BYTES.fetch_add(job.staging.bytes, Relaxed);
         job.staging.full_upload_traffic().publish(&COMPLETED_UPLOAD_PAYLOAD);
         job.staging.uploaded.store(true, Relaxed);
@@ -2548,7 +2551,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
         if !published {
             set_callbacks(job, false);
         }
-        publishable.push(published);
+        *publish = published;
     }
     for (job, published) in jobs.iter().zip(publishable) {
         let us = job.asked.elapsed().as_micros() as u64;
@@ -2580,12 +2583,12 @@ fn set_callbacks(job: &Job, success: bool) {
     complete_callbacks(&job.then, success);
 }
 
-fn reject(jobs: Vec<Arc<Job>>) {
-    for job in &jobs {
+fn reject(jobs: &[Arc<Job>]) {
+    for job in jobs {
         refuse(&job.copy.ahead);
         set_callbacks(job, false);
     }
-    retire(&jobs, true);
+    retire(jobs, true);
 }
 
 fn retire(jobs: &[Arc<Job>], release_charge: bool) {
@@ -2698,22 +2701,28 @@ mod tests {
     fn cpu_cross_consumer_quarantine_reclaims_only_exact_completed_fences() {
         #[derive(Debug, PartialEq, Eq)]
         struct Hold { id: u32, seen: u64, wanted: u64, bytes: u64 }
-        let mut pending = vec![
+        let mut pending = FlightQuarantine::new();
+        let holds = [
             Hold { id: 1, seen: 3, wanted: 4, bytes: 16 },
             Hold { id: 2, seen: 5, wanted: 5, bytes: 32 },
             Hold { id: 3, seen: u64::MAX, wanted: 7, bytes: 64 },
             Hold { id: 4, seen: 9, wanted: 8, bytes: 128 },
         ];
-        let mut landed = take_completed(&mut pending, |h| (h.seen, h.wanted));
+        for _ in &holds { pending.reserve().unwrap(); }
+        let capacity = pending.pending.capacity();
+        for hold in holds { pending.park(hold); }
+        let mut landed = pending.landed_exact::<8>(|h| (h.seen, h.wanted))
+            .into_iter().flatten().collect::<Vec<_>>();
         landed.sort_by_key(|h| h.id);
         assert_eq!(landed.iter().map(|h| h.id).collect::<Vec<_>>(), [2, 4]);
         assert_eq!(landed.iter().map(|h| h.bytes).sum::<u64>(), 160);
-        assert_eq!(pending.len(), 2);
-        assert!(take_completed(&mut pending, |h| (h.seen, h.wanted)).is_empty());
-        pending.iter_mut().find(|h| h.id == 1).unwrap().seen = 4;
-        assert_eq!(take_completed(&mut pending, |h| (h.seen, h.wanted))[0].id, 1);
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].id, 3);
+        assert_eq!(pending.pending.len(), 2);
+        assert!(pending.landed_exact::<8>(|h| (h.seen, h.wanted)).iter().all(Option::is_none));
+        pending.pending.iter_mut().find(|h| h.id == 1).unwrap().seen = 4;
+        assert_eq!(pending.landed_exact::<8>(|h| (h.seen, h.wanted))[0].as_ref().unwrap().id, 1);
+        assert_eq!(pending.pending.len(), 1);
+        assert_eq!(pending.pending[0].id, 3);
+        assert_eq!(pending.pending.capacity(), capacity);
     }
 
     #[test]
