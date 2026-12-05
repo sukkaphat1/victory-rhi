@@ -19,6 +19,7 @@ pub struct Fake {
     pub overflow_last_buffer_resource: Vec<u64>,
     pub write_order: Vec<usize>,
     pub alias_compute: Vec<(usize, u32, usize, Range, u32)>,
+    pub alias_compute_native: bool,
 }
 
 impl Fake {
@@ -135,6 +136,9 @@ impl Host for Fake {
     ) {
         self.alias_compute.push((ctx, flag, member, range, usage));
         self.effects.push(format!("alias_c {member:#x}"));
+        if self.alias_compute_native {
+            assert!(compute_alias_known(self,ctx,flag as u8,member,range,usage as u16));
+        }
     }
 }
 
@@ -768,6 +772,57 @@ fn compute_alias_callback_is_skipped_for_member_roots_and_disabled_contexts() {
         );
         assert!(f.alias_compute.is_empty(), "disable={disable}");
     }
+}
+
+#[test]
+fn b152_compute_alias_never_initializes_unknown_entries() {
+    for (levels, array, known) in [(1,1,vec![]),(1,1,vec![0]),
+        (2,2,vec![]),(2,2,vec![0,1,2,3]),(2,2,vec![0,3])] {
+        let mut f=world(EMIT_COMPUTE_THUNK);
+        let nsub=usize::from(levels)*usize::from(array);
+        let (tex,rec)=texture(&mut f,0,levels,array,5,6);
+        for &i in &known {
+            f.put32(rec+0x88+(3*nsub+i)*8,7);
+        }
+        assert!(compute_alias_known(&mut f,CTX,0,tex,FULL,0x11c));
+        let expected:Vec<_>=(0..nsub).map(|i|if known.contains(&i) {(0x1000_001c,7)} else {(5,6)}).collect();
+        assert_eq!(column(&f,rec,nsub),expected);
+        assert_eq!(f.r64(CTX+CTX_TAIL_A),(CTX+0x47a38) as u64);
+        if known.is_empty() {
+            assert_eq!(f.r32(CTX+LIST_COMPUTE+L_GROUP_COUNT),0);
+        }
+    }
+}
+
+#[test]
+fn b152_compute_alias_member_finishes_before_root_barrier_flush() {
+    let mut f=world(EMIT_COMPUTE_THUNK);
+    f.alias_compute_native=true;
+    f.overflow_clears=true;
+    let (root,root_rec)=texture(&mut f,0,1,1,0x1c,7);
+    let (member,member_rec)=texture(&mut f,1,1,1,5,7);
+    f.put16(member+0x10,0);
+    let group=0x6000_0000;
+    f.put64(root+0x30,group as u64);
+    f.put64(group,2);
+    f.put32(group+0x14,1);
+    f.put64(group+0x18,member as u64);
+    let l=CTX+LIST_COMPUTE;
+    f.put32(l+L_GROUP_COUNT,2);
+    f.put32(l+L_GROUPS,1);
+    f.put32(l+L_GROUPS+4,MAX_BARRIERS);
+    f.put64(l+L_GROUPS+8,(l+L_TEX_BARRIERS+64) as u64);
+    f.put32(l+L_GROUPS+16,2);
+    f.put32(l+L_GROUPS+20,1);
+    f.put64(l+L_GROUPS+24,(l+L_BUF_BARRIERS+40) as u64);
+    f.put32(l+L_TEX_COUNT,MAX_BARRIERS);
+    f.put32(l+L_BUF_COUNT,1);
+    front(&mut f,CTX,0,root,FULL,5);
+    assert_eq!(f.overflow_counts,vec![(2,MAX_BARRIERS,2)]);
+    assert_eq!(f.overflow_last_buffer_resource,vec![f.r64(member+0x20)]);
+    assert_eq!(column(&f,root_rec,1),vec![(5,7)]);
+    assert_eq!(column(&f,member_rec,1),vec![(0x1000_001c,7)]);
+    assert_eq!(f.r64(CTX+CTX_TAIL_A),(CTX+0x47a38) as u64);
 }
 
 #[test]

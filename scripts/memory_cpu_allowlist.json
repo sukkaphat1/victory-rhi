@@ -445,6 +445,8 @@
                       "tracker_resolve::tests::resolver_walk_reads_next_after_callback",
                       "tracker_resolve::tests::resolver_context_restored_after_recursive_finish",
                       "tracker_resolve::tests::resolver_normalizes_only_exact_loader_thunk",
+                      "tracker_model::tests::b152_compute_alias_never_initializes_unknown_entries",
+                      "tracker_model::tests::b152_compute_alias_member_finishes_before_root_barrier_flush",
                       "tracker_resolve::tests::b150_packed_a_matches_ten_bit_fields",
                       "tracker_resolve::tests::b150_resolver_records_only_after_required_fixup_begin",
                       "tracker_resolve::tests::b150_resolver_inverse_preserves_exact_array_mip_and_plane_fields",

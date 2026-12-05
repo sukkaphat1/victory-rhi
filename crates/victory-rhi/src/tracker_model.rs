@@ -1029,6 +1029,57 @@ fn fill<H: Host>(h: &mut H, rec: usize, base: u32, r: Range, state: u32, epoch: 
     }
 }
 
+/// The compute alias member transition is not the graphics front end:
+/// it only tracks entries already owned by this recording epoch. It
+/// must never initialize an unknown entry or append chain A on its behalf.
+/// Returns false only before mutation, for an unsupported packed shape.
+pub fn compute_alias_known<H: Host>(h: &mut H, ctx: usize, flag: u8, tex: usize,
+    range: Range, usage: u16) -> bool {
+    if h.r8(ctx + CTX_ENABLE) != 1 { return true; }
+    let rec = rec_of(h, tex);
+    let idx = h.r32(ctx + CTX_INDEX);
+    let epoch = h.r32(ctx + CTX_EPOCH);
+    let nsub = u32::from(h.r16(rec + 0x80));
+    let Some(base) = idx.checked_mul(nsub) else { return false; };
+    if nsub == 0 || base.checked_add(nsub - 1).is_none() { return false; }
+    if nsub == 1 {
+        if h.r32(entry(h, rec, base, 0) + 4) == epoch {
+            track(h, ctx, flag, tex, FULL, usage, 0);
+        }
+        return true;
+    }
+    let packed = range_pack(h, tex, range);
+    if packed.w1 < 0x20 { return true; }
+    let Some(rect) = Rect::of(packed) else { return false; };
+    if rect.levels == 0 || rect.first_mip + rect.mips > rect.levels
+        || (rect.first_slice + rect.slices - 1) * rect.levels
+            + rect.first_mip + rect.mips > nsub {
+        return false;
+    }
+    let (mut any_known, mut any_unknown) = (false, false);
+    rect.each(|_, _, i| {
+        if h.r32(entry(h, rec, base, i) + 4) == epoch {
+            any_known = true;
+        } else { any_unknown = true; }
+    });
+    if !any_known { return true; }
+    if !any_unknown {
+        track(h, ctx, flag, tex, range, usage, 0);
+        return true;
+    }
+    // The mixed case re-reads the epoch after every transition and
+    // explicitly selects plane zero; unlike graphics front(), there is
+    // no first-use pass and no allocation of a known-entry vector.
+    rect.each(|slice, mip, i| {
+        if h.r32(entry(h, rec, base, i) + 4) == epoch {
+            let one = Range { w0: ((slice << 5) | (mip & 15)) as u16,
+                w1: 0x21, w2: packed.w2 & 0xf000 };
+            track(h, ctx, flag, tex, one, usage, 0);
+        }
+    });
+    true
+}
+
 /// `0x4DBCE00 (ctx, flag, tex, range, usage)`: the front end of the 640 recorders: with the tracker on, a texture the
 /// context knows (entry epochs equal the context's) goes through `track`; one it has not seen in this list gets its
 /// first use recorded (chain A) and its state set, without a barrier: the resolver at list close places it.

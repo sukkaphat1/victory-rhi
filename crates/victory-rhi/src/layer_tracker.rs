@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static INSTALLED: AtomicU8 = AtomicU8::new(0);
 /// Calls of the replaced entries, and the slow cases ours leaves to the title.
-static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+static STATS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 const S_FRONT: usize = 0;
 const S_TRACK: usize = 1;
 const S_FIRST_USE: usize = 2;
@@ -39,6 +39,39 @@ const S_PUBLISH_B: usize = 9;
 const S_LAYOUT: usize = 10;
 const S_COMPUTE_ALIAS: usize = 11;
 const S_CHECK_NESTED: usize = 12;
+const S_COMPUTE_ALIAS_REPLACED: usize = 13;
+static COMPUTE_ALIAS_CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// Check the exact original member wrapper, its tracker-core adapter and
+// range normalizer before installing the existing tracker layer.
+fn compute_alias_dependencies(base: usize, size: usize) -> bool {
+    fn check<const N: usize>(base: usize, size: usize, rva: usize, hash: u64) -> bool {
+        rva.checked_add(N).is_some_and(|end| end <= size)
+            && base.checked_add(rva).and_then(super::tracker_close::read::<[u8; N]>)
+                .is_some_and(|bytes| super::ring_outer::fingerprint(&bytes) == hash)
+    }
+    check::<0x206>(base,size,0x5464120,0x5e88f2bd7e82f7b9)
+        && check::<0x36>(base,size,0x506d4f0,0x1b2f4f8823ab6df6)
+        && check::<0xaf>(base,size,0x4dbe210,0x444d9916bc2dbe8e)
+}
+
+fn compute_alias_preflight(ctx: usize, member: usize) -> Option<()> {
+    use super::tracker_close::{read, writable};
+    if read::<u8>(ctx.checked_add(m::CTX_ENABLE)?)? != 1 { return Some(()); }
+    let id = usize::from(read::<u16>(member.checked_add(0x12)?)?);
+    let count = read::<usize>(base().checked_add(0xa943ab8)?)?;
+    let table = read::<usize>(base().checked_add(m::RECORD_TABLE)?)?;
+    if id == 0 || id > count || table == 0 { return None; }
+    let record = read::<usize>(table.checked_add((id-1).checked_mul(8)?)?)?;
+    if record == 0 { return None; }
+    let nsub = usize::from(read::<u16>(record.checked_add(0x80)?)?);
+    let index = usize::try_from(read::<u32>(ctx.checked_add(m::CTX_INDEX)?)?).ok()?;
+    if nsub == 0 || nsub > 2048 || index >= 12 { return None; }
+    read::<u32>(ctx.checked_add(m::CTX_EPOCH)?)?;
+    read::<[u8;7]>(member.checked_add(0x3c)?)?;
+    let start = record.checked_add(0x84)?.checked_add(index.checked_mul(nsub)?.checked_mul(8)?)?;
+    writable(start,nsub.checked_mul(8)?).then_some(())
+}
 
 fn base() -> usize {
     BASE.load(Relaxed)
@@ -156,6 +189,12 @@ impl Host for Live {
         range: Range,
         usage: u32,
     ) {
+        if COMPUTE_ALIAS_CHECKED.load(Relaxed) && flag == 0 && range == m::FULL && usage == 0x11c
+            && compute_alias_preflight(ctx, member).is_some()
+            && m::compute_alias_known(self, ctx, flag as u8, member, range, usage as u16) {
+            STATS[S_COMPUTE_ALIAS_REPLACED].fetch_add(1, Relaxed);
+            return;
+        }
         STATS[S_COMPUTE_ALIAS].fetch_add(1, Relaxed);
         let bytes = range.to_bytes();
         title::<extern "win64" fn(usize, u32, usize, *const u8, u32)>(0x546_4120)(
@@ -1062,6 +1101,7 @@ pub(super) fn install(base: usize, size: usize) {
         eprintln!("VIctory: layer 2 (tracker) not installed, no site was touched: {why}");
         return;
     }
+    COMPUTE_ALIAS_CHECKED.store(mode == Mode::On && compute_alias_dependencies(base, size), Relaxed);
     let rvas: Vec<usize> = if mode == Mode::On {
         replaces().iter().map(|r| r.site.rva).collect()
     } else {
@@ -1126,7 +1166,7 @@ pub(super) fn summary() -> Option<String> {
     let get = |i: usize| STATS[i].load(Relaxed);
     match kind {
         1 => Some(format!(
-            "layer 2 tracker coverage (cumulative): mode=1 replacement_sites={} front={} track_or_core={} first_use={} emit_or_thunk={} barrier_or_thunk={} b_node={} publish_b={} layout={}; original_full_array_flush={} original_pool_slow={} original_virtual_emit={} original_compute_alias={}; resolver_uninstrumented",
+            "layer 2 tracker coverage (cumulative): mode=1 replacement_sites={} front={} track_or_core={} first_use={} emit_or_thunk={} barrier_or_thunk={} b_node={} publish_b={} layout={}; original_full_array_flush={} original_pool_slow={} original_virtual_emit={} original_compute_alias={} compute_alias_replaced={}; resolver_uninstrumented",
             replaces().len(),
             get(S_FRONT),
             get(S_TRACK),
@@ -1139,7 +1179,8 @@ pub(super) fn summary() -> Option<String> {
             get(S_OVERFLOW),
             get(S_POOL_SLOW),
             get(S_VIRTUAL),
-            get(S_COMPUTE_ALIAS)
+            get(S_COMPUTE_ALIAS),
+            get(S_COMPUTE_ALIAS_REPLACED)
         )),
         2 => Some(format!(
             "layer 2 tracker coverage (cumulative): mode=check replacement_sites=0 wrapped_sites={} original_nested_calls={} original_top_level_calls={}; scratch comparisons: {} [skipped: {}]; {} [skipped: {}]; resolver_uninstrumented",

@@ -1168,3 +1168,20 @@ behavior remain blockers. The exact-resource descriptor lookup currently
 uses the existing registry and scans for the Resource identity; a dedicated
 reverse index is a future performance improvement. The five original
 guest mappings and synchronous section execution remain unchanged.
+
+### B152: compute alias members use existing recording epochs only
+
+The compute member wrapper is different from the graphics front end.
+It never creates a first-use node for an unknown member. For a single
+subresource it tracks only the matching epoch; for a multi-subresource
+range it classifies the packed rectangle and either tracks the full
+range, skips it, or revisits only matching entries in original order.
+The mixed case uses the original plane-zero selection and retains only
+the packed level nibble in w2, rereading the epoch at each transition.
+The existing live layer invokes this replacement only for its known
+alias-member call (flag zero, full sentinel, usage 0x11c), after wrapper,
+adapter and normalizer fingerprints plus bounded column preflight. Other
+cases retain the original child. Alias member transitions still finish
+before the root barrier append/flush. Scratch comparison and unknown
+context methods remain conservative; original barrier pressure and
+native runtime validation remain open. No new gate was enabled.
