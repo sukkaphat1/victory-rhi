@@ -572,6 +572,24 @@ impl CaptureScratch {
             self.trim(keep);
         }
     }
+
+    fn required<R>(&mut self, size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+        if self.bytes.len() < size {
+            // Existing infallible callers keep their native allocation
+            // contract. Coordinate requested peak when it can be charged.
+            let growth = if size > self.bytes.capacity() {
+                let peak = size.max(self.bytes.capacity().saturating_mul(2));
+                crate::residency::begin_upload_growth(peak as u64,
+                    crate::residency::UploadGrowth::ExistingRequired)
+            } else { None };
+            self.bytes.resize(size, 0);
+            drop(growth);
+        }
+        self.account();
+        let result = f(&mut self.bytes[..size]);
+        self.finish_capture(size, capture_trim_on() && crate::residency::pressured());
+        result
+    }
 }
 
 impl Drop for CaptureScratch {
@@ -610,28 +628,49 @@ thread_local! {
 /// Calls `f` with `size` bytes of this thread's read buffer (their
 /// contents are whatever the last texture left).
 fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
-    READ.with(|read| {
-        let mut read = read.borrow_mut();
-        if read.bytes.len() < size {
-            // This path has an infallible caller contract. Coordinate the
-            // allocation with other commitment requests without changing
-            // that contract or treating ordinary capture as speculative.
-            let growth = if size > read.bytes.capacity() {
-                let peak = size.max(read.bytes.capacity().saturating_mul(2));
-                crate::residency::begin_upload_growth(peak as u64,
-                    crate::residency::UploadGrowth::ExistingRequired)
-            } else { None };
-            read.bytes.resize(size, 0);
-            drop(growth);
-        }
-        read.account();
-        let result = f(&mut read.bytes[..size]);
-        // Avoid retaining a large historical high-water mark when the
-        // current workload uses much smaller captures. Do not churn
-        // equally large consecutive captures under sustained pressure.
-        read.finish_capture(size, capture_trim_on() && crate::residency::pressured());
-        result
-    })
+    READ.with(|read| read.borrow_mut().required(size, f))
+}
+
+/// A texture writeback shares the existing CPU capture allocation when
+/// idle. Never retain a new large writeback-only high-water mark, and
+/// never overwrite a capture that is still in use. Local overflow
+/// scratch has identical growth accounting and releases on drop.
+pub(crate) fn with_readback_scratch<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    let mut f = Some(f);
+    if let Ok(Some(result)) = READ.try_with(|read| {
+        let mut scratch = read.try_borrow_mut().ok()?;
+        if size > CAPTURE_KEEP && size > scratch.bytes.capacity() { return None; }
+        Some(scratch.required(size, f.take().expect("readback callback")))
+    }) {
+        return result;
+    }
+    CaptureScratch::new().required(size, f.take().expect("local readback callback"))
+}
+
+#[test]
+fn cpu_b167_readback_scratch_reuses_idle_capture_without_overwriting_live_source() {
+    let first = with_read(128, |bytes| {
+        bytes.fill(0x31);
+        bytes.as_ptr() as usize
+    });
+    with_readback_scratch(128, |bytes| {
+        assert_eq!(bytes.as_ptr() as usize, first);
+        bytes.fill(0x42);
+        with_readback_scratch(128, |other| {
+            assert_ne!(other.as_ptr() as usize, first);
+            other.fill(0x75);
+        });
+        assert!(bytes.iter().all(|&byte| byte == 0x42));
+    });
+    let before = READ.with(|read| read.borrow().bytes.capacity());
+    let large = before.max(CAPTURE_KEEP) + 1;
+    with_readback_scratch(large, |bytes| {
+        assert_eq!(bytes.len(), large);
+        assert_ne!(bytes.as_ptr() as usize, first);
+        bytes[large - 1] = 0x12;
+    });
+    assert_eq!(READ.with(|read| read.borrow().bytes.capacity()), before);
+    with_read(128, |bytes| assert!(bytes.iter().all(|&byte| byte == 0x42)));
 }
 
 /// Sparse arrays may require a large capture. Unlike an infallible

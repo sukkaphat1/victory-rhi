@@ -850,3 +850,18 @@ No new guarantee of submission-to-landing allocation identity: earlier
 frees, unknown physical mappings, unguarded compatibility attempts,
 and other copyback paths remain open. Tests exercise actual Windows
 decommit/recommit and a still-live adjacent page, plus receipt coverage.
+
+B167 also adapts the pinned public Hydra texback.rs bounded tiling
+scratch idea to the existing renderer capture allocation rather than
+creating a second per-thread buffer. A required readback can borrow
+idle capture capacity, or use accounted local scratch for reentrant
+or new large requests; new large readbacks do not leave a high-water
+allocation behind. Reserve before mapping/ticket ownership locks.
+Keep the original locked title read/modify/write transaction because
+uncovered padding is not yet represented as exact write extents; do
+not port Hydra's split-lock full-buffer publication. Readback map is
+RAII-owned and every pitched subresource extent is checked against the
+actual native buffer size before exposing mapped bytes. Existing
+allocation and required landing policy retained. CPU tests cover idle
+scratch sharing, nested isolation, large local release and exact pitched
+extent arithmetic. No physical readback performance claim.

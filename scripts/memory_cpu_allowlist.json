@@ -312,6 +312,8 @@
                       "texture::cpu_b90_required_fallback_replay_revalidates_exact_owner_and_backing",
                       "texture::cpu_b98_mirrorless_only_admits_completed_strict_nonfallback_identity",
                       "texture::cpu_reserved_read_allocation_refusal_preserves_previous_capture",
+                      "texture::cpu_b167_readback_scratch_reuses_idle_capture_without_overwriting_live_source",
+                      "texback::tests::cpu_b167_readback_extent_requires_full_pitched_subresource",
                       "texture::cpu_reserved_transfer_array_shape_requires_every_slice_and_mip",
                       "texture::prelude_upload_tests::first_upload_clean_skip_and_immediate_same_frame_reupload",
                       "texture::prelude_upload_tests::three_buffer_ring_never_displays_stale_frame",
