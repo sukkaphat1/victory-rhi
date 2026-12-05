@@ -1560,3 +1560,44 @@ arenas take that branch. No reset is permitted for a live populated
 recording. Unknown, occupied or parked reservations retain the original
 before mutation. Arbitrary parked wait progress and scheduler outer
 lock ownership remain unproved; strict admission remains disabled.
+
+### B165: exact dispatcher-owned head retirement and native wake
+
+With the existing checked `TRACK_DISPATCH` replacement and the
+independent default-off `RING_ARENA_RETIRE` switch, the graphics and
+selected-class dispatcher release boundary now passes its exact consumed
+root into a checked section-retirement path. The original shared
+release leaf remains untouched; out-of-order roots and the alternate
+native submission caller continue to use it.
+
+The replacement admits only the actual tagged head (exact token
+generation and offset), verifies the root's first-reservation address
+and arena/token identity, the aligned mapped backing and sealed section
+span, and validates the marked successor chain before marking.
+The existing dispatcher ownership supplies the unique right to release
+this root. A different native nonhead release can increment the tag,
+but its generation comparison prevents it from advancing this head;
+the native idle reset also cannot run while the sealed head is present.
+
+The consumed section is marked once. Each attempt scans marked
+successors in circular order with the total span bounded by arena
+capacity, stops at the first unmarked header, and publishes offset,
+generation, incremented completion tag and consumed parked bit in
+one aligned 128-bit CAS. A failed CAS reloads and rescans, including
+newly marked successors or a racing native park registration. The
+successful CAS alone authorizes one call through the original
+semaphore-release wrapper if its prior state contained the waiter bit.
+Other tag flags remain unchanged. This preserves the native
+park-before-wait notification without inferring GPU or scheduler
+credits. No original replay is permitted after marking.
+
+The installation checks the three original release callers, the native
+release and slow allocator, and both original semaphore wait/release
+wrapper chains before dispatcher patching. CPU regressions exercise
+real aligned CAS operations, wrapped successors, sequence/count
+wraparound, a deterministic competing nonhead mark and park CAS,
+single wake ordering, and refusal before mutation. The wake callback
+is checked in CPU tests rather than executing title code. This does
+not prove arbitrary nonhead ownership, slow parked scheduler progress,
+or outer-lock-safe all-busy recovery. Strict pressure admission stays
+disabled.

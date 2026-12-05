@@ -9,6 +9,7 @@ use super::{
 };
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Relaxed, SeqCst}};
 mod producer;
+mod arena_retire;
 
 const ENTRY: usize = 0x2a42d0;
 const RING: usize = 0x75e0e98;
@@ -63,7 +64,7 @@ trait Host {
     fn stamp(&mut self, owner: usize) -> u32;
     fn attach(&mut self, owner: usize, retirement: usize, serial: u64);
     fn invoke(&mut self, callback: usize, arg: usize);
-    fn release(&mut self, pool: usize, token: u64);
+    fn release(&mut self, root: usize);
 }
 
 fn has_credit(value: u64) -> bool {
@@ -174,7 +175,7 @@ fn dispatch(host: &mut impl Host, root: usize) {
         if count >= RING_SIZE {
             host.flush();
             host.invoke(callback, arg);
-            host.release(host.word(root) as usize, host.word(root + 8));
+            host.release(root);
             host.put_byte(base + DEPTH, host.byte(base + DEPTH).wrapping_sub(1));
             return;
         }
@@ -183,7 +184,7 @@ fn dispatch(host: &mut impl Host, root: usize) {
         host.put_dword(base + CALLBACK_COUNT, count + 1);
     }
     if flush { host.flush(); }
-    host.release(host.word(root) as usize, host.word(root + 8));
+    host.release(root);
     host.put_byte(base + DEPTH, host.byte(base + DEPTH).wrapping_sub(1));
 }
 
@@ -210,7 +211,7 @@ fn dispatch_class(host: &mut impl Host, ring: usize, root: usize, class:u8) {
         host.put_byte(ring+0x5048,1);
         packet=host.word(packet+0x70) as usize;
     }
-    host.release(host.word(root) as usize,host.word(root+8));
+    host.release(root);
 }
 
 struct Live(usize,usize,u8);
@@ -270,7 +271,10 @@ impl Host for Live {
         let f: extern "win64" fn(usize) = unsafe { std::mem::transmute(callback) };
         f(arg);
     }
-    fn release(&mut self, pool: usize, token: u64) {
+    fn release(&mut self, root: usize) {
+        let pool = self.word(root) as usize;
+        let token = self.word(root + 8);
+        if arena_retire::try_live(self.0, root, pool, token) { return; }
         let f: extern "win64" fn(usize, u64) = unsafe { std::mem::transmute(self.0 + 0x55ac400) };
         f(pool, token);
     }
@@ -391,6 +395,7 @@ pub(super) fn install(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
         return;
     }
     BASE.store(base, Relaxed);
+    arena_retire::configure(base, size);
     let _ = shadow::install_replacement(base,size,&DISPATCH,replace as *const () as usize);
     if super::tracker_submit::check_close_rings(base,size) &&
         [(0x607530,0x1f8,0xc2cf6fa6e95eefca),(0x5335cc0,0x33,0x50d53390de6b4cc7),
@@ -409,6 +414,7 @@ pub(super) fn summary() -> Option<String> {
         producer::PRODUCER.stats.skipped.load(Relaxed),
         producer::COMPUTE_PRODUCER.stats.installed.load(Relaxed), producer::COMPUTE_PRODUCER.stats.matches.load(Relaxed),
         producer::COMPUTE_PRODUCER.stats.skipped.load(Relaxed)))
+        .map(|s| match arena_retire::summary() { Some(a) => s + "; " + &a, None => s })
 }
 
 // The ring lazy publisher verifies the original sideband helper's bytes.
@@ -449,7 +455,7 @@ mod tests {
         fn stamp(&mut self, n: usize) -> u32 { self.trace.push(("stamp",n as u64)); 0x1234 }
         fn attach(&mut self, _: usize, n: usize, serial: u64) { self.trace.push(("attach",n as u64)); self.put_word(0x900,serial); }
         fn invoke(&mut self, n: usize, _: usize) { self.trace.push(("invoke",n as u64)); }
-        fn release(&mut self, n: usize, _: u64) { self.trace.push(("release",n as u64)); }
+        fn release(&mut self, root: usize) { self.trace.push(("release",self.word(root))); }
     }
     #[test]
     fn dispatcher_resolves_before_credit_and_publishes_after_enqueue() {
