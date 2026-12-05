@@ -319,11 +319,12 @@ pub(super) fn landing_for_lazy(
     if !super::ring_provenance::active() {
         return None;
     }
-    find_pool_landing(class)
+    find_pool_landing(class, false)
 }
 
 fn find_pool_landing(
     class: super::ring_provenance::PoolClass,
+    bounded: bool,
 ) -> Option<PoolLanding> {
     use super::ring_provenance::{self as provenance, PoolHead};
     if !provenance::pressure_progress_enabled()
@@ -354,7 +355,7 @@ fn find_pool_landing(
             // use this scan to retire a node with an unfinished token.
             let token = get(p + 0x18) as u64;
             if token != IN_USE {
-                if let Some(wait) = provenance::landing_for_pool(p, class) {
+                if let Some(wait) = provenance::landing_for_pool(p, class, bounded) {
                     return Some(PoolLanding::Allocator(wait));
                 }
                 if token != FRESH {
@@ -389,7 +390,7 @@ pub(super) fn recover_for_original_lazy(class: super::ring_provenance::PoolClass
         if std::time::Instant::now() >= deadline || provenance::pool_head(class) != PoolHead::Empty {
             break;
         }
-        let Some(wait) = find_pool_landing(class) else { break; };
+        let Some(wait) = find_pool_landing(class, true) else { break; };
         if !wait.wait_until(deadline) {
             break;
         }

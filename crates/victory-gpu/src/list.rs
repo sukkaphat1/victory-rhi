@@ -691,6 +691,12 @@ impl Detached {
             ticket.sent_to_relay();
         }
     }
+
+    pub(crate) fn allocator_sync_signalled(&self) {
+        if let Some(ticket) = &self.allocator {
+            ticket.sync_signalled();
+        }
+    }
 }
 
 /// A host list that has run and waits to be used again, and the bytes of

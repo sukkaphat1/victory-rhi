@@ -15,6 +15,10 @@ struct Counts {
     translating: usize,
     queued: usize,
     executing: usize,
+    // Subset of executing: a synchronous detached occurrence has issued
+    // its last signal and completed submission callbacks. This is bounded
+    // progress evidence only; the ordinary Reset must still refuse it.
+    sync_signalled: usize,
     landing: usize,
     poisoned: bool,
 }
@@ -118,15 +122,23 @@ impl AllocatorEpoch {
     /// the original ring lock; the returned ticket must be waited outside
     /// that lock and outside the pool/chain lifetime guards.
     pub fn landing_wait(&self, allocator: usize) -> Option<AllocatorLandingWait> {
+        self.capture_wait(allocator, false)
+    }
+
+    pub fn bounded_landing_wait(&self, allocator: usize) -> Option<AllocatorLandingWait> {
+        self.capture_wait(allocator, true)
+    }
+
+    fn capture_wait(&self, allocator: usize, bounded: bool) -> Option<AllocatorLandingWait> {
         let owner = registry().try_lock().ok()?.get(&allocator)?.upgrade()?;
         if !Arc::ptr_eq(&owner, &self.owner) {
             return None;
         }
         let state = owner.counts.try_lock().ok()?;
-        if state.epoch != self.epoch || !only_landing(&state) {
+        if state.epoch != self.epoch || !(if bounded { bounded_landing(&state) } else { only_landing(&state) }) {
             return None;
         }
-        Some(AllocatorLandingWait(self.clone()))
+        Some(AllocatorLandingWait(self.clone(), bounded))
     }
 
     /// The exact synthetic allocator Reset, only for a current epoch with
@@ -164,10 +176,11 @@ impl AllocatorEpoch {
 /// Creation and wait recheck the epoch and all non-landing owners. The
 /// Condvar shares the mutex that protects completion, so completion before
 /// entering the wait cannot lose a wake-up.
-pub struct AllocatorLandingWait(AllocatorEpoch);
+pub struct AllocatorLandingWait(AllocatorEpoch, bool);
 
 impl AllocatorLandingWait {
     pub fn wait(self) -> bool {
+        if self.1 { return false; } // never promote bounded-only evidence
         self.wait_inner(None)
     }
 
@@ -175,7 +188,19 @@ impl AllocatorLandingWait {
     /// ownership of unrelated title locks has not been established.
     /// Timeout is refusal, not completion or a free allocator credit.
     pub fn wait_until(self, deadline: std::time::Instant) -> bool {
-        self.wait_inner(Some(deadline))
+        // A timed Condvar wait still blocks to acquire/reacquire the
+        // mutex. The original pressure caller has an unknown outer lock
+        // set; do not make even that lock acquisition an unbounded wait.
+        let owner = &self.0.owner;
+        loop {
+            if let Ok(state) = owner.counts.try_lock() {
+                if state.poisoned || state.epoch < self.0.epoch { return false; }
+                if state.epoch > self.0.epoch || quiescent(&state) { return true; }
+                if !(if self.1 { bounded_landing(&state) } else { only_landing(&state) }) { return false; }
+            }
+            if std::time::Instant::now() >= deadline { return false; }
+            std::thread::yield_now();
+        }
     }
 
     fn wait_inner(self, deadline: Option<std::time::Instant>) -> bool {
@@ -211,6 +236,12 @@ impl AllocatorLandingWait {
 fn only_landing(s: &Counts) -> bool {
     !s.poisoned && s.open == 0 && s.unclaimed == 0 && s.translating == 0
         && s.queued == 0 && s.executing == 0 && s.landing != 0
+}
+
+fn bounded_landing(s: &Counts) -> bool {
+    !s.poisoned && s.open == 0 && s.unclaimed == 0 && s.translating == 0
+        && s.queued == 0 && s.executing == s.sync_signalled
+        && (s.landing != 0 || s.sync_signalled != 0)
 }
 
 fn quiescent(s: &Counts) -> bool {
@@ -363,6 +394,7 @@ const EXECUTING: u8 = 2;
 const LANDING: u8 = 3;
 const DONE: u8 = 4;
 const DELEGATED: u8 = 5;
+const SYNC_SIGNALLED: u8 = 6;
 
 pub(crate) struct Ticket {
     owner: Arc<Owner>,
@@ -445,11 +477,27 @@ impl Ticket {
         self.owner.changed.notify_all();
     }
 
+    /// Only the exact synchronous detached path after its final successful
+    /// Signal and callbacks may publish this bounded progress observation.
+    /// Keep executing nonzero: an ordinary Reset is not allowed to wait.
+    pub(super) fn sync_signalled(&self) {
+        let mut state = self.owner.lock();
+        if self.phase.load(Ordering::Relaxed) == EXECUTING {
+            self.phase.store(SYNC_SIGNALLED, Ordering::Relaxed);
+            state.sync_signalled += 1;
+        }
+        self.owner.changed.notify_all();
+    }
+
     /// The actual host completion path has landed all memory effects.
     pub(super) fn completed(&self) {
         let mut state = self.owner.lock();
         match self.phase.load(Ordering::Relaxed) {
             EXECUTING => state.executing -= 1,
+            SYNC_SIGNALLED => {
+                state.executing -= 1;
+                state.sync_signalled -= 1;
+            }
             LANDING => state.landing -= 1,
             // An unused list is not evidence that work completed.
             RESERVED | QUEUED | DONE | DELEGATED => return,
@@ -471,6 +519,11 @@ impl Drop for Ticket {
             }
             EXECUTING => {
                 state.executing -= 1;
+                state.poisoned = true;
+            }
+            SYNC_SIGNALLED => {
+                state.executing -= 1;
+                state.sync_signalled -= 1;
                 state.poisoned = true;
             }
             LANDING => {
@@ -651,6 +704,60 @@ mod tests {
         ticket.completed();
         assert!(next.wait_until(Instant::now()));
         assert!(epoch.try_retire(addr));
+        forget(addr);
+    }
+
+    #[test]
+    fn b148_sync_signal_is_bounded_only_until_real_landing() {
+        use std::time::Instant;
+        let owner = Arc::new(Owner::default());
+        let addr = 0x5148;
+        register(addr, &owner);
+        let mut recording = owner.begin();
+        let epoch = recording.epoch_for(&owner).unwrap();
+        recording.close();
+        let ticket = recording.claim_submission().unwrap();
+        assert!(epoch.bounded_landing_wait(addr).is_none());
+        ticket.started();
+        assert!(epoch.bounded_landing_wait(addr).is_none());
+        ticket.sync_signalled();
+        ticket.sync_signalled(); // same occurrence cannot publish twice
+        assert!(epoch.landing_wait(addr).is_none());
+        assert!(!owner.reset());
+        assert!(!epoch.try_retire(addr));
+        assert!(!epoch.bounded_landing_wait(addr).unwrap().wait());
+        let wait = epoch.bounded_landing_wait(addr).unwrap();
+        let held = owner.lock();
+        assert!(!wait.wait_until(Instant::now())); // no mutex wait
+        drop(held);
+        let wait = epoch.bounded_landing_wait(addr).unwrap();
+        ticket.completed();
+        assert!(wait.wait_until(Instant::now()));
+        assert!(epoch.try_retire(addr));
+        forget(addr);
+    }
+
+    #[test]
+    fn b148_sync_signal_never_hides_held_or_lost_work() {
+        let owner = Arc::new(Owner::default());
+        let addr = 0x5149;
+        register(addr, &owner);
+        let mut recording = owner.begin();
+        let epoch = recording.epoch_for(&owner).unwrap();
+        recording.close();
+        let first = recording.claim_submission().unwrap();
+        let second = first.fork();
+        first.started();
+        first.sync_signalled();
+        assert!(epoch.bounded_landing_wait(addr).is_none());
+        second.started();
+        assert!(epoch.bounded_landing_wait(addr).is_none());
+        second.sync_signalled();
+        let wait = epoch.bounded_landing_wait(addr).unwrap();
+        first.completed();
+        drop(second);
+        assert!(!wait.wait_until(std::time::Instant::now()));
+        assert!(!epoch.try_retire(addr));
         forget(addr);
     }
 

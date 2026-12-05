@@ -28,6 +28,7 @@ mod tracker_resolve;
 mod tracker_dispatch;
 mod tracker_submit;
 mod ring_provenance;
+mod ring_pressure;
 pub mod shadow;
 pub mod snap;
 pub mod tracker_model;
@@ -209,6 +210,7 @@ pub fn install_hooks(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
     tracker_resolve::install(base, size, tls);
     tracker_close::install(base, size);
     ring_provenance::install(base, size);
+    ring_pressure::install(base, size);
     batch2::install(base, size);
     batch3::install(base, size, tls);
     batch4::install(base, size);

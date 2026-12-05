@@ -1521,6 +1521,7 @@ pub(super) unsafe fn retire_for_pool(at: usize, class: PoolClass) -> bool {
 pub(super) unsafe fn landing_for_pool(
     at: usize,
     class: PoolClass,
+    bounded: bool,
 ) -> Option<victory_gpu::list::AllocatorLandingWait> {
     let mut wait = None;
     let valid = unsafe {
@@ -1532,7 +1533,7 @@ pub(super) unsafe fn landing_for_pool(
                 {
                     return None;
                 }
-                s.epoch.landing_wait(s.com)
+                if bounded { s.epoch.bounded_landing_wait(s.com) } else { s.epoch.landing_wait(s.com) }
             });
             true
         })

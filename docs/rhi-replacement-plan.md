@@ -168,8 +168,9 @@ protocols remain authoritative; this is not proof of native byte reuse.
   records: the current descriptor heap watches or scans the original
   contiguous ring tail, and table addresses use the shared delta.
 - Map §12.4 identifies the pressure-word pointer setter `0x4E8A410`,
-  but not the producer of bit 25 for the `0x37A50` handshake or the class
-  semaphore release. The `0x4E88FA0` pool check is also untraced. Reset, all owners,
+  scheduler phase producer `0x55ACF10`, class wake `0x19CE0`, manager
+  redistribution and `0x4E88FA0` occupancy check. The original wait and
+  credit redistribution remain authoritative. Reset, all owners,
   reference transitions (including the side effect of `0x2472E80`),
   command-list serial chains from `0x188430` and queue fence-token
   lifetimes need an established replacement contract before recycling or
@@ -961,3 +962,40 @@ unverified. Mapping-epoch refusal is not a rollback of CPU preparation.
 Do not enable either port switch for normal use until physical runtime
 validation establishes the remaining contracts. Strict ring ownership
 admission remains closed.
+
+### B148 candidate: original pressure phase, class wake and bounded landing
+
+Map §12.4 now traces the scheduler's actual bit-25 producer and both
+original class wake paths. This is a scheduler phase, not a request to
+invent more allocators. The default-off `VICTORY_HOOK_RING_PRESSURE_WAKE=1`
+candidate checks the complete producer/wake leaves, original release
+forwarders, scheduler phase call and redistribution helper before
+installing. The phase producer keeps the original atomic addition; a
+valid single parked-class nibble is claimed by CAS, preserving concurrent
+A/B/C updates, and the original semaphore release wrapper receives that
+exact class handle and count one. A second waker observing no parked
+class does not release again; unsupported codes/handles go to the
+original wake before mutation. This does not replace waiter registration
+or manager redistribution. In particular, the original OR encoding does
+not establish how multiple simultaneous waiters sharing X are serialized.
+No producer is called speculatively and no class semaphore is used to
+authorize an allocator pop. Keep the candidate off pending physical proof.
+
+The B147 synchronous detached submission path now exposes its exact
+allocator occurrence as bounded progress only after the final successful
+queue signal and submission callbacks. Its executing count stays nonzero
+until the actual fence and CPU landing complete: ordinary Reset and the
+strict unbounded landing path still refuse it. The existing optional
+two-millisecond pool assist can observe such an occurrence, but refuses
+held/unclaimed/translating/unknown work and rechecks the original node
+fence, generation, serial and exact epoch before returning any slot.
+Timed allocator observation now uses try-lock polling rather than a
+Condvar that can block indefinitely reacquiring the mutex. This does not
+bound the original title ring lock acquisition itself.
+
+No section-backed serialization was removed: unknown raw CPU or
+descriptor consumers still prevent a safe batching contract. The original
+five-region allocation remains intact, and all-busy cases with open or
+held recordings, full waiter/outer-lock ownership, original unchecked
+pop races and physical GPU validation remain blockers. The strict pool
+gate remains hard-disabled.

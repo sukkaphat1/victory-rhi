@@ -6460,7 +6460,7 @@ impl Host {
             for &i in &order {
                 lists[i].allocator_started();
                 let mut landed = None;
-                if !matches!(self.submit_with_landing(&[lists[i].host()], &[], false, Some(&mut landed)),
+                if !matches!(self.submit_with_landing(&[lists[i].host()], &[], false, Some(&mut landed), Some(&lists[i])),
                     Submitted::Completed) {
                     fail(format_args!("serialized detached submission returned without completion"));
                 }
@@ -6818,10 +6818,10 @@ impl Host {
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Submitted<'a> {
-        self.submit_with_landing(runs, parts, late, None)
+        self.submit_with_landing(runs, parts, late, None, None)
     }
 
-    fn submit_with_landing<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool, synchronous_receipt: Option<&mut Option<Landing>>) -> Submitted<'a> {
+    fn submit_with_landing<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool, synchronous_receipt: Option<&mut Option<Landing>>, synchronous_owner: Option<&crate::list::Detached>) -> Submitted<'a> {
         let section_access = runs.iter().any(|run| run.deferred().section_access());
         if (late || runs.len() != 1) && section_access {
             fail(format_args!("section-backed recording must run as one fence-confirmed occurrence"));
@@ -7278,6 +7278,13 @@ impl Host {
                 let range = if groups.len() == runs.len() { i..i + 1 } else { 0..runs.len() };
                 for run in range {
                     runs[run].run_after_submit(this_submission, std::mem::take(&mut host_writes[run]));
+                }
+                // The final real queue signal and submission callbacks
+                // have succeeded. Bounded pressure recovery may observe
+                // this exact occurrence, but its ticket stays executing
+                // until the fence and all CPU effects actually land.
+                if i + 1 == groups.len() && let Some(owner) = synchronous_owner {
+                    owner.allocator_sync_signalled();
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));

@@ -710,9 +710,10 @@ guesses.
   B it calls `0x2474F70` (-> `0x1A85220`, a GPU wait, G) and retries; credits `[0x9C3D7EC]` are decremented by compare
   and swap (and `0x10001` added). It parks through `0x37A50` (ORs (thread class + 1) << 28 into X and waits on a
   per-class event at `0x75DEFC0`, through `0x2A1BE0`); with no node free it yields and retries (`0x92ECA0(1)`, G).
-- **Pressure:** `0x4E88F60` is true when B > `[0x6CEE310]` / 2 (else a pool check `0x4E88FA0`, not traced).
+- **Pressure:** `0x4E88F60` is true when B > `[0x6CEE310]` / 2 (else `0x4E88FA0` tests modular occupancy of the
+  private queue's count/read/write fields +8/+0xC/+0x10 against half capacity).
   `0x4430`/`0x6B10(ctx, slot, node, flag)` replace `[ctx + slot x 8 + 0xE800]`, drop the old node (`0x4DA9F50`), and
-  under pressure spin on `0x37A50` until `X & 0xE000000 == 0x2000000` (who sets it: not found), then close the list
+  under pressure spin on `0x37A50` until `X & 0xE000000 == 0x2000000` (scheduler phase, §12.4), then close the list
   (`0x56CB0` -> `0x56F60`). `0x56CB0` and `0x4E88F60` each have the same 440 recorder callers: a "close the list under
   pressure" check per pass (G). `0x56F60` drops the context's five node references (`[ctx + 0x126B0]`, `+0x47A00`..`18`)
   and calls `0x57130`, `0x57300`, `0x570C0`.
@@ -895,10 +896,18 @@ arguments; not needed while the inline path stays closed).
   `0x6B10`. `0x2474E20(semaphore, ctx)` takes a credit from a 64-bit counter; when empty and bit 25 is set it closes the
   context's list (`0x56F60`) or drains the queue (`0x1A85220` -> `0x50BB280`). `0x9796D0` spins until the pattern shows
   when `[ctx + 0xC] == 1`, then closes the list; otherwise drains.
-- **Who sets bit 25 was not found** (no matching or/bts/add/mov over the whole code; a compare-and-swap of a built value,
-  G): a "close your list now" request from whoever finds the ring starved (G).
+- The default X starts at `0x020000FF` (initializer `0x19F4E68`). Job X is `job+0x28`; scheduler registration
+  `0x43C3C1B..6F` under manager lock `0x9C3D7B0` calls `0x55CC030`, which initializes X and assigns low-byte capacity.
+  Scheduler phase `0x43C3D41..75` iterates the job table `0x9C3BE60` with stride 0x30 and calls `0x55ACF10`
+  on each X before launching the jobs: atomic add of 0x02000000, then wake if the previous high nibble was nonzero.
+  It is a phase publication, not a synthetic credit or allocator-slot completion.
 - The class semaphores `0x75DEFC0`..`E0` (`CreateSemaphoreExW`, made by `0x5CABC40`, closed by `0x2483AD0`) are waited on
-  only in `0x37A50` -> `0x2A1BE0` -> `0x569F0`; no ReleaseSemaphore names them.
+  in `0x37A50` -> `0x2A1BE0` -> `0x569F0`. Wake leaf `0x19CE0` clears the parked nibble, selects
+  semaphore index (old nibble - 1), and tail-calls `0x4DAA220` -> `0x7330` (ReleaseSemaphore, count 1).
+  `0x4DEB640` redistributes A/C and global spare credits under the manager lock, then calls this same wake leaf
+  when a parked class can proceed. Callers `0x4DEB5A0` (job finish) and `0x50BB3F0` (queue drain callback through
+  `0x50BB280`) take that lock; the scheduler phase call is a separate path. Multiple waiter encodings and complete
+  outer-lock ownership remain unproved. Neither credit redistribution nor a class wake establishes allocator completion.
 
 ### 12.5 Read-back rings
 
@@ -918,6 +927,6 @@ arguments; not needed while the inline path stays closed).
 
 ### 12.6 Still open
 
-Who sets the ring's bit 25 and wakes the class semaphores; what increments `[0xABCE29C]`; how the chain heads become
+All-busy allocator slot continuation and concurrent waiter/outer-lock contracts; what increments `[0xABCE29C]`; how the chain heads become
 the packet's `+0x50`/`+0x58`; which threads run the 28 pops and the pushes; the read in `0x5121690` and the readers of the
 visibility buffer and shadow classification; readers of descriptors in functions without unwind data.
