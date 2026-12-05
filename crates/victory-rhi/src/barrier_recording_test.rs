@@ -361,3 +361,129 @@ fn b155_compute_overflow_refusal_preserves_every_byte_and_calls_nothing() {
         assert_eq!(f.ctx, before, "case {case}");
     }
 }
+
+#[test]
+fn b156_graphics_and_compute_mixed_global_overflow_forwards_exact_headers() {
+    let _lock = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for off in [0x12780usize, 0x12300] {
+        let mut f = Fixture::new();
+        let ctx = f.ctx.as_mut_ptr() as usize;
+        let obj = ctx + off;
+        let payload = [0x123456789abcdef0u64, 0xfedcba9876543210];
+        let global = payload.as_ptr() as u64;
+        let buffer = obj + 0x11178 + 40;
+        let texture = obj + 0x1160 + 64;
+        let put = |at, v: u64| unsafe { ((obj + at) as *mut u64).write_unaligned(v) };
+        put(0x48, f.list() as u64);
+        put(0xA0, 1u64 << 32);
+        put(0xA8, global);
+        put(0xB0, 1u64 << 32 | 2);
+        put(0xB8, buffer as u64);
+        put(0xC0, 1024u64 << 32 | 1);
+        put(0xC8, texture as u64);
+        put(0x1B1A0, 1u64 << 32 | 3);
+        put(0x1B1A8, 1u64 << 32 | 1024);
+        put(0x1B1B0, 0xBEEF);
+        let mut expected = f.ctx.clone();
+        let start = (off + 0x1B1A0) / 8;
+        expected[start..start + 3].fill(0);
+        let result = unsafe { flush_tracker_overflow_with_lazy(obj,
+            Some(|_| panic!("live list must not initialize")), |_| panic!("no tail")) };
+        assert_eq!(result, TrackerFlush::Replaced);
+        assert_eq!(trace(), [Event::Send {
+            list: f.list(),
+            headers: vec![[1u64 << 32, global], [1u64 << 32 | 2, buffer as u64],
+                [1024u64 << 32 | 1, texture as u64]],
+            records: vec![[0; 5]],
+            counts: [1u64 << 32 | 3, 1u64 << 32 | 1024, 0xBEEF],
+        }]);
+        assert_eq!(f.ctx, expected);
+        assert_eq!(payload, [0x123456789abcdef0, 0xfedcba9876543210]);
+    }
+}
+
+#[test]
+fn b156_lazy_overflow_reloads_published_list_and_groups_exactly_once() {
+    let _lock = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for empty in [false, true] {
+        let mut f = compute_overflow_fixture();
+        let obj = f.obj();
+        let list = f.list();
+        f.put(0x48, 0);
+        let mut initializations = 0;
+        let result = unsafe { flush_tracker_overflow_with_lazy(obj,
+            Some(|at| {
+                assert_eq!(at, obj);
+                assert_eq!(f.get(0x48), 0);
+                assert_eq!(f.get(0x1B1A0), 3);
+                assert!(trace().is_empty());
+                initializations += 1;
+                f.put(0x48, list as u64);
+                // Original lazy may change the count. The real leaf
+                // still calls the live list even when that count is zero.
+                f.put(0x1B1A0, u64::from(!empty));
+                f.put(0x1B1A8, if empty { 0 } else { 1u64 << 32 });
+                f.put(0xA0, 1u64 << 32 | 2);
+                f.put(0xA8, (obj + 0x11178 + 40) as u64);
+            }), |_| panic!("admitted post-lazy list must not use original tail")) };
+        assert_eq!(result, TrackerFlush::LazyReplaced);
+        assert_eq!(initializations, 1);
+        let events = trace();
+        let [Event::Send { list: sent, headers, counts, .. }] = events.as_slice() else { panic!("one send") };
+        assert_eq!(*sent, list);
+        assert_eq!(headers.len(), usize::from(!empty));
+        assert_eq!(counts[0], u64::from(!empty));
+        assert_eq!(f.get(0x48), list as u64);
+        assert_eq!(f.get(0x1B1A0), 0);
+        assert_eq!(f.get(0x1B1A8), 0);
+        assert_eq!(f.get(0x1B1B0), 0);
+    }
+}
+
+#[test]
+fn b156_lazy_overflow_refuses_before_init_or_uses_only_live_original_tail() {
+    let _lock = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for case in 0..5 {
+        let mut f = compute_overflow_fixture();
+        let obj = f.obj();
+        let list = f.list();
+        f.put(0x48, 0);
+        if case == 0 { f.put(0x1B1A0, 257); }
+        let before = f.ctx.clone();
+        let calls = std::cell::Cell::new(0);
+        let result = unsafe { flush_tracker_overflow_with_lazy(obj,
+            Some(|at| {
+                assert_eq!(at, obj);
+                calls.set(calls.get() + 1);
+                if case == 1 { return; } // missing publication
+                f.put(0x48, list as u64);
+                if case == 2 { f.put(0xA0, 99); } // unknown shape, original tail
+                if case == 3 { f.put(0x1B1A0, 257); } // out of bounds
+                if case == 4 { f.list[0] = 0; } // invalid method
+            }), |at| {
+                assert_eq!(at, obj);
+                assert_eq!(case, 2);
+                assert_eq!(calls.get(), 1);
+                assert_eq!(unsafe { ((at + 0x48) as *const usize).read_unaligned() }, list);
+                calls.set(2);
+                original_flush(at);
+            }) };
+        match case {
+            0 => {
+                assert_eq!(result, TrackerFlush::Refused);
+                assert_eq!(calls.get(), 0);
+                assert_eq!(f.ctx, before);
+            }
+            2 => {
+                assert_eq!(result, TrackerFlush::LazyOriginalTail);
+                assert_eq!(calls.get(), 2);
+                assert_eq!(trace(), [Event::OriginalFlush(obj)]);
+            }
+            _ => {
+                assert_eq!(result, TrackerFlush::InvalidAfterLazy);
+                assert_eq!(calls.get(), 1);
+            }
+        }
+        assert!(trace().is_empty());
+    }
+}

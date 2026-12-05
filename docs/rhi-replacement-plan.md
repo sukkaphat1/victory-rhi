@@ -1284,3 +1284,29 @@ The strict all-busy retained allocator gate remains closed: host
 quiescence does not establish release of the context's retained slot.
 Physical execution and the remaining lazy/pressure branches are not
 established by the CPU fixture.
+
+### B156: graphics and lazy barrier overflow continuation
+
+The checked overflow flush now serves both graphics and compute lists.
+The graphics wrapper/leaf and compute wrapper/leaf are fingerprinted
+separately before subsequent hooks are installed. The original class
+specific initializer and lazy branch must also match before a missing
+list can enter the new continuation. Initialization is called once
+through the original entry, preserving any subsequently installed ring
+hooks and the original scheduler's allocation ownership. The list and
+group counts are read again after initialization, including a zero
+group count, before the original list ABI call and counter clear.
+If the published list is live but the new array shape is not admitted,
+only the original existing-list leaf continues; initialization is not
+replayed. Missing publication or an invalid continuation fails closed.
+
+Global group headers are accepted only with a bounded matching
+published count and nonnull readable payload identity. They are
+forwarded unchanged, in order, alongside the exact fixed texture and
+buffer arrays. This does not establish the global producer's payload
+layout or new GPU-side global barrier lowering; the existing list
+method retains its original conservative behavior. Unsupported layouts
+remain original. The scheduler pressure test, phase wait and retirement
+continue unchanged; no allocator credit, force close or strict-gate
+change is introduced. CPU fixtures cover both list offsets, mixed
+global headers, post-init count reload and no replay on refusal.

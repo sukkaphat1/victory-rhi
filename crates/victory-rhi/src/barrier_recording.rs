@@ -130,38 +130,52 @@ pub(super) unsafe fn prepare_flush(obj: usize) -> Option<Flush> {
     }
 }
 
-/// A compute tracker overflow with a live list can send the complete
-/// existing texture/buffer groups without entering the title's lazy path.
-/// Validate the published array coverage before the single virtual call.
-/// Global or externally stored groups retain the original flush.
-pub(super) unsafe fn prepare_tracker_overflow(obj: usize) -> Option<Flush> {
+/// Validate the published groups before dispatch or lazy initialization.
+/// Type zero is forwarded opaquely to the same original list ABI: we
+/// do not infer its storage layout, copy its payload or lower it here.
+/// Texture/buffer records still require exact fixed-array coverage.
+fn tracker_group_count(obj: usize, allow_empty: bool) -> Option<u32> {
     use crate::tracker_close::{read, writable};
     use crate::tracker_model::{L_BUF_BARRIERS, L_TEX_BARRIERS};
     if obj == 0 { return None; }
     let counters = obj.checked_add(COUNTERS)?;
     let [groups, globals, textures, buffers] = read::<[u32; 4]>(counters)?;
-    if groups == 0 || groups > MAX_GROUPS || globals != 0
-        || textures > MAX_RECORDS || buffers > MAX_RECORDS
+    if (!allow_empty && groups == 0) || groups > MAX_GROUPS
+        || globals > MAX_RECORDS || textures > MAX_RECORDS || buffers > MAX_RECORDS
         || !writable(counters, 24) { return None; }
     let group_base = obj.checked_add(GROUPS)?;
-    let mut seen = [0u32; 2];
+    let mut seen = [0u32; 3];
     for i in 0..groups as usize {
         let at = group_base.checked_add(i.checked_mul(16)?)?;
         let [kind, ptr] = read::<[u64; 2]>(at)?;
+        let count = (kind >> 32) as u32;
+        if count == 0 { return None; }
         let (index, records, stride, total) = match kind as u32 {
-            1 => (0, L_TEX_BARRIERS, 64, textures),
-            2 => (1, L_BUF_BARRIERS, 40, buffers),
+            0 => {
+                // No original global producer layout is assumed. The
+                // live list method already owns the ABI interpretation.
+                seen[0] = seen[0].checked_add(count)?;
+                if seen[0] > globals || ptr == 0 || read::<u8>(ptr as usize).is_none() {
+                    return None;
+                }
+                continue;
+            }
+            1 => (1, L_TEX_BARRIERS, 64, textures),
+            2 => (2, L_BUF_BARRIERS, 40, buffers),
             _ => return None,
         };
-        let count = (kind >> 32) as u32;
-        if count == 0 || seen[index].checked_add(count)? > total { return None; }
+        if seen[index].checked_add(count)? > total { return None; }
         let first = obj.checked_add(records)?.checked_add(
             (seen[index] as usize + 1).checked_mul(stride)?)?;
         if ptr != first as u64 { return None; }
         if !writable(first, (count as usize).checked_mul(stride)?) { return None; }
         seen[index] += count;
     }
-    if seen != [textures, buffers] { return None; }
+    (seen == [globals, textures, buffers]).then_some(groups)
+}
+
+fn live_tracker_flush(obj: usize, groups: u32) -> Option<Flush> {
+    use crate::tracker_close::read;
     // The tracker owns this list object and its arrays throughout the
     // flush, as required by the original entry. Read the exact live ABI.
     let list = read::<usize>(obj.checked_add(0x48)?)?;
@@ -171,6 +185,61 @@ pub(super) unsafe fn prepare_tracker_overflow(obj: usize) -> Option<Flush> {
     let entry = read::<usize>(table.checked_add(0x490)?)?;
     if entry == 0 { return None; }
     Some(Flush { list, obj, entry, count: groups })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrackerFlush {
+    Refused,
+    Replaced,
+    LazyReplaced,
+    LazyOriginalTail,
+    InvalidAfterLazy,
+}
+
+/// A real lazy initializer owns every allocation/scheduler effect. Never
+/// invoke it on a live list. The original leaf reloads the list and group
+/// count after initialization, so do not reuse the pre-lazy plan.
+pub(super) unsafe fn tracker_overflow(
+    obj: usize,
+    lazy: Option<impl FnOnce(usize)>,
+    original_tail: impl FnOnce(usize),
+) -> TrackerFlush {
+    use crate::tracker_close::read;
+    let Some(groups) = tracker_group_count(obj, false) else { return TrackerFlush::Refused };
+    let Some(list_at) = obj.checked_add(0x48) else { return TrackerFlush::Refused };
+    match read::<usize>(list_at) {
+        Some(0) => {
+            let Some(lazy) = lazy else { return TrackerFlush::Refused };
+            lazy(obj);
+            // Never re-enter the original lazy branch after this point.
+            if !read::<usize>(list_at).is_some_and(|list| list != 0) {
+                return TrackerFlush::InvalidAfterLazy;
+            }
+            if let Some(plan) = tracker_group_count(obj, true)
+                .and_then(|groups| live_tracker_flush(obj, groups)) {
+                unsafe { execute_flush(plan) };
+                TrackerFlush::LazyReplaced
+            } else {
+                // Original existing-list leaf is the exact continuation
+                // when initialization changed the admitted array shape.
+                // The live list is already published; no lazy replay.
+                let Some(count) = read::<u32>(obj + COUNTERS).filter(|&n| n <= MAX_GROUPS) else {
+                    return TrackerFlush::InvalidAfterLazy;
+                };
+                if live_tracker_flush(obj, count).is_none() {
+                    return TrackerFlush::InvalidAfterLazy;
+                }
+                original_tail(obj);
+                TrackerFlush::LazyOriginalTail
+            }
+        }
+        Some(_) => {
+            let Some(plan) = live_tracker_flush(obj, groups) else { return TrackerFlush::Refused };
+            unsafe { execute_flush(plan) };
+            TrackerFlush::Replaced
+        }
+        None => TrackerFlush::Refused,
+    }
 }
 
 /// This is also the barrier operation in the compute flush plan. Keep the

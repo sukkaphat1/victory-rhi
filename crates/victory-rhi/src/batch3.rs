@@ -51,14 +51,21 @@ static BARRIER_FALLBACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 #[path = "barrier_recording.rs"]
 mod barrier_recording;
 
-/// The tracker has fingerprinted the compute flush wrapper and leaf.
+/// The tracker has fingerprinted the flush wrapper and leaf.
 /// Returning false guarantees that no virtual call or array write occurred.
+#[cfg(test)]
 pub(super) unsafe fn flush_tracker_overflow(obj: usize) -> bool {
-    let Some(plan) = (unsafe { barrier_recording::prepare_tracker_overflow(obj) }) else {
-        return false;
-    };
-    unsafe { barrier_recording::execute_flush(plan) };
-    true
+    (unsafe { flush_tracker_overflow_with_lazy(obj, None::<fn(usize)>, |_| panic!("unexpected lazy tail")) })
+        == TrackerFlush::Replaced
+}
+pub(super) use barrier_recording::TrackerFlush;
+
+pub(super) unsafe fn flush_tracker_overflow_with_lazy(
+    obj: usize,
+    lazy: Option<impl FnOnce(usize)>,
+    original_tail: impl FnOnce(usize),
+) -> TrackerFlush {
+    unsafe { barrier_recording::tracker_overflow(obj, lazy, original_tail) }
 }
 #[path = "compute_continuation.rs"]
 mod compute_continuation;

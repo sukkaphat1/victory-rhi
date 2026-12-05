@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static INSTALLED: AtomicU8 = AtomicU8::new(0);
 /// Calls of the replaced entries, and the slow cases ours leaves to the title.
-static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+static STATS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 const S_FRONT: usize = 0;
 const S_TRACK: usize = 1;
 const S_FIRST_USE: usize = 2;
@@ -41,20 +41,37 @@ const S_COMPUTE_ALIAS: usize = 11;
 const S_CHECK_NESTED: usize = 12;
 const S_COMPUTE_ALIAS_REPLACED: usize = 13;
 const S_COMPUTE_OVERFLOW_REPLACED: usize = 14;
+const S_GFX_OVERFLOW_REPLACED: usize = 15;
+const S_OVERFLOW_LAZY: usize = 16;
 static COMPUTE_ALIAS_CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static COMPUTE_OVERFLOW_CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GFX_OVERFLOW_CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OVERFLOW_LAZY_CHECKED: [std::sync::atomic::AtomicBool; 2] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; 2];
 
-// The compute wrapper's nonempty branch calls the existing-list leaf.
-// Its lazy-list branch remains original, so only the existing-list
-// instructions and wrapper need to match for this bounded path.
-fn compute_overflow_dependencies(base: usize, size: usize) -> bool {
-    fn check<const N: usize>(base: usize, size: usize, rva: usize, hash: u64) -> bool {
-        rva.checked_add(N).is_some_and(|end| end <= size)
-            && base.checked_add(rva).and_then(super::tracker_close::read::<[u8; N]>)
-                .is_some_and(|bytes| super::ring_outer::fingerprint(&bytes) == hash)
+fn overflow_fingerprint<const N: usize>(base: usize, size: usize, rva: usize, hash: u64) -> bool {
+    rva.checked_add(N).is_some_and(|end| end <= size)
+        && base.checked_add(rva).and_then(super::tracker_close::read::<[u8; N]>)
+            .is_some_and(|bytes| super::ring_outer::fingerprint(&bytes) == hash)
+}
+
+// Check before subsequent ring and batch3 hooks are installed. Calling
+// the original entry later (not a stale trampoline) preserves those
+// hooks and their allocator/provenance ownership.
+fn overflow_dependencies(base: usize, size: usize, fl: Flavor) -> (bool, bool) {
+    if fl == GFX {
+        let live = overflow_fingerprint::<0xe>(base, size, 0x4e34020, 0x43ad880e6727470d)
+            && overflow_fingerprint::<0x50>(base, size, 0x320e0, 0xba75fdaeb7001c42);
+        let lazy = live && overflow_fingerprint::<0x14d>(base, size, 0x188430, 0x81d513ea11d61330);
+        (live, lazy)
+    } else {
+        let live = overflow_fingerprint::<0xe>(base, size, 0x4da61a0, 0x05044c401f59530b)
+            && overflow_fingerprint::<0x44>(base, size, 0x4da61b0, 0x0623c1315def2968);
+        let lazy = live
+            && overflow_fingerprint::<0x11>(base, size, 0x4da61f4, 0x6c50d124e0915c63)
+            && overflow_fingerprint::<0x14d>(base, size, 0x2474a90, 0x441ca84bdcab6447);
+        (live, lazy)
     }
-    check::<0xe>(base, size, 0x4da61a0, 0x05044c401f59530b)
-        && check::<0x44>(base, size, 0x4da61b0, 0x0623c1315def2968)
 }
 
 // Check the exact original member wrapper, its tracker-core adapter and
@@ -166,17 +183,33 @@ impl Host for Live {
     fn barrier_overflow(&mut self, fl: Flavor, ctx: usize, list: usize) {
         STATS[S_OVERFLOW].fetch_add(1, Relaxed);
         // The flush, the ring-pressure test and the handshake the title's append functions do: the title's functions.
-        let (flush, pressure, retire) = if fl == GFX {
-            (0x4E3_4020, 0x4E8_8F60, 0x56CB0)
+        use super::batch3::TrackerFlush;
+        let (flush, leaf, lazy, pressure, retire, checked, stat, index) = if fl == GFX {
+            (0x4E3_4020, 0x320E0, 0x188430, 0x4E8_8F60, 0x56CB0,
+                &GFX_OVERFLOW_CHECKED, S_GFX_OVERFLOW_REPLACED, 0)
         } else {
-            (0x4DA_61A0, 0x4F2_5D00, 0x56A_4940)
+            (0x4DA_61A0, 0x4DA61B0, 0x2474A90, 0x4F2_5D00, 0x56A_4940,
+                &COMPUTE_OVERFLOW_CHECKED, S_COMPUTE_OVERFLOW_REPLACED, 1)
         };
-        let replaced = fl == COMPUTE && COMPUTE_OVERFLOW_CHECKED.load(Relaxed)
-            && unsafe { super::batch3::flush_tracker_overflow(list) };
-        if replaced {
-            STATS[S_COMPUTE_OVERFLOW_REPLACED].fetch_add(1, Relaxed);
-        } else {
-            title::<extern "win64" fn(usize)>(flush)(list);
+        let result = if checked.load(Relaxed) {
+            let initialize = OVERFLOW_LAZY_CHECKED[index].load(Relaxed).then_some(
+                |obj| { title::<extern "win64" fn(usize) -> usize>(lazy)(obj); });
+            unsafe { super::batch3::flush_tracker_overflow_with_lazy(
+                list, initialize, |obj| title::<extern "win64" fn(usize)>(leaf)(obj)) }
+        } else { TrackerFlush::Refused };
+        let replaced = matches!(result, TrackerFlush::Replaced | TrackerFlush::LazyReplaced);
+        match result {
+            TrackerFlush::Replaced => { STATS[stat].fetch_add(1, Relaxed); }
+            TrackerFlush::LazyReplaced => {
+                STATS[stat].fetch_add(1, Relaxed);
+                STATS[S_OVERFLOW_LAZY].fetch_add(1, Relaxed);
+            }
+            TrackerFlush::LazyOriginalTail => { STATS[S_OVERFLOW_LAZY].fetch_add(1, Relaxed); }
+            TrackerFlush::Refused => title::<extern "win64" fn(usize)>(flush)(list),
+            TrackerFlush::InvalidAfterLazy => {
+                eprintln!("VIctory: overflow lazy initializer returned invalid list or counters; refusing replay");
+                std::process::abort();
+            }
         }
         let word = rd::<usize>(list - fl.pressure_off);
         finish_overflow_pressure(
@@ -189,9 +222,10 @@ impl Host for Live {
         // The original scheduler owns retirement; if it unexpectedly
         // published another set of groups, never overwrite those or
         // replay the already emitted flush.
-        if replaced && [m::L_GROUP_COUNT, m::L_GROUP_COUNT + 4, m::L_TEX_COUNT, m::L_BUF_COUNT]
+        if (replaced || result == TrackerFlush::LazyOriginalTail)
+            && [m::L_GROUP_COUNT, m::L_GROUP_COUNT + 4, m::L_TEX_COUNT, m::L_BUF_COUNT]
             .into_iter().any(|off| rd::<u32>(list + off) != 0) {
-            eprintln!("VIctory: compute overflow retirement left pending barrier groups");
+            eprintln!("VIctory: overflow retirement left pending barrier groups");
             std::process::abort();
         }
     }
@@ -1145,7 +1179,11 @@ pub(super) fn install(base: usize, size: usize) {
         return;
     }
     COMPUTE_ALIAS_CHECKED.store(mode == Mode::On && compute_alias_dependencies(base, size), Relaxed);
-    COMPUTE_OVERFLOW_CHECKED.store(mode == Mode::On && compute_overflow_dependencies(base, size), Relaxed);
+    for (i, (fl, flag)) in [(GFX, &GFX_OVERFLOW_CHECKED), (COMPUTE, &COMPUTE_OVERFLOW_CHECKED)].into_iter().enumerate() {
+        let (live, lazy) = if mode == Mode::On { overflow_dependencies(base, size, fl) } else { (false, false) };
+        flag.store(live, Relaxed);
+        OVERFLOW_LAZY_CHECKED[i].store(lazy, Relaxed);
+    }
     let rvas: Vec<usize> = if mode == Mode::On {
         replaces().iter().map(|r| r.site.rva).collect()
     } else {
@@ -1186,8 +1224,9 @@ pub(super) fn install(base: usize, size: usize) {
     INSTALLED.store(if mode == Mode::On { 1 } else { 2 }, Relaxed);
     if mode == Mode::On {
         eprintln!(
-            "VIctory: VICTORY_LAYER_TRACKER=1: {} functions replaced (front end, tracker, first use, emit on both lists, chain B, layout, texture barrier append); exact existing-list compute overflow flush checked={}, scheduler pressure, pool slow path and resolver remain the title's",
-            replaces().len(), COMPUTE_OVERFLOW_CHECKED.load(Relaxed)
+            "VIctory: VICTORY_LAYER_TRACKER=1: {} functions replaced (front end, tracker, first use, emit on both lists, chain B, layout, texture barrier append); exact graphics/compute overflow checked={}/{}, lazy continuation checked={}/{}, scheduler pressure, pool slow path and resolver remain the title's",
+            replaces().len(), GFX_OVERFLOW_CHECKED.load(Relaxed), COMPUTE_OVERFLOW_CHECKED.load(Relaxed),
+            OVERFLOW_LAZY_CHECKED[0].load(Relaxed), OVERFLOW_LAZY_CHECKED[1].load(Relaxed)
         );
     } else {
         eprintln!(
@@ -1210,7 +1249,7 @@ pub(super) fn summary() -> Option<String> {
     let get = |i: usize| STATS[i].load(Relaxed);
     match kind {
         1 => Some(format!(
-            "layer 2 tracker coverage (cumulative): mode=1 replacement_sites={} front={} track_or_core={} first_use={} emit_or_thunk={} barrier_or_thunk={} b_node={} publish_b={} layout={}; original_full_array_flush={} original_pool_slow={} original_virtual_emit={} original_compute_alias={} compute_alias_replaced={} compute_overflow_replaced={}; resolver_uninstrumented",
+            "layer 2 tracker coverage (cumulative): mode=1 replacement_sites={} front={} track_or_core={} first_use={} emit_or_thunk={} barrier_or_thunk={} b_node={} publish_b={} layout={}; original_full_array_flush={} original_pool_slow={} original_virtual_emit={} original_compute_alias={} compute_alias_replaced={} compute_overflow_replaced={} graphics_overflow_replaced={} overflow_lazy_continued={}; resolver_uninstrumented",
             replaces().len(),
             get(S_FRONT),
             get(S_TRACK),
@@ -1220,12 +1259,14 @@ pub(super) fn summary() -> Option<String> {
             get(S_B_NODE),
             get(S_PUBLISH_B),
             get(S_LAYOUT),
-            get(S_OVERFLOW).saturating_sub(get(S_COMPUTE_OVERFLOW_REPLACED)),
+            get(S_OVERFLOW).saturating_sub(get(S_COMPUTE_OVERFLOW_REPLACED)).saturating_sub(get(S_GFX_OVERFLOW_REPLACED)),
             get(S_POOL_SLOW),
             get(S_VIRTUAL),
             get(S_COMPUTE_ALIAS),
             get(S_COMPUTE_ALIAS_REPLACED),
-            get(S_COMPUTE_OVERFLOW_REPLACED)
+            get(S_COMPUTE_OVERFLOW_REPLACED),
+            get(S_GFX_OVERFLOW_REPLACED),
+            get(S_OVERFLOW_LAZY)
         )),
         2 => Some(format!(
             "layer 2 tracker coverage (cumulative): mode=check replacement_sites=0 wrapped_sites={} original_nested_calls={} original_top_level_calls={}; scratch comparisons: {} [skipped: {}]; {} [skipped: {}]; resolver_uninstrumented",
