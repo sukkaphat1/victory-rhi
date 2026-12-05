@@ -1,7 +1,7 @@
 //! Original ring-node hand-out under the title's existing lock.
 //! No change to fence polling, reference counts or backing memory.
 use super::{
-    Mode, Site,
+    Mode, Site, StaticTlsInfo,
     shadow::{self, Shadow},
     tramp::{Jump, ShadowSite},
 };
@@ -42,11 +42,46 @@ static POOL_PROGRESS: AtomicU64 = AtomicU64::new(0);
 // lock/unlock and fence helpers remain callable.
 const CHECKS: &[(usize, usize, u64)] = &[
     (0x5C280, 0xA8, 0x49d0bc0452c8a0b0),
-    (TAKE_LOCK, 0x20, 0x1c93fe0a9437ce19),
     (DROP_LOCK, 0x33, 0x79252be37cd4a042),
     (FENCE_DONE, 0x36, 0xdfa2ec947e336c69),
     (0x4DAD040, 0x4A, 0x17af41076c54fc62),
+    (0x4DAD090, 0x30, 0xf1962a74e3f0b660),
 ];
+
+// The loader rewrites the lock's RAX static TLS load at +0x12.
+// Checking the raw prefix would reject a valid nonzero TLS index;
+// blindly ignoring the relocated bytes would admit the wrong lock owner.
+fn lock_checked(base: usize, size: usize, tls: Option<StaticTlsInfo>) -> bool {
+    let Some(tls) = tls.filter(|t| t.index_rva == 0x6e08b2c && t.block_size >= 0x1458) else {
+        return false;
+    };
+    if size < TAKE_LOCK + 0xc9 { return false; }
+    let Some(mut code) = super::tracker_close::read::<[u8; 0xc9]>(base + TAKE_LOCK) else {
+        return false;
+    };
+    let orig = [0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0, 0, 0];
+    let load = &mut code[0x12..0x1b];
+    if tls.index == 0 {
+        if load != orig { return false; }
+    } else {
+        if load[0] != 0xe8 || load[5..] != [0x0f, 0x1f, 0x40, 0] { return false; }
+        let rel = i32::from_le_bytes(load[1..5].try_into().unwrap());
+        let Some(target) = (base + TAKE_LOCK + 0x12 + 5).checked_add_signed(rel as isize) else {
+            return false;
+        };
+        let Some(disp) = tls.index.checked_mul(8) else { return false; };
+        let mut thunk = [0u8; 17];
+        thunk[..9].copy_from_slice(&orig);
+        thunk[9..12].copy_from_slice(&[0x48, 0x8d, 0x80]);
+        thunk[12..16].copy_from_slice(&disp.to_le_bytes());
+        thunk[16] = 0xc3;
+        if super::tracker_close::read::<[u8; 17]>(target) != Some(thunk) {
+            return false;
+        }
+        load.copy_from_slice(&orig);
+    }
+    super::ring_outer::fingerprint(&code) == 0x6435c8d5001283b4
+}
 
 unsafe fn get(at: usize) -> usize {
     unsafe { (at as *const usize).read_unaligned() }
@@ -270,14 +305,28 @@ impl PoolLanding {
             Self::Fence(wait) => wait.wait(),
         }
     }
+    fn wait_until(self, deadline: std::time::Instant) -> bool {
+        match self {
+            Self::Allocator(wait) => wait.wait_until(deadline),
+            Self::Fence(wait) => wait.wait_until(deadline),
+        }
+    }
 }
 
 pub(super) fn landing_for_lazy(
     class: super::ring_provenance::PoolClass,
 ) -> Option<PoolLanding> {
+    if !super::ring_provenance::active() {
+        return None;
+    }
+    find_pool_landing(class)
+}
+
+fn find_pool_landing(
+    class: super::ring_provenance::PoolClass,
+) -> Option<PoolLanding> {
     use super::ring_provenance::{self as provenance, PoolHead};
-    if !provenance::active()
-        || !provenance::pressure_progress_enabled()
+    if !provenance::pressure_progress_enabled()
         || provenance::pool_head(class) != PoolHead::Empty
     {
         return None;
@@ -320,6 +369,38 @@ pub(super) fn landing_for_lazy(
             p = get(p + 8);
         }
         None
+    }
+}
+
+/// Original lazy publisher still owns its pop. First return any already
+/// completed slot; when all known candidates are busy, let only an
+/// independently admitted landing make progress for a bounded interval.
+/// No record allocation, slot reservation, or title credit is fabricated.
+pub(super) fn recover_for_original_lazy(class: super::ring_provenance::PoolClass) {
+    use super::ring_provenance::{self as provenance, PoolHead};
+    if replenish_for_lazy(class) || !provenance::bounded_landing_progress_enabled() {
+        return;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2);
+    // At most two exact receipt waits, e.g. allocator then fence.
+    // Both are re-snapshotted under the original lock. Waiting occurs
+    // only after the guard and all pool/ledger guards have been dropped.
+    for _ in 0..2 {
+        if std::time::Instant::now() >= deadline || provenance::pool_head(class) != PoolHead::Empty {
+            break;
+        }
+        let Some(wait) = find_pool_landing(class) else { break; };
+        if !wait.wait_until(deadline) {
+            break;
+        }
+        if replenish_for_lazy(class) {
+            return;
+        }
+    }
+    // A completion racing the deadline still deserves a final exact
+    // nonblocking scan. Availability never substitutes for the pop.
+    if provenance::pool_head(class) == PoolHead::Empty {
+        let _ = replenish_for_lazy(class);
     }
 }
 
@@ -407,11 +488,12 @@ pub(super) fn installed() -> bool {
     SITE.stats.installed.load(Relaxed)
 }
 
-pub(super) fn install(base: usize, size: usize) {
+pub(super) fn install(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
     if Mode::of(SITE.name) != Mode::On || base == 0 || base.checked_add(size).is_none() {
         return;
     }
     if HEAD + 16 > size
+        || !lock_checked(base, size, tls)
         || !CHECKS.iter().all(|&(rva, len, hash)| {
             rva.checked_add(len).is_some_and(|end| end <= size)
                 && super::ring_outer::fingerprint(unsafe {

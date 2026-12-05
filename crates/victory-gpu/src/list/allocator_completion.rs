@@ -168,6 +168,17 @@ pub struct AllocatorLandingWait(AllocatorEpoch);
 
 impl AllocatorLandingWait {
     pub fn wait(self) -> bool {
+        self.wait_inner(None)
+    }
+
+    /// A title-side pressure assist must never park indefinitely when
+    /// ownership of unrelated title locks has not been established.
+    /// Timeout is refusal, not completion or a free allocator credit.
+    pub fn wait_until(self, deadline: std::time::Instant) -> bool {
+        self.wait_inner(Some(deadline))
+    }
+
+    fn wait_inner(self, deadline: Option<std::time::Instant>) -> bool {
         let owner = &self.0.owner;
         let mut state = owner.lock();
         loop {
@@ -183,7 +194,16 @@ impl AllocatorLandingWait {
             if !only_landing(&state) {
                 return false;
             }
-            state = owner.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+            state = if let Some(deadline) = deadline {
+                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    return false;
+                };
+                if remaining.is_zero() { return false; }
+                owner.changed.wait_timeout(state, remaining)
+                    .unwrap_or_else(|e| e.into_inner()).0
+            } else {
+                owner.changed.wait(state).unwrap_or_else(|e| e.into_inner())
+            };
         }
     }
 }
@@ -610,6 +630,28 @@ mod tests {
         drop(held);
         forget(0x5102);
         forget(0x5103);
+    }
+
+    #[test]
+    fn b145_bounded_landing_timeout_does_not_retire_pending_epoch() {
+        use std::time::{Duration, Instant};
+        let owner = Arc::new(Owner::default());
+        let addr = 0x5145;
+        register(addr, &owner);
+        let mut recording = owner.begin();
+        let epoch = recording.epoch_for(&owner).unwrap();
+        recording.close();
+        let ticket = recording.claim_submission().unwrap();
+        ticket.started();
+        ticket.sent_to_relay();
+        let wait = epoch.landing_wait(addr).unwrap();
+        assert!(!wait.wait_until(Instant::now() + Duration::from_millis(1)));
+        assert!(!epoch.try_retire(addr));
+        let next = epoch.landing_wait(addr).unwrap();
+        ticket.completed();
+        assert!(next.wait_until(Instant::now()));
+        assert!(epoch.try_retire(addr));
+        forget(addr);
     }
 
     #[test]

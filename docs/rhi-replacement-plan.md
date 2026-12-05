@@ -874,3 +874,44 @@ whose owners are all open, held, unsubmitted or otherwise unproved,
 nor native writable backing relocation. Strict ownership admission
 remains hard-disabled. The original pressure/credit protocol and
 fallback remain authoritative.
+
+### B145 candidate: bounded independently landing pool recovery
+
+The checked original lazy entries consume the tagged allocator head
+after writing a ring chain record; neither original pop checks the
+one-past-end sentinel. The original close dispatcher attaches retired
+nodes through 0x24749D0 under the ring lock, publishing the node token
+at +0x18. The actual submit consumer 0x2481E90 executes the closed
+lists, invokes their cache-return callbacks, and returns credits.
+Those credits alone do not establish allocator completion.
+
+With the additional default-off `VICTORY_RING_POOL_LANDING_PROGRESS=1`
+switch and all B144 dependencies, the original lazy publisher now
+attempts bounded recovery before allocating its chain record. It first
+scans for ready slots, then snapshots only the exact independently
+landing allocator epoch or an exact pending deferred fence signal
+for a complete, still-linked chain. A recursive ring lock entry
+refuses the wait. The ring, ledger and pool guards are released before
+waiting; the two possible receipt waits share a 2 ms deadline. The
+original ring-lock acquisition itself retains its original semantics.
+Timeout, new held work, lost receipts and unknown owners are refusal,
+and a final scan still requires the original fence predicate and
+exact epoch reset before a real slot is returned. Fence receipt lookup
+is restricted to the public map's ordinary queues 0..4, uses checked
+memory reads, and pins the actual deferred signal rather than a raw
+fence pointer. The original publisher still owns the eventual pop.
+
+The original lock's full body fingerprint is now checked against the
+loader's actual RAX static-TLS relocation, including the thunk and
+slot displacement. The earlier raw prefix fingerprint rejected the
+valid relocated lock. The original fence polling helper is checked
+through its GetCompletedValue call as well.
+
+This is recovery for already-admitted independent landings, not a
+general solution for all-open, held or unsubmitted allocator owners.
+The deadline cannot force another title thread to close a recording.
+The original unchecked pop can still encounter exhaustion when a
+slot cannot be proved or another publisher wins it. No title credit,
+pressure handshake or native backing relocation is replaced. Strict
+ring ownership admission remains hard-disabled pending the missing
+contracts and runtime validation.

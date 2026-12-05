@@ -188,6 +188,14 @@ pub(super) fn pressure_progress_enabled() -> bool {
     POOL_PROGRESS_ACTIVE.load(Acquire) && !POOL_QUARANTINED.load(Acquire)
 }
 
+pub(super) fn bounded_landing_progress_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    pressure_progress_enabled()
+        && *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_RING_POOL_LANDING_PROGRESS").is_some_and(|v| v == "1")
+        })
+}
+
 /// Snapshot of the exact live class-zero pool. This does NOT reserve
 /// a slot; another original publisher may win the next pop.
 pub(super) fn pool_head(class: PoolClass) -> PoolHead {
@@ -727,7 +735,7 @@ unsafe fn lazy(site: &Shadow, l: usize) -> usize {
         || {
             // No pool lifetime or provenance ledger guard is held.
             // The original call may perform its own block acquisition.
-            let _ = super::ring_handout::replenish_for_lazy(class);
+            super::ring_handout::recover_for_original_lazy(class);
         },
         || unsafe { original(l) },
     );
@@ -1546,7 +1554,9 @@ pub(super) unsafe fn fence_landing_for_pool(
     let valid = unsafe {
         with_chain(at, |base, lifetime, stamps| {
             let queue = (token >> 56) as usize;
-            if (5..=10).contains(&queue) || token >= u64::MAX - 1
+            // The public map establishes queues 0..4. Other queue-table
+            // extents and the exceptional 5..10 path are not proved.
+            if queue > 4 || token >= u64::MAX - 1
                 || !stamps.iter().any(|s| {
                     s.pool.class == class
                         && slot_for(base, lifetime, s).is_some_and(|slot| {
@@ -1557,9 +1567,13 @@ pub(super) unsafe fn fence_landing_for_pool(
             {
                 return false;
             }
-            let record = get(base + 0x68929D0 + queue * 8);
-            if record == 0 { return false; }
-            let fence = get(record + 0x10);
+            let Some(record) = super::tracker_close::read::<usize>(base + 0x68929D0 + queue * 8) else {
+                return false;
+            };
+            let Some(fence) = record.checked_add(0x10).filter(|_| record != 0)
+                .and_then(super::tracker_close::read::<usize>) else {
+                return false;
+            };
             wait = victory_gpu::pending_fence_landing(fence, |value| {
                 (value.wrapping_sub(token) >> 55) & 1 == 0
             });

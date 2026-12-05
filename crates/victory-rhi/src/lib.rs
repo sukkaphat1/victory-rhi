@@ -202,7 +202,7 @@ pub fn install_hooks(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
     batch::install(base, size);
     ring_outer::install(base, size);
     ring_block::install(base, size);
-    ring_handout::install(base, size);
+    ring_handout::install(base, size, tls);
     graphics_wrappers::install(base, size);
     tracker_dispatch::install(base, size, tls);
     tracker_submit::install(base, size, tls);

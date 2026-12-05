@@ -3600,9 +3600,24 @@ impl Drop for SignalProducer {
 pub struct FenceLandingWait(std::sync::Arc<SignalState>);
 impl FenceLandingWait {
     pub fn wait(self) -> bool {
+        self.wait_inner(None)
+    }
+    pub fn wait_until(self, deadline: std::time::Instant) -> bool {
+        self.wait_inner(Some(deadline))
+    }
+    fn wait_inner(self, deadline: Option<std::time::Instant>) -> bool {
         let mut phase = self.0.phase.lock().unwrap_or_else(|e| e.into_inner());
         while *phase == SignalPhase::Pending {
-            phase = self.0.changed.wait(phase).unwrap_or_else(|e| e.into_inner());
+            phase = if let Some(deadline) = deadline {
+                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    return false;
+                };
+                if remaining.is_zero() { return false; }
+                self.0.changed.wait_timeout(phase, remaining)
+                    .unwrap_or_else(|e| e.into_inner()).0
+            } else {
+                self.0.changed.wait(phase).unwrap_or_else(|e| e.into_inner())
+            };
         }
         *phase == SignalPhase::Landed
     }
@@ -3683,6 +3698,21 @@ mod signal52_tests {
         assert_eq!(release(f),0);
         assert_eq!(release(other),0);
     }
+    #[test]
+    fn b145_bounded_signal_timeout_preserves_actual_fence_value() {
+        use std::time::{Duration, Instant};
+        let (f, pin) = fence(1);
+        let producer = SignalProducer::new(&pin, 7);
+        let wait = pending_fence_landing(f as usize, |v| v == 7).unwrap();
+        assert!(!wait.wait_until(Instant::now() + Duration::from_millis(1)));
+        assert_eq!(crate::fence::completed(f), 1);
+        let next = pending_fence_landing(f as usize, |v| v == 7).unwrap();
+        land_signal(pin, 7, Some(producer));
+        assert!(next.wait_until(Instant::now()));
+        assert_eq!(crate::fence::completed(f), 7);
+        assert_eq!(release(f), 0);
+    }
+
     #[test]
     fn signal52_ring_token_wrap_predicate_uses_exact_signal() {
         let (f,pin)=fence(0);

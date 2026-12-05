@@ -26,7 +26,6 @@ const CHECKS: &[(usize, usize, u64)] = &[
     (0x575F0, 0x5E, 0x38e61d6439fda0e9),
     (0x4E89D70, 0x10, 0x93ce1f7f057eee5c),
     (0x4E89D80, 0x76, 0xe560558450077b0d),
-    (0x4B40, 0xC9, 0x6435c8d5001283b4),
 ];
 
 pub(super) fn checked(base: usize, size: usize) -> bool {
