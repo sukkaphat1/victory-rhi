@@ -322,3 +322,23 @@ implementation does not adopt that budget rewrite, a limit override,
 or executable patching. DXGI and OS pressure decisions are unchanged.
 Actual coverage, native heap commitment, overlapping logical domains,
 bandwidth-class assignment and runtime budget behavior remain open.
+
+The subsequent B145 pressure integration leaves the guest's 0x50-byte
+`XMemGetWorkingSetStatistics` layout and current console limit/host
+process commit behavior intact. `GlobalMemoryStatusEx` remains a host
+pass-through, with no synthetic physical-memory totals. The renderer's
+OS commit/physical headroom and DXGI local/nonlocal segment budgets remain
+independent inputs; none consumes a guest logical subtotal. Explicit
+Windows commitment-limit errors from XMem virtual/section allocation
+and the observed native Win32/NT virtual allocation imports now extend
+the existing 500 ms upload allocation-refusal cooldown. Only that exact
+OS failure is evidence of a system commitment limit; address-space and
+invalid-argument failures are not. This reaches existing speculative
+upload, staging growth, critical-commit and staging pool reclamation
+consumers without retrying guest allocation or releasing live backing.
+An initial, expired or failed OS commit measurement cannot authorize
+speculative growth; a concurrent refresh cannot reuse expired data, and
+an explicit refusal during the sample still prevents admission.
+Mandatory staging recovery continues to require its own fresh OS
+measurement and post-allocation reserve. No guest budget or DXGI
+admission threshold is replaced or inferred.

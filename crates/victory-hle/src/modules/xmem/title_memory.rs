@@ -4,7 +4,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use windows_sys::Win32::Foundation::{ERROR_NOT_SAME_OBJECT, GetLastError, HANDLE, SetLastError};
+use windows_sys::Win32::Foundation::{ERROR_COMMITMENT_LIMIT, ERROR_NOT_SAME_OBJECT, GetLastError, HANDLE, SetLastError};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MEMORY_BASIC_INFORMATION,
@@ -281,6 +281,19 @@ pub(super) fn private_alloc(base: *const c_void, kind: u32, make: impl FnOnce() 
     private_alloc_in(&PRIVATE, ProcessScope::Current, base, kind, make)
 }
 
+/// Called after a native VM allocation, with its actual result. Do not
+/// infer host-wide commit pressure from address-space or parameter errors.
+pub(super) fn observe_native_allocation_result(at: *mut c_void) -> *mut c_void {
+    if at.is_null() {
+        let error = unsafe { GetLastError() };
+        if error == ERROR_COMMITMENT_LIMIT {
+            victory_gpu::note_host_commit_limit();
+            unsafe { SetLastError(error) };
+        }
+    }
+    at
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProcessScope {
     Current,
@@ -394,14 +407,14 @@ fn private_free_in(ledger: &Mutex<PrivateLedger>, scope: ProcessScope, base: usi
 // soft-view behavior for Ex/2 callers.
 extern "system" fn alloc_ex(process: HANDLE, base: *const c_void, size: usize,
     kind: u32, protect: u32) -> *mut c_void {
-    private_alloc_in(&PRIVATE, process_scope(process, false), base, kind,
-        || unsafe { VirtualAllocEx(process, base, size, kind, protect) })
+    observe_native_allocation_result(private_alloc_in(&PRIVATE, process_scope(process, false), base, kind,
+        || unsafe { VirtualAllocEx(process, base, size, kind, protect) }))
 }
 
 extern "system" fn alloc2(process: HANDLE, base: *const c_void, size: usize, kind: u32,
     protect: u32, parameters: *mut MEM_EXTENDED_PARAMETER, count: u32) -> *mut c_void {
-    private_alloc_in(&PRIVATE, process_scope(process, true), base, kind,
-        || unsafe { VirtualAlloc2(process, base, size, kind, protect, parameters, count) })
+    observe_native_allocation_result(private_alloc_in(&PRIVATE, process_scope(process, true), base, kind,
+        || unsafe { VirtualAlloc2(process, base, size, kind, protect, parameters, count) }))
 }
 
 extern "system" fn free_ex(process: HANDLE, base: *mut c_void, size: usize, kind: u32) -> i32 {

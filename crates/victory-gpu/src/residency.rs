@@ -16,13 +16,76 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
 }
 
 // The texture sweep may run for seconds inside a single submitted frame.
-static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
-static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
-static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
+// An uninitialized, expired, or failed OS query cannot grant commit.
+struct CommitAdmission {
+    valid_until: AtomicU64,
+    available: AtomicU64,
+    sampling: AtomicBool,
+    retry_at: AtomicU64,
+}
+
+impl CommitAdmission {
+    const fn new() -> Self {
+        Self {
+            valid_until: AtomicU64::new(0),
+            available: AtomicU64::new(0),
+            sampling: AtomicBool::new(false),
+            retry_at: AtomicU64::new(0),
+        }
+    }
+
+    fn sample(&self, now: u64, query: impl FnOnce() -> Option<u64>) -> u64 {
+        if now < self.valid_until.load(Ordering::Acquire) {
+            return self.available.load(Ordering::Relaxed);
+        }
+        // A concurrent sampler must not publish the previous, expired
+        // measurement as a fresh authorization while querying the OS.
+        if self.sampling.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            return 0;
+        }
+        let result = if now < self.valid_until.load(Ordering::Acquire) {
+            self.available.load(Ordering::Relaxed)
+        } else {
+            let bytes = query().unwrap_or(0);
+            self.available.store(bytes, Ordering::Relaxed);
+            self.valid_until.store(now.saturating_add(32), Ordering::Release);
+            bytes
+        };
+        self.sampling.store(false, Ordering::Release);
+        result
+    }
+
+    fn defer(&self, now: u64) {
+        // Match the existing D3D allocation-refusal cooldown. Repeated
+        // failures may extend it, never shorten another caller's cooldown.
+        self.retry_at.fetch_max(now.saturating_add(500), Ordering::Relaxed);
+    }
+
+    fn refused(&self, now: u64) -> bool {
+        now < self.retry_at.load(Ordering::Relaxed)
+    }
+
+    fn allows(&self, now: u64, query: impl FnOnce() -> Option<u64>, enough: impl FnOnce(u64) -> bool) -> bool {
+        if self.refused(now) { return false; }
+        let commit = self.sample(now, query);
+        // A native refusal may arrive while the OS sample is being taken.
+        // Do not grant a new admission from that in-flight measurement.
+        !self.refused(now) && enough(commit)
+    }
+}
+
+static COMMIT: CommitAdmission = CommitAdmission::new();
+
+/// A native allocation reported the OS system commitment limit. Share
+/// this pressure evidence with the existing upload admission policy.
+/// No device access, allocation retry, or guest budget arithmetic.
+pub fn note_host_commit_limit() {
+    COMMIT.defer(crate::host::coarse_ms());
+}
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
-        RETRY_UPLOAD_AT.fetch_max(crate::host::coarse_ms().saturating_add(500), Ordering::Relaxed);
+        COMMIT.defer(crate::host::coarse_ms());
     }
 }
 
@@ -39,20 +102,12 @@ pub(crate) fn take_staging_deferred() -> bool {
 }
 
 pub(crate) fn upload_refused() -> bool {
-    crate::host::coarse_ms() < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
+    COMMIT.refused(crate::host::coarse_ms())
 }
 
-fn sample_commit(now: u64) -> u64 {
-    let next = NEXT_COMMIT_SAMPLE.load(Ordering::Relaxed);
-    if now >= next
-        && NEXT_COMMIT_SAMPLE
-            .compare_exchange(next, now.saturating_add(32), Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-        && let Some(status) = memory_status()
-    {
-        AVAILABLE_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
-    }
-    AVAILABLE_COMMIT.load(Ordering::Relaxed)
+fn commit_admitted(enough: impl FnOnce(u64) -> bool) -> bool {
+    COMMIT.allows(crate::host::coarse_ms(),
+        || memory_status().map(|status| status.ullAvailPageFile), enough)
 }
 
 fn has_upload_reserve(commit: u64, bake: bool) -> bool {
@@ -102,22 +157,14 @@ fn cpu_b96_required_staging_preserves_real_commit_reserve() {
 /// Leave commit for game allocations and submissions already in flight while
 /// still letting bindless textures and one-shot material bakes upload.
 pub(crate) fn admit_texture_pass(bake: bool) -> bool {
-    let now = crate::host::coarse_ms();
-    if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
-        return false;
-    }
-    has_upload_reserve(sample_commit(now), bake)
+    commit_admitted(|commit| has_upload_reserve(commit, bake))
 }
 
 /// Whether the staging allocator may commit a brand-new OS upload buffer
 /// (reusing existing free ranges in already-committed pool blocks stays open
 /// whenever `admit_texture_pass` is true).
 pub(crate) fn allow_staging_growth(bake: bool) -> bool {
-    let now = crate::host::coarse_ms();
-    if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
-        return false;
-    }
-    has_growth_reserve(sample_commit(now), bake)
+    commit_admitted(|commit| has_growth_reserve(commit, bake))
 }
 
 pub(crate) fn limited_host_ram() -> bool {
@@ -195,8 +242,7 @@ pub(crate) fn pressured() -> bool {
 /// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
 /// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
 pub(crate) fn critical_commit() -> bool {
-    let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+    !commit_admitted(|commit| commit >= 1536 * MIB)
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
@@ -214,6 +260,42 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_b145_commit_admission_refuses_unknown_expired_and_failed_samples() {
+        let admission = CommitAdmission::new();
+        assert_eq!(admission.sample(0, || None), 0);
+        assert_eq!(admission.sample(31, || panic!("cached failed sample")), 0);
+        assert_eq!(admission.sample(32, || Some(2 * GIB)), 2 * GIB);
+        assert_eq!(admission.sample(63, || panic!("cached valid sample")), 2 * GIB);
+        // Simulate an ongoing native query with a previous high sample.
+        assert_eq!(admission.sample(64, || {
+            assert_eq!(admission.sample(64, || panic!("one sampler at a time")), 0);
+            None
+        }), 0);
+        assert!(!has_growth_reserve(admission.sample(65, || panic!("cached failure")), false));
+        assert!(has_growth_reserve(admission.sample(96, || Some(2 * GIB)), false));
+    }
+
+    #[test]
+    fn cpu_b145_native_commit_refusal_uses_monotonic_upload_cooldown() {
+        let admission = CommitAdmission::new();
+        assert!(!admission.refused(0));
+        admission.defer(10);
+        assert!(admission.refused(509));
+        admission.defer(100);
+        admission.defer(50);
+        assert!(admission.refused(599));
+        assert!(!admission.refused(600));
+        // Fresh OS evidence, not expiration itself, authorizes growth.
+        assert!(!admission.allows(599, || panic!("active cooldown"), |n| has_growth_reserve(n, false)));
+        assert!(!admission.allows(600, || None, |n| has_growth_reserve(n, false)));
+        assert!(admission.allows(632, || Some(2 * GIB), |n| has_growth_reserve(n, false)));
+        assert!(!admission.allows(664, || {
+            admission.defer(664);
+            Some(8 * GIB)
+        }, |n| has_growth_reserve(n, false)));
+    }
 
     #[test]
     fn bake_and_lookahead_leave_room_for_live_game_allocations() {

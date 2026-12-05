@@ -837,6 +837,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     };
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32) {
+            victory_gpu::note_host_commit_limit();
+        }
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
         // SAFETY: checked non-null.
         unsafe { count.write(0) };
@@ -2399,6 +2402,7 @@ fn commit(base: usize, len: usize) -> bool {
 /// gets; otherwise as a warning.
 fn commit_refused(len: usize, what: &str, error: std::io::Error) {
     if error.raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32) {
+        victory_gpu::note_host_commit_limit();
         let mut info = PERFORMANCE_INFORMATION {
             cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
             ..Default::default()
@@ -3211,7 +3215,8 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// title memory diagnostic is enabled. Forward the original allocation.
 extern "system" fn title_virtual_alloc(address: *const c_void, size: usize, kind: u32, protect: u32) -> *mut c_void {
     // SAFETY: forwards the title's own arguments unchanged.
-    title_memory::private_alloc(address, kind, || unsafe { VirtualAlloc(address, size, kind, protect) })
+    title_memory::observe_native_allocation_result(title_memory::private_alloc(address, kind,
+        || unsafe { VirtualAlloc(address, size, kind, protect) }))
 }
 
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes

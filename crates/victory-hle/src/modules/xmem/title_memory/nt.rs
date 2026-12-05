@@ -172,8 +172,35 @@ fn transaction(api: &Api, ledger: &Mutex<PrivateLedger>, process: HANDLE,
 extern "system" fn allocate(process: HANDLE, base: *mut *mut c_void, zero_bits: usize,
     size: *mut usize, kind: u32, protect: u32) -> i32 {
     let api = api().expect("registered native VM provider");
-    transaction(api, &PRIVATE, process, base, size, Operation::Allocate(kind),
-        || unsafe { (api.allocate)(process, base, zero_bits, size, kind, protect) })
+    observe_status(api, transaction(api, &PRIVATE, process, base, size, Operation::Allocate(kind),
+        || unsafe { (api.allocate)(process, base, zero_bits, size, kind, protect) }))
+}
+
+fn observe_status(api: &Api, status: i32) -> i32 {
+    if status == windows_sys::Win32::Foundation::STATUS_COMMITMENT_LIMIT {
+        let errors = ThreadErrors::capture(api);
+        victory_gpu::note_host_commit_limit();
+        errors.restore(api);
+    }
+    status
+}
+
+#[test]
+fn cpu_b145_guest_commit_limit_forwarding_preserves_native_errors() {
+    use windows_sys::Win32::Foundation::{ERROR_COMMITMENT_LIMIT, STATUS_COMMITMENT_LIMIT};
+    let api = api().unwrap();
+    let errors = ThreadErrors { win32: ERROR_COMMITMENT_LIMIT, nt: STATUS_COMMITMENT_LIMIT };
+    errors.restore(api);
+    // Inject the exact failure result, without exhausting the machine's
+    // commit or creating a GPU device. The real notification runs.
+    assert!(super::observe_native_allocation_result(std::ptr::null_mut()).is_null());
+    assert_eq!(unsafe { GetLastError() }, errors.win32);
+    errors.restore(api);
+    assert_eq!(observe_status(api, STATUS_COMMITMENT_LIMIT), STATUS_COMMITMENT_LIMIT);
+    assert_eq!(ThreadErrors::capture(api), errors);
+    let other = 0xc000000du32 as i32;
+    assert_eq!(observe_status(api, other), other);
+    assert_eq!(ThreadErrors::capture(api), errors);
 }
 
 extern "system" fn free(process: HANDLE, base: *mut *mut c_void, size: *mut usize, kind: u32) -> i32 {
@@ -186,8 +213,8 @@ extern "system" fn allocate_ex(process: HANDLE, base: *mut *mut c_void, size: *m
     kind: u32, protect: u32, parameters: *mut MEM_EXTENDED_PARAMETER, count: u32) -> i32 {
     let api = api().expect("registered native VM provider");
     let native = api.allocate_ex.expect("registered extended native VM provider");
-    transaction(api, &PRIVATE, process, base, size, Operation::Allocate(kind),
-        || unsafe { native(process, base, size, kind, protect, parameters, count) })
+    observe_status(api, transaction(api, &PRIVATE, process, base, size, Operation::Allocate(kind),
+        || unsafe { native(process, base, size, kind, protect, parameters, count) }))
 }
 
 pub(in super::super) fn exports() -> Option<Vec<crate::HleExport>> {
