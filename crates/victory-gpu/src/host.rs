@@ -662,6 +662,7 @@ fn sweep() {
     crate::residency::refresh();
     if crate::residency::pressured() {
         trim_spare_chunks();
+        crate::texback::trim_idle_readbacks();
         crate::shadow::reclaim_cold_private_cpu();
         crate::texture::trim_capture_scratch(false);
     }
@@ -7970,11 +7971,12 @@ fn required_room_after_relief(bytes: u64, used: &std::cell::Cell<bool>,
 fn recover_required_host_memory() -> u64 {
     let sends = send::trim_for_recovery();
     let blocks = crate::pool::trim_idle_nonlocal_for_recovery();
+    let readbacks = crate::texback::trim_idle_readbacks();
     let pages = crate::shadow::sweep_cold_private_cpu() as u64 * 4096;
     let capture = crate::texture::trim_capture_scratch(true);
-    tracing::debug!(retired_send_bytes = sends, retired_block_bytes = blocks,
+    tracing::debug!(retired_send_bytes = sends, retired_block_bytes = blocks, retired_readback_charge = readbacks,
         decommitted_cpu_bytes = pages, retired_capture_capacity = capture, "bounded required host memory recovery");
-    sends.saturating_add(blocks).saturating_add(pages).saturating_add(capture)
+    sends.saturating_add(blocks).saturating_add(readbacks).saturating_add(pages).saturating_add(capture)
 }
 
 #[test]
@@ -8579,7 +8581,10 @@ impl HostList {
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // Texture identity owners may perform final guest Release. Never
         // run their destructors while holding the recording's mutex.
-        let deferred = std::mem::take(&mut *self.deferred());
+        let mut deferred = std::mem::take(&mut *self.deferred());
+        let reset_readbacks = if crate::texback::reuse_readbacks() && !left_open {
+            std::mem::take(&mut deferred.texture_backs)
+        } else { Vec::new() };
         drop(deferred);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -8613,6 +8618,7 @@ impl HostList {
                 fail(format_args!("a host command list did not reset ({e})"));
             }
         }
+        crate::texback::recycle_reset_readbacks(reset_readbacks);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }

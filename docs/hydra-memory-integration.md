@@ -865,3 +865,29 @@ actual native buffer size before exposing mapped bytes. Existing
 allocation and required landing policy retained. CPU tests cover idle
 scratch sharing, nested isolation, large local release and exact pitched
 extent arithmetic. No physical readback performance claim.
+
+### B168 reset-owned idle texture readback reuse
+
+Reviewed the pinned Hydra `texback.rs` RawReadBack, ReadBackPool,
+ReadBack::recycle, RetiredReadBack and pool cap behavior at the same
+GPL-3.0-or-later revision. Adapt the bounded reuse idea through
+`VICTORY_HYDRA_READBACK_REUSE=1` (default off). Do not port persistent
+mapping, power-of-two resource growth, or delayed Drop-to-pool retirement.
+The actual texture readback recording first tries an exact native device
+and width match, then uses the existing required committed allocation
+and commit admission. Retain a strong device reference while pooled.
+The sole recycling boundary is after successful native HostList reset;
+do not recycle merely after landing, since a closed list can replay.
+Other list destruction keeps the existing release behavior.
+
+Idle charge is rounded to 64 KiB, capped at 32 MiB on limited-RAM systems
+and 64 MiB otherwise. This is a conservative cache policy charge, not
+a measured physical commitment. Pressure and required recovery detach
+idle owners, release outside the pool lock and invalidate OS commitment
+samples after release. A matching required buffer may be reused before
+pressure trims the remaining idle entries; recovery blocks new idle
+retention. Existing per-landing Map/Unmap, ticket validation, padding
+preservation and source ownership are unchanged. CPU tests cover exact
+device/width matching, bounded accounting, overflow and refusal.
+No physical D3D12 validation or benchmark claim; general small pitched
+readbacks and split-lock tile publication remain unchanged.

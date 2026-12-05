@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 use crate::object::This;
 
@@ -139,11 +140,118 @@ impl Target {
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
     buffer: ID3D12Resource,
+    device: Option<ID3D12Device>,
+    width: u64,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+}
+
+// Adapt Hydra's bounded idle readback reuse, but do not recycle on Drop:
+// a closed recording may still be submitted again. Only a successful
+// HostList reset can hand a buffer back. Keep Map/Unmap per landing.
+pub(crate) fn reuse_readbacks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HYDRA_READBACK_REUSE").is_some_and(|v| v == "1"))
+}
+
+const READBACK_ALIGN: u64 = 64 << 10;
+
+fn idle_charge(width: u64) -> Option<u64> {
+    width.max(1).checked_add(READBACK_ALIGN - 1)
+        .map(|n| n & !(READBACK_ALIGN - 1))
+}
+
+struct IdleReadbacks<T> {
+    kept: Vec<(usize, u64, T)>,
+    charged: u64,
+}
+
+impl<T> IdleReadbacks<T> {
+    const fn new() -> Self { Self { kept: Vec::new(), charged: 0 } }
+
+    fn take(&mut self, device: usize, width: u64) -> Option<T> {
+        let i = self.kept.iter().rposition(|&(d, w, _)| d == device && w == width)?;
+        let charge = idle_charge(width)?;
+        let charged = self.charged.checked_sub(charge)?;
+        let (_, _, item) = self.kept.swap_remove(i);
+        self.charged = charged;
+        Some(item)
+    }
+
+    fn give(&mut self, device: usize, width: u64, item: T, cap: u64) -> Option<T> {
+        let Some(charged) = idle_charge(width).and_then(|n| self.charged.checked_add(n))
+            .filter(|&n| n <= cap) else { return Some(item); };
+        if self.kept.try_reserve(1).is_err() { return Some(item); }
+        self.kept.push((device, width, item));
+        self.charged = charged;
+        None
+    }
+
+    fn detach(&mut self) -> (Vec<(usize, u64, T)>, u64) {
+        (std::mem::take(&mut self.kept), std::mem::take(&mut self.charged))
+    }
+}
+
+// A strong device reference prevents pointer reuse while idle. Exact
+// resource widths avoid growing the allocation merely to fit a bucket.
+type IdleBuffer = (ID3D12Device, ID3D12Resource);
+static IDLE_READBACKS: Mutex<IdleReadbacks<IdleBuffer>> = Mutex::new(IdleReadbacks::new());
+
+fn idle_blocked() -> bool {
+    crate::residency::pressured() || crate::tiles::optional_allocation_paused()
+}
+
+fn idle_cap() -> u64 {
+    if !reuse_readbacks() || idle_blocked() { 0 }
+    else if crate::residency::limited_host_ram() { 32 << 20 }
+    else { 64 << 20 }
+}
+
+pub(crate) fn trim_idle_readbacks() -> u64 {
+    if !reuse_readbacks() { return 0; }
+    let (retired, charge) = IDLE_READBACKS.lock().unwrap_or_else(|e| e.into_inner()).detach();
+    drop(retired);
+    if charge != 0 { crate::residency::note_host_commit_changed(); }
+    charge
+}
+
+fn take_readback(host: &crate::host::Host, width: u64) -> Option<ID3D12Resource> {
+    if reuse_readbacks() {
+        // Claim a matching required buffer before pressure trims the rest:
+        // reusing it needs no fresh native allocation or commit admission.
+        let reused = IDLE_READBACKS.lock().unwrap_or_else(|e| e.into_inner())
+            .take(host.device.as_raw() as usize, width);
+        if idle_blocked() { trim_idle_readbacks(); }
+        if let Some((_device, buffer)) = reused {
+            return Some(buffer);
+        }
+    }
+    host.read_back_buffer(width)
+}
+
+/// Called only once the owning recording has successfully reset and can
+/// no longer execute commands naming these readback allocations.
+pub(crate) fn recycle_reset_readbacks(backs: Vec<Back>) {
+    if backs.is_empty() { return; }
+    let cap = idle_cap();
+    if cap == 0 { trim_idle_readbacks(); }
+    for Back { buffer, device, width, .. } in backs {
+        let Some(device) = device else { continue; };
+        let key = device.as_raw() as usize;
+        let rejected = {
+            let mut idle = IDLE_READBACKS.lock().unwrap_or_else(|e| e.into_inner());
+            // Both queries are atomic; do not query the OS or destroy
+            // driver objects while the pool is locked.
+            idle.give(key, width, (device, buffer), if idle_blocked() { 0 } else { cap })
+        };
+        if rejected.is_some() {
+            drop(rejected);
+            crate::residency::note_host_commit_changed();
+        }
+    }
 }
 
 impl Back {
@@ -189,7 +297,8 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
+    let width = total.max(1);
+    let buffer = take_readback(host, width)?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -206,7 +315,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back { buffer, device: reuse_readbacks().then(|| host.device.clone()), width, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
@@ -310,6 +419,25 @@ fn land_into(back: &Back, tiled: &mut [u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_b168_readback_reuse_exact_device_width_and_bounded_idle_charge() {
+        let mut idle = IdleReadbacks::new();
+        assert_eq!(idle.give(1, 100, 11, READBACK_ALIGN * 2), None);
+        assert_eq!(idle.give(2, 100, 22, READBACK_ALIGN * 2), None);
+        assert_eq!(idle.give(1, 101, 33, READBACK_ALIGN * 2), Some(33));
+        assert_eq!(idle.take(1, 101), None);
+        assert_eq!(idle.take(3, 100), None);
+        assert_eq!(idle.take(1, 100), Some(11));
+        assert_eq!(idle.charged, READBACK_ALIGN);
+        assert_eq!(idle.give(1, u64::MAX, 44, u64::MAX), Some(44));
+        assert_eq!(idle.give(1, 100, 55, 0), Some(55));
+        let (retired, charge) = idle.detach();
+        assert_eq!(retired, vec![(2, 100, 22)]);
+        assert_eq!(charge, READBACK_ALIGN);
+        assert_eq!(idle.charged, 0);
+        assert!(idle.kept.is_empty());
+    }
 
     #[test]
     fn cpu_b167_readback_extent_requires_full_pitched_subresource() {

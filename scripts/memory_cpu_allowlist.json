@@ -314,6 +314,7 @@
                       "texture::cpu_reserved_read_allocation_refusal_preserves_previous_capture",
                       "texture::cpu_b167_readback_scratch_reuses_idle_capture_without_overwriting_live_source",
                       "texback::tests::cpu_b167_readback_extent_requires_full_pitched_subresource",
+                      "texback::tests::cpu_b168_readback_reuse_exact_device_width_and_bounded_idle_charge",
                       "texture::cpu_reserved_transfer_array_shape_requires_every_slice_and_mip",
                       "texture::prelude_upload_tests::first_upload_clean_skip_and_immediate_same_frame_reupload",
                       "texture::prelude_upload_tests::three_buffer_ring_never_displays_stale_frame",
