@@ -1,5 +1,5 @@
 ﻿//! Host-memory admission for speculative texture work and reusable upload storage.
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
@@ -19,60 +19,113 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
 // An uninitialized, expired, or failed OS query cannot grant commit.
 struct CommitAdmission {
     generation: AtomicU64,
-    sampled_generation: AtomicU64,
-    valid_until: AtomicU64,
-    available: AtomicU64,
-    sampling: AtomicBool,
+    sample: Mutex<Option<CommitSample>>,
+    pending_growth: AtomicU64,
     retry_at: AtomicU64,
+}
+
+#[derive(Clone, Copy)]
+struct CommitSample {
+    generation: u64,
+    valid_until: u64,
+    available: u64,
+}
+
+/// Charge only in-progress native allocation requests, not another
+/// persistent accounting of memory already included in the OS sample.
+/// A driver may commit while its call is still running; counting those
+/// pending bytes twice temporarily is conservative.
+pub(crate) struct CommitGrowth<'a> {
+    admission: &'a CommitAdmission,
+    bytes: u64,
+}
+
+impl Drop for CommitGrowth<'_> {
+    fn drop(&mut self) {
+        // The allocation attempt has returned (including failures).
+        // Invalidate earlier OS samples before removing its reservation.
+        self.admission.changed();
+        self.admission.pending_growth.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum UploadGrowth {
+    ExistingRequired,
+    Speculative,
+    BoundedRecovery,
 }
 
 impl CommitAdmission {
     const fn new() -> Self {
         Self {
             generation: AtomicU64::new(0),
-            sampled_generation: AtomicU64::new(0),
-            valid_until: AtomicU64::new(0),
-            available: AtomicU64::new(0),
-            sampling: AtomicBool::new(false),
+            sample: Mutex::new(None),
+            pending_growth: AtomicU64::new(0),
             retry_at: AtomicU64::new(0),
         }
     }
 
-    fn cached(&self, now: u64) -> Option<u64> {
+    fn cached(&self, now: u64, sample: Option<CommitSample>) -> Option<u64> {
+        let sample = sample?;
         let generation = self.generation.load(Ordering::Acquire);
-        if now >= self.valid_until.load(Ordering::Acquire)
-            || self.sampled_generation.load(Ordering::Acquire) != generation {
+        if now >= sample.valid_until || sample.generation != generation {
             return None;
         }
-        let bytes = self.available.load(Ordering::Relaxed);
-        (self.generation.load(Ordering::Acquire) == generation).then_some(bytes)
+        let pending = self.pending_growth.load(Ordering::Acquire);
+        (self.generation.load(Ordering::Acquire) == generation)
+            .then_some(sample.available.saturating_sub(pending))
     }
 
     fn changed(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
-    fn sample(&self, now: u64, query: impl FnOnce() -> Option<u64>) -> u64 {
-        if let Some(bytes) = self.cached(now) { return bytes; }
-        // A concurrent sampler must not publish the previous, expired
-        // measurement as a fresh authorization while querying the OS.
-        if self.sampling.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            return 0;
+    fn fresh_room(&self, query: impl FnOnce() -> Option<u64>) -> Option<u64> {
+        let generation = self.generation.load(Ordering::Acquire);
+        let available = query()?;
+        let pending = self.pending_growth.load(Ordering::Acquire);
+        (self.generation.load(Ordering::Acquire) == generation)
+            .then_some(available.saturating_sub(pending))
+    }
+
+    fn begin_growth(&self, bytes: u64, policy: UploadGrowth, now: u64,
+        query: impl FnOnce() -> Option<u64>) -> Option<CommitGrowth<'_>> {
+        let bytes = bytes.checked_next_multiple_of(65536)?;
+        if bytes == 0 { return None; }
+        if matches!(policy, UploadGrowth::Speculative) && self.refused(now) {
+            return None;
         }
-        let result = if let Some(bytes) = self.cached(now) {
-            bytes
-        } else {
-            let generation = self.generation.load(Ordering::Acquire);
-            let bytes = query().unwrap_or(0);
-            self.available.store(bytes, Ordering::Relaxed);
-            self.sampled_generation.store(generation, Ordering::Release);
-            self.valid_until.store(now.saturating_add(32), Ordering::Release);
-            // A native mutation during the query means the snapshot
-            // cannot authorize work; force another OS sample.
-            self.cached(now).unwrap_or(0)
+        self.pending_growth.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+            |pending| pending.checked_add(bytes)).ok()?;
+        self.changed();
+        let permit = CommitGrowth { admission: self, bytes };
+        // Preserve existing required allocation semantics. Speculative
+        // growth and the already-bounded recovery path must leave the
+        // real reserve after all concurrent upload requests.
+        let admitted = match policy {
+            UploadGrowth::ExistingRequired => true,
+            UploadGrowth::Speculative => self.fresh_room(query).is_some_and(|left| left >= GIB)
+                && !self.refused(now),
+            UploadGrowth::BoundedRecovery => bytes <= 64 * MIB
+                && self.fresh_room(query).is_some_and(|left| left >= GIB),
         };
-        self.sampling.store(false, Ordering::Release);
-        result
+        admitted.then_some(permit)
+    }
+
+    fn sample(&self, now: u64, query: impl FnOnce() -> Option<u64>) -> u64 {
+        // Generation, expiry and available bytes belong to one snapshot.
+        // Independent atomics allowed a reader to combine an old expiry
+        // with a new measurement (or vice versa) during publication.
+        // Never wait behind another sampler while holding a pool lock.
+        let Ok(mut sample) = self.sample.try_lock() else { return 0; };
+        if let Some(bytes) = self.cached(now, *sample) { return bytes; }
+        let generation = self.generation.load(Ordering::Acquire);
+        let available = query().unwrap_or(0);
+        *sample = Some(CommitSample { generation, available, valid_until: now.saturating_add(32) });
+        // Mutations do not acquire the sample lock, including a native
+        // notification during the query. An invalid sample grants nothing.
+        self.cached(now, *sample).unwrap_or(0)
     }
 
     fn defer(&self, now: u64) {
@@ -87,14 +140,32 @@ impl CommitAdmission {
 
     fn allows(&self, now: u64, query: impl FnOnce() -> Option<u64>, enough: impl FnOnce(u64) -> bool) -> bool {
         if self.refused(now) { return false; }
+        let generation = self.generation.load(Ordering::Acquire);
         let commit = self.sample(now, query);
         // A native refusal may arrive while the OS sample is being taken.
         // Do not grant a new admission from that in-flight measurement.
-        !self.refused(now) && enough(commit)
+        commit != 0 && enough(commit)
+            && self.generation.load(Ordering::Acquire) == generation
+            && !self.refused(now)
     }
 }
 
 static COMMIT: CommitAdmission = CommitAdmission::new();
+
+/// Called at the actual new native upload/CPU-mapped heap allocation,
+/// not at reuse of already allocated pool storage.
+pub(crate) fn begin_upload_growth(bytes: u64, policy: UploadGrowth) -> Option<CommitGrowth<'static>> {
+    COMMIT.begin_growth(bytes, policy, crate::host::coarse_ms(),
+        || memory_status().map(|status| status.ullAvailPageFile))
+}
+
+pub(crate) fn upload_growth_policy() -> UploadGrowth {
+    if crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get() {
+        UploadGrowth::Speculative
+    } else {
+        UploadGrowth::ExistingRequired
+    }
+}
 
 /// A native allocation reported the OS system commitment limit. Share
 /// this pressure evidence with the existing upload admission policy.
@@ -155,16 +226,16 @@ fn has_growth_reserve(commit: u64, bake: bool) -> bool {
 /// Sample real available commit afresh, leaving the full growth reserve
 /// after the requested allocation. Do not clear the global OOM cooldown.
 pub(crate) fn required_staging_room(bytes: u64) -> bool {
-    memory_status().is_some_and(|status|
-        required_staging_commit_room(status.ullAvailPageFile, bytes))
+    COMMIT.fresh_room(|| memory_status().map(|status| status.ullAvailPageFile))
+        .is_some_and(|available| required_staging_commit_room(available, bytes))
 }
 
 /// Private card mirrors consume ordinary pageable process commit. Use
 /// an actual fresh OS sample, not the logical VRAM span ledger.
 pub(crate) fn private_mirror_room(bytes: u64) -> bool {
-    memory_status().is_some_and(|status|
+    COMMIT.fresh_room(|| memory_status().map(|status| status.ullAvailPageFile)).is_some_and(|available|
         bytes != 0 && bytes < GIB
-            && status.ullAvailPageFile.checked_sub(bytes).is_some_and(|left| left >= GIB))
+            && available.checked_sub(bytes).is_some_and(|left| left >= GIB))
 }
 
 fn required_staging_commit_room(commit: u64, bytes: u64) -> bool {
@@ -323,6 +394,54 @@ mod tests {
         // A release is not permission to cancel an actual refusal.
         assert!(!admission.allows(5, || panic!("cooldown"), |_| true));
         assert!(admission.allows(504, || Some(8 * GIB), |bytes| bytes >= GIB));
+    }
+
+    #[test]
+    fn cpu_b153_growth_reserves_actual_new_backing_across_allocators() {
+        let admission = CommitAdmission::new();
+        let first = admission.begin_growth(32 * MIB, UploadGrowth::Speculative, 0,
+            || Some(GIB + 64 * MIB)).unwrap();
+        assert_eq!(admission.pending_growth.load(Ordering::Acquire), 32 * MIB);
+        // A pool's new block and the committed fallback of another caller
+        // cannot both spend the same headroom.
+        assert!(admission.begin_growth(64 * MIB, UploadGrowth::Speculative, 1,
+            || Some(GIB + 64 * MIB)).is_none());
+        assert_eq!(admission.pending_growth.load(Ordering::Acquire), 32 * MIB);
+        assert_eq!(admission.sample(1, || Some(GIB + 64 * MIB)), GIB + 32 * MIB);
+        let second = admission.begin_growth(32 * MIB - 1, UploadGrowth::BoundedRecovery, 2,
+            || Some(GIB + 64 * MIB)).unwrap();
+        assert_eq!(admission.pending_growth.load(Ordering::Acquire), 64 * MIB);
+        assert_eq!(admission.fresh_room(|| Some(GIB + 64 * MIB)), Some(GIB));
+        drop(first);
+        // The returned allocation is now in the OS sample, never just
+        // returned to the old cached headroom as if it had been freed.
+        assert_eq!(admission.sample(3, || Some(GIB + 32 * MIB)), GIB);
+        drop(second);
+        assert_eq!(admission.pending_growth.load(Ordering::Acquire), 0);
+        assert_eq!(admission.sample(4, || Some(GIB)), GIB);
+    }
+
+    #[test]
+    fn cpu_b153_growth_refusal_preserves_required_policy_and_releases_charge() {
+        let admission = CommitAdmission::new();
+        admission.defer(1);
+        assert!(admission.begin_growth(MIB, UploadGrowth::Speculative, 2,
+            || panic!("cooldown")).is_none());
+        let required = admission.begin_growth(1, UploadGrowth::ExistingRequired, 2,
+            || panic!("legacy required path retains native decision")).unwrap();
+        assert_eq!(admission.pending_growth.load(Ordering::Acquire), 65536);
+        assert!(admission.begin_growth(64 * MIB + 1, UploadGrowth::BoundedRecovery, 2,
+            || panic!("outside bounded recovery")).is_none());
+        assert!(admission.begin_growth(MIB, UploadGrowth::BoundedRecovery, 2,
+            || { admission.changed(); Some(8 * GIB) }).is_none());
+        let recovery = admission.begin_growth(MIB, UploadGrowth::BoundedRecovery, 2,
+            || Some(2 * GIB)).unwrap();
+        drop(recovery);
+        drop(required);
+        assert!(admission.refused(2));
+        assert_eq!(admission.pending_growth.load(Ordering::Acquire), 0);
+        assert!(admission.begin_growth(u64::MAX, UploadGrowth::ExistingRequired, 2,
+            || None).is_none());
     }
 
     #[test]

@@ -490,3 +490,30 @@ native allocation of its requested capacity; audio blocks allocated
 separately by the APU allocator are not claimed here. The separate
 shared_heap_commitment log reports candidate and measured counts,
 not a complete title budget or physical residency.
+
+### B153: shared host-commit admission at native upload allocation
+
+Rechecked Hydra public main at 60d36c72792e60643b6905947444af4ea98c0c58,
+GPLv3 root and GPL-3.0-or-later Cargo workspace. Its residency.rs counts
+estimated potential pagefile growth toward available commit. We deliberately
+do not adopt that estimate as allocation permission: actual OS commitment
+and DXGI remain authoritative. No Hydra source copied in this change.
+
+The host-commit cache now publishes generation, expiry and available
+bytes as one coherent snapshot under a nonblocking sampler lock. Native
+commit notifications do not take that lock. Actual fresh committed upload
+creation and CPU-mapped native heap growth share a short-lived, aligned
+in-flight allocation reservation. The reservation invalidates cached
+measurements before entry and after return, including failed attempts.
+Pending bytes are deducted from speculative and bounded required-recovery
+admission; already allocated storage is not charged a second time in a
+persistent ledger. Pool reuse does not create a new growth charge. A new
+placed backing charges its actual block size, not the suballocation width.
+Existing unbounded required callers retain their native allocation policy;
+mandatory bounded recovery keeps its separate actual post-growth reserve
+and per-occurrence budget. Native failure cooldown is preserved. The
+reservation is deliberately conservative if a driver has committed bytes
+before its call returns. This is not global reservation of arbitrary OS
+or device-local allocations, nor a complete title physical-memory budget.
+CPU tests exercise overlapping reservations, cached sample invalidation,
+alignment, native refusal, and mandatory recovery under cooldown.

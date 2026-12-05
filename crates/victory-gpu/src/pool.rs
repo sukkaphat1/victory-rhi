@@ -1459,6 +1459,14 @@ fn native_placed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, kind: Native
         return None;
     }
     let (piece, heap, _) = lock(kind.pool()).take_fresh(info.SizeInBytes, info.Alignment, now(), NATIVE_BUFFER_BLOCKS, || {
+        // Account for fresh CPU-mapped backing, not every placed
+        // suballocation. The actual upload allocation may be a whole
+        // 64 MiB block, even when the requested resource is small.
+        let _growth = match kind {
+            NativeKind::Local => None,
+            _ => Some(crate::residency::begin_upload_growth(BLOCK,
+                crate::residency::upload_growth_policy())?),
+        };
         let heap_desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: kind.heap_properties(),
@@ -1466,7 +1474,10 @@ fn native_placed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, kind: Native
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
         };
         let mut heap: Option<ID3D12Heap> = None;
-        unsafe { device.CreateHeap(&heap_desc, &mut heap) }.ok()?;
+        if let Err(error) = unsafe { device.CreateHeap(&heap_desc, &mut heap) } {
+            crate::residency::allocation_error(&error);
+            return None;
+        }
         let heap = heap?;
         kind.count(HEAPS, 1);
         crate::host::resident(device, &heap).ok()?;

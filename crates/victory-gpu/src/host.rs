@@ -7858,7 +7858,8 @@ impl RequiredUploadBudget {
     pub(crate) fn allocate(&self, host: &Host, bytes: u64, admitted: impl Fn() -> bool)
         -> Option<(ID3D12Resource, *mut u8)> {
         self.allocate_with(bytes, admitted, crate::residency::required_staging_room,
-            recover_required_host_memory, |oom| host.upload_buffer_impl(bytes, false, oom))
+            recover_required_host_memory, |oom| host.upload_buffer_impl(bytes, false,
+                crate::residency::UploadGrowth::BoundedRecovery, oom))
     }
 
     fn claim(&self, bytes: u64, admitted: &impl Fn() -> bool,
@@ -12020,14 +12021,15 @@ impl Host {
     }
 
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        self.upload_buffer_impl(size, true, &mut false)
+        self.upload_buffer_impl(size, true, crate::residency::upload_growth_policy(), &mut false)
     }
 
     pub(crate) fn upload_buffer_committed(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        self.upload_buffer_impl(size, false, &mut false)
+        self.upload_buffer_impl(size, false, crate::residency::upload_growth_policy(), &mut false)
     }
 
-    fn upload_buffer_impl(&self, size: u64, pooled: bool, oom: &mut bool) -> Option<(ID3D12Resource, *mut u8)> {
+    fn upload_buffer_impl(&self, size: u64, pooled: bool, policy: crate::residency::UploadGrowth,
+        oom: &mut bool) -> Option<(ID3D12Resource, *mut u8)> {
         *oom = false;
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
@@ -12051,6 +12053,9 @@ impl Host {
         if pooled && let Some(buffer) = crate::pool::native_upload(&self.device, &desc) {
             return Some(buffer);
         }
+        // The placed path charges only its actual new heap. Committed
+        // fallback gets a separate exact request at its native boundary.
+        let _growth = crate::residency::begin_upload_growth(desc.Width, policy)?;
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of an upload buffer.
