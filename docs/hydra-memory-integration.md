@@ -832,3 +832,21 @@ establish their own commitment proof. Required recommit failure retains
 the existing bounded reclaim/retry policy; no source bytes are omitted.
 CPU fixture uses actual Windows reservation, decommit and recommit to
 verify historical contents, exact touched page count and gap exclusion.
+
+### B167: exact private retirement at direct copyback retry
+
+The pinned public Hydra land.rs piece_at and watch.rs mapping retry
+contracts (60d36c72792e60643b6905947444af4ea98c0c58, GPL-3.0-or-later)
+still retry direct-address writes after a mapping change. Preserve that
+behavior for unknown and temporary remaps. Our native-free history now
+also provides positive coverage evidence: a later successful by-value
+private free must cover the entire page fragment being landed. A known
+retired fragment must not be retried into a recommitted address; only
+its old private baseline may take the result, under the original take
+policy. Direct attempts take a nonblocking mapping read lease when
+available, without waiting on a mapping writer while holding merge
+locks. Unknown/overwritten/contended history does not certify retirement.
+No new guarantee of submission-to-landing allocation identity: earlier
+frees, unknown physical mappings, unguarded compatibility attempts,
+and other copyback paths remain open. Tests exercise actual Windows
+decommit/recommit and a still-live adjacent page, plus receipt coverage.

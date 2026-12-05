@@ -2674,6 +2674,19 @@ impl PrivateChangeHistory {
         }
         true
     }
+
+    /// Positive evidence only: one successful private free covered the
+    /// entire requested range after its observed epoch. Unlike a proof
+    /// of disjointness, a gap cannot undo a known retirement receipt.
+    /// An odd observation may be the free itself, but its completed
+    /// even receipt still has to be strictly later.
+    fn covers_after(&self, before: u64, after: u64, at: usize, len: usize) -> bool {
+        let Some(end) = at.checked_add(len).filter(|&end| end > at) else { return false; };
+        let completed = after & !1;
+        if completed <= before { return false; }
+        self.entries.iter().any(|&(epoch, lo, hi)| epoch > before
+            && epoch <= completed && lo <= at && end <= hi)
+    }
 }
 
 static PRIVATE_HISTORY: Mutex<PrivateChangeHistory> = Mutex::new(PrivateChangeHistory::new());
@@ -2721,6 +2734,17 @@ pub(crate) fn private_changes_disjoint(before: u64, at: usize, len: usize) -> bo
     if before == after && before.is_multiple_of(2) { return true; }
     let Ok(history) = PRIVATE_HISTORY.try_lock() else { return false; };
     history.disjoint(before, after, at, len) && changes() == after
+}
+
+/// A retry of an already-failed title-memory write must not land old
+/// bytes into a private page known to have been freed in the meantime.
+/// A positive receipt remains valid even if the address was recommitted.
+/// Unknown, overwritten, or contended history is not a free receipt.
+pub(crate) fn private_free_covers_since(before: u64, at: usize, len: usize) -> bool {
+    let after = changes();
+    if after <= before { return false; }
+    let Ok(history) = PRIVATE_HISTORY.try_lock() else { return false; };
+    history.covers_after(before, after, at, len) && changes() == after
 }
 
 /// `f` failed to read or write title memory, at some time since [`changes`]
@@ -3924,6 +3948,24 @@ mod tests {
         let after = (PRIVATE_HISTORY_CAPACITY as u64 + 2) * 2;
         assert!(!history.disjoint(0, after, 0x5000, 1));
         assert!(history.disjoint(after - 2 * PRIVATE_HISTORY_CAPACITY as u64, after, 0x5000, 1));
+    }
+
+    #[test]
+    fn cpu_b167_private_retirement_positive_proof_requires_exact_coverage() {
+        let mut history = PrivateChangeHistory::new();
+        history.record(2, 0x1000, 0x1000);
+        history.record(6, 0x3000, 0x1000);
+        assert!(history.covers_after(0, 6, 0x1000, 0x1000));
+        assert!(history.covers_after(1, 2, 0x1004, 4));
+        assert!(history.covers_after(4, 7, 0x3000, 1));
+        assert!(!history.covers_after(2, 6, 0x1000, 4));
+        assert!(!history.covers_after(4, 5, 0x3000, 1));
+        assert!(!history.covers_after(0, 6, 0x1fff, 2));
+        assert!(!history.covers_after(0, 6, 0x2000, 1));
+        assert!(!history.covers_after(0, 6, usize::MAX, 2));
+        assert!(!history.covers_after(6, 2, 0x1000, 4));
+        history.record(2 + 2 * PRIVATE_HISTORY_CAPACITY as u64, 0x5000, 0x1000);
+        assert!(!history.covers_after(0, 2 + 2 * PRIVATE_HISTORY_CAPACITY as u64, 0x1000, 1));
     }
 
     #[test]

@@ -565,6 +565,32 @@ pub(crate) unsafe fn piece(
     unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy) }
 }
 
+/// Direct landing can encounter a native private free during its write.
+/// Use the exact successful free receipt, not merely a changed global
+/// mapping epoch. With a lease the checked mapping cannot change during
+/// the attempt. Contention or unknown remaps retain the original safe
+/// access/failure path rather than being misclassified as retirement.
+///
+/// A certified retired range is never touched again by this attempt.
+/// The private baseline may still take the card's result as it did for
+/// genuinely absent title memory.
+///
+/// SAFETY: the pointers and extent satisfy safecopy::merge's contract.
+unsafe fn direct_landing_attempt(at: usize, now: *const u8, held: *mut u8,
+    n: usize, since: u64, take_missing: bool, take_retired: bool)
+    -> (crate::safecopy::Merged, bool) {
+    let _reading = crate::watch::title_memory_reading_now();
+    if crate::watch::private_free_covers_since(since, at, n) {
+        let changed = unsafe { crate::safecopy::differ(now, held, n) };
+        if take_retired && changed {
+            unsafe { std::ptr::copy_nonoverlapping(now, held, n) };
+        }
+        return (crate::safecopy::Merged { new: u64::from(changed), dwords: 0,
+            there: !changed }, true);
+    }
+    (unsafe { crate::safecopy::merge(at as *mut u8, now, held, n, take_missing) }, false)
+}
+
 /// [`piece`], and whether a view of ours is looked for.
 ///
 /// # Safety
@@ -588,6 +614,7 @@ unsafe fn piece_at(
     // ([`anytime`]), or the title's own address.
     let reading = beside.then(crate::watch::title_memory_reading_now).flatten();
     let beside = if reading.is_some() || beside && anytime() { crate::inplace::beside(title, end) } else { None };
+    let since = crate::watch::changes();
     count(stat::PIECES, 1);
     count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
     // The pages that differ, before any is written: none, and the guard
@@ -614,7 +641,6 @@ unsafe fn piece_at(
         spent(stat::NOTES, opening);
     }
     let into = beside.unwrap_or(title);
-    let since = crate::watch::changes();
     let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);
     let mut span: Option<(usize, usize)> = None;
     for_pages(title, parts, |from, n| {
@@ -625,19 +651,24 @@ unsafe fn piece_at(
         // SAFETY: the caller's; title memory, by an address that shows it
         // (`beside`) or the title's own.
         let merge = |take| unsafe { crate::safecopy::merge(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n, take) };
-        let mut done = merge(take && beside.is_some());
-        if !done.there && beside.is_none() {
+        let direct = |take_missing| unsafe { direct_landing_attempt(
+            title.wrapping_add(from), now.add(from), held.add(from), n,
+            since, take_missing, take) };
+        let (mut done, mut retired) = if beside.is_some() {
+            (merge(take), false)
+        } else { direct(false) };
+        if !done.there && beside.is_none() && !retired {
             // Away only while the runtime changes a mapping beside it: the
             // rest of it when that is done. What is still not there then is
             // taken as the caller says.
             let mut put = done.dwords;
             let again = crate::watch::again_after_change(since, || {
-                done = merge(false);
+                (done, retired) = direct(false);
                 put += done.dwords;
-                done.there
+                done.there || retired
             });
             if !again && take {
-                done = merge(true);
+                (done, _) = direct(true);
                 put += done.dwords;
             }
             done.dwords = put;

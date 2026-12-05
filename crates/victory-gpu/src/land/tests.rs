@@ -250,6 +250,45 @@ fn a_piece_waits_for_a_change_of_mapping() {
     unsafe { VirtualFree(at as _, 0, MEM_RELEASE) };
 }
 
+#[test]
+fn cpu_b167_direct_landing_does_not_retry_into_recommitted_private_page() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE,
+        VirtualAlloc, VirtualFree,
+    };
+    assert!(crate::safecopy::on());
+    let raw = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+    assert_ne!(raw, 0);
+    let since = crate::watch::changes();
+    {
+        let mut free = crate::watch::title_memory_preparing_free(raw, PAGE, MEM_DECOMMIT);
+        assert_eq!(free.span(), Some((raw, PAGE)));
+        assert_ne!(unsafe { VirtualFree(raw as _, PAGE, MEM_DECOMMIT) }, 0);
+        free.certify_private_free();
+    }
+    assert_eq!(unsafe { VirtualAlloc(raw as _, PAGE, MEM_COMMIT, PAGE_READWRITE) } as usize, raw);
+    let now = [0x5au8; 32];
+    unsafe { std::ptr::write_bytes(raw as *mut u8, 0x33, 2 * PAGE); }
+    for take in [false, true] {
+        let mut held = [0u8; 32];
+        let (done, retired) = unsafe { direct_landing_attempt(raw, now.as_ptr(),
+            held.as_mut_ptr(), held.len(), since, true, take) };
+        assert!(retired);
+        assert_eq!(done.dwords, 0);
+        assert_eq!(held, [if take { 0x5a } else { 0 }; 32]);
+        assert!(unsafe { std::slice::from_raw_parts(raw as *const u8, 32) }
+            .iter().all(|&b| b == 0x33));
+    }
+    let mut held = [0u8; 32];
+    let (done, retired) = unsafe { direct_landing_attempt(raw + PAGE, now.as_ptr(),
+        held.as_mut_ptr(), held.len(), since, false, true) };
+    assert!(!retired && done.there && done.dwords > 0);
+    assert_eq!(held, now);
+    assert_eq!(unsafe { std::slice::from_raw_parts((raw + PAGE) as *const u8, 32) }, &now);
+    assert_ne!(unsafe { VirtualFree(raw as _, 0, MEM_RELEASE) }, 0);
+}
+
 /// Landings on several threads beside title threads that write the same
 /// blocks (other dwords) and a thread that refreshes a copy, guarding what
 /// it takes: no write of the title's is lost or undone, all the card wrote
