@@ -471,6 +471,8 @@
                       "batch3::barrier_recording_test::b155_compute_overflow_sends_exact_live_groups_and_clears_after_callback",
                       "batch3::barrier_recording_test::b155_compute_overflow_refusal_preserves_every_byte_and_calls_nothing",
                       "layer_tracker::tests::b155_overflow_retirement_requires_real_pressure_and_scheduler_phase",
+                      "ring_owner_release::tests::b157_owner_release_exact_nonfinal_and_last_refs_preserve_allocator_chain",
+                      "ring_owner_release::tests::b157_owner_release_unknown_owner_tail_and_duplicate_ref_fall_back_atomically",
                       "batch3::barrier_recording_test::b156_graphics_and_compute_mixed_global_overflow_forwards_exact_headers",
                       "batch3::barrier_recording_test::b156_lazy_overflow_reloads_published_list_and_groups_exactly_once",
                       "batch3::barrier_recording_test::b156_lazy_overflow_refuses_before_init_or_uses_only_live_original_tail",

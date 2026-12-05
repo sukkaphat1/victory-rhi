@@ -1310,3 +1310,31 @@ remain original. The scheduler pressure test, phase wait and retirement
 continue unchanged; no allocator credit, force close or strict-gate
 change is introduced. CPU fixtures cover both list offsets, mixed
 global headers, post-init count reload and no replay on refusal.
+
+### B157: genuine context-owned ring reference release
+
+The scheduler's ordinary close still conditionally retains the list's
+allocator when the last-list node equals its current bump node. A job
+finish or a completed host fence alone does not prove that allocator
+slot can be returned. The original ring reference decrement is a
+separate required production dependency: a nonfinal release only
+decrements the node reference; the final one clears the owner and
+appends the node to the context's pending retirement chain.
+
+The independent default-off `VICTORY_HOOK_RING_OWNER_RELEASE=1` replaces
+that original leaf at existing caller positions. It fingerprints the
+leaf, pointer adapter and both packet-builder tail initializations.
+It requires the live ring table, matching block identity, an unlinked
+in-use node with the exact owning context and positive references.
+Final release additionally validates the actual bounded pending chain
+from one of the original embedded list head fields to the exact
+context tail and count. It writes only the original reference, owner,
+tail link, tail pointer and count in the original order. Refusal calls
+the original exactly once before any writes. Install occurs after
+other ring hooks have checked the unpatched leaf.
+
+No extra release call is introduced, no allocator chain or fence token
+is changed, no node is published on the global free list, and no
+pressure credit is fabricated. The normal scheduler submission and
+retirement still own the subsequent transfer. This is not proof of
+all-busy retained-slot recovery; the strict gate stays closed.

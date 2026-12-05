@@ -29,6 +29,7 @@ mod tracker_dispatch;
 mod tracker_submit;
 mod ring_provenance;
 mod ring_pressure;
+mod ring_owner_release;
 pub mod shadow;
 pub mod snap;
 pub mod tracker_model;
@@ -215,6 +216,9 @@ pub fn install_hooks(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
     batch3::install(base, size, tls);
     batch4::install(base, size);
     tracker_dispatch::install_producer(base, size);
+    // Other ring hooks check the original release leaf during install.
+    // Install the optional exact owner release only after those checks.
+    ring_owner_release::install(base, size);
 }
 
 /// The summary line of the hooks that are installed (one INFO line; nothing when none is). Registered with
@@ -283,6 +287,9 @@ fn log_summary() {
         tracing::info!("title tracker submit producer, since the start: {line}");
     }
     if let Some(line) = ring_provenance::summary() {
+        tracing::info!("{line}");
+    }
+    if let Some(line) = ring_owner_release::summary() {
         tracing::info!("{line}");
     }
     if let Some(line) = batch2::address_summary() {
