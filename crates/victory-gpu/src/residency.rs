@@ -18,6 +18,8 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
 // The texture sweep may run for seconds inside a single submitted frame.
 // An uninitialized, expired, or failed OS query cannot grant commit.
 struct CommitAdmission {
+    generation: AtomicU64,
+    sampled_generation: AtomicU64,
     valid_until: AtomicU64,
     available: AtomicU64,
     sampling: AtomicBool,
@@ -27,6 +29,8 @@ struct CommitAdmission {
 impl CommitAdmission {
     const fn new() -> Self {
         Self {
+            generation: AtomicU64::new(0),
+            sampled_generation: AtomicU64::new(0),
             valid_until: AtomicU64::new(0),
             available: AtomicU64::new(0),
             sampling: AtomicBool::new(false),
@@ -34,22 +38,38 @@ impl CommitAdmission {
         }
     }
 
-    fn sample(&self, now: u64, query: impl FnOnce() -> Option<u64>) -> u64 {
-        if now < self.valid_until.load(Ordering::Acquire) {
-            return self.available.load(Ordering::Relaxed);
+    fn cached(&self, now: u64) -> Option<u64> {
+        let generation = self.generation.load(Ordering::Acquire);
+        if now >= self.valid_until.load(Ordering::Acquire)
+            || self.sampled_generation.load(Ordering::Acquire) != generation {
+            return None;
         }
+        let bytes = self.available.load(Ordering::Relaxed);
+        (self.generation.load(Ordering::Acquire) == generation).then_some(bytes)
+    }
+
+    fn changed(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn sample(&self, now: u64, query: impl FnOnce() -> Option<u64>) -> u64 {
+        if let Some(bytes) = self.cached(now) { return bytes; }
         // A concurrent sampler must not publish the previous, expired
         // measurement as a fresh authorization while querying the OS.
         if self.sampling.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
             return 0;
         }
-        let result = if now < self.valid_until.load(Ordering::Acquire) {
-            self.available.load(Ordering::Relaxed)
+        let result = if let Some(bytes) = self.cached(now) {
+            bytes
         } else {
+            let generation = self.generation.load(Ordering::Acquire);
             let bytes = query().unwrap_or(0);
             self.available.store(bytes, Ordering::Relaxed);
+            self.sampled_generation.store(generation, Ordering::Release);
             self.valid_until.store(now.saturating_add(32), Ordering::Release);
-            bytes
+            // A native mutation during the query means the snapshot
+            // cannot authorize work; force another OS sample.
+            self.cached(now).unwrap_or(0)
         };
         self.sampling.store(false, Ordering::Release);
         result
@@ -81,6 +101,13 @@ static COMMIT: CommitAdmission = CommitAdmission::new();
 /// No device access, allocation retry, or guest budget arithmetic.
 pub fn note_host_commit_limit() {
     COMMIT.defer(crate::host::coarse_ms());
+}
+
+/// Native backing was successfully committed or released. Invalidate
+/// the short admission cache without subtracting guessed bytes from
+/// OS commit headroom or touching the allocation-refusal cooldown.
+pub fn note_host_commit_changed() {
+    COMMIT.changed();
 }
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
@@ -275,6 +302,27 @@ mod tests {
         }), 0);
         assert!(!has_growth_reserve(admission.sample(65, || panic!("cached failure")), false));
         assert!(has_growth_reserve(admission.sample(96, || Some(2 * GIB)), false));
+    }
+
+    #[test]
+    fn cpu_b148_native_commit_lifecycle_invalidates_inflight_and_cached_samples() {
+        let admission = CommitAdmission::new();
+        assert_eq!(admission.sample(0, || Some(8 * GIB)), 8 * GIB);
+        // Successful allocation invalidates before the 32ms expiry.
+        admission.changed();
+        assert_eq!(admission.sample(1, || Some(2 * GIB)), 2 * GIB);
+        admission.changed();
+        assert_eq!(admission.sample(2, || {
+            // A retirement or allocation completed during this query.
+            admission.changed();
+            Some(8 * GIB)
+        }), 0);
+        assert_eq!(admission.sample(3, || Some(GIB)), GIB);
+        admission.defer(4);
+        admission.changed();
+        // A release is not permission to cancel an actual refusal.
+        assert!(!admission.allows(5, || panic!("cooldown"), |_| true));
+        assert!(admission.allows(504, || Some(8 * GIB), |bytes| bytes >= GIB));
     }
 
     #[test]

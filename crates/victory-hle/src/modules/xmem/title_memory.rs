@@ -277,8 +277,24 @@ fn private_extent(at: usize, budget: &mut usize) -> Option<(PrivateOwner, usize)
 /// Serialize bookkeeping with the actual OS operation. Failure never
 /// changes the ledger, and no GPU or title-memory callbacks run under it.
 pub(super) fn private_alloc(base: *const c_void, kind: u32, make: impl FnOnce() -> *mut c_void) -> *mut c_void {
-    if !enabled() { return make(); }
-    private_alloc_in(&PRIVATE, ProcessScope::Current, base, kind, make)
+    let at = if !enabled() { make() } else {
+        private_alloc_in(&PRIVATE, ProcessScope::Current, base, kind, make)
+    };
+    note_commit_allocation(at, kind);
+    at
+}
+
+fn note_commit_allocation(at: *mut c_void, kind: u32) {
+    if !at.is_null() && kind & MEM_COMMIT != 0 {
+        victory_gpu::note_host_commit_changed();
+    }
+}
+
+fn note_commit_release(ok: i32, kind: u32) {
+    use windows_sys::Win32::System::Memory::MEM_DECOMMIT;
+    if ok != 0 && kind & (MEM_RELEASE | MEM_DECOMMIT) != 0 {
+        victory_gpu::note_host_commit_changed();
+    }
 }
 
 /// Called after a native VM allocation, with its actual result. Do not
@@ -371,8 +387,11 @@ fn creates_private_owner(base: *const c_void, kind: u32) -> bool {
 }
 
 pub(super) fn private_free(base: usize, size: usize, kind: u32, free: impl FnOnce() -> i32) -> i32 {
-    if !enabled() { return free(); }
-    private_free_in(&PRIVATE, ProcessScope::Current, base, size, kind, free)
+    let ok = if !enabled() { free() } else {
+        private_free_in(&PRIVATE, ProcessScope::Current, base, size, kind, free)
+    };
+    note_commit_release(ok, kind);
+    ok
 }
 
 fn private_free_in(ledger: &Mutex<PrivateLedger>, scope: ProcessScope, base: usize,
@@ -407,19 +426,25 @@ fn private_free_in(ledger: &Mutex<PrivateLedger>, scope: ProcessScope, base: usi
 // soft-view behavior for Ex/2 callers.
 extern "system" fn alloc_ex(process: HANDLE, base: *const c_void, size: usize,
     kind: u32, protect: u32) -> *mut c_void {
-    observe_native_allocation_result(private_alloc_in(&PRIVATE, process_scope(process, false), base, kind,
-        || unsafe { VirtualAllocEx(process, base, size, kind, protect) }))
+    let at = observe_native_allocation_result(private_alloc_in(&PRIVATE, process_scope(process, false), base, kind,
+        || unsafe { VirtualAllocEx(process, base, size, kind, protect) }));
+    note_commit_allocation(at, kind);
+    at
 }
 
 extern "system" fn alloc2(process: HANDLE, base: *const c_void, size: usize, kind: u32,
     protect: u32, parameters: *mut MEM_EXTENDED_PARAMETER, count: u32) -> *mut c_void {
-    observe_native_allocation_result(private_alloc_in(&PRIVATE, process_scope(process, true), base, kind,
-        || unsafe { VirtualAlloc2(process, base, size, kind, protect, parameters, count) }))
+    let at = observe_native_allocation_result(private_alloc_in(&PRIVATE, process_scope(process, true), base, kind,
+        || unsafe { VirtualAlloc2(process, base, size, kind, protect, parameters, count) }));
+    note_commit_allocation(at, kind);
+    at
 }
 
 extern "system" fn free_ex(process: HANDLE, base: *mut c_void, size: usize, kind: u32) -> i32 {
-    private_free_in(&PRIVATE, process_scope(process, false), base as usize, size, kind,
-        || unsafe { VirtualFreeEx(process, base, size, kind) })
+    let ok = private_free_in(&PRIVATE, process_scope(process, false), base as usize, size, kind,
+        || unsafe { VirtualFreeEx(process, base, size, kind) });
+    note_commit_release(ok, kind);
+    ok
 }
 
 pub(super) fn native_exports() -> [crate::HleExport; 3] {

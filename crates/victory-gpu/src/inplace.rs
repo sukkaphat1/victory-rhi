@@ -334,6 +334,9 @@ struct Views {
     pages_twice: usize,
     /// Sections by handle: bytes, and whether made committed.
     sections: Vec<(usize, u64, bool)>,
+    // An opaque HLE backing charge, shared with retained native aliases.
+    // Not a Section owner: retaining it cannot prevent HLE cleanup.
+    section_charges: BTreeMap<usize, std::sync::Arc<dyn Send + Sync>>,
     /// Our own view of a whole section, by its handle (0: the host gave
     /// none), made when first asked for ([`beside`]) and kept.
     whole: Vec<(usize, usize)>,
@@ -346,6 +349,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     pages: BTreeMap::new(),
     pages_twice: 0,
     sections: Vec::new(),
+    section_charges: BTreeMap::new(),
     whole: Vec::new(),
 });
 
@@ -390,29 +394,42 @@ fn section_cpu_conflict_in(
 /// The runtime made a section of `bytes` for physical pages; `committed`
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
+    title_memory_section_owned(section, bytes, committed, None);
+}
+
+pub fn title_memory_section_owned(section: usize, bytes: u64, committed: bool,
+    charge: Option<std::sync::Arc<dyn Send + Sync>>) {
     let mut v = views_mut();
     v.sections.retain(|s| s.0 != section);
     // A handle's number given out again: the view was of the section that
     // had it before (it stays mapped: someone may be writing through it).
     v.whole.retain(|w| w.0 != section);
     v.sections.push((section, bytes, committed));
+    v.section_charges.remove(&section);
+    if let Some(charge) = charge { v.section_charges.insert(section, charge); }
+}
+
+pub(crate) fn section_commit_owner(section: usize) -> Option<std::sync::Arc<dyn Send + Sync>> {
+    views().section_charges.get(&section).cloned()
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
-    let whole = {
+    let (whole, charge) = {
         let mut v = views_mut();
         v.sections.retain(|s| s.0 != section);
         let at = v.whole.iter().position(|w| w.0 == section);
-        at.map(|i| v.whole.swap_remove(i).1)
+        (at.map(|i| v.whole.swap_remove(i).1), v.section_charges.remove(&section))
     };
     crate::port::forget_section(section);
     if let Some(base) = whole.filter(|&base| base != 0) {
         // SAFETY: a view of ours. Who writes through it found the section
         // in a view the title saw and holds off its unmapping
         // (`crate::watch::title_memory_reading`), which came before this.
-        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }) };
+        if unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }) } == 0 {
+            unsafe { crate::port::retire_section_view(base, charge) };
+        }
     }
 }
 

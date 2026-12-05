@@ -172,8 +172,10 @@ fn transaction(api: &Api, ledger: &Mutex<PrivateLedger>, process: HANDLE,
 extern "system" fn allocate(process: HANDLE, base: *mut *mut c_void, zero_bits: usize,
     size: *mut usize, kind: u32, protect: u32) -> i32 {
     let api = api().expect("registered native VM provider");
-    observe_status(api, transaction(api, &PRIVATE, process, base, size, Operation::Allocate(kind),
-        || unsafe { (api.allocate)(process, base, zero_bits, size, kind, protect) }))
+    let status = observe_status(api, transaction(api, &PRIVATE, process, base, size, Operation::Allocate(kind),
+        || unsafe { (api.allocate)(process, base, zero_bits, size, kind, protect) }));
+    if status >= 0 && kind & MEM_COMMIT != 0 { victory_gpu::note_host_commit_changed(); }
+    status
 }
 
 fn observe_status(api: &Api, status: i32) -> i32 {
@@ -205,16 +207,20 @@ fn cpu_b145_guest_commit_limit_forwarding_preserves_native_errors() {
 
 extern "system" fn free(process: HANDLE, base: *mut *mut c_void, size: *mut usize, kind: u32) -> i32 {
     let api = api().expect("registered native VM provider");
-    transaction(api, &PRIVATE, process, base, size, Operation::Free(kind),
-        || unsafe { (api.free)(process, base, size, kind) })
+    let status = transaction(api, &PRIVATE, process, base, size, Operation::Free(kind),
+        || unsafe { (api.free)(process, base, size, kind) });
+    if status >= 0 && kind & (MEM_RELEASE | MEM_DECOMMIT) != 0 { victory_gpu::note_host_commit_changed(); }
+    status
 }
 
 extern "system" fn allocate_ex(process: HANDLE, base: *mut *mut c_void, size: *mut usize,
     kind: u32, protect: u32, parameters: *mut MEM_EXTENDED_PARAMETER, count: u32) -> i32 {
     let api = api().expect("registered native VM provider");
     let native = api.allocate_ex.expect("registered extended native VM provider");
-    observe_status(api, transaction(api, &PRIVATE, process, base, size, Operation::Allocate(kind),
-        || unsafe { native(process, base, size, kind, protect, parameters, count) }))
+    let status = observe_status(api, transaction(api, &PRIVATE, process, base, size, Operation::Allocate(kind),
+        || unsafe { native(process, base, size, kind, protect, parameters, count) }));
+    if status >= 0 && kind & MEM_COMMIT != 0 { victory_gpu::note_host_commit_changed(); }
+    status
 }
 
 pub(in super::super) fn exports() -> Option<Vec<crate::HleExport>> {

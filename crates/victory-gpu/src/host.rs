@@ -638,6 +638,9 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 fn sweep() {
     // Fence-proven retirement is correctness, not an optional cache sweep.
     crate::texture::ahead::collect_quarantine();
+    // Native aliases retain backing until the final COM reference and
+    // successful unmap, even with optional cache sweeps disabled.
+    crate::port::collect_retired_views();
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
     static ON: OnceLock<bool> = OnceLock::new();

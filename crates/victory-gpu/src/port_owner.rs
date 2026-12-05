@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 use windows_sys::Win32::System::Memory as mem;
 
-type PendingView = (usize, Option<TitleBudget>, Option<std::sync::Arc<()>>);
+type SectionCharge = std::sync::Arc<dyn Send + Sync>;
+type PendingView = (usize, Option<TitleBudget>, Option<std::sync::Arc<()>>, Option<SectionCharge>);
 static RELEASED: Mutex<Vec<PendingView>> = Mutex::new(Vec::new());
 
 // Independent title allocations use the same native section owner as the
@@ -40,18 +41,23 @@ impl Drop for TitleBudget {
 
 /// A successful MapViewOfFile of our own. Its eventual unmap is independent
 /// of the title's aliases or the numeric section handle.
-pub(super) struct View(usize, Option<TitleBudget>, Option<std::sync::Arc<()>>);
+pub(super) struct View(usize, Option<TitleBudget>, Option<std::sync::Arc<()>>, Option<SectionCharge>);
 
 impl View {
     /// # Safety
     /// `address` is a non-null, exclusively owned MapViewOfFile result.
     pub(super) unsafe fn from_raw(address: usize) -> Self {
         debug_assert_ne!(address, 0);
-        Self(address, None, None)
+        Self(address, None, None, None)
     }
 
     pub(super) fn with_budget(mut self, budget: TitleBudget) -> Self {
         self.1 = Some(budget);
+        self
+    }
+
+    pub(super) fn with_section_charge(mut self, charge: Option<SectionCharge>) -> Self {
+        self.3 = charge;
         self
     }
 
@@ -77,7 +83,7 @@ impl Drop for View {
     fn drop(&mut self) {
         // A native heap may be in its final Release call. Do not reenter
         // Win32 from the private-data callback; collect outside it.
-        RELEASED.lock().unwrap_or_else(|e| e.into_inner()).push((self.0, self.1.take(), self.2.take()));
+        RELEASED.lock().unwrap_or_else(|e| e.into_inner()).push((self.0, self.1.take(), self.2.take(), self.3.take()));
     }
 }
 
@@ -93,10 +99,12 @@ fn collect_with<T>(released: &Mutex<Vec<T>>, mut unmap: impl FnMut(&T) -> bool) 
 }
 
 pub(super) fn collect() {
-    collect_with(&RELEASED, |(at, _, _)| {
+    collect_with(&RELEASED, |(at, _, _, _)| {
         // SAFETY: exactly the mapping address we took ownership of, never
         // a title address. It is no longer owned by a live native heap.
-        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: *at as *mut c_void }) != 0 }
+        let unmapped = unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: *at as *mut c_void }) != 0 };
+        if unmapped { crate::residency::note_host_commit_changed(); }
+        unmapped
     });
 }
 
@@ -187,7 +195,11 @@ mod tests {
             let second = mem::MapViewOfFile(section, mem::FILE_MAP_WRITE, 0, 0, 65536);
             assert!(!first.Value.is_null() && !second.Value.is_null());
             let at = second.Value as usize;
-            let notice = View::from_raw(at).into_notice();
+            let charge = std::sync::Arc::new(());
+            let lifetime = std::sync::Arc::downgrade(&charge);
+            crate::inplace::title_memory_section_owned(section as usize, 65536, true, Some(charge.clone()));
+            let notice = View::from_raw(at)
+                .with_section_charge(crate::inplace::section_commit_owner(section as usize)).into_notice();
             // Emulate SetPrivateDataInterface taking its own reference,
             // then a descriptor/recorded list keeping the native owner.
             let cache = notice.clone();
@@ -195,8 +207,12 @@ mod tests {
             drop(notice);
             drop(cache);
             assert_ne!(mem::UnmapViewOfFile(first), 0);
+            crate::inplace::title_memory_section_gone(section as usize);
             assert_ne!(CloseHandle(section), 0);
+            drop(charge);
+            assert!(crate::inplace::section_commit_owner(section as usize).is_none());
             collect();
+            assert_ne!(lifetime.strong_count(), 0);
             let mut info: mem::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
             assert_ne!(mem::VirtualQuery(at as *const _, &mut info, size_of_val(&info)), 0);
             assert_eq!(info.State, mem::MEM_COMMIT);
@@ -205,9 +221,31 @@ mod tests {
             (at as *mut u8).write(0x5A);
             assert_eq!((at as *const u8).read(), 0x5A);
             drop(submitted);
+            // Even final COM release is not yet physical retirement.
+            assert_ne!(lifetime.strong_count(), 0);
             collect();
+            assert_eq!(lifetime.strong_count(), 0);
             assert_ne!(mem::VirtualQuery(at as *const _, &mut info, size_of_val(&info)), 0);
             assert_eq!(info.State, mem::MEM_FREE);
         }
+    }
+
+    #[test]
+    fn cpu_b148_section_charge_survives_alias_retirement_and_unmap_failure() {
+        let charge = std::sync::Arc::new(());
+        let lifetime = std::sync::Arc::downgrade(&charge);
+        let alias_a: SectionCharge = charge.clone();
+        let alias_b: SectionCharge = charge.clone();
+        let pending: Mutex<Vec<PendingView>> = Mutex::new(vec![
+            (11, None, None, Some(alias_a)),
+            (22, None, None, Some(alias_b)),
+        ]);
+        drop(charge);
+        collect_with(&pending, |item| item.0 == 11);
+        assert_eq!(lifetime.strong_count(), 1);
+        collect_with(&pending, |_| false);
+        assert_eq!(lifetime.strong_count(), 1);
+        collect_with(&pending, |_| true);
+        assert_eq!(lifetime.strong_count(), 0);
     }
 }

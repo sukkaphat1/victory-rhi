@@ -342,3 +342,33 @@ an explicit refusal during the sample still prevents admission.
 Mandatory staging recovery continues to require its own fresh OS
 measurement and post-allocation reserve. No guest budget or DXGI
 admission threshold is replaced or inferred.
+
+B148 follows the same section charge beyond the HLE section lifetime.
+The native port maps the same section into a secondary view retained by
+the heap's private COM owner. That view can outlive the title's pages,
+views, and section handle. The HLE section, its short-lived CPU views,
+the GPU section registry, and native mapping notices now share one
+opaque backing charge rather than charging each alias. Retirement
+retains the charge across the last COM release and failed unmaps; only
+successful native unmap permits that owner to retire. The collection is
+independent of the optional cache sweep. Temporary HLE views also retain
+their section through unmap. No section identity is acquired from a
+retired numeric handle.
+
+Successful native virtual commit, decommit and release, first recorded
+section-page commitment, section closure, and deferred native unmap
+invalidate the short OS commitment admission cache. The generation
+check also rejects a sample raced by a completed backing mutation.
+No byte count is subtracted from OS-reported headroom, and releases do
+not cancel the existing commitment-refusal cooldown. Independently
+allocated native title sections now check fresh OS commit against the
+existing post-allocation reserve at the actual section allocation
+boundary and report explicit system commitment-limit failures.
+
+This closes a concrete retained backing undercount; it is not a claim
+of complete guest physical residency. The pinned Hydra GPL source
+still does not establish complete nonoverlapping heap commitment or
+bandwidth classification. The title's original budget ABI and DXGI
+segment accounting remain intact. Direct library-internal heap
+commit/reallocation, other unobserved mappings and actual title
+coverage still require evidence.

@@ -263,6 +263,7 @@ fn region_layout(mut first: u64, mut bytes: u64, mut offset: u64, at: u64, end: 
 /// Opens the selected range through a view of ours of the same pages.
 fn open_region(device: &ID3D12Device, section: usize, layout: (u64, u64, u64)) -> Result<Region, (usize, String)> {
     let (first, bytes, offset) = layout;
+    let charge = crate::inplace::section_commit_owner(section);
     // SAFETY: the section of a view the title has; the runtime keeps its
     // handle open while a view of it is there, and the range is inside it.
     let view = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, bytes as usize) }.Value as usize;
@@ -270,7 +271,7 @@ fn open_region(device: &ID3D12Device, section: usize, layout: (u64, u64, u64)) -
         return Err((5, format!("no view of the stretch: {}", std::io::Error::last_os_error())));
     }
     // SAFETY: successful, exclusively owned MapViewOfFile above.
-    let mapping = unsafe { owner::View::from_raw(view) };
+    let mapping = unsafe { owner::View::from_raw(view) }.with_section_charge(charge);
     if !committed(view, bytes as usize) {
         return Err((4, "pages of the stretch are not committed".to_owned()));
     }
@@ -298,6 +299,20 @@ fn open_region(device: &ID3D12Device, section: usize, layout: (u64, u64, u64)) -
         }
         Err(e) => Err((5, format!("refused by the host: {e}"))),
     }
+}
+
+/// Retain an already-owned mapping after an unsuccessful unmap. The
+/// original section commitment remains charged through the retry.
+/// # Safety
+/// The caller transfers an exclusively owned view at its original base;
+/// no other owner may retry the unmap.
+pub unsafe fn retire_section_view(address: usize, charge: Option<std::sync::Arc<dyn Send + Sync>>) {
+    // SAFETY: the caller transfers an exclusive mapping whose unmap failed.
+    drop(unsafe { owner::View::from_raw(address) }.with_section_charge(charge));
+}
+
+pub(crate) fn collect_retired_views() {
+    owner::collect();
 }
 
 /// A new title buffer backed by one owned section rather than an arbitrary
@@ -333,17 +348,27 @@ pub(crate) fn allocate_owned_title_buffer(
 }
 
 fn owned_title_view(bytes: u64) -> Option<(usize, owner::View)> {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_COMMITMENT_LIMIT, GetLastError, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if bytes == 0 || !bytes.is_multiple_of(K64) { return None; }
     let budget = owner::TitleBudget::reserve(bytes)?;
+    // This section is genuinely new committed backing, unlike a second
+    // view of an existing title section. Check the real OS reserve at
+    // the allocation boundary, not the stale frame or logical heap sum.
+    if !crate::residency::private_mirror_room(bytes) { return None; }
     // SAFETY: a new pagefile-backed, committed section of checked size.
     let section = unsafe { mem::CreateFileMappingW(
         INVALID_HANDLE_VALUE, std::ptr::null(),
         mem::PAGE_READWRITE | mem::SEC_COMMIT,
         (bytes >> 32) as u32, bytes as u32, std::ptr::null(),
     ) };
-    if section.is_null() { return None; }
+    if section.is_null() {
+        if unsafe { GetLastError() } == ERROR_COMMITMENT_LIMIT {
+            crate::residency::note_host_commit_limit();
+        }
+        return None;
+    }
+    crate::residency::note_host_commit_changed();
     let mut requirements = mem::MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: LOW as *mut _,
         HighestEndingAddress: ((1u64 << 40) - 1) as *mut _,
@@ -362,7 +387,10 @@ fn owned_title_view(bytes: u64) -> Option<(usize, owner::View)> {
     // This mapping itself owns the pages; a second handle is unnecessary.
     unsafe { CloseHandle(section) };
     let address = view.Value as usize;
-    if address == 0 { return None; }
+    if address == 0 {
+        crate::residency::note_host_commit_changed();
+        return None;
+    }
     let mapping = unsafe { owner::View::from_raw(address) }.with_budget(budget);
     if (address as u64) < LOW || !address.is_multiple_of(K64 as usize)
         || (address as u64).checked_add(bytes)? > 1u64 << 40

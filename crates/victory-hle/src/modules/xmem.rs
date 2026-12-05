@@ -450,7 +450,7 @@ struct Section {
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
     /// Optional ownership accounting follows this section, never its aliases.
-    charge: Option<title_memory::SectionCharge<'static>>,
+    charge: Option<Arc<title_memory::SectionCharge<'static>>>,
     /// A resolved request can own a slice before its first commitment.
     /// Once exposed, its physical identity must never be rearranged.
     exposed: Box<[AtomicU64]>,
@@ -529,6 +529,7 @@ impl Section {
             }
         }
         if let Some(charge) = &self.charge { charge.newly_committed(newly); }
+        if newly != 0 { victory_gpu::note_host_commit_changed(); }
     }
 
     /// Commits the pages from `index` on that a view at `base` shows, unless
@@ -566,15 +567,20 @@ impl Drop for Section {
             && base != 0
         {
             // SAFETY: our view; whoever writes through it holds the section.
-            unsafe {
+            let unmapped = unsafe {
                 UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
                     Value: base as *mut c_void,
                 })
             };
+            if unmapped == 0 {
+                unsafe { victory_gpu::retire_section_view(base, self.charge.clone().map(|charge| charge as Arc<dyn Send + Sync>)) };
+            }
         }
         victory_gpu::title_memory_section_gone(self.handle as usize);
         // SAFETY: our handle; views keep the section alive on their own.
-        unsafe { CloseHandle(self.handle) };
+        if unsafe { CloseHandle(self.handle) } != 0 {
+            victory_gpu::note_host_commit_changed();
+        }
     }
 }
 
@@ -852,13 +858,16 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     );
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    let charge = title_memory::section_charge(size, on_wine()).map(Arc::new);
+    if on_wine() { victory_gpu::note_host_commit_changed(); }
+    victory_gpu::title_memory_section_owned(handle as usize, size as u64, on_wine(),
+        charge.clone().map(|charge| charge as Arc<dyn Send + Sync>));
     let section = Arc::new(Section {
         handle,
         pages: n,
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
-        charge: title_memory::section_charge(size, on_wine()),
+        charge,
         exposed: (0..n.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
         flags,
     });
@@ -911,6 +920,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
 struct View {
     at: MEMORY_MAPPED_VIEW_ADDRESS,
     len: usize,
+    section: Arc<Section>,
 }
 
 impl View {
@@ -932,7 +942,7 @@ impl View {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not mapped for a write");
             return None;
         }
-        let view = View { at, len };
+        let view = View { at, len, section: slice.section.clone() };
         if !slice.section.commit_shown(slice.index, at.Value as usize, len) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
@@ -952,7 +962,10 @@ impl Drop for View {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
         // SAFETY: our view.
-        unsafe { UnmapViewOfFile(self.at) };
+        if unsafe { UnmapViewOfFile(self.at) } == 0 {
+            let charge = self.section.charge.clone().map(|charge| charge as Arc<dyn Send + Sync>);
+            unsafe { victory_gpu::retire_section_view(self.at.Value as usize, charge) };
+        }
     }
 }
 
