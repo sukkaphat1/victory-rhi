@@ -630,6 +630,24 @@ pub(crate) fn shown_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
     runs
 }
 
+/// Positive proof that a native free intersects no registered physical
+/// view. A malformed extent is not proof. No heap allocation or full
+/// scan of the intersecting views is needed under the remapping writer.
+pub(crate) fn no_shown_views(at: usize, len: usize) -> bool {
+    no_shown_views_in(&views().views, at, len)
+}
+
+fn no_shown_views_in(views: &BTreeMap<usize, (usize, usize, u64)>,
+    at: usize, len: usize) -> bool {
+    let Some(end) = at.checked_add(len).filter(|&end| end > at) else { return false; };
+    if let Some((&base, &(bytes, _, _))) = views.range(..=at).next_back()
+        && base.checked_add(bytes).is_none_or(|stop| stop > at) {
+        return false;
+    }
+    views.range((std::ops::Bound::Excluded(at), std::ops::Bound::Excluded(end)))
+        .next().is_none()
+}
+
 /// How the views cover `[at, at + len)`.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) enum Cover {
@@ -1483,6 +1501,22 @@ pub(crate) mod tests {
         assert_eq!(runs(0, 2 * K64), vec![(at, K64)]);
         super::views_gone(at, 8 * K64);
         assert_eq!(shown(0, 8 * K64), None);
+    }
+
+    #[test]
+    fn b162_private_free_view_exclusion_requires_exact_nonoverlap() {
+        let mut views = BTreeMap::new();
+        views.insert(0x10000, (K64, 9, 0));
+        views.insert(0x40000, (K64, 9, K64 as u64));
+        assert!(no_shown_views_in(&views, 0x20000, 0x20000));
+        assert!(!no_shown_views_in(&views, 0x1ffff, 1));
+        assert!(!no_shown_views_in(&views, 0x20000, 0x20001));
+        assert!(!no_shown_views_in(&views, 0x8000, 0x50000));
+        assert!(no_shown_views_in(&views, 0x50000, 1));
+        assert!(!no_shown_views_in(&views, usize::MAX - 1, 3));
+        assert!(!no_shown_views_in(&views, 0x20000, 0));
+        views.insert(usize::MAX - 4, (8, 10, 0));
+        assert!(!no_shown_views_in(&views, usize::MAX - 2, 1));
     }
 
     #[test]

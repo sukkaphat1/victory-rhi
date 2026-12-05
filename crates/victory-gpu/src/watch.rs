@@ -3077,7 +3077,7 @@ pub fn title_memory_preparing_free(at: usize, len: usize, kind: u32) -> Prepared
     // placeholder. Never classify that, or a placeholder restoration,
     // as an unrelated private-only mutation.
     let certifiable = matches!(kind, MEM_RELEASE | MEM_DECOMMIT)
-        && span.is_some_and(|(at, len)| crate::inplace::shown_runs(at, len).is_empty());
+        && span.is_some_and(|(at, len)| crate::inplace::no_shown_views(at, len));
     if let Some((start, bytes)) = span {
         crate::shadow::write_combined_freed(start, bytes);
         crate::texback::remapped(start, bytes);

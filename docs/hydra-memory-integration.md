@@ -739,3 +739,15 @@ and mandatory emergency one-owner relief retain their original rules.
 The CPU test uses the actual sweep and a destructor that checks the
 pool lock is available; an unfinished return remains owned until its
 real watermark. Driver release latency and FPS remain unmeasured.
+
+### B162: bounded native free exclusion under mapping writer
+
+Private-free receipt admission now uses an allocation-free physical-view
+exclusion lookup instead of building a vector of intersecting runs.
+Check the predecessor and the first subsequent start in the existing
+nonoverlapping registered view map; refuse malformed/overflow extents.
+This preserves the exact native private free and successful-call receipt
+contract and does not relax the global mapping lock or certify any
+physical remap. No guest source is discarded by this change. The pinned
+Hydra range-specific mapping lease (60d36c72792e60643b6905947444af4ea98c0c58,
+GPL-3.0-or-later) remains a reference, not a wholesale port.
