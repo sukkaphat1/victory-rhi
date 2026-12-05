@@ -4125,6 +4125,18 @@ impl Shadow {
             held.generation == owner.generation && Arc::ptr_eq(held, owner))
     }
 
+    pub(crate) fn native_generation(&self) -> Option<u64> {
+        self._native_owner.as_ref().map(|owner| owner.generation)
+    }
+
+    /// The ordinary destination must publish to its CPU owner on landing.
+    /// Never silently select a write-combined no-copyback route.
+    pub(crate) fn ordered_copy_writable(&self) -> bool {
+        self.ordered_shared() || !self.in_place()
+            && !((self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min()
+                || self.mapped && !self.window) && self.write_combined())
+    }
+
     /// Only the established section-owned placements have a native
     /// resource whose retained COM owner also retains the mapped pages.
     pub(crate) fn section_backed(&self) -> bool {
@@ -6564,6 +6576,32 @@ pub(crate) fn explicit_copy_shadow(resource: usize, start: u64, address: u64, le
     let entry = map.get_mut(&key)?;
     if end > entry.end || native_only && entry.native.is_none() { return None; }
     make_buffer_shadow(key, entry)
+}
+
+/// Take the exact Resource reference for an already resolved copy endpoint.
+/// The ordinary mirror's CPU address is only stable if the Resource owns
+/// its allocation. Shared section shadows hold their physical backing,
+/// but also pin the live resource to avoid object/descriptor identity reuse.
+pub(crate) fn pin_copy_endpoint(resource: usize, start: u64, address: u64, len: u64, shadow: &Arc<Shadow>) -> bool {
+    if resource == 0 || len == 0 || address < start { return false; }
+    let Some(end) = address.checked_add(len) else { return false; };
+    let map = buffers_read();
+    let Some(entry) = map.get(&(start, resource)) else { return false; };
+    entry.end >= end && owned_entry(entry)
+        && entry.shadow.as_ref().is_some_and(|held| Arc::ptr_eq(held, shadow))
+        && unsafe { crate::object::try_add_live_ref(resource as crate::object::This) }
+}
+
+/// A descriptor can race final release of its original buffer object.
+/// Resolve extent from the registered identity, without dereferencing
+/// an address record that may no longer describe a live Resource.
+pub(crate) fn registered_buffer_extent(resource: usize) -> Option<(u64, u64)> {
+    if resource == 0 { return None; }
+    let map = buffers_read();
+    let mut matches = map.iter().filter(|((_, r), _)| *r == resource);
+    let (&(start, _), entry) = matches.next()?;
+    if matches.next().is_some() { return None; }
+    Some((start, entry.end.checked_sub(start)?))
 }
 
 fn section_source(map: &BTreeMap<(u64, usize), Entry>, resource: usize, start: u64, address: u64, len: u64) -> Option<Arc<Shadow>> {

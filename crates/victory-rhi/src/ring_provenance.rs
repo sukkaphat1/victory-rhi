@@ -1051,12 +1051,12 @@ unsafe fn retire(base: usize, lifetime: &PoolLifetime, stamp: &Stamp) -> bool {
     }
     let unlock: Unlock = unsafe { std::mem::transmute(base + SLOT_UNLOCK) };
     unsafe {
-        retire_slot(
+        retire_slot_transaction(
             slot,
             stamp.link.serial,
             unlock,
             || stamp.epoch.retired(),
-            || (get(slot.at) == stamp.com) && stamp.epoch.try_retire(stamp.com),
+            |publish| (get(slot.at) == stamp.com) && stamp.epoch.try_retire_with(stamp.com, publish),
         )
     }
 }
@@ -1070,6 +1070,16 @@ unsafe fn retire_slot(
     already: impl Fn() -> bool,
     reset: impl FnOnce() -> bool,
 ) -> bool {
+    unsafe { retire_slot_transaction(slot, serial, unlock, already, |publish| reset() && publish()) }
+}
+
+unsafe fn retire_slot_transaction(
+    slot: Slot,
+    serial: u32,
+    unlock: Unlock,
+    already: impl Fn() -> bool,
+    reset_publish: impl FnOnce(&mut dyn FnMut() -> bool) -> bool,
+) -> bool {
     if !unsafe { slot.try_lock() } {
         return false;
     }
@@ -1078,13 +1088,21 @@ unsafe fn retire_slot(
         return already();
     }
     let head = unsafe { (&*(slot.head as *const AtomicU64)).load(Acquire) };
-    if unsafe { slot.current() } != serial || !slot.valid_head(head) || !reset() {
+    if unsafe { slot.current() } != serial || !slot.valid_head(head) {
         return false;
     }
-    if !unsafe { slot.publish(serial) } {
+    let mut attempted = false;
+    let mut published = false;
+    let ok = reset_publish(&mut || {
+        if attempted { return false; }
+        attempted = true;
+        published = unsafe { slot.publish(serial) };
+        published
+    });
+    if attempted && !published {
         POOL_QUARANTINED.store(true, Release);
-        return false;
     }
+    if !ok || !published { return false; }
     RETIRED.fetch_add(1, Relaxed);
     true
 }

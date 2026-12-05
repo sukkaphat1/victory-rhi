@@ -3072,11 +3072,17 @@ impl Deferred {
             // bytes would miss GPU writes that never touch CPU write
             // watching. Reject that mixed backing regardless of whether
             // its first refresh comes before or after a section command.
-            if let Step::Refresh(shadow, at, len) | Step::GpuWrite(shadow, at, len) = step
-                && !shadow.ordered_section()
-                && crate::inplace::section_cpu_conflict(&section_backings, *at, *len) {
-                return Some(i);
-            }
+            let mixed = if let Step::Refresh(shadow, at, len) | Step::GpuWrite(shadow, at, len) = step {
+                if !shadow.ordered_section()
+                    && crate::inplace::section_cpu_conflict(&section_backings, *at, *len) {
+                    return Some(i);
+                }
+                let (exact, alias) = native_order::mixed_access(
+                    std::sync::Arc::as_ptr(shadow) as usize, *at, *len,
+                    self.native_mixed_reads.iter().chain(&self.native_mixed_writes).copied());
+                if alias { return Some(i); }
+                exact
+            } else { false };
             let reads = |at, len| Span::new(at, len)
                 .is_some_and(|span| earlier.cpu_read_conflicts(span))
                 || crate::inplace::section_cpu_conflict(&section_writes, at, len);
@@ -3085,8 +3091,7 @@ impl Deferred {
                 || crate::inplace::section_cpu_conflict(&section_writes, at, len)
                 || crate::inplace::section_cpu_conflict(&section_reads, at, len);
             let conflict = match step {
-                Step::Refresh(shadow, at, len) if shadow.ordered_shared()
-                    || self.native_mixed_reads.contains(&(std::sync::Arc::as_ptr(shadow) as usize, *at, *len)) => {
+                Step::Refresh(shadow, at, len) if shadow.ordered_shared() || mixed => {
                     if let Some(span) = Span::new(*at, *len) { earlier.read(span); }
                     if shadow.ordered_section() && *len != 0 {
                         let Some(span) = shadow.section_bytes(*at, *len) else { return Some(i); };
@@ -3094,8 +3099,7 @@ impl Deferred {
                     }
                     false
                 }
-                Step::GpuWrite(shadow, at, len) if shadow.ordered_shared()
-                    || self.native_mixed_writes.contains(&(std::sync::Arc::as_ptr(shadow) as usize, *at, *len)) => {
+                Step::GpuWrite(shadow, at, len) if shadow.ordered_shared() || mixed => {
                     if let Some(span) = Span::new(*at, *len) { earlier.write(span); }
                     if shadow.ordered_section() && *len != 0 {
                         let Some(span) = shadow.section_bytes(*at, *len) else { return Some(i); };

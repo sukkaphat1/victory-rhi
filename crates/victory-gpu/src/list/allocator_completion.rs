@@ -148,6 +148,16 @@ impl AllocatorEpoch {
     /// No HRESULT is fabricated and no old recording can admit work after
     /// the epoch transition.
     pub fn try_retire(&self, allocator: usize) -> bool {
+        self.try_retire_with(allocator, || true)
+    }
+
+    /// Linearize the synthetic reset and actual title free-slot
+    /// publication under the same allocator owner lock. The callback
+    /// must be a nonblocking publication of the already validated slot,
+    /// not an original title call or anything that acquires this owner.
+    /// A failed publication after reset poisons the owner; it cannot be
+    /// returned as a successful retirement or reused by a stale record.
+    pub fn try_retire_with(&self, allocator: usize, publish: impl FnOnce() -> bool) -> bool {
         let Ok(registry) = registry().try_lock() else {
             return false;
         };
@@ -167,8 +177,12 @@ impl AllocatorEpoch {
             return false;
         };
         s.epoch = next;
+        let published = publish();
+        if !published {
+            s.poisoned = true;
+        }
         owner.changed.notify_all();
-        true
+        published
     }
 }
 
@@ -626,6 +640,47 @@ pub(super) fn capture_epoch(allocator: usize, list: usize) -> Option<AllocatorEp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn b151_allocator_reset_and_slot_publication_share_owner_transaction() {
+        let owner = Arc::new(Owner::default());
+        let addr = 0x15101;
+        register(addr, &owner);
+        let mut recording = owner.begin();
+        let epoch = recording.epoch_for(&owner).unwrap();
+        assert!(!epoch.try_retire_with(addr, || panic!("open recording")));
+        recording.close();
+        assert!(!epoch.try_retire_with(addr, || panic!("unclaimed recording")));
+        let ticket = recording.claim_submission().unwrap();
+        assert!(!epoch.try_retire_with(addr, || panic!("queued recording")));
+        ticket.started();
+        ticket.sent_to_relay();
+        ticket.completed();
+        assert!(epoch.try_retire_with(addr, || {
+            assert!(owner.counts.try_lock().is_err());
+            assert!(registry().try_lock().is_err());
+            true
+        }));
+        assert!(epoch.retired());
+        assert!(pool_idle(addr));
+        assert!(!epoch.try_retire_with(addr, || panic!("old epoch")));
+        forget(addr);
+    }
+
+    #[test]
+    fn b151_failed_allocator_slot_publication_poisoned_not_reusable() {
+        let owner = Arc::new(Owner::default());
+        let addr = 0x15102;
+        register(addr, &owner);
+        let recording = owner.begin();
+        let epoch = recording.epoch_for(&owner).unwrap();
+        drop(recording);
+        assert!(!epoch.try_retire_with(addr, || false));
+        assert!(!epoch.retired());
+        assert!(!pool_idle(addr));
+        assert!(!owner.reset());
+        forget(addr);
+    }
 
     #[test]
     fn pressure51_completion_before_sleep_cannot_lose_wakeup() {

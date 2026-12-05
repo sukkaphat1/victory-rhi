@@ -1121,3 +1121,50 @@ stamp rather than retaining the pre-callback value. The ambiguous non-null
 failed-Close retry still refuses admission; contradictory post-pop ownership
 is terminal rather than replayed. This is a bounded checked replacement,
 not proof of every concurrent writer or physical runtime behavior.
+### B151: mixed backing transfers and owner-locked slot retirement
+
+The explicit buffer-copy path now resolves both live Resource identities
+and handles section/ordinary, section/direct-native, direct-native/ordinary
+and same-backing transfers through one command-position implementation.
+It checks logical and physical extents, section offsets, direct allocation
+generation and host resource identity; inconsistent aliases refuse before
+recording. An ordinary endpoint must own its guest allocation and both
+exact guest Resource references survive through recording retirement.
+Ordinary destinations must have an actual GPU writeback contract: no
+write-combined no-copyback destination, speculative CPU Copy, or Placed
+CPU publication is substituted. Overlapping copies of one native buffer
+use bounded direction-sensitive staging; distinct backings copy directly.
+The same exact ordinary destination can supply later command-position
+constant views, including partial views after intervening GPU commands.
+The small private producer ticket remains available for the existing
+direct-native constant path.
+
+Mixed endpoint ranges participate in the CPU-preparation conflict pass.
+Partial overlaps of the same Shadow are tracked; a different Shadow
+claiming overlapping guest bytes refuses, as does an ordinary mirror
+over registered canonical section bytes. Explicit SRV/UAV construction
+and preparation in ordered modes resolve the registered Resource rather
+than guessing by address, with checked logical view extents. Canonical
+COM pointer equality alone cannot validate a cached descriptor after a
+remap; those cache hits refuse. Shared raw twins require exact alignment
+and whole dwords, never a wider view of neighboring guest bytes.
+
+Actual synthetic allocator retirement now holds the exact registered
+allocator epoch mutex from the quiescent check and epoch increment
+through the original slot serial/head publication. A new recording
+cannot interleave between reset and publication; failed publication
+poisons the allocator and quarantines the original pool. No publication
+callback runs for open, unclaimed, held, translating or still-landing
+epochs. The checked slot lock and real tagged pool-head transfer remain
+unchanged. This closes a reset/publication race, not the full all-busy
+continuation. The strict free-head consumer's idle observation versus CAS,
+outer scheduler lock ownership, and open/held producer completion
+protocol remain unresolved.
+
+Existing gates remain closed/default-off. Unsupported non-owning ordinary
+endpoints, unaligned raw views, address-only/static/bindless descriptor
+remap lifetimes, unknown raw CPU consumers, and physical GPU/barrier
+behavior remain blockers. The exact-resource descriptor lookup currently
+uses the existing registry and scans for the Resource identity; a dedicated
+reverse index is a future performance improvement. The five original
+guest mappings and synchronous section execution remain unchanged.

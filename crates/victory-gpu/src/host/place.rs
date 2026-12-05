@@ -288,11 +288,7 @@ impl HostList {
         &self, dst_resource: crate::object::This, dst: usize,
         src_resource: crate::object::This, src: usize, len: usize,
     ) -> bool {
-        if crate::port::ordering()
-            && self.place_section_copy(dst_resource, dst, src_resource, src, len) {
-            return true;
-        }
-        if len == 0 || !crate::resource::native_title_used() {
+        if len == 0 || !crate::resource::native_title_used() && !crate::port::ordering() {
             return false;
         }
         let Some((dst_base, _)) = crate::resource::buffer_bytes(dst_resource) else { return false; };
@@ -300,27 +296,51 @@ impl HostList {
         let exact = |resource: crate::object::This, base: *mut u8, at: usize, native_only| {
             crate::shadow::explicit_copy_shadow(resource as usize, base as u64, at as u64, len as u64, native_only)
         };
-        let native_to = exact(dst_resource, dst_base, dst, true);
-        let native_from = exact(src_resource, src_base, src, true);
+        let shared = |resource: crate::object::This, base: *mut u8, at: usize| {
+            exact(resource, base, at, true).or_else(||
+                crate::shadow::ordered_section_resource(resource as usize, base as u64, at as u64, len as u64))
+        };
+        let native_to = shared(dst_resource, dst_base, dst);
+        let native_from = shared(src_resource, src_base, src);
         if native_to.is_none() && native_from.is_none() { return false; }
         let Some(to) = native_to.or_else(|| exact(dst_resource, dst_base, dst, false)) else { return false; };
         let Some(from) = native_from.or_else(|| exact(src_resource, src_base, src, false)) else { return false; };
-        // Existing placed-title sections use a separate ownership and
-        // publication protocol. Do not change that path here.
-        if to.in_place() && !to.direct_title() { return false; }
+        if !to.ordered_copy_writable() || from.in_place() && !from.ordered_shared() { return false; }
+        let Some(source_kind) = copy_backing(&from, src, len) else { return false; };
+        let Some(destination_kind) = copy_backing(&to, dst, len) else { return false; };
+        let src_offset = from.offset(src as u64);
+        let dst_offset = to.offset(dst as u64);
+        let Some(plan) = ordered_copy_plan(source_kind, destination_kind,
+            from.buffer.as_raw() == to.buffer.as_raw(), src, dst, src_offset, dst_offset,
+            len as u64, from.width(), to.width()) else { return false; };
+        if plan == SectionCopy::Noop { return true; }
+
+        // The exact guest allocation has to survive CPU preparation and
+        // publication as well as the GPU command. A retained host buffer
+        // alone does not pin an ordinary title address.
+        if !crate::shadow::pin_copy_endpoint(src_resource as usize, src_base as u64, src as u64, len as u64, &from) { return false; }
+        let source_owner = ConstantOwner(src_resource as usize);
+        if !crate::shadow::pin_copy_endpoint(dst_resource as usize, dst_base as u64, dst as u64, len as u64, &to) { return false; }
+        let destination_owner = ConstantOwner(dst_resource as usize);
         let Some(host) = host() else { return false; };
-        let same = from.buffer.as_raw() == to.buffer.as_raw();
-        if same && from.offset(src as u64) == to.offset(dst as u64) { return true; }
+        let section = from.ordered_section() || to.ordered_section();
+        let enhanced = if section {
+            let Some(list) = enhanced_list(host, &self.list) else { return false; };
+            Some(list)
+        } else { None };
         // A small native->ordinary transfer may immediately supply an
         // unaligned root CBV. Retain its exact GPU bytes in a private
         // intermediate; the consumer never has to guess the state of the
         // shared destination or read its stale CPU mirror.
-        let retain_for_constants = from.direct_title() && !to.direct_title() && len <= 65536;
-        let between = if same {
-            let Some(buffer) = self.between(host, len as u64) else { return false; };
+        let retain_for_constants = from.ordered_shared() && !to.ordered_shared() && len <= 65536;
+        let between = if plan == SectionCopy::Staged {
+            let Some(buffer) = self.between(host, len.min(MOST) as u64) else { return false; };
             Some(buffer)
         } else if retain_for_constants {
-            self.between(host, len as u64)
+            // Without the private producer bytes, a later unaligned CBV
+            // cannot use the established exact-ticket consumer path.
+            let Some(buffer) = self.between(host, len as u64) else { return false; };
+            Some(buffer)
         } else {
             None
         };
@@ -331,24 +351,30 @@ impl HostList {
         unsafe {
             wait_for_all(host, &self.list);
             if let Some(between) = &between {
-                self.list.ResourceBarrier(&[transition(between, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                self.list.CopyBufferRegion(between, 0, &from.buffer, from.offset(src as u64), len as u64);
-                self.list.ResourceBarrier(&[transition(between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                if same { wait_for_all(host, &self.list); }
-                self.list.CopyBufferRegion(&to.buffer, to.offset(dst as u64), between, 0, len as u64);
-                self.list.ResourceBarrier(&[transition(between, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                for (offset, bytes) in section_copy_chunks(src_offset, dst_offset, len as u64, MOST as u64) {
+                    // The intermediate has a private state protocol, even
+                    // when one endpoint is a writable shared section.
+                    self.list.ResourceBarrier(&[transition(between, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    self.list.CopyBufferRegion(between, 0, &from.buffer, src_offset + offset, bytes);
+                    self.list.ResourceBarrier(&[transition(between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    if plan == SectionCopy::Staged { wait_for_all(host, &self.list); }
+                    self.list.CopyBufferRegion(&to.buffer, dst_offset + offset, between, 0, bytes);
+                    self.list.ResourceBarrier(&[transition(between, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                    wait_for_all(host, &self.list);
+                }
             } else {
-                self.list.CopyBufferRegion(&to.buffer, to.offset(dst as u64), &from.buffer, from.offset(src as u64), len as u64);
+                self.list.CopyBufferRegion(&to.buffer, dst_offset, &from.buffer, src_offset, len as u64);
             }
-            wait_for_all(host, &self.list);
+            if let Some(list) = &enhanced { shared_access_barrier(list); }
+            else { wait_for_all(host, &self.list); }
         }
         let before_write = self.deferred().copies.len();
         to.gpu_writes(self, dst as u64, len as u64);
         let mut deferred = self.deferred();
-        if !from.direct_title() {
+        if !from.ordered_shared() {
             deferred.native_mixed_reads.insert((std::sync::Arc::as_ptr(&from) as usize, src, len));
         }
-        if !to.direct_title() {
+        if !to.ordered_shared() {
             deferred.native_mixed_writes.insert((std::sync::Arc::as_ptr(&to) as usize, dst, len));
         }
         // Only a producer whose ordinary destination has an actual
@@ -367,62 +393,11 @@ impl HostList {
                 ticket, source: buffer.clone(), _owner: to.clone(),
             });
         }
-        // Ordinary shadows still need their existing CPU mirror/copy-back
-        // protocol. For a direct destination the GPU writes the actual
-        // title bytes, so a speculative CPU write would change command order.
-        if !to.direct_title() && !from.direct_title() {
-            deferred.copies.push(Step::Placed(Placed { dst, src, len, shadow: to, from: None }));
-        }
+        // Ordinary destinations publish by GPU writeback, never by an
+        // early CPU Copy or Placed step. Shared destinations already hold
+        // the final GPU bytes. Keep both guest objects through landing.
+        deferred.native_table_owners.extend([source_owner, destination_owner]);
         deferred.title_written_range(Some((dst, len)));
-        self.changed_something();
-        true
-    }
-
-    /// Copy at the original command position between exact shared section
-    /// resources. Different guest resources or virtual views may name the
-    /// same physical resource. A private intermediate permits overlapping
-    /// ranges without two simultaneous states on one D3D12 resource.
-    /// No CPU destination write or copy-back is necessary.
-    fn place_section_copy(&self, dst_resource: crate::object::This, dst: usize,
-        src_resource: crate::object::This, src: usize, len: usize) -> bool {
-        if len == 0 { return false; }
-        let Some((src_base, _)) = crate::resource::buffer_bytes(src_resource) else { return false; };
-        let Some((dst_base, _)) = crate::resource::buffer_bytes(dst_resource) else { return false; };
-        let Some(from) = crate::shadow::ordered_section_resource(src_resource as usize, src_base as u64, src as u64, len as u64) else { return false; };
-        let Some(to) = crate::shadow::ordered_section_resource(dst_resource as usize, dst_base as u64, dst as u64, len as u64) else { return false; };
-        let Some(a) = from.section_bytes(src, len) else { return false; };
-        let Some(b) = to.section_bytes(dst, len) else { return false; };
-        let from_offset = from.offset(src as u64);
-        let to_offset = to.offset(dst as u64);
-        let Some(plan) = section_copy_plan(a, b, from.buffer.as_raw() == to.buffer.as_raw(),
-            from_offset, to_offset, len as u64, from.width(), to.width()) else { return false; };
-        if plan == SectionCopy::Noop { return true; }
-        let Some(host) = host() else { return false; };
-        let Some(enhanced) = enhanced_list(host, &self.list) else { return false; };
-        let between = if plan == SectionCopy::Staged {
-            let Some(buffer) = self.between(host, len.min(MOST) as u64) else { return false; };
-            Some(buffer)
-        } else { None };
-        from.refresh(self, src as u64, len as u64);
-        unsafe {
-            shared_access_barrier(&enhanced);
-            if let Some(between) = &between {
-                // Chunking keeps temporary residency bounded even for a
-                // whole-ring copy. Physical offsets determine direction,
-                // not the unrelated virtual addresses of guest aliases.
-                for (offset, bytes) in section_copy_chunks(from_offset, to_offset, len as u64, MOST as u64) {
-                    self.list.CopyBufferRegion(between, 0, &from.buffer, from_offset + offset, bytes);
-                    shared_access_barrier(&enhanced);
-                    self.list.CopyBufferRegion(&to.buffer, to_offset + offset, between, 0, bytes);
-                    shared_access_barrier(&enhanced);
-                }
-            } else {
-                self.list.CopyBufferRegion(&to.buffer, to_offset, &from.buffer, from_offset, len as u64);
-            }
-            shared_access_barrier(&enhanced);
-        }
-        to.gpu_writes(self, dst as u64, len as u64);
-        self.deferred().title_written_range(Some((dst, len)));
         self.changed_something();
         true
     }
@@ -587,20 +562,32 @@ impl HostList {
         &self, from: &std::sync::Arc<Shadow>, address: u64, len: u64,
     ) -> Option<(ID3D12Resource, u64)> {
         if !from.ordered_shared() { return None; }
+        self.gpu_constant_view(from, address, len, from.ordered_section())
+    }
+
+    /// Command-position view of an exact GPU buffer. For a mixed ordinary
+    /// destination the caller has already proved its recording owner and
+    /// prior GPU write; the ordinary refresh skips the pending write range.
+    fn gpu_constant_view(
+        &self, from: &std::sync::Arc<Shadow>, address: u64, len: u64, enhanced_only: bool,
+    ) -> Option<(ID3D12Resource, u64)> {
         from.offset_in(address)?;
         let offset = from.offset(address);
         let gpu = from.gpu(address);
         let physical = unsafe { from.buffer.GetDesc() }.Width;
         let plan = native_constant_plan(offset, len, from.left(address), gpu, physical)?;
+        let host = host()?;
+        let section = if enhanced_only {
+            Some(enhanced_list(host, &self.list)?)
+        } else { None };
         if matches!(plan, ConstantPlan::Direct) {
             from.refresh(self, address, len);
+            if let Some(enhanced) = &section {
+                unsafe { shared_access_barrier(enhanced); }
+            }
             return Some((from.buffer.clone(), gpu));
         }
         let ConstantPlan::Copy { padded } = plan else { unreachable!() };
-        let host = host()?;
-        let section = if from.ordered_section() {
-            Some(enhanced_list(host, &self.list)?)
-        } else { None };
         let buffer = host.uav_buffer(padded)?;
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         if gpu == 0 || !gpu.is_multiple_of(256) || gpu.checked_add(padded).is_none() {
@@ -649,7 +636,7 @@ impl HostList {
     /// Each real bind starts a new GPU consumer epoch. Indirect execution
     /// also advances it before any held/merged command can change a source.
     pub(crate) fn begin_native_binding(&self) {
-        if crate::resource::native_title_used() {
+        if crate::resource::native_title_used() || crate::port::ordering_used() {
             let mut deferred = self.deferred();
             deferred.native_binding = deferred.native_binding.saturating_add(1);
         }
@@ -676,6 +663,10 @@ impl HostList {
 
     /// Native-owned ranges also need recording-local constant descriptors.
     pub(crate) fn native_constant_sensitive(&self, address: u64, len: u64) -> bool {
+        if crate::port::ordering_used()
+            && crate::inplace::section_cpu_conflict(&crate::port::canonical_backings(), address as usize, len as usize) {
+            return true;
+        }
         if crate::port::ordering() && crate::port::wanted(address, len)
             && crate::inplace::native_section_span(address as usize, len as usize).is_some()
             && let Some(key) = crate::shadow::pin_buffer(address, Some(len)) {
@@ -720,11 +711,26 @@ impl HostList {
         &self, from: &std::sync::Arc<Shadow>, address: u64, len: u64,
     ) -> Option<(ID3D12Resource, u64)> {
         use super::native_order::Span;
-        if from.direct_title() || !crate::resource::native_title_used() { return None; }
+        if from.ordered_shared() || !crate::resource::native_title_used() && !crate::port::ordering_used() { return None; }
         let at = usize::try_from(address).ok()?;
         let bytes = usize::try_from(len).ok()?;
         from.offset_in(address)?;
         if len == 0 || len > from.left(address) || len > 65536 { return None; }
+        if crate::port::ordering_used() {
+            let exact = {
+                let deferred = self.deferred();
+                let owner = std::sync::Arc::as_ptr(from) as usize;
+                let (owned, alias) = super::native_order::mixed_access(owner, at, bytes,
+                    deferred.native_mixed_writes.iter().copied());
+                owned && !alias
+            };
+            // Unlike the immediate private-copy ticket, the exact live
+            // destination reflects all preceding GPU commands, including
+            // intervening writes and partially covered constant views.
+            if exact {
+                return self.gpu_constant_view(from, address, len, true);
+            }
+        }
         let (source, offset) = {
             let deferred = self.deferred();
             let owner = std::sync::Arc::as_ptr(from) as usize;
@@ -775,7 +781,7 @@ impl HostList {
     }
 
     pub(super) fn native_constants_common(&self) {
-        if !crate::resource::native_title_used() { return; }
+        if !crate::resource::native_title_used() && !crate::port::ordering_used() { return; }
         let deferred = self.deferred();
         if deferred.native_constants.is_empty() { return; }
         let barriers: Vec<_> = deferred.native_constants.iter().map(|buffer| {
@@ -812,6 +818,52 @@ impl HostList {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SectionCopy { Noop, Staged, Direct }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyBacking {
+    Section(crate::inplace::SectionBytes),
+    Direct(u64),
+    Ordinary,
+}
+
+fn copy_backing(shadow: &Shadow, address: usize, len: usize) -> Option<CopyBacking> {
+    if shadow.ordered_section() {
+        Some(CopyBacking::Section(shadow.section_bytes(address, len)?))
+    } else if shadow.direct_title() {
+        Some(CopyBacking::Direct(shadow.native_generation()?))
+    } else if !shadow.in_place()
+        && !crate::inplace::section_cpu_conflict(&crate::port::canonical_backings(), address, len) {
+        Some(CopyBacking::Ordinary)
+    } else { None }
+}
+
+fn ordered_copy_plan(from: CopyBacking, to: CopyBacking, same_buffer: bool,
+    src_guest: usize, dst_guest: usize, src: u64, dst: u64, len: u64,
+    src_width: u64, dst_width: u64) -> Option<SectionCopy> {
+    use CopyBacking::*;
+    if len == 0 || src.checked_add(len)? > src_width || dst.checked_add(len)? > dst_width { return None; }
+    let guest_len = usize::try_from(len).ok()?;
+    let overlap = super::native_order::Span::new(src_guest, guest_len)?
+        .overlaps(super::native_order::Span::new(dst_guest, guest_len)?);
+    match (from, to) {
+        (Section(a), Section(b)) => {
+            if overlap && !same_buffer { return None; }
+            section_copy_plan(a, b, same_buffer, src, dst, len, src_width, dst_width)
+        }
+        (Direct(a), Direct(b)) => {
+            if (a == b) != same_buffer || overlap && !same_buffer { return None; }
+            if same_buffer { Some(if src == dst { SectionCopy::Noop } else { SectionCopy::Staged }) }
+            else { Some(SectionCopy::Direct) }
+        }
+        (Ordinary, Ordinary) => None,
+        (Section(a), _) if !a.matches_bytes(src, len) => None,
+        (_, Section(b)) if !b.matches_bytes(dst, len) => None,
+        // Cross-kind buffers cannot share physical backing. A coincident
+        // guest span would describe inconsistent allocation identities.
+        _ if same_buffer || overlap => None,
+        _ => Some(SectionCopy::Direct),
+    }
+}
 
 fn section_copy_plan(from: crate::inplace::SectionBytes, to: crate::inplace::SectionBytes,
     same_buffer: bool, src: u64, dst: u64, len: u64, src_width: u64, dst_width: u64)
@@ -878,6 +930,24 @@ fn native_constant_plan(offset: u64, len: u64, remaining: u64, gpu: u64, physica
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn b151_ordered_copy_plans_mixed_backings_and_refuses_aliases() {
+        use super::{ordered_copy_plan as plan, CopyBacking::*, SectionCopy};
+        use crate::inplace::SectionBytes;
+        let a = Section(SectionBytes::new(1, 16, 64).unwrap());
+        let b = Section(SectionBytes::new(1, 32, 64).unwrap());
+        let run = |a, b, same, src_guest, dst_guest| plan(a, b, same, src_guest, dst_guest, 16, 32, 64, 128, 128);
+        for (from, to) in [(a, Ordinary), (Ordinary, b), (a, Direct(2)), (Direct(2), b), (Direct(2), Ordinary), (Ordinary, Direct(2))] {
+            assert_eq!(run(from, to, false, 0x1000, 0x2000), Some(SectionCopy::Direct));
+            assert_eq!(run(from, to, false, 0x1000, 0x1010), None);
+            assert_eq!(run(from, to, true, 0x1000, 0x2000), None);
+        }
+        assert_eq!(run(a, b, true, 0x1000, 0x2000), Some(SectionCopy::Staged));
+        assert_eq!(run(Direct(2), Direct(2), false, 0x1000, 0x2000), None);
+        assert_eq!(run(Direct(2), Direct(3), true, 0x1000, 0x2000), None);
+        assert_eq!(run(Ordinary, Ordinary, false, 0x1000, 0x2000), None);
+        assert_eq!(run(Section(SectionBytes::new(1, 17, 64).unwrap()), Ordinary, false, 0x1000, 0x2000), None);
+    }
     #[test]
     fn b150_section_copy_plans_exact_alias_identity_and_bounds() {
         use super::{section_copy_plan as plan, SectionCopy::*};

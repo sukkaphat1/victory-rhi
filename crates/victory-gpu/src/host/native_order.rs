@@ -75,6 +75,22 @@ pub(super) struct EarlierGpu {
     writes: Vec<Span>,
 }
 
+/// Ordinary shadow GPU endpoints of mixed copies retain their exact
+/// recording owner. A different mirror cannot consume the same guest
+/// bytes, even if the CPU address is identical.
+pub(super) fn mixed_access(owner: usize, at: usize, len: usize,
+    endpoints: impl Iterator<Item=(usize, usize, usize)>) -> (bool, bool) {
+    let Some(wanted) = Span::new(at, len) else { return (false, len != 0); };
+    let mut exact = false;
+    for (held, start, bytes) in endpoints {
+        if Span::new(start, bytes).is_some_and(|range| range.overlaps(wanted)) {
+            if held != owner { return (exact, true); }
+            exact = true;
+        }
+    }
+    (exact, false)
+}
+
 impl EarlierGpu {
     pub(super) fn read(&mut self, span: Span) {
         self.reads.push(span);
@@ -101,6 +117,17 @@ impl EarlierGpu {
 mod tests {
     use super::*;
     fn span(start: usize, len: usize) -> Span { Span::new(start, len).unwrap() }
+
+    #[test]
+    fn b151_mixed_access_requires_exact_shadow_and_tracks_partial_ranges() {
+        let endpoints = [(7, 0x1000, 64), (8, 0x2000, 16)];
+        let access = |owner, at, len| mixed_access(owner, at, len, endpoints.into_iter());
+        assert_eq!(access(7, 0x1030, 32), (true, false));
+        assert_eq!(access(9, 0x1030, 32), (false, true));
+        assert_eq!(access(7, 0x1040, 16), (false, false));
+        assert_eq!(access(7, 0x1000, 0x1010), (true, true));
+        assert_eq!(access(7, usize::MAX, 2), (false, true));
+    }
 
     #[test]
     fn gpu_write_then_copy_fill_plane_or_host_read_is_not_cpu_preparable() {
