@@ -4570,22 +4570,36 @@ pub(crate) fn recoverable_sparse_mask(resource: This, copy: &crate::resource::Ho
     }).unwrap_or(0)
 }
 
-/// Capture a complete reconstructible chain, but defer comparison
-/// against the native snapshot until the tile owner is locked for
-/// retirement. A source-only change in an unrelated mip need not
-/// prevent retirement of an unchanged, independently recoverable group.
+/// Capture the exact completed resident source groups when per-level
+/// lineage exists. Otherwise retain the whole-chain proof. Compare
+/// only under the exact native owner's retirement lock; selected
+/// bytes never establish a whole-source digest or new lineage.
 pub(crate) fn capture_eviction_source(resource: This, copy: &crate::resource::HostTexture)
     -> Option<crate::tiles::EvictionSource> {
+    use crate::tiles::EvictionCaptureScope;
     let tiled = copy.tiled.as_ref()?;
     let staging = copy.sparse_source.as_ref()?;
     if staging.serial != copy.serial || !staging.on_demand
         || staging.buffer.is_some() || !staging.initial_source_current(resource) {
         return None;
     }
-    staging.capture_initial(tiled.every_level(), |read, hash| {
-        if !staging.initial_source_current(resource) { return None; }
-        Some(tiled.eviction_source(hash, ahead::private_source_levels(&staging.layout, read)))
-    })
+    let scope = tiled.eviction_capture_scope()?;
+    let proof = scope.capture(|coverage| {
+        if staging.first != 0 || staging.level0 != 0
+            || mip_mask(staging.layout.mips.len()) != Some(tiled.every_level())
+            || staging.layout.slices != tiled.layers()
+            || staging.layout.size != staging.read as u64 {
+            return None;
+        }
+        ahead::capture_private_range(staging, coverage)
+    }, || staging.capture_initial(tiled.every_level(), |read, digest|
+        Some((digest, ahead::private_source_levels(&staging.layout, read)))))?;
+    if !staging.initial_source_current(resource) { return None; }
+    // A selected read cannot silently become a full proof if the
+    // resident union or its historical level evidence changed.
+    if matches!(scope, EvictionCaptureScope::Selected(_))
+        && tiled.eviction_capture_scope()? != scope { return None; }
+    Some(tiled.eviction_source(proof))
 }
 
 /// Build staging without putting it in the ordinary upload cache. A

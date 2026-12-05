@@ -5889,7 +5889,7 @@ fn issue_required_self_relief(this: This, target: &std::sync::Arc<HostTexture>,
     }
     if !single_native_refresh_owner(this, target)
         || target.single_native_fallback_requested.load(Acquire) { return Refused; }
-    // Full source capture can enter descriptor/watch locks. No resource
+    // Source capture can enter descriptor/watch locks. No resource
     // generation or worker-claim lock may be held across this proof.
     let Some(source) = crate::texture::capture_eviction_source(this, target) else { return Refused; };
     let r = resource(this);

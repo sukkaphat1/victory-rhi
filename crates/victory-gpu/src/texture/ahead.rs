@@ -399,7 +399,7 @@ pub(crate) fn private_range_current(resource: This, copy: &HostTexture, requeste
         && tiled.private_level_current(requested, &levels)))
 }
 
-fn capture_private_range(staging: &Staging, requested: u32)
+pub(super) fn capture_private_range(staging: &Staging, requested: u32)
     -> Option<Box<[super::Digest; 16]>> {
     let _mapped = crate::watch::title_memory_reading();
     private_level_blocks(&staging.layout, requested, staging.judgement(), |start, end| {
@@ -412,6 +412,69 @@ fn capture_private_range(staging: &Staging, requested: u32)
             crate::host::read_into(address, out).then(|| super::digest(out))
         })
     })
+}
+
+#[test]
+fn cpu_b161_eviction_capture_hashes_only_resident_slice_and_tail_blocks() {
+    use crate::tiles::EvictionCaptureScope;
+    use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    for element_bytes in [8, 16] {
+        let layout = Layout::new(&Desc { dimension: Dimension::Tex2d,
+            width: 1024, height: 1024, depth: 4, mips: 10, element_bytes,
+            block: 4, samples: 1, swizzle: Swizzle::SW_64KB_S }).unwrap();
+        let tail = layout.first_tail_mip;
+        assert!(tail > 1 && tail < 9);
+        let all = super::mip_mask(layout.mips.len()).unwrap();
+        let coverage = (1 << 1) | (all & !((1 << tail) - 1));
+        let mut source = vec![0x39; layout.size as usize];
+        let prior = private_source_levels(&layout, &source).unwrap();
+        let mut expected = Vec::new();
+        for slice in 0..layout.slices {
+            for mip in [1, tail] {
+                expected.push(layout.canonical_2d_source_block(mip, slice).unwrap());
+            }
+        }
+        let capture = |bytes: &[u8], missing: Option<usize>| {
+            let mut seen = Vec::new();
+            let proof = EvictionCaptureScope::Selected(coverage).capture(|mask|
+                private_level_blocks(&layout, mask, [0, u64::MAX], |start, end| {
+                    let range = start..end;
+                    assert!(expected.contains(&range));
+                    if missing == Some(start) { return None; }
+                    seen.push(range.clone());
+                    Some(super::digest(bytes.get(range)?))
+                }), || panic!("partial eviction may not capture the full chain"));
+            if proof.is_some() {
+                assert_eq!(seen, expected);
+                assert_eq!(seen.len(), 8);
+                assert!(seen.iter().map(|range| range.len()).sum::<usize>() < bytes.len());
+            }
+            proof
+        };
+        // Changes outside resident groups are irrelevant; no access
+        // to those source blocks is made by the selected capture.
+        let unmapped = layout.canonical_2d_source_block(0, 2).unwrap();
+        source[unmapped.start] ^= 0x55;
+        let proof = capture(&source, None).unwrap();
+        assert!(proof.full_digest().is_none());
+        assert!(selected_levels_match(coverage, &prior, proof.levels().unwrap()));
+        for block in &expected {
+            assert!(capture(&source, Some(block.start)).is_none());
+        }
+        // Mutations in different slices invalidate precisely their
+        // standard group or all siblings of the shared console tail.
+        let standard = layout.canonical_2d_source_block(1, 3).unwrap();
+        source[standard.start] ^= 0x55;
+        let proof = capture(&source, None).unwrap();
+        let levels = proof.levels().unwrap();
+        assert_ne!(levels[1], prior[1]);
+        for mip in tail as usize..10 { assert_eq!(levels[mip], prior[mip]); }
+        let packed = layout.canonical_2d_source_block(tail, 2).unwrap();
+        source[packed.start] ^= 0x55;
+        let proof = capture(&source, None).unwrap();
+        let levels = proof.levels().unwrap();
+        for mip in tail as usize..10 { assert_ne!(levels[mip], prior[mip]); }
+    }
 }
 
 /// Check precisely the same ranges that the compact restore would

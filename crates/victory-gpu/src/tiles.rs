@@ -2861,8 +2861,64 @@ struct ResidentSnapshot {
 /// that owner's lock immediately before the retirement operation.
 pub(crate) struct EvictionSource {
     native: usize,
-    digest: crate::texture::Digest,
-    levels: Option<Box<[crate::texture::Digest; 16]>>,
+    proof: RestoreSourceProof,
+}
+
+/// Capture only exact completed resident source groups when retained
+/// level lineage is available. Otherwise preserve the original whole
+/// chain capture, including the real full-source digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EvictionCaptureScope {
+    Whole,
+    Selected(u32),
+}
+
+impl EvictionCaptureScope {
+    pub(crate) fn capture(self,
+        selected: impl FnOnce(u32) -> Option<Box<[crate::texture::Digest; 16]>>,
+        whole: impl FnOnce() -> Option<(crate::texture::Digest, Option<Box<[crate::texture::Digest; 16]>>)>)
+        -> Option<RestoreSourceProof> {
+        match self {
+            Self::Selected(coverage) => Some(RestoreSourceProof::Selected {
+                coverage, levels: selected(coverage)?,
+            }),
+            Self::Whole => {
+                let (digest, levels) = whole()?;
+                Some(RestoreSourceProof::Full { digest, levels })
+            }
+        }
+    }
+}
+
+fn eviction_capture_scope(all: u32, sampleable: u32, retained_levels: bool)
+    -> Option<EvictionCaptureScope> {
+    if sampleable == 0 || sampleable & !all != 0 { return None; }
+    Some(if retained_levels && sampleable != all {
+        EvictionCaptureScope::Selected(sampleable)
+    } else { EvictionCaptureScope::Whole })
+}
+
+impl EvictionSource {
+    /// The locked owner may have refreshed or changed mapping while
+    /// the capture was outside its lock. A selected proof must still
+    /// cover the exact completed range and match the current lineage.
+    fn recoverable(&self, snapshot: ResidentSnapshot, all: u32, sampleable: u32,
+        prior: Option<&[crate::texture::Digest; 16]>) -> u32 {
+        if snapshot.source_held != all || sampleable == 0 || sampleable & !all != 0 {
+            return 0;
+        }
+        match &self.proof {
+            RestoreSourceProof::Full { digest, levels } =>
+                recoverable_source_groups(sampleable, snapshot.matches_digest(*digest),
+                    prior, levels.as_deref()),
+            RestoreSourceProof::Selected { coverage, levels } => {
+                if *coverage != sampleable || *coverage == all { return 0; }
+                // Selected bytes never authorize the full-digest fast
+                // path, even when the owner's old digest is coherent.
+                recoverable_source_groups(*coverage, false, prior, Some(levels))
+            }
+        }
+    }
 }
 
 fn recoverable_source_groups(sampleable: u32, full_match: bool,
@@ -2872,6 +2928,58 @@ fn recoverable_source_groups(sampleable: u32, full_match: bool,
     let (Some(prior), Some(current)) = (prior, current) else { return 0; };
     prior.iter().zip(current).enumerate().fold(0, |mask, (mip, (a, b))|
         if a == b { mask | (sampleable & (1 << mip)) } else { mask })
+}
+
+#[test]
+fn cpu_b161_selected_eviction_requires_exact_current_coverage_and_lineage() {
+    use EvictionCaptureScope::*;
+    let all = 0b111111;
+    let coverage = 0b111110;
+    let old = crate::texture::digest(b"old");
+    let new = crate::texture::digest(b"new");
+    let mut levels = [old; 16];
+    levels[1] = new;
+    levels[4] = new;
+    levels[5] = new;
+    let scope = eviction_capture_scope(all, coverage, true).unwrap();
+    assert_eq!(scope, Selected(coverage));
+    assert_eq!(eviction_capture_scope(all, coverage, false), Some(Whole));
+    assert_eq!(eviction_capture_scope(all, all, true), Some(Whole));
+    assert_eq!(eviction_capture_scope(all, 0, true), None);
+    assert_eq!(eviction_capture_scope(all, 1 << 6, true), None);
+    let source = EvictionSource { native: 1, proof: scope.capture(|mask| {
+        assert_eq!(mask, coverage);
+        Some(Box::new(levels))
+    }, || panic!("selected capture must not read whole source")).unwrap() };
+    assert!(source.proof.full_digest().is_none());
+    let snapshot = ResidentSnapshot { held: coverage, source_held: all, mapped: coverage,
+        digest: old, digest_coherent: false, after: 1, reusable: false };
+    let prior = [old; 16];
+    assert_eq!(source.recoverable(snapshot, all, coverage, Some(&prior)), 0b001100);
+    // The original whole digest cannot rescue changed selected groups,
+    // even if the snapshot is still coherent with it.
+    assert_eq!(source.recoverable(ResidentSnapshot { digest_coherent: true, ..snapshot },
+        all, coverage, Some(&prior)), 0b001100);
+    assert_eq!(source.recoverable(snapshot, all, coverage, None), 0);
+    assert_eq!(source.recoverable(snapshot, all, all, Some(&prior)), 0);
+    assert_eq!(source.recoverable(snapshot, all, 0b111100, Some(&prior)), 0);
+    assert_eq!(source.recoverable(ResidentSnapshot { source_held: coverage, ..snapshot },
+        all, coverage, Some(&prior)), 0);
+    // A refresh during capture changes the comparison, not the
+    // captured evidence. Only matching current groups can retire.
+    let mut refreshed = prior;
+    refreshed[2] = new;
+    assert_eq!(source.recoverable(snapshot, all, coverage, Some(&refreshed)), 0b001000);
+    assert_eq!(active_groups(&[12, 4, 2, 1], 2, 6, 4,
+        coverage, coverage, coverage,
+        source.recoverable(snapshot, all, coverage, Some(&refreshed)), 0, u64::MAX),
+        vec![(3, 0b001000)]);
+    assert!(scope.capture(|_| None, || panic!("failed selected read must refuse")).is_none());
+    let legacy = EvictionSource { native: 1, proof: Whole.capture(|_| unreachable!(),
+        || Some((old, None))).unwrap() };
+    assert_eq!(legacy.recoverable(snapshot, all, coverage, None), 0);
+    assert_eq!(legacy.recoverable(ResidentSnapshot { digest_coherent: true, ..snapshot },
+        all, coverage, None), coverage);
 }
 
 #[test]
@@ -3882,9 +3990,23 @@ impl Tiled {
             finished, given.gpu_written)
     }
 
-    pub(crate) fn eviction_source(&self, digest: crate::texture::Digest,
-        levels: Option<Box<[crate::texture::Digest; 16]>>) -> EvictionSource {
-        EvictionSource { native: self.native, digest, levels }
+    /// Observe completed resident coverage under the same owner lock
+    /// used for retirement. Do not hold that lock while reading title
+    /// memory. The returned scope is only a capture requirement.
+    pub(crate) fn eviction_capture_scope(&self) -> Option<EvictionCaptureScope> {
+        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let all = self.every_level();
+        if given.failed || given.gpu_written || given.refreshing != 0
+            || given.restoring || given.restore_quarantined || given.reservation.active.is_some()
+            || !self.native_attached.load(Ordering::Acquire)
+            || given.snapshot?.source_held != all {
+            return None;
+        }
+        eviction_capture_scope(all, self.sampleable_locked(&given), given.private_levels.is_some())
+    }
+
+    pub(crate) fn eviction_source(&self, proof: RestoreSourceProof) -> EvictionSource {
+        EvictionSource { native: self.native, proof }
     }
 
     pub(crate) fn has_private_level_proof(&self) -> bool {
@@ -4213,8 +4335,8 @@ impl Tiled {
         let initialized = given.initialized.completed(finished);
         let mapped = self.every_level() & !self.without_locked(&given, self.every_level());
         let sampleable = snapshot.sampleable(mapped, initialized, finished, given.gpu_written);
-        let recoverable = recoverable_source_groups(sampleable, snapshot.matches_digest(source.digest),
-            given.private_levels.as_deref(), source.levels.as_deref());
+        let recoverable = source.recoverable(snapshot, self.every_level(), sampleable,
+            given.private_levels.as_deref());
         let protected = self.card.load(Ordering::Relaxed) | self.claimed.load(Ordering::Relaxed)
             | given.pins.mask() | given.pending_pins.mask() | protected_extra;
         let mut groups = active_groups(&self.standard, self.packed, self.levels, self.layers,
