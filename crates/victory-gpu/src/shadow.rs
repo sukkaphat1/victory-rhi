@@ -300,19 +300,36 @@ impl ColdRuns {
     /// A bounded, exact word-run/reference representation. Never allocate a page's
     /// worth of replacement bytes just to remove its existing commitment.
     fn encode(page: usize, words: &[u32]) -> Option<Self> {
+        Self::encode_with_cap(page, words, COLD_RUN_CAP)
+    }
+
+    fn encode_with_cap(page: usize, words: &[u32], cap: u64) -> Option<Self> {
         let mut packed = [0u64; COLD_RUN_LIMIT];
         let count = cold_word_records(words, &mut packed)?;
-        let mut runs = Vec::new();
-        runs.try_reserve_exact(count).ok()?;
-        let bytes = (runs.capacity() * 8) as u64;
+        let bytes = (count * 8) as u64;
         let charge = bytes + std::mem::size_of::<Self>() as u64;
         if bytes > 1024 || PRIVATE_CARD_CPU_COMPRESSED_CHARGE.fetch_update(
             Ordering::AcqRel, Ordering::Relaxed,
-            |used| used.checked_add(charge).filter(|&next| next <= COLD_RUN_CAP)
+            |used| used.checked_add(charge).filter(|&next| next <= cap)
         ).is_err() { return None; }
-        runs.extend_from_slice(&packed[..count]);
-        PRIVATE_CARD_CPU_COMPRESSED.fetch_add(bytes, Ordering::Relaxed);
-        Some(Self { page, runs, charge })
+        // Reserve the replacement's logical charge BEFORE allocating.
+        // The partially constructed owner refunds it on every refusal.
+        // A larger allocator-reported capacity must fit the cap too.
+        let mut encoded = Self { page, runs: Vec::new(), charge };
+        encoded.runs.try_reserve_exact(count).ok()?;
+        let actual = (encoded.runs.capacity() * 8) as u64;
+        PRIVATE_CARD_CPU_COMPRESSED.fetch_add(actual, Ordering::Relaxed);
+        if actual > 1024 { return None; }
+        let extra = actual.checked_sub(bytes)?;
+        if extra != 0 {
+            PRIVATE_CARD_CPU_COMPRESSED_CHARGE.fetch_update(
+                Ordering::AcqRel, Ordering::Relaxed,
+                |used| used.checked_add(extra).filter(|&next| next <= cap)
+            ).ok()?;
+            encoded.charge += extra;
+        }
+        encoded.runs.extend_from_slice(&packed[..count]);
+        Some(encoded)
     }
 
     fn restore(&self, words: &mut [u32]) {
@@ -322,8 +339,11 @@ impl ColdRuns {
 
 impl Drop for ColdRuns {
     fn drop(&mut self) {
-        PRIVATE_CARD_CPU_COMPRESSED.fetch_sub((self.runs.capacity() * 8) as u64, Ordering::Relaxed);
+        let bytes = (self.runs.capacity() * 8) as u64;
+        self.runs = Vec::new();
+        PRIVATE_CARD_CPU_COMPRESSED.fetch_sub(bytes, Ordering::Relaxed);
         PRIVATE_CARD_CPU_COMPRESSED_CHARGE.fetch_sub(self.charge, Ordering::AcqRel);
+        if bytes != 0 { crate::residency::note_host_commit_changed(); }
     }
 }
 
@@ -543,12 +563,14 @@ impl PrivateCardCpu {
     fn reclaim_cold(&self, now: u64, scan: usize, release: usize) -> (usize, usize) {
         use windows_sys::Win32::System::Memory::{VirtualFree, MEM_DECOMMIT};
         if !self.reclaimable || scan == 0 || release == 0
+            || self.committed.load(Ordering::Acquire) == 0
             || now.saturating_sub(self.last_access.load(Ordering::Relaxed)) < 5000 {
             return (0, 0);
         }
         let Ok(_exclusive) = self.access.try_write() else { return (0, 0); };
         if now.saturating_sub(self.last_access.load(Ordering::Relaxed)) < 5000 { return (0, 0); }
         let Ok(mut pages) = self.pages.try_lock() else { return (0, 0); };
+        if self.committed.load(Ordering::Acquire) == 0 { return (0, 0); }
         let count = self.size / KERNEL_PAGE;
         let mut scanned = 0;
         let mut released = 0;
@@ -565,15 +587,23 @@ impl PrivateCardCpu {
                 pending = 0;
                 if released == release { break; }
             }
-            pages.cursor = (page + 1) % count;
-            scanned += 1;
             if pages.committed[page / 64] & (1 << (page % 64)) == 0 {
                 if pending != 0 {
                     released += self.reclaim_uniform(&mut pages, first, &uniform[..pending]);
                     pending = 0;
                 }
+                // Advance through the known uncommitted bitmap prefix
+                // without per-page work, preserving the logical scan
+                // allowance and the exact next-page resume cursor.
+                let holes = (pages.committed[page / 64] >> (page % 64)).trailing_zeros() as usize;
+                let skip = holes.min(64 - page % 64).min(count - page)
+                    .min(scan.min(count) - scanned);
+                pages.cursor = (page + skip) % count;
+                scanned += skip;
                 continue;
             }
+            pages.cursor = (page + 1) % count;
+            scanned += 1;
             let address = self.address + page * KERNEL_PAGE;
             // SAFETY: committed page, exclusive access pin and ledger lock.
             let words = unsafe { std::slice::from_raw_parts(address as *const u32, KERNEL_PAGE / 4) };
@@ -943,6 +973,51 @@ fn cpu_b115_cold_references_restore_nonuniform_repeated_page_without_new_backing
     }
     assert_eq!(private_card_cpu_bytes(), before);
     assert_eq!(PRIVATE_CARD_CPU_COMPRESSED_CHARGE.load(Ordering::Relaxed), charge);
+}
+
+#[test]
+fn cpu_b165_cold_mirror_budget_and_sparse_scan_preserve_exact_contents() {
+    let before = private_card_cpu_bytes();
+    let charge = PRIVATE_CARD_CPU_COMPRESSED_CHARGE.load(Ordering::Relaxed);
+    let compressed = private_card_cpu_compressed_bytes();
+    let words = std::array::from_fn::<_, 1024, _>(|i| (i / 128) as u32);
+    assert!(ColdRuns::encode_with_cap(0, &words, 0).is_none());
+    assert_eq!(PRIVATE_CARD_CPU_COMPRESSED_CHARGE.load(Ordering::Relaxed), charge);
+    assert_eq!(private_card_cpu_compressed_bytes(), compressed);
+    let encoded = ColdRuns::encode(0, &words).unwrap();
+    let mut restored = [0u32; 1024];
+    encoded.restore(&mut restored);
+    assert_eq!(restored, words);
+    drop(encoded);
+    assert_eq!(PRIVATE_CARD_CPU_COMPRESSED_CHARGE.load(Ordering::Relaxed), charge);
+    assert_eq!(private_card_cpu_compressed_bytes(), compressed);
+    {
+        let cpu = PrivateCardCpu::allocate_with_policy(130 * KERNEL_PAGE as u64, true, true, false).unwrap();
+        let pin = cpu.pin().unwrap();
+        for page in [1usize, 129] {
+            assert!(cpu.ensure(page * KERNEL_PAGE, KERNEL_PAGE));
+            unsafe {
+                std::slice::from_raw_parts_mut(cpu.data().add(page * KERNEL_PAGE).cast::<u32>(), KERNEL_PAGE / 4)
+                    .fill(page as u32);
+            }
+        }
+        cpu.pages.lock().unwrap().cursor = 64;
+        let now = cpu.last_access.load(Ordering::Relaxed) + 6000;
+        drop(pin);
+        assert_eq!(cpu.reclaim_cold(now, 64, 2), (64, 0));
+        assert_eq!(cpu.pages.lock().unwrap().cursor, 128);
+        assert_eq!(cpu.reclaim_cold(now, 4, 2), (4, 2));
+        assert_eq!(cpu.pages.lock().unwrap().cursor, 2);
+        assert_eq!(cpu.reclaim_cold(now, 130, 2), (0, 0));
+        let _pin = cpu.pin().unwrap();
+        for page in [129usize, 1] {
+            assert!(cpu.ensure(page * KERNEL_PAGE, KERNEL_PAGE));
+            assert!(unsafe {
+                std::slice::from_raw_parts(cpu.data().add(page * KERNEL_PAGE).cast::<u32>(), KERNEL_PAGE / 4)
+            }.iter().all(|&word| word == page as u32));
+        }
+    }
+    assert_eq!(private_card_cpu_bytes(), before);
 }
 
 /// Whether the host copies of big title buffers are in the card's own

@@ -219,6 +219,7 @@
                       "shadow::cpu_b105_required_cpu_commit_retries_only_after_real_reclamation",
                       "shadow::cpu_b115_cold_references_restore_nonuniform_repeated_page_without_new_backing",
                       "shadow::cpu_b137_uniform_batch_preserves_failed_range_and_exact_wrapped_restore",
+                      "shadow::cpu_b165_cold_mirror_budget_and_sparse_scan_preserve_exact_contents",
                       "shadow::cpu_b94_hydra_window_policy_scales_with_budget_without_extending_ram_retention",
                       "shadow::cpu_b94_hydra_window_reclamation_excludes_every_unproved_source_or_owner",
                       "shadow::cpu_b99_private_card_backing_requires_immutable_send_and_no_gpu_checker",

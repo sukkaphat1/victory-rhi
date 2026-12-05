@@ -776,3 +776,22 @@ GPL-3.0-or-later; retain existing mapping serialization instead of
 importing range locks before all remap footprints are proved.
 This does not open the constant-position ownership gate or establish
 measured frame-time or memory savings.
+
+### B165: lossless cold mirror recovery avoids new over-budget backing
+
+Reviewed the pinned public Hydra shadow.rs reclaim_if_idle and
+decommit_all paths at 60d36c72792e60643b6905947444af4ea98c0c58,
+GPL-3.0-or-later. Keep exact private page reconstruction rather than
+adopting whole-mirror discard: these historical bytes may differ from
+current title memory. Reserve the logical cold encoding charge before
+allocating its payload; the partial owner refunds the charge on refusal,
+and actual allocator capacity must fit the same cap. Release payload
+storage before retiring accounting, invalidate cached OS commit samples
+without granting estimated headroom. Completely uncommitted owners no
+longer consume a recovery scan allowance, and bitmap holes advance in
+bounded word-sized spans with the same exact logical cursor and scan
+budget. Existing exclusive CPU access pin, exact page representation,
+per-owner release cap and OS decommit-success checks stay in place.
+CPU tests exercise exhausted encoding cap, exact byte restoration,
+sparse scan wrap and zero-commit skip. No guest source reclamation or
+hardware performance claim.
