@@ -1687,3 +1687,45 @@ outer locks never block the native consumer, or resolve a delayed
 nonhead release across the original idle reset/reuse epoch. Strict
 pressure admission stays disabled; native title and hardware parity
 remain untested.
+
+### B168: checked packet producer immediate-wrap dependency
+
+The native graphics and compute packet producers consume 0x78 bytes
+from an aligned 0x7c reservation and append to the current root's
+packet chain before transferring their four or two pending lists.
+The original slow allocator has a nonblocking immediate-wrap branch
+when the entire prefix reservation ends strictly before the oldest
+section header. Its blocking and idle reset branches remain native.
+
+The existing default-off packet producer hooks now reuse the checked
+circular section geometry from the job-final path. Before any mutation
+the producer requires an active recording context, the exact first
+unsealed root and a coherent reclaim frontier outside the occupied
+span. The null append tail must be the root's own first link or the
+last packet's link in that same occupied section. Direct reservations
+validate the root, first packet and adjacent tail/predecessor fields
+in constant space, relying on the original recording owner's chain
+ownership. Immediate wrap additionally validates the complete existing
+main chain with the bounded pre-close extent audit. This avoids scanning
+the entire chain on every ordinary packet append.
+
+The replacement consumes exactly the proven direct or wrapped 0x78
+extent, leaving the four-byte seal suffix untouched, then transfers the
+native chain fields in their original order. The writer owns the zero
+header throughout; concurrent retirement may advance toward it but
+cannot invalidate the proven free interval. Unknown or blocked
+reservations fall back to the original constructor before touching
+the cursor or links, so the original slow allocator, semaphore wait
+and reset paths retain their semantics. No credit or wake is manufactured.
+The existing producer installation additionally fingerprints its root
+constructor, seal and retirement leaf before patching.
+
+CPU regressions exercise actual mapped host backing and both recording
+layouts, direct and wrapped packet chains, exact prefix equality,
+suffix preservation, foreign or disconnected tails and stale section
+refusal, and the actual B166 dispatcher retirement opening a previously
+blocked reservation with its real waiter bit consumed exactly once.
+No idle-reset epoch is introduced: native resets and the alternate
+native release caller remain outside this replacement. Arbitrary
+all-busy outer-lock progress and physical parity remain unproved;
+strict pressure admission stays disabled.

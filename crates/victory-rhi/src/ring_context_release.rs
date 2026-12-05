@@ -131,6 +131,75 @@ impl Section {
     }
 }
 
+/// Prove the exact append reservation for the recording-owned packet
+/// producer. Native close, dispatch and retirement share this section
+/// geometry; a mapped null pointer alone cannot identify its tail.
+/// No blocking branch of the original slow allocator is admitted.
+pub(super) fn packet_reservation(list: usize, graphics: bool) -> Option<(usize, usize, u32)> {
+    let path = if graphics { Path::Graphics } else { Path::Compute };
+    let arena = list.checked_sub(path.arena())?;
+    let ctx = list.checked_sub(path.offset())?;
+    if read::<u8>(ctx.checked_add(0xc)?)? != 1 || arena & 15 != 0 {
+        return None;
+    }
+    let s = Section::read(arena)?;
+    if (s.base | s.start | s.cursor | s.frontier | s.cap) & 3 != 0 {
+        return None;
+    }
+    let root = read::<usize>(arena.checked_add(0x40)?)?;
+    let direct = s.base.checked_add(s.start)?.checked_add(4)?.checked_add(7)? & !7;
+    let expected = if direct.checked_sub(s.base)?.checked_add(0x74)? <= s.cap {
+        direct
+    } else { s.base.checked_add(7)? & !7 };
+    if root != expected || read::<usize>(root)? != arena || read::<u64>(root + 8)? != 0
+        || !writable(root, 0x70) {
+        return None;
+    }
+    let root_end = s.occupied(root, 0x70)?.checked_add(0x70)?;
+    let packet_distance = |at| {
+        let d = s.occupied(at, 0x78)?;
+        (d >= root_end && writable(at, 0x78)).then_some(d)
+    };
+    let tail = read::<usize>(list.checked_add(0x58)?)?;
+    if !writable(tail, 8) || read::<usize>(tail)? != 0 {
+        return None;
+    }
+    if tail != root + 0x58 {
+        let packet = tail.checked_sub(0x70)?;
+        let d = packet_distance(packet)?;
+        let first = read::<usize>(root + 0x58)?;
+        let fd = packet_distance(first)?;
+        let previous = read::<usize>(list + 0x60)?;
+        if previous == root + 0x58 {
+            if first != packet { return None; }
+        } else {
+            let predecessor = previous.checked_sub(0x70)?;
+            let pd = packet_distance(predecessor)?;
+            if first == packet || (fd.checked_add(0x78)? > d && d.checked_add(0x78)? > fd)
+                || (first != predecessor && fd.checked_add(0x78)? > pd && pd.checked_add(0x78)? > fd)
+            {
+                return None;
+            }
+            if pd.checked_add(0x78)? > d && d.checked_add(0x78)? > pd {
+                return None;
+            }
+            if read::<usize>(previous)? != packet { return None; }
+        }
+    }
+    let at = s.sideband()?;
+    // The newly replaced native slow branch is infrequent. Before
+    // wrapping, prove the entire existing append chain is connected,
+    // disjoint and bounded using the same pre-close audit. The fast
+    // path retains the original exclusive writer's constant-size
+    // root/previous/tail proof instead of rescanning all old packets
+    // on every append.
+    if at.checked_sub(s.base)? < s.cursor {
+        sideband_ready(list, path, false)?;
+    }
+    let cursor = u32::try_from(at.checked_sub(s.base)?.checked_add(0x78)?).ok()?;
+    Some((at, tail, cursor))
+}
+
 // Verify both unpublished chains against the same active section.
 // The original producer and native seal/release retain authority over
 // the actual reservation and the subsequent frontier publication.
