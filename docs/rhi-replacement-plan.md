@@ -1601,3 +1601,38 @@ is checked in CPU tests rather than executing title code. This does
 not prove arbitrary nonhead ownership, slow parked scheduler progress,
 or outer-lock-safe all-busy recovery. Strict pressure admission stays
 disabled.
+
+### B166: dispatcher-owned nonhead retirement and retry promotion
+
+The checked dispatcher release now admits a consumed nonhead root
+under the existing default-off `RING_ARENA_RETIRE` switch. The native
+release leaf and the alternate native submission caller remain intact.
+Before marking, the exact root, arena, token, sealed span and bounded
+successor checks still apply. The initial tagged snapshot additionally
+requires a nonnegative wrapping generation distance, matching offset
+for the current generation, and enough circular space for the earlier
+sections' headers. Unknown, stale or inconsistent roots fall back
+before mutation.
+
+Static inspection of the already fingerprinted release leaf confirms
+three outcomes after marking: a token ahead of the frontier increments
+only the tag's low dword, preserving its head and all high flags; an
+exact head advances through marked successors and consumes the native
+parked bit; a token already passed returns with neither additional tag
+publication nor wake. Each failed CAS uses its coherent observed
+state to classify the token again. A nonhead can thus become the
+head on a retry when a preceding release stopped at its section, or
+be swept completely by a preceding head. Once passed, the replacement
+does not inspect the section or successor storage, which may be reused.
+Only successful head advancement can call the original wake wrapper.
+
+CPU regressions exercise nonhead tag and sequence wrap, preservation
+of parked flags across competing park publication, deterministic
+promotion to the head, and retirement by a competing earlier owner
+with immediate reuse of the released storage. No synthetic scheduler
+credit, forced close, or native replay after marking is introduced.
+This is the native signed sequence protocol within the existing
+dispatcher ownership boundary; it does not add an independent reset
+epoch or prove arbitrary idle-reset/reuse races, all-busy scheduler
+progress, or outer-lock-safe parking. Strict pressure admission remains
+disabled; title and hardware parity remain untested.
