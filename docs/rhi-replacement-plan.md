@@ -915,3 +915,49 @@ slot cannot be proved or another publisher wins it. No title credit,
 pressure handshake or native backing relocation is replaced. Strict
 ring ownership admission remains hard-disabled pending the missing
 contracts and runtime validation.
+
+### B146 candidate: shared writable section ordering
+
+The original initializer (0x1E86440, called by 0x5C5FF00) reserves
+five consecutive low guest address ranges and maps consecutive offsets
+of one physical allocation. The published CPU and GPU bases, descriptor
+records, embedded low-32-bit address uses and copied context fields are
+not independently relocatable. In particular, C is not a read-only
+constant buffer: the buffer resource also covers writable shader data.
+The existing renderer port opens a secondary view of these same physical
+pages, places a UAV-capable buffer, and retains the native heap and view
+through the resource's private-data owner. This avoids a second physical
+buffer copy without changing the original addresses or descriptor delta.
+
+The additional default-off `VICTORY_PORT_SECTION_ORDER=1` switch (with
+`VICTORY_PORT_CONSTANTS=1`) records exact section/offset ranges at
+placement. Recorded refreshes and GPU writes retain the same Shadow;
+section GPU writes now declare their ranges without allocating a mirror
+or scheduling copy-back. Same-list deferred CPU readers/writers must not
+conflict with preceding GPU writes/reads, including registered physical
+aliases at other virtual addresses. The existing submission preflight
+refuses unsupported order rather than preparing stale bytes. Recordings
+with section access use the existing synchronous per-occurrence fence and
+landing path (including present-owned lists), rather than batching CPU
+preparation ahead of earlier section accesses. A changed title mapping
+epoch during preparation causes terminal refusal before main list issue;
+no mapping guard is held while waiting for completion.
+
+The same original resource's exact already-placed buffer can now perform
+a bounded self-copy at its command position through a retained GPU
+temporary. Root CBVs may consume the exact aligned GPU address, or a
+private GPU copy of precisely the requested bytes with a zeroed rounded
+tail. The new copy cases require enhanced barriers and a command-list-7
+interface; unsupported CPU/GPU dependencies are not silently treated as
+ordinary CPU copies. The guest mapping, descriptor records, native heap
+owner and low-address delta remain unchanged.
+
+This is an ordering dependency for the existing in-place route, not
+proof of original five-region relocation or universal native admission.
+Unintercepted title CPU accesses, unregistered aliases, descriptor
+consumers not represented in the deferred access list, arbitrary mixed
+resource copies, and complete device-side barrier/cache behavior remain
+unverified. Mapping-epoch refusal is not a rollback of CPU preparation.
+Do not enable either port switch for normal use until physical runtime
+validation establishes the remaining contracts. Strict ring ownership
+admission remains closed.

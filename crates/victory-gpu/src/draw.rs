@@ -1461,6 +1461,17 @@ fn root_view(list: &HostList, address: u64, srv: bool, key: Option<crate::shadow
     if !srv && shadow.direct_title() {
         return list.native_constant_view(&shadow, address, len).map(|(_, gpu)| gpu);
     }
+    if !srv && shadow.ordered_section() {
+        if let Some((_, gpu)) = list.native_constant_view(&shadow, address, len) {
+            return Some(gpu);
+        }
+        // Do not fall through to an unbounded direct CBV or an early CPU
+        // snapshot of a shared GPU-written range.
+        if list.native_gpu_dependent(address, len) {
+            crate::host::fail(format_args!("unsupported section-dependent root CBV range"));
+        }
+        return list.fill_scratch(address as *const u8, len);
+    }
     if srv || gpu % 256 == 0 {
         shadow.refresh(list, address, len);
         #[cfg(feature = "diagnostics")]

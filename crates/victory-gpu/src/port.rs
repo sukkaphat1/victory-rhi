@@ -83,6 +83,21 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// The section route is writable, not an upload heap. Until physical
+/// validation, opt in separately to the command-order candidate.
+pub(crate) fn ordering() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    on() && *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_SECTION_ORDER").is_some_and(|v| v == "1"))
+}
+
+// Sticky: recorded lists and bare descriptor references can retain a
+// section after its registry mapping is removed.
+static ORDERED_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn ordering_used() -> bool {
+    ORDERED_USED.load(Ordering::Acquire)
+}
+
 /// A stretch of title memory opened as a heap through a view of ours.
 struct Region {
     start: u64,
@@ -125,6 +140,9 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     let host = crate::host::host()?;
     match place_in(&host.device, start, len) {
         Ok(placed) => {
+            if ordering() {
+                ORDERED_USED.store(true, Ordering::Release);
+            }
             crate::inplace::counted(window, len);
             let n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 32 || n.is_power_of_two() {
@@ -202,7 +220,11 @@ fn place_region(device: &ID3D12Device, region: &Region, start: u64, at: u64, end
     // SAFETY: a live buffer.
     let (gpu, bias) = translate_gpu(unsafe { buffer.GetGPUVirtualAddress() }, start, at, end)
         .ok_or_else(|| (6, "native GPU address outside the representable range".to_owned()))?;
-    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias, section_backed: true })
+    let section = crate::inplace::SectionBytes::new(
+        region.section, region.offset.checked_add(start - region.start)
+            .ok_or_else(|| (6, "section offset overflow".to_owned()))?, end - start,
+    ).ok_or_else(|| (6, "invalid section placement extent".to_owned()))?;
+    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias, section_backed: true, section: Some(section) })
 }
 
 fn translate_gpu(base: u64, start: u64, at: u64, end: u64) -> Option<(u64, u64)> {

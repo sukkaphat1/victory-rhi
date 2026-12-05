@@ -111,6 +111,8 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64, bool)>,
+    /// Exact physical extent retained by this section placement.
+    section: Option<crate::inplace::SectionBytes>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -4129,6 +4131,22 @@ impl Shadow {
         self.place.as_ref().is_some_and(|p| p.2)
     }
 
+    /// Actual shared writable memory, with a pinned native owner.
+    /// Ordinary private in-place placements have no such admission.
+    pub(crate) fn ordered_shared(&self) -> bool {
+        self.direct || self.ordered_section()
+    }
+
+    pub(crate) fn ordered_section(&self) -> bool {
+        self.section.is_some() && self.section_backed() && crate::port::ordering()
+    }
+
+    pub(crate) fn section_bytes(&self, address: usize, len: usize) -> Option<crate::inplace::SectionBytes> {
+        let offset = self.offset_in(address as u64)?;
+        if offset.checked_add(len as u64)? > self.len { return None; }
+        self.section?.subrange(offset, len as u64)
+    }
+
     /// A direct CBV may name the same section only for a complete,
     /// 256-byte-aligned view within the logical and physical bounds.
     /// Do not round into neighbouring guest bytes or create a new alias.
@@ -4163,6 +4181,7 @@ impl Shadow {
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
+        shadow.section = placed.section;
         shadow.place = Some((placed.heap, placed.bias, placed.section_backed));
         shadow
     }
@@ -4244,6 +4263,7 @@ impl Shadow {
             direct: false,
             _native_owner: None,
             place: None,
+            section: None,
         }
     }
 
@@ -4269,8 +4289,8 @@ impl Shadow {
         // shortcut: another host copy of the same bytes (a title buffer
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
-        if self.direct {
-            // Direct bytes need no copy-back, but CPU consumers of later
+        if self.ordered_shared() {
+            // Shared bytes need no copy-back, but CPU consumers of later
             // submissions must wait for these GPU writes just the same.
             let len = len.min(self.left(address));
             if len != 0 {

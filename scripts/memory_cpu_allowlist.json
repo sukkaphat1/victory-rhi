@@ -75,6 +75,7 @@
                       "host::place::tests::native_constant_plan_preserves_exact_range_and_alignment",
                       "host::place::tests::native_readback_rows_preserve_padding_and_reject_invalid_extents",
                       "host::place::tests::native_table_constant_owner_holds_exact_title_allocation",
+                      "inplace::tests::b146_section_alias_hazards_across_five_views",
                       "host::relay_tests::cpu_b80_host_discovers_all_spans_and_rejects_missing_pins",
                       "host::relay_tests::cpu_b80_host_replays_recorded_and_appended_fallback_intents",
                       "host::relay_tests::cpu_b80_host_requires_owned_spans_and_no_duplicate_sparse_occurrence",

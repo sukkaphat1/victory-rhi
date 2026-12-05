@@ -3013,20 +3013,33 @@ impl Deferred {
     fn native_cpu_conflict(&self) -> Option<usize> {
         use native_order::{EarlierGpu, Span};
         let mut earlier = EarlierGpu::default();
+        let mut section_reads = Vec::new();
+        let mut section_writes = Vec::new();
         for (i, step) in self.copies.iter().enumerate() {
             let reads = |at, len| Span::new(at, len)
-                .is_some_and(|span| earlier.cpu_read_conflicts(span));
+                .is_some_and(|span| earlier.cpu_read_conflicts(span))
+                || crate::inplace::section_cpu_conflict(&section_writes, at, len);
             let writes = |at, len| Span::new(at, len)
-                .is_some_and(|span| earlier.cpu_write_conflicts(span));
+                .is_some_and(|span| earlier.cpu_write_conflicts(span))
+                || crate::inplace::section_cpu_conflict(&section_writes, at, len)
+                || crate::inplace::section_cpu_conflict(&section_reads, at, len);
             let conflict = match step {
-                Step::Refresh(shadow, at, len) if shadow.direct_title()
+                Step::Refresh(shadow, at, len) if shadow.ordered_shared()
                     || self.native_mixed_reads.contains(&(std::sync::Arc::as_ptr(shadow) as usize, *at, *len)) => {
                     if let Some(span) = Span::new(*at, *len) { earlier.read(span); }
+                    if shadow.ordered_section() && *len != 0 {
+                        let Some(span) = shadow.section_bytes(*at, *len) else { return Some(i); };
+                        section_reads.push(span);
+                    }
                     false
                 }
-                Step::GpuWrite(shadow, at, len) if shadow.direct_title()
+                Step::GpuWrite(shadow, at, len) if shadow.ordered_shared()
                     || self.native_mixed_writes.contains(&(std::sync::Arc::as_ptr(shadow) as usize, *at, *len)) => {
                     if let Some(span) = Span::new(*at, *len) { earlier.write(span); }
+                    if shadow.ordered_section() && *len != 0 {
+                        let Some(span) = shadow.section_bytes(*at, *len) else { return Some(i); };
+                        section_writes.push(span);
+                    }
                     false
                 }
                 Step::Copy(dst, src, len) => reads(*src, *len) || writes(*dst, *len),
@@ -3045,6 +3058,13 @@ impl Deferred {
             if conflict { return Some(i); }
         }
         None
+    }
+
+    fn section_access(&self) -> bool {
+        crate::port::ordering_used() && self.copies.iter().any(|step| match step {
+            Step::Refresh(shadow, ..) | Step::GpuWrite(shadow, ..) => shadow.ordered_section(),
+            _ => false,
+        })
     }
 
     fn hold_native_range(&mut self, address: usize, len: usize) {
@@ -3947,7 +3967,7 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
 fn fill_is_titles(src: usize, len: usize) -> bool {
     // The native allocator can supply GPU-written bytes directly. The
     // write-watch heuristic cannot prove those bytes belong to the CPU.
-    if crate::resource::native_title_used() { return false; }
+    if crate::resource::native_title_used() || crate::port::ordering_used() { return false; }
     const SMALL: usize = 64 << 10;
     static ON: OnceLock<bool> = OnceLock::new();
     let on = *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_TITLE").is_some_and(|v| v == "1"));
@@ -4163,7 +4183,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         return Some(WHY_READ);
                     }
                 },
-                Step::Host(_, (from, to)) if crate::resource::native_title_used() && touches(written, *from, *to) => {
+                Step::Host(_, (from, to)) if (crate::resource::native_title_used() || crate::port::ordering_used()) && touches(written, *from, *to) => {
                     return Some(WHY_READ);
                 }
                 Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(..) => {}
@@ -4679,7 +4699,7 @@ struct RelayBack {
 fn relay_hand_back(back: &[Declared]) -> RelayBack {
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     for (shadow, declared) in back {
-        if shadow.carded() || shadow.direct_title() {
+        if shadow.carded() || shadow.in_place() {
             continue;
         }
         let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -5098,7 +5118,7 @@ fn hand_back(back: &[Declared]) {
         // threads), then the merges, in order, as below.
         let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
         for (shadow, declared) in back {
-            if shadow.carded() || shadow.direct_title() {
+            if shadow.carded() || shadow.in_place() {
                 continue;
             }
             let mut sorted = declared.clone();
@@ -5129,7 +5149,7 @@ fn hand_back(back: &[Declared]) {
         return;
     }
     for (shadow, declared) in back {
-        if shadow.carded() {
+        if shadow.carded() || shadow.in_place() {
             // Done before (`Host::card_back`).
             shadow.copy_back_done(declared);
             continue;
@@ -6540,6 +6560,12 @@ impl Host {
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
+        if list.deferred().section_access() {
+            // A section-backed access needs a confirmed completion even
+            // when it is in the present's own list.
+            self.execute_sync_internal(list);
+            return 0;
+        }
         late_threads();
         let Submitted::Sent(submitted, sent) = self.submit(&[list], &[], true) else {
             fail(format_args!("owned host submission returned without a fence obligation"));
@@ -6793,7 +6819,16 @@ impl Host {
     }
 
     fn submit_with_landing<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool, synchronous_receipt: Option<&mut Option<Landing>>) -> Submitted<'a> {
-        if crate::resource::native_title_used() {
+        let section_access = runs.iter().any(|run| run.deferred().section_access());
+        if (late || runs.len() != 1) && section_access {
+            fail(format_args!("section-backed recording must run as one fence-confirmed occurrence"));
+        }
+        let section_epoch = if section_access {
+            let _reading = crate::watch::title_memory_reading_now()
+                .unwrap_or_else(|| fail(format_args!("section mapping is changing before CPU preparation")));
+            Some(crate::watch::changes())
+        } else { None };
+        if crate::resource::native_title_used() || crate::port::ordering_used() {
             for (i, run) in runs.iter().enumerate() {
                 if let Some(step) = run.deferred().native_cpu_conflict() {
                     fail(format_args!("native list {i} has an unsupported CPU/GPU dependency at deferred step {step}"));
@@ -7109,6 +7144,13 @@ impl Host {
             fail(format_args!("sealed pending texture demand is not ready at submission"));
         }
         split.part(15);
+        if let Some(epoch) = section_epoch {
+            let _reading = crate::watch::title_memory_reading_now()
+                .unwrap_or_else(|| fail(format_args!("section mapping is changing after CPU preparation")));
+            if crate::watch::changes() != epoch {
+                fail(format_args!("section mapping changed during CPU preparation"));
+            }
+        }
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
         // When it runs on the card, for the timeline.
@@ -9738,6 +9780,7 @@ impl HostList {
     pub(crate) fn needs_serial_execution(&self) -> bool {
         let deferred = self.deferred();
         deferred.detached_replay || !deferred.private_spans.is_empty() || !deferred.sparse_descriptor_pins.is_empty()
+            || deferred.section_access()
     }
 
     pub(crate) fn retain_detached_replay(&self) {

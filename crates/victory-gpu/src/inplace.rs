@@ -114,6 +114,35 @@ pub(crate) struct Placed {
     /// Opened through our own secondary section view (not private title
     /// memory, whose independent CPU allocation lifetime is not proven).
     pub(crate) section_backed: bool,
+    /// Captured under the mapping lock when the heap is opened. A raw
+    /// guest address alone cannot identify physical aliases.
+    pub(crate) section: Option<SectionBytes>,
+}
+
+/// A checked half-open extent in a title physical section. The owning
+/// native resource retains the actual mapping; this metadata is used only
+/// for conservative conflict detection, never to acquire a new owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SectionBytes {
+    section: usize,
+    offset: u64,
+    end: u64,
+}
+
+impl SectionBytes {
+    pub(crate) fn new(section: usize, offset: u64, len: u64) -> Option<Self> {
+        if section == 0 || len == 0 { return None; }
+        Some(Self { section, offset, end: offset.checked_add(len)? })
+    }
+
+    pub(crate) fn subrange(self, offset: u64, len: u64) -> Option<Self> {
+        let span = Self::new(self.section, self.offset.checked_add(offset)?, len)?;
+        (span.end <= self.end).then_some(span)
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.section == other.section && self.offset < other.end && other.offset < self.end
+    }
 }
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
@@ -130,7 +159,7 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at, section_backed: false })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, section_backed: false, section: None })
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
@@ -326,6 +355,36 @@ fn views() -> std::sync::RwLockReadGuard<'static, Views> {
 
 fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
     VIEWS.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Test the currently registered CPU views of an extent against the
+/// section bytes retained by a recorded GPU access. A reused numeric
+/// handle can cause conservative refusal but cannot authorize a new
+/// placement or transfer the previous owner's native resource.
+pub(crate) fn section_cpu_conflict(spans: &[SectionBytes], at: usize, len: usize) -> bool {
+    if spans.is_empty() || len == 0 { return false; }
+    section_cpu_conflict_in(&views().views, spans, at, len)
+}
+
+fn section_cpu_conflict_in(
+    views: &BTreeMap<usize, (usize, usize, u64)>,
+    spans: &[SectionBytes], at: usize, len: usize,
+) -> bool {
+    if len == 0 { return false; }
+    let Some(end) = at.checked_add(len) else { return true; };
+    let first = views.range(..=at).next_back()
+        .filter(|(base, view)| base.checked_add(view.0).is_none_or(|stop| stop > at));
+    first.into_iter().chain(views.range(at.saturating_add(1)..end)).any(|(&base, &(bytes, section, offset))| {
+        let Some(stop) = base.checked_add(bytes) else { return true; };
+        let lo = at.max(base);
+        let hi = end.min(stop);
+        if lo >= hi { return false; }
+        let Some(view) = offset.checked_add((lo - base) as u64)
+            .and_then(|offset| SectionBytes::new(section, offset, (hi - lo) as u64)) else {
+            return true;
+        };
+        spans.iter().any(|&span| span.overlaps(view))
+    })
 }
 
 /// The runtime made a section of `bytes` for physical pages; `committed`
@@ -1425,6 +1484,29 @@ pub(crate) mod tests {
 
     /// The stretch around a run: views on both sides that follow in memory
     /// and in the section, up to a view from elsewhere or a gap.
+    #[test]
+    fn b146_section_alias_hazards_across_five_views() {
+        let mut views = BTreeMap::new();
+        let base = 0x1000_0000usize;
+        let page = K64;
+        for i in 0..5 {
+            views.insert(base + i * page, (page, 9, (i * page) as u64));
+        }
+        let alias = base + 8 * page;
+        views.insert(alias, (2 * page, 9, (2 * page) as u64));
+        let span = SectionBytes::new(9, (2 * page - 32) as u64, 64).unwrap();
+        assert!(section_cpu_conflict_in(&views, &[span], base + 2 * page - 1, 2));
+        assert!(section_cpu_conflict_in(&views, &[span], alias, 32));
+        assert!(!section_cpu_conflict_in(&views, &[span], alias + 32, 1));
+        assert!(!section_cpu_conflict_in(&views, &[span], base + 4 * page, page));
+        assert!(!section_cpu_conflict_in(&views, &[span], alias, 0));
+        views.insert(alias, (2 * page, 10, (2 * page) as u64));
+        assert!(!section_cpu_conflict_in(&views, &[span], alias, 32));
+        assert!(section_cpu_conflict_in(&views, &[span], usize::MAX - 2, 4));
+        assert_eq!(span.subrange(32, 32), SectionBytes::new(9, (2 * page) as u64, 32));
+        assert!(span.subrange(32, 33).is_none());
+    }
+
     #[test]
     fn a_stretch_is_the_views_around_a_run_that_follow_in_the_section() {
         let mut views = BTreeMap::new();

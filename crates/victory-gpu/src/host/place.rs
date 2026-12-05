@@ -151,7 +151,7 @@ pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bo
 ///
 /// # Safety
 /// An open list.
-unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
+fn enhanced_list(host: &Host, list: &ID3D12GraphicsCommandList) -> Option<ID3D12GraphicsCommandList7> {
     static ENHANCED: OnceLock<bool> = OnceLock::new();
     let enhanced = *ENHANCED.get_or_init(|| {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
@@ -165,9 +165,11 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
         };
         known.is_ok() && o.EnhancedBarriersSupported.as_bool()
     });
-    // SAFETY: the caller's.
+    if enhanced { list.cast().ok() } else { None }
+}
+
+unsafe fn shared_access_barrier(list: &ID3D12GraphicsCommandList7) {
     unsafe {
-        if enhanced && let Ok(list) = list.cast::<ID3D12GraphicsCommandList7>() {
             let all = [D3D12_GLOBAL_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC_ALL,
                 SyncAfter: D3D12_BARRIER_SYNC_ALL,
@@ -181,6 +183,14 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
                     pGlobalBarriers: all.as_ptr(),
                 },
             }]);
+    }
+}
+
+unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
+    // SAFETY: the caller's.
+    unsafe {
+        if let Some(enhanced) = enhanced_list(host, list) {
+            shared_access_barrier(&enhanced);
             return;
         }
         let alias = D3D12_RESOURCE_BARRIER {
@@ -276,6 +286,10 @@ impl HostList {
         &self, dst_resource: crate::object::This, dst: usize,
         src_resource: crate::object::This, src: usize, len: usize,
     ) -> bool {
+        if crate::port::ordering() && dst_resource == src_resource
+            && self.place_section_self_copy(dst_resource, dst, src, len) {
+            return true;
+        }
         if len == 0 || !crate::resource::native_title_used() {
             return false;
         }
@@ -358,6 +372,35 @@ impl HostList {
             deferred.copies.push(Step::Placed(Placed { dst, src, len, shadow: to, from: None }));
         }
         deferred.title_written_range(Some((dst, len)));
+        self.changed_something();
+        true
+    }
+
+    /// Copy within the very same original resource's already established
+    /// section placement. A temporary GPU buffer makes overlapping ranges
+    /// safe without two simultaneous states on the same D3D12 resource.
+    /// No CPU destination write or copy-back is necessary.
+    fn place_section_self_copy(&self, resource: crate::object::This, dst: usize, src: usize, len: usize) -> bool {
+        if len == 0 || len > MOST { return false; }
+        let Some((base, _)) = crate::resource::buffer_bytes(resource) else { return false; };
+        let start = base as u64;
+        let Some(from) = crate::shadow::peek_section_source(resource as usize, start, src as u64, len as u64) else { return false; };
+        let Some(to) = crate::shadow::peek_section_source(resource as usize, start, dst as u64, len as u64) else { return false; };
+        if !std::sync::Arc::ptr_eq(&from, &to) { return false; }
+        if src == dst { return true; }
+        let Some(host) = host() else { return false; };
+        let Some(enhanced) = enhanced_list(host, &self.list) else { return false; };
+        let Some(between) = self.between(host, len as u64) else { return false; };
+        from.refresh(self, src as u64, len as u64);
+        unsafe {
+            shared_access_barrier(&enhanced);
+            self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
+            shared_access_barrier(&enhanced);
+            self.list.CopyBufferRegion(&to.buffer, to.offset(dst as u64), &between, 0, len as u64);
+            shared_access_barrier(&enhanced);
+        }
+        to.gpu_writes(self, dst as u64, len as u64);
+        self.deferred().title_written_range(Some((dst, len)));
         self.changed_something();
         true
     }
@@ -519,7 +562,7 @@ impl HostList {
     pub(crate) fn native_constant_view(
         &self, from: &std::sync::Arc<Shadow>, address: u64, len: u64,
     ) -> Option<(ID3D12Resource, u64)> {
-        if !from.direct_title() { return None; }
+        if !from.ordered_shared() { return None; }
         from.offset_in(address)?;
         let offset = from.offset(address);
         let gpu = from.gpu(address);
@@ -531,6 +574,9 @@ impl HostList {
         }
         let ConstantPlan::Copy { padded } = plan else { unreachable!() };
         let host = host()?;
+        let section = if from.ordered_section() {
+            Some(enhanced_list(host, &self.list)?)
+        } else { None };
         let buffer = host.uav_buffer(padded)?;
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         if gpu == 0 || !gpu.is_multiple_of(256) || gpu.checked_add(padded).is_none() {
@@ -542,6 +588,19 @@ impl HostList {
             unsafe { std::ptr::write_bytes(data, 0, (padded - len) as usize) };
             Some((zero, at))
         } else { None };
+        if let Some(enhanced) = section {
+            self.keep(&buffer);
+            from.refresh(self, address, len);
+            unsafe {
+                shared_access_barrier(&enhanced);
+                self.list.CopyBufferRegion(&buffer, 0, &from.buffer, offset, len);
+                if let Some((zero, at)) = &zero {
+                    self.list.CopyBufferRegion(&buffer, len, zero, *at, padded - len);
+                }
+                shared_access_barrier(&enhanced);
+            }
+            return Some((buffer, gpu));
+        }
         // Explicitly bracket the dedicated destination's write/read states
         // so the same recorded list can be executed again.
         self.deferred().native_constants.push(buffer.clone());
@@ -575,13 +634,18 @@ impl HostList {
     /// Earlier native/mixed GPU writes, including partially covered ranges
     /// for which no exact producer ticket can be used.
     pub(crate) fn native_gpu_dependent(&self, address: u64, len: u64) -> bool {
-        if !crate::resource::native_title_used() { return false; }
+        if !crate::resource::native_title_used() && !crate::port::ordering_used() { return false; }
         let (Ok(at), Ok(bytes)) = (usize::try_from(address), usize::try_from(len)) else { return true; };
         let deferred = self.deferred();
-        super::native_order::dependent_range(at, bytes,
+        let section_writes = deferred.copies.iter().filter_map(|step| match step {
+            Step::GpuWrite(shadow, at, len) if shadow.ordered_section() => shadow.section_bytes(*at, *len),
+            _ => None,
+        }).collect::<Vec<_>>();
+        crate::inplace::section_cpu_conflict(&section_writes, at, bytes)
+            || super::native_order::dependent_range(at, bytes,
             deferred.native_mixed_writes.iter().map(|&(_, at, len)| (at, len))
                 .chain(deferred.copies.iter().filter_map(|step| match step {
-                    Step::GpuWrite(shadow, at, len) if shadow.direct_title() => Some((*at, *len)),
+                    Step::GpuWrite(shadow, at, len) if shadow.ordered_shared() => Some((*at, *len)),
                     _ => None,
                 })))
     }
