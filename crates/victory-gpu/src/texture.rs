@@ -1646,6 +1646,7 @@ pub(crate) fn upload_from_copy_required(
         strict: true,
         required_fallback: true,
         strict_source: None,
+        reserved_source_lease: None,
         reserved_transfer: None,
         _identity: Some(identity),
     });
@@ -1729,7 +1730,7 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
         // Refresh at submission, after all preceding title-memory writes.
         // The prelude records this upload before the list executes and notes
         // exactly the bytes it copied, even when wide texture refresh is on.
-        list.defer_prelude_upload(PreludeUpload { staging: staging.clone(), copy: copy.clone(), reserved: None, reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, reserved_mapping: None, strict: true, required_fallback: false, strict_source: None, reserved_transfer: None, _identity: Some(identity) });
+        list.defer_prelude_upload(PreludeUpload { staging: staging.clone(), copy: copy.clone(), reserved: None, reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, reserved_mapping: None, strict: true, required_fallback: false, strict_source: None, reserved_source_lease: None, reserved_transfer: None, _identity: Some(identity) });
         list.note_texture_prepared(copy.serial, 0);
         list.first_use(resource as usize);
         UPLOAD_STAGED.set(true);
@@ -1759,7 +1760,7 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
             reserved: Some(Arc::new(ReservedRecording {
                 resource: resource as usize, _pin: pin, on_demand, bake: BAKING.get(),
             })),
-            reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, reserved_mapping: None, strict: false, required_fallback: false, strict_source: None, reserved_transfer: None, _identity: None,
+            reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, reserved_mapping: None, strict: false, required_fallback: false, strict_source: None, reserved_source_lease: None, reserved_transfer: None, _identity: None,
         });
         list.note_texture_prepared(copy.serial, 0);
         list.first_use(resource as usize);
@@ -1815,7 +1816,7 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
             };
             staging.expected.store(there, Relaxed);
         }
-        list.defer_prelude_upload(PreludeUpload { staging, copy, reserved: None, reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, reserved_mapping: None, strict: false, required_fallback: false, strict_source: None, reserved_transfer: None, _identity: deferred_identity });
+        list.defer_prelude_upload(PreludeUpload { staging, copy, reserved: None, reserved_coverage: None, reserved_mapped: None, reserved_refresh: None, reserved_mapping: None, strict: false, required_fallback: false, strict_source: None, reserved_source_lease: None, reserved_transfer: None, _identity: deferred_identity });
         return;
     }
     // The host texture has the staging buffer's contents: only the check
@@ -2020,6 +2021,9 @@ pub(crate) struct PreludeUpload {
     // replay proof. Normal ahead uploads also retain an identity pin.
     required_fallback: bool,
     strict_source: Option<(ID3D12Resource, u64)>,
+    // An independent COPY handoff retains the exact immutable ring
+    // range, not only its underlying resource or the list's scratch.
+    reserved_source_lease: Option<Arc<crate::host::UploadReservation>>,
     reserved_transfer: Option<Arc<ahead::ReservedTransfer>>,
     /// Keeps the guest resource and its backing alive through strict
     /// submission-time source refresh for an ordinary sparse fallback.
@@ -2089,6 +2093,7 @@ enum ReservedFreeze {
         coverage: ReservedCoverage,
         buffer: ID3D12Resource,
         base: u64,
+        source_lease: Option<Arc<crate::host::UploadReservation>>,
         permit: crate::tiles::RefreshPermit,
         mapping: FrozenMapping,
     },
@@ -2242,19 +2247,21 @@ impl PreludeUpload {
     /// direct prelude. The caller establishes COMMON and unique use in
     /// its submission order before invoking this method.
     pub(crate) fn prepare_reserved_transfer(&mut self, list: &HostList) -> bool {
-    if !ahead::RESERVED_COPY_QUEUE || !crate::descriptor::host::reserved_view_admission()
+        if !ahead::RESERVED_COPY_QUEUE || !crate::descriptor::host::reserved_view_admission()
             || self.reserved_transfer.is_some() || self.reserved_mapping.is_none()
         {
             return false;
         }
-        let (Some(recording), Some(coverage), Some((_, base))) =
+        let (Some(recording), Some(coverage), Some((source, base))) =
             (&self.reserved, self.reserved_coverage, &self.strict_source) else { return false };
         let Some(tiled) = self.copy.tiled.as_ref() else { return false };
         let all = tiled.every_level();
         if !self.reserved_current(recording)
             || coverage.mapping(self.copy.serial, all) != Some(all)
             || !self.reserved_refresh.as_ref().is_some_and(|permit| permit.matches(tiled, all))
-            || *base % 512 != 0
+            || !crate::host::frozen_copy_source_matches(self.reserved_source_lease.as_deref(),
+                source, *base, self.staging.bytes)
+            || !ahead::immutable_copy_source(source, *base, self.staging.bytes)
             || !reserved_transfer_shape(self.staging.layout.slices, tiled.layers(),
                 self.staging.mips, self.staging.footprints.len())
             || !crate::resource::texture_memory(recording.resource as This)
@@ -2388,8 +2395,9 @@ impl PreludeUpload {
         if !self.reserved_current(recording) {
             return None;
         }
-        if let ReservedFreeze::Copy { coverage, buffer, base, permit, mapping } = decision {
+        if let ReservedFreeze::Copy { coverage, buffer, base, source_lease, permit, mapping } = decision {
             self.strict_source = Some((buffer, base));
+            self.reserved_source_lease = source_lease;
             self.reserved_coverage = Some(coverage);
             self.reserved_mapped = Some(Arc::new(std::sync::atomic::AtomicU32::new(0)));
             self.reserved_refresh = Some(Arc::new(permit));
@@ -3047,7 +3055,8 @@ impl PreparedReservedWrite {
             let len = usize::try_from(bytes).ok()?;
             if len == 0 || len > isize::MAX as usize { return None; }
             let (buffer, base, data) = list.copy_upload(host, bytes)?;
-            if data.is_null() { return None; }
+            if data.is_null() || !ahead::private_source_bounds(base, bytes,
+                unsafe { buffer.GetDesc() }.Width) { return None; }
             footprint.Offset = footprint.Offset.checked_add(base)?;
             // SAFETY: private list-owned upload range.
             unsafe { std::ptr::write_bytes(data, 0, len); }
@@ -3259,12 +3268,15 @@ impl Staging {
                 }
                 Err(_) => crate::host::fail(format_args!("reserved upload mapping ownership is uncertain")),
             }};
-            let (buffer, base, data) = list.copy_upload(host, self.bytes)?;
-            if data.is_null() { return None; }
+            let (buffer, base, data, source_lease) = list.copy_upload_frozen(host, self.bytes)?;
+            if data.is_null() || !ahead::private_source_bounds(base, self.bytes,
+                unsafe { buffer.GetDesc() }.Width)
+                || !crate::host::frozen_copy_source_matches(source_lease.as_deref(),
+                    &buffer, base, self.bytes) { return None; }
             // SAFETY: this submission retains an exclusive mapped range.
             let dest = unsafe { std::slice::from_raw_parts_mut(data, bytes) };
             let initialized = detile_reserved(&self.layout, read, held, &self.footprints, &self.rows, dest)?;
-            Some(ReservedFreeze::Copy { coverage: ReservedCoverage { serial: self.serial, initialized, held, digest: hash }, buffer, base, permit, mapping })
+            Some(ReservedFreeze::Copy { coverage: ReservedCoverage { serial: self.serial, initialized, held, digest: hash }, buffer, base, source_lease, permit, mapping })
         })
     }
 

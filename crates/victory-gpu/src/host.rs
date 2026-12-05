@@ -4960,6 +4960,21 @@ mod place;
 mod upload_ring;
 pub(crate) use upload_ring::Reservation as UploadReservation;
 
+/// Recheck the exact suballocation named by an immutable frozen source.
+/// Dedicated upload buffers begin at zero and are kept by their COM
+/// owner. A ring range instead needs its independently retained lease.
+pub(crate) fn frozen_copy_source_matches(lease: Option<&UploadReservation>,
+    source: &ID3D12Resource, base: u64, bytes: u64) -> bool {
+    use windows::core::Interface;
+    match lease {
+        None => base == 0,
+        Some(lease) => {
+            let (buffer, at, _) = lease.region();
+            buffer.as_raw() == source.as_raw() && base == at && bytes <= lease.bytes()
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn synthetic_upload_ring_workload(
     sizes: &[u64],
@@ -9303,17 +9318,32 @@ impl HostList {
     /// offset. Stage 2 can write the old upload buffer from the GPU,
     /// so retain its dedicated writable allocation in that mode.
     pub(crate) fn copy_upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        self.copy_upload_inner(host, size, false).map(|(buffer, base, data, _)| (buffer, base, data))
+    }
+
+    /// A frozen sparse occurrence can retain its exact ring reservation
+    /// independently of the recording's scratch list. A COM reference to
+    /// the ring buffer alone does not protect the suballocated bytes.
+    pub(crate) fn copy_upload_frozen(&self, host: &Host, size: u64)
+        -> Option<(ID3D12Resource, u64, *mut u8, Option<Arc<UploadReservation>>)> {
+        self.copy_upload_inner(host, size, true)
+    }
+
+    fn copy_upload_inner(&self, host: &Host, size: u64, frozen: bool)
+        -> Option<(ID3D12Resource, u64, *mut u8, Option<Arc<UploadReservation>>)> {
         if size == 0 || size == u64::MAX {
             return None;
         }
         if card_steps::stage() <= 1
             && let Some(reservation) = upload_ring::take_aligned(size, 512)
         {
-            let region = reservation.region();
-            self.scratch.lock().unwrap_or_else(|e| e.into_inner()).ring.push(std::sync::Arc::new(reservation));
-            return Some(region);
+            let reservation = Arc::new(reservation);
+            let (buffer, base, data) = reservation.region();
+            let retained = frozen.then(|| reservation.clone());
+            self.scratch.lock().unwrap_or_else(|e| e.into_inner()).ring.push(reservation);
+            return Some((buffer, base, data, retained));
         }
-        self.upload(host, size).map(|(buffer, data)| (buffer, 0, data))
+        self.upload(host, size).map(|(buffer, data)| (buffer, 0, data, None))
     }
 
     /// `len` bytes of upload memory (256-byte aligned) until the list is
@@ -10225,27 +10255,46 @@ impl HostList {
                 host.plan_pending_in_span(span.first, span.count, span.version)
             })?
         }, |slot| Arc::as_ptr(&slot.old) as usize) else { return false; };
+        // A copied descriptor can share its old demand pin with other
+        // slots. Promote each distinct physical slot, retaining every
+        // new sampleable lease. Overlapping spans naming one physical
+        // slot twice are not an exact replacement plan.
+        let Some(count) = planned.iter().try_fold(0usize, |n, (_, slots)| n.checked_add(slots.len()))
+            else { return false; };
         let mut seen = std::collections::HashSet::new();
-        if planned.iter().flat_map(|(_, slots)| slots).any(|slot|
-            !seen.insert(Arc::as_ptr(&slot.old) as usize)
+        if seen.try_reserve(count).is_err() { return false; }
+        if planned.iter().any(|(span, slots)| slots.iter().any(|slot|
+            !seen.insert((span.heap_id, slot.index))
             || !self.can_release_sparse_descriptor_pins(slot.old.serial())
-            || !slot.new.source_current()) { return false; }
+            || !slot.new.source_current())) { return false; }
         {
-            let deferred = self.deferred();
-            if planned.iter().flat_map(|(_, slots)| slots).any(|slot| {
+            let mut deferred = self.deferred();
+            // All new owners may be distinct even when the old demand
+            // owner was copied. Reserve enough capacity in both ledgers
+            // before touching any native descriptor.
+            if deferred.descriptor_pins.try_reserve(count).is_err()
+                || deferred.sparse_descriptor_pins.try_reserve(count).is_err()
+                || planned.iter().flat_map(|(_, slots)| slots).any(|slot| {
                 let key = Arc::as_ptr(&slot.old) as usize;
                 !deferred.sparse_descriptor_pins.get(&key).is_some_and(|pin| Arc::ptr_eq(pin, &slot.old))
                     || !deferred.descriptor_pins.contains_key(&key)
             }) { return false; }
         }
         // Every old pin remains alive through all descriptor writes.
-        for (span, slots) in &planned {
-            if slots.is_empty() { continue; }
-            if !matches!(crate::descriptor::with_heap(span.heap, |heap| {
+        // Validate every sealed span before the first native rewrite.
+        // Source can change independently; pending_private_ready checks
+        // the resulting exact owners again before actual queue issue.
+        if !apply_prepared_span_rewrites(Some(&planned), || true, |span, slots| {
+            matches!(crate::descriptor::with_heap(span.heap, |heap| {
+                heap.host().is_some_and(|host| host.id() == span.heap_id
+                    && host.validate_pending_in_span(span.first, span.count, span.version, slots))
+            }), Some(true))
+        }, |span, slots| {
+            matches!(crate::descriptor::with_heap(span.heap, |heap| {
                 heap.host().is_some_and(|host| host.id() == span.heap_id
                     && host.promote_pending_in_span(span.first, span.count, span.version, slots))
-            }), Some(true)) { return false; }
-        }
+            }), Some(true))
+        }) { return false; }
         // State entries name the same native Arc; only the descriptor
         // lease changes. Retire demand pins after publishing exact sampleable
         // owners into BOTH recording and slot metadata.
@@ -10258,6 +10307,8 @@ impl HostList {
         for (_, slots) in &planned {
             for slot in slots {
                 let old = Arc::as_ptr(&slot.old) as usize;
+                // Removing a shared demand owner more than once is
+                // harmless: every old pin is still held in planned.
                 let new = Arc::as_ptr(&slot.new) as usize;
                 deferred.descriptor_pins.remove(&old);
                 deferred.sparse_descriptor_pins.remove(&old);

@@ -256,7 +256,7 @@ pub(crate) struct OrdinarySpanSlot {
 }
 
 pub(crate) struct PendingSpanSlot {
-    index: u32,
+    pub(crate) index: u32,
     pub(crate) old: std::sync::Arc<TextureDescriptorPin>,
     pub(crate) new: std::sync::Arc<TextureDescriptorPin>,
     desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
@@ -4678,21 +4678,37 @@ impl HostHeap {
                 range: Some(range), pending: None, requested: old.requested, single_native: true,
             });
             if !new.source_current() { return None; }
+            slots.try_reserve(1).ok()?;
             slots.push(PendingSpanSlot { index, old, new, desc });
         }
         Some(slots)
     }
 
-    pub(crate) fn promote_pending_in_span(&self, first: u32, count: u32, version: u64,
+    /// Structural preflight for an entire sealed occurrence. Source
+    /// currency is checked separately across all new leases before any
+    /// descriptor is written and again at the actual send boundary.
+    pub(crate) fn validate_pending_in_span(&self, first: u32, count: u32, version: u64,
         slots: &[PendingSpanSlot]) -> bool {
+        use windows::core::Interface;
         let Some(end) = first.checked_add(count) else { return false; };
         if !self.private_span_current(first, count, version) { return false; }
+        slots.iter().all(|slot| slot.index >= first && slot.index < end
+            && slot.old.pending() && !slot.new.pending() && slot.new.single_native()
+            && slot.old.resource == slot.new.resource && slot.old.desc == slot.new.desc
+            && slot.old.requested == slot.new.requested
+            && std::sync::Arc::ptr_eq(&slot.old.copy, &slot.new.copy)
+            && self.kept.get(slot.index as usize).is_some_and(|owner| {
+                let owner = owner.lock().unwrap_or_else(|e| e.into_inner());
+                owner.texture.as_ref().is_some_and(|pin| std::sync::Arc::ptr_eq(pin, &slot.old))
+                    && owner.resource.as_ref().is_some_and(|native|
+                        native.as_raw() == slot.old.copy.texture.as_raw())
+            }))
+    }
+
+    pub(crate) fn promote_pending_in_span(&self, first: u32, count: u32, version: u64,
+        slots: &[PendingSpanSlot]) -> bool {
+        if !self.validate_pending_in_span(first, count, version, slots) { return false; }
         let Some(host) = host() else { return false; };
-        if slots.iter().any(|slot| slot.index < first || slot.index >= end
-            || !self.kept.get(slot.index as usize).is_some_and(|owner|
-                owner.lock().unwrap_or_else(|e| e.into_inner()).texture.as_ref()
-                    .is_some_and(|pin| std::sync::Arc::ptr_eq(pin, &slot.old)))
-            || !slot.new.source_current()) { return false; }
         for slot in slots {
             let mut owner = self.kept[slot.index as usize].lock().unwrap_or_else(|e| e.into_inner());
             // The exact private span is exclusively owned by this

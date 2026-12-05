@@ -169,8 +169,27 @@ fn private_upload_source(host: &crate::host::Host, bytes: u64)
         || host.upload_buffer(bytes).map(|(buffer, data)| (None, buffer, 0, data)),
     )
 }
-fn private_source_bounds(base: u64, bytes: u64, width: u64) -> bool {
+pub(super) fn private_source_bounds(base: u64, bytes: u64, width: u64) -> bool {
     bytes != 0 && base % 512 == 0 && base.checked_add(bytes).is_some_and(|end| end <= width)
+}
+
+fn immutable_copy_shape(desc: &D3D12_RESOURCE_DESC, heap: D3D12_HEAP_TYPE,
+    base: u64, bytes: u64) -> bool {
+    // UPLOAD resources have a fixed GENERIC_READ state, which includes
+    // COPY_SOURCE. A GPU-writable/shared buffer needs a different
+    // cross-queue state and visibility contract.
+    heap == D3D12_HEAP_TYPE_UPLOAD && desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+        && desc.Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR && desc.Flags == D3D12_RESOURCE_FLAG_NONE
+        && private_source_bounds(base, bytes, desc.Width)
+}
+
+/// Validate the actual frozen source, independently of the allocator
+/// that returned it. A refusal is before mapping and falls back to the
+/// existing DIRECT copy path.
+pub(super) fn immutable_copy_source(source: &ID3D12Resource, base: u64, bytes: u64) -> bool {
+    let mut heap = D3D12_HEAP_PROPERTIES::default();
+    unsafe { source.GetHeapProperties(Some(&mut heap), None) }.is_ok()
+        && immutable_copy_shape(&unsafe { source.GetDesc() }, heap.Type, base, bytes)
 }
 
 struct InitialFlight {
@@ -206,18 +225,29 @@ struct PrivateCopyHandoff {
     mapped: ID3D12Fence,
 }
 
+// These fences are private to a single occurrence and can only be
+// signalled with 1. An impossible value is not a completion receipt.
+fn private_fence_seen(seen: u64) -> u64 {
+    if seen <= 1 { seen } else { u64::MAX }
+}
+
+fn private_retirement_seen(signalled: bool, seen: u64) -> u64 {
+    if signalled { private_fence_seen(seen) } else { u64::MAX }
+}
+
 fn initial_copy_completion(mapped: u64, copied: u64) -> u64 {
-    if mapped == u64::MAX || copied == u64::MAX { return u64::MAX; }
-    if mapped >= 1 && copied >= 1 { copied } else { 0 }
+    if mapped > 1 || copied > 1 { return u64::MAX; }
+    if mapped == 1 && copied == 1 { 1 } else { 0 }
 }
 
 #[test]
 fn cpu_b144_private_copy_requires_both_fences_and_bounded_retirement() {
-    for mapped in [0, 1, u64::MAX] {
-        for copied in [0, 1, u64::MAX] {
+    for mapped in [0, 1, 2, u64::MAX] {
+        for copied in [0, 1, 2, u64::MAX] {
             let seen = initial_copy_completion(mapped, copied);
             assert_eq!(fence_state(seen, 1) == FenceState::Complete, mapped == 1 && copied == 1);
-            assert_eq!(seen == u64::MAX, mapped == u64::MAX || copied == u64::MAX);
+            assert_eq!(seen == u64::MAX, mapped > 1 || copied > 1);
+            assert_eq!(private_retirement_seen(false, seen), u64::MAX);
         }
     }
     let mut pool = FlightQuarantine::new();
@@ -240,12 +270,24 @@ fn cpu_b144_private_staging_checks_exact_rebased_extent() {
     assert!(!private_source_bounds(1, 65536, u64::MAX));
     assert!(!private_source_bounds(u64::MAX & !511, 65536, u64::MAX));
     assert!(!private_source_bounds(0, 0, 0));
+    let mut desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 66048,
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+    };
+    assert!(immutable_copy_shape(&desc, D3D12_HEAP_TYPE_UPLOAD, 512, 65536));
+    assert!(!immutable_copy_shape(&desc, D3D12_HEAP_TYPE_UPLOAD, 1024, 65536));
+    assert!(!immutable_copy_shape(&desc, D3D12_HEAP_TYPE_CUSTOM, 512, 65536));
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    assert!(!immutable_copy_shape(&desc, D3D12_HEAP_TYPE_UPLOAD, 512, 65536));
 }
 impl InitialFlight {
     fn completion_seen(&self) -> u64 {
-        let copied = unsafe { self.fence.GetCompletedValue() };
+        let copied = private_fence_seen(unsafe { self.fence.GetCompletedValue() });
         self.handoff.as_ref().map_or(copied, |handoff|
             initial_copy_completion(unsafe { handoff.mapped.GetCompletedValue() }, copied))
+    }
+    fn retirement_seen(&self) -> u64 {
+        private_retirement_seen(self.signalled, self.completion_seen())
     }
 }
 
@@ -620,7 +662,8 @@ impl InitialSparse {
         // If allocation/recording fails before any send, keep the existing
         // private DIRECT path. All private queue submissions are serialized
         // by the mapping queue lock above, including its dedicated COPY queue.
-        let private_transfer = if !ordinary && private_copy_requested() {
+        let private_transfer = if !ordinary && private_copy_requested()
+            && immutable_copy_source(&source, source_base, upload_bytes) {
             (|| {
                 static COPY: OnceLock<Option<Queue>> = OnceLock::new();
                 let copy_queue = COPY.get_or_init(|| unsafe {
@@ -778,7 +821,7 @@ impl Drop for InitialSparse {
         if let Some(mut flight) = self.flight.take() {
             // A failed signal, device removal or pending fence is not
             // proof of completion. Transfer every actual owner together.
-            if fence_state(flight.completion_seen(), 1) != FenceState::Complete {
+            if fence_state(flight.retirement_seen(), 1) != FenceState::Complete {
                 flight.quarantine.take().expect("preissued quarantine slot").park(flight);
             }
         }
@@ -788,12 +831,12 @@ impl Drop for InitialSparse {
 fn collect_initial_quarantine() {
     let complete = {
         let mut pending = INITIAL_QUARANTINE.lock().unwrap_or_else(|e| e.into_inner());
-        pending.landed::<8>(InitialFlight::completion_seen)
+        pending.landed::<8>(InitialFlight::retirement_seen)
     };
     drop(complete);
     let restored = {
         let mut pending = RESTORE_QUARANTINE.lock().unwrap_or_else(|e| e.into_inner());
-        pending.landed::<8>(RestoreFlight::completion_seen)
+        pending.landed::<8>(RestoreFlight::retirement_seen)
     };
     for mut flight in restored.into_iter().flatten() {
         // The GPU copy physically landed even if its worker timed out.
@@ -859,8 +902,8 @@ fn send_restore_copy<E>(mut step: impl FnMut(RestoreCopyStep) -> Result<(), E>) 
 
 /// No intermediate fence is a completion receipt for the whole chain.
 fn restore_copy_completion(prepared: u64, copied: u64, restored: u64) -> u64 {
-    if [prepared, copied, restored].contains(&u64::MAX) { return u64::MAX; }
-    if prepared >= 1 && copied >= 1 && restored >= 1 { restored } else { 0 }
+    if [prepared, copied, restored].iter().any(|&seen| seen > 1) { return u64::MAX; }
+    if prepared == 1 && copied == 1 && restored == 1 { 1 } else { 0 }
 }
 
 #[test]
@@ -911,15 +954,16 @@ fn cpu_b108_independent_restore_queue_never_blocks_next_mapping_preparation() {
 
 #[test]
 fn cpu_b99_in_place_copy_needs_every_exact_fence_and_successful_signal() {
-    for prepared in [0, 1, u64::MAX] {
-        for copied in [0, 1, u64::MAX] {
-            for restored in [0, 1, u64::MAX] {
+    for prepared in [0, 1, 2, u64::MAX] {
+        for copied in [0, 1, 2, u64::MAX] {
+            for restored in [0, 1, 2, u64::MAX] {
                 let seen = restore_copy_completion(prepared, copied, restored);
                 let complete = prepared == 1 && copied == 1 && restored == 1;
                 assert_eq!(restored_contents_complete(true, seen, false), complete);
                 assert!(!restored_contents_complete(false, seen, false));
                 assert!(!restored_contents_complete(true, seen, true));
-                if [prepared, copied, restored].contains(&u64::MAX) {
+                assert_eq!(private_retirement_seen(false, seen), u64::MAX);
+                if [prepared, copied, restored].iter().any(|&seen| seen > 1) {
                     assert_eq!(initial_status(true, seen, false), InitialStatus::Failed);
                 }
             }
@@ -964,11 +1008,15 @@ unsafe impl Send for RestoreFlight {}
 
 impl RestoreFlight {
     fn completion_seen(&self) -> u64 {
-        let final_seen = unsafe { self.fence.GetCompletedValue() };
+        let final_seen = private_fence_seen(unsafe { self.fence.GetCompletedValue() });
         self.handoff.as_ref().map_or(final_seen, |handoff| {
             restore_copy_completion(unsafe { handoff.prepared.GetCompletedValue() },
                 unsafe { handoff.copied.GetCompletedValue() }, final_seen)
         })
+    }
+
+    fn retirement_seen(&self) -> u64 {
+        private_retirement_seen(self.signalled, self.completion_seen())
     }
 
     fn record_completed_contents(&mut self) -> bool {
@@ -1325,7 +1373,8 @@ impl InPlaceRestore {
         // quiescent restore permit may use this path. The existing private DIRECT path remains the fallback
         // if this preflight fails. The queue lock serializes issue of
         // each exact mapping/prepare/COPY/restore chain, not its execution.
-        let private_transfer = if IN_PLACE_COPY_QUEUE && private_copy_requested() {
+        let private_transfer = if IN_PLACE_COPY_QUEUE && private_copy_requested()
+            && immutable_copy_source(&source, source_base, plan.bytes) {
             (|| {
                 static COPY: OnceLock<Option<Queue>> = OnceLock::new();
                 let copy_queue = COPY.get_or_init(|| unsafe {
@@ -1578,7 +1627,7 @@ impl InPlaceRestore {
 impl Drop for InPlaceRestore {
     fn drop(&mut self) {
         if let Some(mut flight) = self.flight.take() {
-            let seen = flight.completion_seen();
+            let seen = flight.retirement_seen();
             let failed = !flight.signalled || seen == u64::MAX;
             if failed {
                 INITIAL_DISABLED.store(true, Release);
@@ -1698,7 +1747,8 @@ pub(crate) struct ReservedTransfer {
     transfer: ClosedTransferList,
     submitted: AtomicBool,
     // Hold the exact source, destination, guest identity and mapping owner.
-    // The HostList separately owns the exclusive upload-ring range.
+    // The retained upload also owns its exact upload-ring reservation,
+    // independently of the HostList's scratch ownership.
     _upload: super::PreludeUpload,
 }
 
