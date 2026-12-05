@@ -2881,6 +2881,14 @@ pub fn title_memory_reading_now() -> Option<Reading> {
     }
 }
 
+/// A nonblocking lease on the same mapping epoch used for CPU preparation.
+/// The caller may hold the host submission lock: never wait for a writer
+/// which may in turn be waiting on that submission.
+pub(crate) fn title_memory_reading_at_epoch(expected: u64) -> Option<Reading> {
+    let reading = title_memory_reading_now()?;
+    (expected.is_multiple_of(2) && changes() == expected).then_some(reading)
+}
+
 /// The runtime mapped title memory `[at, at + len)`: what it shows is new,
 /// so it is no longer guarded (nor known unmapped), and read-write.
 ///
@@ -3874,6 +3882,28 @@ mod tests {
                 VirtualFree((p + block * BLOCK) as *mut _, 0, MEM_RELEASE);
             }
         }
+    }
+
+    #[test]
+    fn cpu_b155_issue_lease_excludes_writer_until_actual_send_boundary() {
+        use std::sync::mpsc;
+        let epoch = changes();
+        let reading = title_memory_reading_at_epoch(epoch).expect("same completed mapping epoch");
+        // The writer is on another thread, not a recursive acquisition.
+        let (try_result, result) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                try_result.send(MAPPING.try_write().is_err()).unwrap();
+            });
+            assert!(result.recv().unwrap());
+            drop(reading);
+        });
+        {
+            let _changing = title_memory_remapping();
+            assert!(title_memory_reading_at_epoch(epoch).is_none());
+        }
+        assert!(title_memory_reading_at_epoch(epoch).is_none());
+        assert!(title_memory_reading_at_epoch(changes()).is_some());
     }
 
     #[test]

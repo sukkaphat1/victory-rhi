@@ -7243,11 +7243,14 @@ impl Host {
             fail(format_args!("sealed pending texture demand is not ready at submission"));
         }
         split.part(15);
-        if let Some(epoch) = section_epoch {
-            let _reading = crate::watch::title_memory_reading_now()
+        // Reserved mapping callbacks have a separate lock/ownership
+        // contract. Retain the original preflight for that combination;
+        // the ordinary section path below holds the checked lease through
+        // the actual native send, not just this preparation boundary.
+        if let Some(epoch) = section_epoch && !reserved_maps.is_empty() {
+            let _reading = crate::watch::title_memory_reading_at_epoch(epoch)
                 .unwrap_or_else(|| fail(format_args!("section mapping is changing after CPU preparation")));
-            if crate::watch::changes() != epoch
-                || runs.iter().any(|run| !run.deferred().section_mappings_current()) {
+            if runs.iter().any(|run| !run.deferred().section_mappings_current()) {
                 fail(format_args!("section mapping changed during CPU preparation"));
             }
         }
@@ -7346,6 +7349,20 @@ impl Host {
         let groups = [0..lists.len()];
         submitting(2, runs.len());
         for (i, group) in groups.iter().enumerate() {
+            // Section-backed occurrences run synchronously as one group.
+            // With no reserved map callbacks, close the final check-to-send
+            // gap using the existing read lease. Acquire only after all CPU
+            // preparation and diagnostics work; drop before arbitrary
+            // completion callbacks and the GPU wait. This does NOT claim
+            // ownership of an arbitrary remap after commands are queued.
+            let issue_mapping = if let Some(epoch) = section_epoch && reserved_maps.is_empty() {
+                let reading = crate::watch::title_memory_reading_at_epoch(epoch)
+                    .unwrap_or_else(|| fail(format_args!("section mapping changed before native issue")));
+                if runs.iter().any(|run| !run.deferred().section_mappings_current()) {
+                    fail(format_args!("section backing changed before native issue"));
+                }
+                Some(reading)
+            } else { None };
             *submitted += 1;
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
@@ -7361,6 +7378,7 @@ impl Host {
                 if let Err(e) = self.queue.Signal(&self.fence, *submitted) {
                     fail(format_args!("host submission could not be followed by a signal ({e})"));
                 }
+                drop(issue_mapping);
                 for (run, maps, writes) in &reserved_maps {
                     if group.contains(&firsts[*run]) {
                         maps.iter().for_each(|upload| upload.note_reserved_submitted(&self.fence, *submitted));

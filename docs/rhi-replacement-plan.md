@@ -1245,3 +1245,18 @@ Unknown raw root or bindless accesses, CPU writers without a proved
 ordering contract, and mapping changes after the final preflight are
 not established by this subset. Native execution remains unvalidated.
 No strict allocator pressure gate or writable-section gate was changed.
+
+### B155: exact section identity held through native queue issue
+
+The ordinary synchronous section-backed occurrence now takes a
+nonblocking mapping read lease at its actual queue-send boundary, after
+CPU preparation and diagnostics. It requires the same completed global
+epoch and exact canonical backing for every recorded section range.
+With no reserved mapping callbacks, it retains the lease across the
+native ExecuteCommandLists and corresponding queue Signal, dropping it
+before after-submit callbacks and the GPU completion wait. This closes
+the preflight-to-issue mapping race without adding a blocking acquisition
+under the host submission lock. The separate reserved-mapping callback
+combination retains its previous preflight; no claim is made that an
+arbitrary remap after issue or a raw title CPU write is excluded. The
+existing synchronous landing contract and all hard gates are unchanged.

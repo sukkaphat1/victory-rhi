@@ -151,6 +151,7 @@
                       "residency::tests::cpu_b153_growth_refusal_preserves_required_policy_and_releases_charge",
                       "watch::tests::cpu_b154_native_free_invalidates_exact_unguarded_readbacks_before_mutation",
                       "watch::tests::cpu_b155_private_change_history_refuses_gaps_overlap_and_overflow",
+                      "watch::tests::cpu_b155_issue_lease_excludes_writer_until_actual_send_boundary",
                       "texture::recheck_snapshot_tests::cpu_b155_exact_snapshot_survives_only_proven_disjoint_private_free",
                       "watch::tests::cpu_b154_placeholder_restore_invalidates_only_committed_private_range",
                       "residency::tests::cpu_b145_native_commit_refusal_uses_monotonic_upload_cooldown",
