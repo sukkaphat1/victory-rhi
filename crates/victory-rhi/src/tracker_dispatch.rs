@@ -37,6 +37,12 @@ static DISPATCH: Shadow = Shadow::new("TRACK_DISPATCH", ShadowSite {
     insns: &[&[0x41,0x57], &[0x41,0x56], &[0x41,0x55]],
     jump: Jump::Near5,
 });
+static ALTERNATE: Shadow = Shadow::new("TRACK_DISPATCH_CLASS", ShadowSite {
+    site: Site { name: "TRACK_DISPATCH_CLASS", rva: 0x607530,
+        expected: &[0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x56,0x57,0x55,0x53] },
+    insns: &[&[0x41,0x57], &[0x41,0x56], &[0x41,0x55]],
+    jump: Jump::Near5,
+});
 
 trait Host {
     fn base(&self) -> usize;
@@ -183,7 +189,31 @@ fn dispatch(host: &mut impl Host, root: usize) {
 
 // All live access goes through the existing title-owned objects. No Rust
 // borrow of an object is kept across a helper that may re-enter dispatch.
-struct Live(usize);
+// The selected class path is already resolved by the caller. It does not
+// run the graphics depth/index/callback protocol a second time.
+fn dispatch_class(host: &mut impl Host, ring: usize, root: usize, class:u8) {
+    let mut packet = host.word(root+0x58) as usize;
+    while packet!=0 {
+        let kind=host.byte(packet);
+        acquire(host);
+        let owner=host.word(packet+0x60) as usize;
+        let stamp=host.stamp(owner);
+        let retirement=host.word(packet+0x68) as usize;
+        let serial=(host.word(ring+0x30)&SERIAL_MASK)|(u64::from(class)<<56);
+        host.attach(owner,retirement,serial);
+        let slot=host.dword(ring+0x503c);
+        let dest=ring+0x38+slot as usize*PACKET_SIZE;
+        host.copy_packet(packet,dest);
+        if kind==0 {host.put_word(dest+0x20,serial);}
+        if kind<=1 {host.put_byte(dest+0x28,stamp as u8);}
+        host.put_dword(ring+0x503c,if slot+1>=RING_SIZE {0} else {slot+1});
+        host.put_byte(ring+0x5048,1);
+        packet=host.word(packet+0x70) as usize;
+    }
+    host.release(host.word(root) as usize,host.word(root+8));
+}
+
+struct Live(usize,usize,u8);
 impl Live {
     fn get<T: Copy>(&self, at: usize) -> T {
         unsafe { (at as *const T).read_unaligned() }
@@ -192,7 +222,7 @@ impl Live {
         unsafe { (at as *mut T).write_unaligned(value) };
     }
     fn credit_ptr(&self) -> *const AtomicU64 {
-        (self.0 + CREDIT) as *const AtomicU64
+        (self.1 + 0x5040) as *const AtomicU64
     }
 }
 impl Host for Live {
@@ -213,12 +243,12 @@ impl Host for Live {
     }
     fn wait_credit(&mut self, observed: &mut u64) -> bool {
         let f: extern "win64" fn(usize, u32, *mut u64) -> u8 = unsafe { std::mem::transmute(self.0 + 0x6180) };
-        f(self.0 + CREDIT, 1, observed) != 0
+        f(self.1 + 0x5040, 1, observed) != 0
     }
     fn flush(&mut self) {
         let f: extern "win64" fn(usize, *mut u64) = unsafe { std::mem::transmute(self.0 + 0x50bb280) };
         let mut result = 0;
-        f(self.0 + RING, &mut result);
+        f(self.1, &mut result);
     }
     fn resolve(&mut self, head: usize) {
         let f: extern "win64" fn(usize) = unsafe { std::mem::transmute(self.0 + 0x2474f80) };
@@ -230,11 +260,11 @@ impl Host for Live {
     }
     fn stamp(&mut self, owner: usize) -> u32 {
         let f: extern "win64" fn(u8, usize) -> u32 = unsafe { std::mem::transmute(self.0 + 0x55ac580) };
-        f(0, owner)
+        f(self.2, owner)
     }
     fn attach(&mut self, owner: usize, retirement: usize, serial: u64) {
         let f: extern "win64" fn(u32, usize, usize, u64) = unsafe { std::mem::transmute(self.0 + 0x24749d0) };
-        f(0, owner, retirement, serial);
+        f(u32::from(self.2), owner, retirement, serial);
     }
     fn invoke(&mut self, callback: usize, arg: usize) {
         let f: extern "win64" fn(usize) = unsafe { std::mem::transmute(callback) };
@@ -289,8 +319,30 @@ extern "win64" fn replace(root: usize) {
         original(root);
         return;
     }
-    dispatch(&mut Live(base), root);
+    dispatch(&mut Live(base,base+RING,0), root);
     DISPATCH.stats.matches.fetch_add(1, Relaxed);
+}
+
+fn class_preflight(base:usize,ring:usize,root:usize)->Option<u8>{
+    let class=read::<u8>(ring.checked_add(8)?)?;
+    if super::tracker_submit::live_close_ring(base,class)?.at!=ring {return None;}
+    read::<[u8;0x60]>(root)?;
+    if read::<usize>(root)?==0 || read::<u32>(ring+0x5038)?>=RING_SIZE
+        || read::<u32>(ring+0x503c)?>=RING_SIZE {return None;}
+    chain_count(read(root+0x58)?,0x70,0x78)?;
+    Some(class)
+}
+extern "win64" fn replace_class(ring:usize,root:usize){
+    let base=BASE.load(Relaxed);
+    ALTERNATE.stats.calls.fetch_add(1,Relaxed);
+    if let Some(class)=class_preflight(base,ring,root){
+        dispatch_class(&mut Live(base,ring,class),ring,root,class);
+        ALTERNATE.stats.matches.fetch_add(1,Relaxed);
+    } else {
+        ALTERNATE.stats.skip();
+        let original:extern "win64" fn(usize,usize)=unsafe{std::mem::transmute(ALTERNATE.original())};
+        original(ring,root);
+    }
 }
 
 fn matches(base: usize, size: usize, rva: usize, len: usize, hash: u64) -> bool {
@@ -340,15 +392,23 @@ pub(super) fn install(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
     }
     BASE.store(base, Relaxed);
     let _ = shadow::install_replacement(base,size,&DISPATCH,replace as *const () as usize);
+    if super::tracker_submit::check_close_rings(base,size) &&
+        [(0x607530,0x1f8,0xc2cf6fa6e95eefca),(0x5335cc0,0x33,0x50d53390de6b4cc7),
+        (0x133150,0x94,0x2b9e3a5080b969a3)].into_iter().all(|(a,n,h)|matches(base,size,a,n,h)){
+        let _=shadow::install_replacement(base,size,&ALTERNATE,replace_class as *const () as usize);
+    } else {eprintln!("VIctory: class dispatcher original retained (lifetime or caller mismatch)");}
 }
 
 #[cfg(feature = "diagnostics")]
 pub(super) fn summary() -> Option<String> {
     DISPATCH.stats.installed.load(Relaxed).then(|| format!(
-        "TRACK_DISPATCH replaced={} fallback={}; packet producer installed={} replaced={} fallback={}",
+        "TRACK_DISPATCH replaced={} fallback={}; class dispatcher installed={} replaced={} fallback={}; graphics packet producer installed={} replaced={} fallback={}; compute packet producer installed={} replaced={} fallback={}",
         DISPATCH.stats.matches.load(Relaxed), DISPATCH.stats.skipped.load(Relaxed),
+        ALTERNATE.stats.installed.load(Relaxed),ALTERNATE.stats.matches.load(Relaxed),ALTERNATE.stats.skipped.load(Relaxed),
         producer::PRODUCER.stats.installed.load(Relaxed), producer::PRODUCER.stats.matches.load(Relaxed),
-        producer::PRODUCER.stats.skipped.load(Relaxed)))
+        producer::PRODUCER.stats.skipped.load(Relaxed),
+        producer::COMPUTE_PRODUCER.stats.installed.load(Relaxed), producer::COMPUTE_PRODUCER.stats.matches.load(Relaxed),
+        producer::COMPUTE_PRODUCER.stats.skipped.load(Relaxed)))
 }
 
 // The ring lazy publisher verifies the original sideband helper's bytes.
@@ -387,7 +447,7 @@ mod tests {
         fn resolve(&mut self, n: usize) { self.trace.push(("resolve",n as u64)); }
         fn publish(&mut self, n: usize) { self.trace.push(("publish",n as u64)); assert_eq!(self.byte(PENDING),1); }
         fn stamp(&mut self, n: usize) -> u32 { self.trace.push(("stamp",n as u64)); 0x1234 }
-        fn attach(&mut self, _: usize, n: usize, _: u64) { self.trace.push(("attach",n as u64)); }
+        fn attach(&mut self, _: usize, n: usize, serial: u64) { self.trace.push(("attach",n as u64)); self.put_word(0x900,serial); }
         fn invoke(&mut self, n: usize, _: usize) { self.trace.push(("invoke",n as u64)); }
         fn release(&mut self, n: usize, _: u64) { self.trace.push(("release",n as u64)); }
     }
@@ -441,5 +501,22 @@ mod tests {
         assert_eq!(f.byte(0x4000),1); assert_eq!(f.byte(0x4001),4);
         assert_eq!(f.word(INDEX_CURSOR),0x4002);
         assert_eq!(f.trace,vec![("flush",0),("release",0x99)]);
+    }
+    #[test]
+    fn class_dispatch_preserves_tagged_serial_and_skips_graphics_fixups(){
+        let mut f=Fake{credits:2*ONE_CREDIT,..Fake::default()};
+        let ring=0x100000;let root=0x1000;let a=0x2000;let b=0x3000;
+        f.put_word(root,99);f.put_word(root+0x58,a as u64);
+        f.put_word(root+0x18,88);f.put_word(root+0x28,77);
+        f.put_word(a+0x60,13);f.put_word(a+0x68,14);f.put_word(a+0x70,b as u64);
+        f.put_byte(b,1);f.put_word(b+0x20,u64::MAX);f.put_word(b+0x60,23);f.put_word(b+0x68,24);
+        f.put_word(ring+0x30,42);f.put_dword(ring+0x503c,255);
+        dispatch_class(&mut f,ring,root,2);
+        let tagged=(2u64<<56)|42;
+        assert_eq!(f.word(ring+0x38+255*PACKET_SIZE+0x20),tagged);
+        assert_eq!(f.word(0x900),tagged);assert_eq!(f.word(ring+0x38+0x20),u64::MAX);
+        assert_eq!(f.dword(ring+0x503c),1);assert_eq!(f.byte(ring+0x5048),1);
+        assert_eq!(f.trace,[("credit",1),("stamp",13),("attach",14),("copy",a as u64),
+            ("credit",1),("stamp",23),("attach",24),("copy",b as u64),("release",99)]);
     }
 }

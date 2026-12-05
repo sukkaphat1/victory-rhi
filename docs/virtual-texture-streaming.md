@@ -421,3 +421,5 @@ allocation credit. The CPU fault-injection fixture verifies this
 accounting behavior, not recovery from arbitrary ledger corruption.
 The test-only whole-heap trim adapter now exercises the production
 bounded detach implementation.
+
+B149 prepares all ordinary descriptor replacements and retains displaced pins before mutating any sealed span. Submission reserves state/pin ledger capacity, checks exact membership and every planned slot across the replacement set, and transfers the ordinary identity while retiring the previous native state outside the recording mutex. A late invalid span is refused before the first rewrite. The existing sealed-recording serialization is still required, and a contradiction during the actual rewrite refuses submission rather than replaying modified state. This is not physical sampling proof, full arbitrary static descriptor coverage, or an unconditional allocation-success guarantee. All five native gates remain closed.

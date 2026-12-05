@@ -3040,6 +3040,10 @@ struct PreparedSparseFallback {
     serial: u64,
     pair: SparseFallbackState,
     read_state: LateReadState,
+    // Keep every displaced recording owner alive until the whole
+    // descriptor/state transaction has completed.
+    pins: Vec<Arc<crate::descriptor::host::TextureDescriptorPin>>,
+    state_key: usize,
     spans: Vec<(PrivateSpanToken, Vec<crate::descriptor::host::OrdinarySpanSlot>)>,
 }
 
@@ -8166,11 +8170,17 @@ fn collect_span_rewrites<S: Copy, T>(
     if spans.is_empty() || expected.is_empty() {
         return None;
     }
-    let mut planned = Vec::with_capacity(spans.len());
+    let mut planned = Vec::new();
+    planned.try_reserve_exact(spans.len()).ok()?;
     let mut found = std::collections::HashSet::new();
+    found.try_reserve(expected.len()).ok()?;
     for &span in spans {
         let slots = inspect(span)?;
-        found.extend(slots.iter().map(&key));
+        for slot in &slots {
+            let k = key(slot);
+            if !expected.contains(&k) { return None; }
+            found.insert(k);
+        }
         planned.push((span, slots));
     }
     (expected == &found).then_some(planned)
@@ -8179,12 +8189,14 @@ fn collect_span_rewrites<S: Copy, T>(
 /// Discovery must succeed for every span, and required ordinary staging
 /// must be acquired once, before any slot of the private recording changes.
 fn apply_prepared_span_rewrites<S, T>(
-    plans: Option<Vec<(S, Vec<T>)>>,
+    plans: Option<&[(S, Vec<T>)]>,
     prepare: impl FnOnce() -> bool,
-    mut rewrite: impl FnMut(S, Vec<T>) -> bool,
+    mut validate: impl FnMut(&S, &[T]) -> bool,
+    mut rewrite: impl FnMut(&S, &[T]) -> bool,
 ) -> bool {
     let Some(plans) = plans else { return false; };
-    prepare() && plans.into_iter().all(|(span, slots)|
+    prepare() && plans.iter().all(|(span, slots)| validate(span, slots))
+        && plans.iter().all(|(span, slots)|
         slots.is_empty() || rewrite(span, slots))
 }
 
@@ -9744,44 +9756,6 @@ impl HostList {
         drop(retired);
     }
 
-    fn release_sparse_descriptor_pins(&self, serial: u64) -> bool {
-        const SHADER_RESOURCE: u32 = 0x40 | 0x80;
-        let (state_keys, retired_sparse, retired_descriptor) = {
-            let mut deferred = self.deferred();
-            let keys: Vec<usize> = deferred.sparse_descriptor_pins.iter()
-                .filter_map(|(&key, pin)| (pin.serial() == serial).then_some(key))
-                .collect();
-            let state_keys: Vec<_> = keys.iter().map(|key| {
-                Arc::as_ptr(&deferred.sparse_descriptor_pins[key].copy()) as usize
-            }).collect();
-            if state_keys.iter().any(|key| deferred.texture_state_changes.contains(key)) {
-                return false;
-            }
-            {
-                let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-                if state_keys.iter().any(|key| !states.get(key).is_some_and(|(first, last, copy)|
-                    *first == SHADER_RESOURCE && *last == SHADER_RESOURCE && copy.serial == serial)) {
-                    return false;
-                }
-            }
-            let mut retired_sparse = Vec::new();
-            let mut retired_descriptor = Vec::new();
-            for key in keys {
-                retired_sparse.extend(deferred.sparse_descriptor_pins.remove(&key));
-                retired_descriptor.extend(deferred.descriptor_pins.remove(&key));
-            }
-            (state_keys, retired_sparse, retired_descriptor)
-        };
-        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        for key in state_keys {
-            states.remove(&key);
-        }
-        drop(states);
-        drop(retired_sparse);
-        drop(retired_descriptor);
-        true
-    }
-
     /// Read-only preflight for the state retirement which follows a
     /// private-table rewrite. A main-list barrier cannot be removed.
     fn can_release_sparse_descriptor_pins(&self, serial: u64) -> bool {
@@ -10097,15 +10071,45 @@ impl HostList {
             || !crate::resource::is_current_copy(pair.resource as crate::object::This, &pair.copy) {
             return None;
         }
-        Some(PreparedSparseFallback { serial, pair, read_state, spans: planned })
+        let state_key = Arc::as_ptr(&sparse) as usize;
+        Some(PreparedSparseFallback { serial, pair, read_state, pins, state_key, spans: planned })
+    }
+
+    fn validate_sparse_fallback(&self, prepared: &PreparedSparseFallback) -> bool {
+        {
+            let deferred = self.deferred();
+            let count = deferred.sparse_descriptor_pins.values()
+                .filter(|pin|pin.serial()==prepared.serial).count();
+            if count != prepared.pins.len() || prepared.pins.iter().any(|pin| {
+                let key=Arc::as_ptr(pin) as usize;
+                !deferred.sparse_descriptor_pins.get(&key).is_some_and(|p|Arc::ptr_eq(p,pin))
+                    || !deferred.descriptor_pins.contains_key(&key)
+            }) { return false; }
+        }
+        crate::resource::is_current_copy(prepared.pair.resource as crate::object::This, &prepared.pair.copy)
+            && self.can_release_sparse_descriptor_pins(prepared.serial)
+            && self.ordinary_fallback_read_state(&prepared.pair) == Some(prepared.read_state)
+            && prepared.spans.iter().all(|(span, slots)| {
+                matches!(crate::descriptor::with_heap(span.heap, |heap| {
+                    let host = heap.host().ok_or(())?;
+                    if host.id() != span.heap_id { return Err(()); }
+                    host.validate_ordinary_in_span(span.first, span.count, span.version, slots, &prepared.pair.copy)
+                }), Some(Ok(())))
+            })
     }
 
     fn commit_sparse_fallback(&self, prepared: PreparedSparseFallback) -> bool {
-        let PreparedSparseFallback { serial, pair, read_state, spans } = prepared;
-        if !apply_prepared_span_rewrites(Some(spans), || {
+        let PreparedSparseFallback { serial, pair, read_state, pins, state_key, spans } = prepared;
+        if !apply_prepared_span_rewrites(Some(&spans), || {
             crate::resource::is_current_copy(pair.resource as crate::object::This, &pair.copy)
                 && self.can_release_sparse_descriptor_pins(serial)
                 && self.ordinary_fallback_read_state(&pair) == Some(read_state)
+        }, |span, slots| {
+            matches!(crate::descriptor::with_heap(span.heap, |heap| {
+                let host = heap.host().ok_or(())?;
+                if host.id() != span.heap_id { return Err(()); }
+                host.validate_ordinary_in_span(span.first, span.count, span.version, slots, &pair.copy)
+            }), Some(Ok(())))
         }, |span, slots| {
             let result = crate::descriptor::with_heap(span.heap, |heap| {
                 let Some(host) = heap.host() else { return Err(()); };
@@ -10128,17 +10132,28 @@ impl HostList {
             Arc::as_ptr(&pair.copy) as usize, pair.copy.clone(), read_state) {
             return false;
         }
-        if !self.release_sparse_descriptor_pins(serial) {
-            return false;
-        }
-        // The sparse table is now ordinary forever, including on replay.
-        // States, the required prelude and the ordinary slot retain its
-        // exact allocation. Remove the no-longer-needed sparse pair.
-        // Keep the guest lease even if a previous strict prelude supplied
-        // the exact ordinary preparation.
-        self.keep_descriptor_pin(pair._identity.clone());
-        let retired = self.deferred().sparse_fallback_states.remove(&serial);
-        drop(retired);
+        // All displaced pins are still owned by this prepared transaction.
+        // Reserve map capacity before any slot rewrite, then transfer the
+        // guest identity and retire the exact old state without scratch
+        // allocations or final native Release under the recording mutex.
+        let retired = {
+            let mut deferred = self.deferred();
+            if pins.iter().any(|pin| {
+                let key = Arc::as_ptr(pin) as usize;
+                !deferred.sparse_descriptor_pins.get(&key).is_some_and(|p| Arc::ptr_eq(p, pin))
+                    || !deferred.descriptor_pins.contains_key(&key)
+            }) { return false; }
+            for pin in &pins {
+                let key = Arc::as_ptr(pin) as usize;
+                deferred.sparse_descriptor_pins.remove(&key);
+                deferred.descriptor_pins.remove(&key);
+            }
+            deferred.descriptor_pins.entry(Arc::as_ptr(&pair._identity) as usize)
+                .or_insert_with(|| pair._identity.clone());
+            deferred.sparse_fallback_states.remove(&serial)
+        };
+        let old_state = self.states.lock().unwrap_or_else(|e| e.into_inner()).remove(&state_key);
+        drop((old_state, retired));
         true
     }
 
@@ -10411,10 +10426,15 @@ impl HostList {
         // Required ordinary intents appended by every fallback have now
         // passed finish_refresh. No private descriptor has changed yet.
         // Recheck all exact pairs before committing any rewrite.
-        if replacements.iter().any(|replacement|
-            !crate::resource::is_current_copy(replacement.pair.resource as crate::object::This, &replacement.pair.copy)
-                || !self.can_release_sparse_descriptor_pins(replacement.serial)
-                || self.ordinary_fallback_read_state(&replacement.pair) != Some(replacement.read_state)) {
+        // Capacity and every sealed span must be ready across the complete
+        // replacement set, not just the first serial, before mutation.
+        let reserved = if replacements.is_empty() { true } else {
+            // Never nest the state and deferred locks in reverse order.
+            let states_ready = self.states.lock().unwrap_or_else(|e| e.into_inner())
+                .try_reserve(replacements.len()).is_ok();
+            states_ready && self.deferred().descriptor_pins.try_reserve(replacements.len()).is_ok()
+        };
+        if !reserved || replacements.iter().any(|replacement| !self.validate_sparse_fallback(replacement)) {
             self.deferred().prelude_refused = true;
             return ready;
         }

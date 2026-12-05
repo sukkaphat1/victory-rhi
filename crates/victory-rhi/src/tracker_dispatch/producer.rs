@@ -1,4 +1,4 @@
-//! Graphics packet construction and transfer into the original close chain.
+//! Graphics and compute packet construction into the original close chain.
 //! The recording context owns its arena cursor and unpublished chain. The
 //! original arena's slow reservation retains its concurrent reclaim/wake
 //! protocol; this function owns the packet and all four pending-chain
@@ -9,11 +9,27 @@ const ENTRY: usize = 0x4f202c0;
 const ARENA: usize = 0x5d0;
 const PACKET: usize = 0x78;
 const RESERVATION: usize = 0x7c;
+const COMPUTE_ARENA: usize = 0x150;
+const COMPUTE_ENTRY: usize = 0x5223500;
 pub(super) static PRODUCER: Shadow = Shadow::new("TRACK_PACKET_PRODUCER", ShadowSite {
     site: Site { name: "TRACK_PACKET_PRODUCER", rva: ENTRY,
         expected: &[0x56,0x48,0x83,0xec,0x20,0x48,0x89,0xce,0xe8,0x53,0,0] },
     insns: &[&[0x56], &[0x48,0x83,0xec,0x20]], jump: Jump::Near5,
 });
+pub(super) static COMPUTE_PRODUCER: Shadow = Shadow::new("TRACK_COMPUTE_PACKET_PRODUCER", ShadowSite {
+    site: Site { name: "TRACK_COMPUTE_PACKET_PRODUCER", rva: COMPUTE_ENTRY,
+        expected: &[0x56,0x48,0x83,0xec,0x20,0x4c,0x8b,0x81,0xd0,0xfe,0xff,0xff] },
+    insns: &[&[0x56], &[0x48,0x83,0xec,0x20]], jump: Jump::Near5,
+});
+
+#[derive(Clone, Copy)]
+enum Layout { Graphics, Compute }
+impl Layout {
+    fn arena(self) -> usize {
+        match self { Self::Graphics => ARENA, Self::Compute => COMPUTE_ARENA }
+    }
+    fn extra_chains(self) -> bool { matches!(self, Self::Graphics) }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reservation { Fast { at: usize, cursor: u32 }, Slow }
@@ -51,11 +67,14 @@ fn transfer(host: &mut impl Arena, packet: usize, pending: usize, link: usize, e
     }
 }
 
-fn construct(host: &mut impl Arena, ctx: usize) -> Option<usize> {
-    let arena = ctx.checked_sub(ARENA)?;
-    let end = ctx.checked_add(0x352c8)?;
-    if !host.writable(arena, ctx + 0x88 - arena)
-        || !host.writable(ctx + 0x352b8, end - (ctx + 0x352b8)) { return None; }
+fn construct(host: &mut impl Arena, ctx: usize, layout: Layout) -> Option<usize> {
+    let arena = ctx.checked_sub(layout.arena())?;
+    let end = ctx.checked_add(0x88)?;
+    if !host.writable(arena, end - arena) { return None; }
+    if layout.extra_chains() {
+        ctx.checked_add(0x352c8)?;
+        if !host.writable(ctx + 0x352b8, 16) { return None; }
+    }
     let base = host.word(arena);
     let cursor = host.dword(arena+0x10);
     let capacity = host.dword(arena+8);
@@ -89,10 +108,12 @@ fn construct(host: &mut impl Arena, ctx: usize) -> Option<usize> {
     host.put_word(ctx+0x60,tail);
     host.put_word(ctx+0x58,at+0x70);
     host.zero(at);
-    transfer(host,at,ctx+0x78,0x60,ctx-0x588);
-    transfer(host,at,ctx+0x80,0x68,ctx-0x580);
-    transfer(host,at,ctx+0x352b8,0x50,ctx-0x20);
-    transfer(host,at,ctx+0x352c0,0x58,ctx-0x18);
+    transfer(host,at,ctx+0x78,0x60,arena+0x48);
+    transfer(host,at,ctx+0x80,0x68,arena+0x50);
+    if layout.extra_chains() {
+        transfer(host,at,ctx+0x352b8,0x50,ctx-0x20);
+        transfer(host,at,ctx+0x352c0,0x58,ctx-0x18);
+    }
     Some(at)
 }
 
@@ -119,14 +140,20 @@ impl Arena for LiveArena {
     }
 }
 extern "win64" fn replace(ctx:usize)->usize {
+    dispatch(ctx, Layout::Graphics, &PRODUCER)
+}
+extern "win64" fn replace_compute(ctx:usize)->usize {
+    dispatch(ctx, Layout::Compute, &COMPUTE_PRODUCER)
+}
+fn dispatch(ctx:usize, layout:Layout, hook:&'static Shadow)->usize {
     let base=BASE.load(Relaxed);
-    PRODUCER.stats.calls.fetch_add(1,Relaxed);
-    if let Some(packet)=construct(&mut LiveArena(base),ctx) {
-        PRODUCER.stats.matches.fetch_add(1,Relaxed);
+    hook.stats.calls.fetch_add(1,Relaxed);
+    if let Some(packet)=construct(&mut LiveArena(base),ctx,layout) {
+        hook.stats.matches.fetch_add(1,Relaxed);
         packet
     } else {
-        PRODUCER.stats.skip();
-        let original:extern "win64" fn(usize)->usize=unsafe {std::mem::transmute(PRODUCER.original())};
+        hook.stats.skip();
+        let original:extern "win64" fn(usize)->usize=unsafe {std::mem::transmute(hook.original())};
         original(ctx)
     }
 }
@@ -138,6 +165,13 @@ pub(super) fn install(base:usize,size:usize) {
         .into_iter().all(|(a,n,h)|matches(base,size,a,n,h)) {
         let _=shadow::install_replacement(base,size,&PRODUCER,replace as *const () as usize);
     } else { eprintln!("VIctory: TRACK_PACKET_PRODUCER original retained (arena/producer mismatch)"); }
+    // The compute entry is a tail jump. Patch the body only after the
+    // ring-lazy installer has checked both original entry and body.
+    if [(0x52234f0,0x10,0x75b9ff39ca556d69),(COMPUTE_ENTRY,0x10b,0x3e4437c4b4c5cd3c),
+        (0xa370,0x261,0xd735d27e8d4bf99d)]
+        .into_iter().all(|(a,n,h)|matches(base,size,a,n,h)) {
+        let _=shadow::install_replacement(base,size,&COMPUTE_PRODUCER,replace_compute as *const () as usize);
+    } else { eprintln!("VIctory: TRACK_COMPUTE_PACKET_PRODUCER original retained (arena/producer mismatch)"); }
 }
 
 #[cfg(test)]
@@ -167,7 +201,7 @@ mod tests {
     fn packet_producer_transfers_all_pending_heads_and_empty_tails() {
         let mut f=setup(9,0x800);
         f.put_word(C+0x78,0xaaa);f.put_word(C+0x352c0,0xbbb);
-        let p=construct(&mut f,C).unwrap();
+        let p=construct(&mut f,C,Layout::Graphics).unwrap();
         assert_eq!(p,0x80010);assert_eq!(f.dword(A+0x10),0x88);
         assert_eq!(f.word(0x90000),p);assert_eq!(f.word(C+0x60),0x90000);
         assert_eq!(f.word(C+0x58),p+0x70);assert_eq!(f.word(p+0x60),0xaaa);
@@ -180,12 +214,35 @@ mod tests {
     fn packet_producer_slow_reservation_and_pre_mutation_refusal() {
         let mut f=setup(0xff0,0);
         f.denied=0x90000;
-        assert_eq!(construct(&mut f,C),None);assert_eq!(f.slow_calls,0);
+        assert_eq!(construct(&mut f,C,Layout::Graphics),None);assert_eq!(f.slow_calls,0);
         assert_eq!(f.dword(A+0x10),0xff0);
         f.denied=0;
-        assert_eq!(construct(&mut f,C),Some(0x80000));assert_eq!(f.slow_calls,1);
+        assert_eq!(construct(&mut f,C,Layout::Graphics),Some(0x80000));assert_eq!(f.slow_calls,1);
         assert_eq!(f.dword(A+0x10),0x78);
         assert_eq!(plan(0x80000,0,0x7c,0x1000),Some(Reservation::Slow));
         assert_eq!(plan(usize::MAX-1,0,0,0x1000),None);
+    }
+    #[test]
+    fn compute_packet_producer_keeps_its_own_arena_and_two_chains() {
+        let mut f=Fake::default();
+        let a=C-COMPUTE_ARENA;
+        f.put_word(a,0x80000); f.put_dword(a+8,0x1000);
+        f.put_dword(a+0x10,9); f.put_dword(a+0x20,0x800);
+        f.put_word(C+0x58,0x90000); f.put_word(C+0x80,0xbbb);
+        // These graphics-only fields need not exist on a compute context.
+        f.denied=C+0x352b8;
+        let p=construct(&mut f,C,Layout::Compute).unwrap();
+        assert_eq!(p,0x80010); assert_eq!(f.dword(a+0x10),0x88);
+        assert_eq!(f.word(C-0x108),p+0x60);
+        assert_eq!(f.word(p+0x68),0xbbb); assert_eq!(f.word(C+0x80),0);
+        assert_eq!(f.word(p+0x50),0); assert_eq!(f.word(p+0x58),0);
+        assert_eq!(f.word(C+0x58),p+0x70); assert_eq!(f.word(0x90000),p);
+        assert_eq!(f.word(A),0); assert_eq!(f.slow_calls,0);
+        // A second, disjoint arena returned by the slow reservation.
+        f.put_word(a,0xa0000); f.put_dword(a+0x10,0xff0); f.put_dword(a+0x20,0);
+        assert_eq!(construct(&mut f,C,Layout::Compute),Some(0xa0000));
+        assert_eq!(f.word(p+0x70),0xa0000); assert_eq!(f.dword(a+0x10),0x78);
+        assert_eq!(f.slow_calls,1);
+        for insn in COMPUTE_PRODUCER.site.insns { assert!(crate::tramp::parse(insn).is_ok()); }
     }
 }

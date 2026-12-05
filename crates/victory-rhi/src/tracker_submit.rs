@@ -10,6 +10,50 @@ mod consumer;
 
 const CLOSE: usize = 0x75e0e98;
 const CLOSE_SIZE: usize = 0x6050;
+const CLOSE_TABLE: usize = 0x68929d0;
+static DYNAMIC_RINGS_CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Clone, Copy)]
+pub(super) struct CloseRing {
+    pub(super) at: usize,
+    pub(super) kind: u8,
+    queue: usize,
+    fence: usize,
+}
+
+fn close_ring_identity(base: usize, kind: u8, dynamic: bool,
+    mut word: impl FnMut(usize) -> Option<usize>,
+    mut byte: impl FnMut(usize) -> Option<u8>) -> Option<CloseRing> {
+    if kind > 4 || (kind != 0 && !dynamic) { return None; }
+    let at = word(base.checked_add(CLOSE_TABLE + usize::from(kind)*8)?)?;
+    let primary = base.checked_add(CLOSE)?;
+    if at == 0 || at & 7 != 0 || at.checked_add(CLOSE_SIZE).is_none()
+        || (kind == 0) != (at == primary) || byte(at+8)? != kind { return None; }
+    let queue = word(at)?;
+    let fence = word(at+0x10)?;
+    if queue == 0 || fence == 0 { return None; }
+    Some(CloseRing { at, kind, queue, fence })
+}
+
+pub(super) fn live_close_ring(base: usize, kind: u8) -> Option<CloseRing> {
+    let ring = close_ring_identity(base, kind, DYNAMIC_RINGS_CHECKED.load(Relaxed),
+        read::<usize>, read::<u8>)?;
+    writable(ring.at, CLOSE_SIZE).then_some(ring)
+}
+
+// The title publishes four allocated rings only after initialization,
+// drains/waits each ring before shutdown, and retains the exact queue
+// and fence throughout that lifetime. Other classes are not inferred.
+pub(super) fn check_close_rings(base: usize, size: usize) -> bool {
+    let ok = [(0x24788e7,0xd1,0x8272afad8ac5acd9),
+        (0x2472560,0x2e,0x8f7f71f92fb6e7b2),
+        (0x5a86180,0xc4,0xaf755c90614166ce),
+        (0x5eb2a00,0x1d3,0x7f5db0121c00e55f),
+        (0x248b570,0x8d6,0xd6f0abefeb8bed61)]
+        .into_iter().all(|(r,n,h)|matches(base,size,r,n,h));
+    DYNAMIC_RINGS_CHECKED.store(ok,Relaxed);
+    ok
+}
 const SUBMIT: usize = 0x75df298;
 const FREE: usize = SUBMIT + 8;
 const LOCK: usize = SUBMIT + 0x1b10;
@@ -62,16 +106,15 @@ impl Submission {
         f(self.queue,self.kind as u32,self.packets,self.capacity,self.first,self.count,
           self.credits,self.fence,self.fence_argument,self.serial)
     }
-    fn supported(&self, base: usize) -> bool {
+    fn supported(&self, ring: CloseRing) -> bool {
         // Only the exact close-ring producer contract. Other producers
         // (including termination records) keep the original ABI and path.
-        let ring = base + CLOSE;
-        self.queue != 0 && self.packets == ring + 0x38 &&
+        self.queue == ring.queue && self.kind == ring.kind && self.packets == ring.at + 0x38 &&
             self.capacity == 256 && self.first < 256 &&
             self.count > 0 && self.count < 256 &&
-            self.credits == ring + 0x5040 &&
+            self.credits == ring.at + 0x5040 &&
             ((self.fence == 0 && self.fence_argument == 0 && self.serial == 0) ||
-             (self.fence != 0 && self.fence_argument == ring + 0x28 && self.serial <= MASK))
+             (self.fence == ring.fence && self.fence_argument == ring.at + 0x28 && self.serial <= MASK))
     }
 }
 
@@ -245,7 +288,9 @@ impl Queue for Live {
 extern "win64" fn drain_entry(ring:usize,out:usize) {
     let base=BASE.load(Relaxed);
     DRAIN.stats.calls.fetch_add(1,Relaxed);
-    let safe=ring==base+CLOSE && writable(ring,CLOSE_SIZE) && writable(out,8) &&
+    let safe=ring.checked_add(8).and_then(read::<u8>)
+        .and_then(|kind|live_close_ring(base,kind)).is_some_and(|owner|owner.at==ring)
+        && writable(out,8) &&
         read::<u32>(ring+0x5038).is_some_and(|x|x<256) &&
         read::<u32>(ring+0x503c).is_some_and(|x|x<256) &&
         read::<u32>(ring+0x504c).is_some_and(|x|x<=256);
@@ -262,7 +307,7 @@ extern "win64" fn enqueue_entry(queue:usize,kind:u32,packets:usize,capacity:u32,
     let base=BASE.load(Relaxed);
     let args=Submission::new(queue,kind,packets,capacity,first,count,credits,fence,arg,serial);
     ENQUEUE.stats.calls.fetch_add(1,Relaxed);
-    if kind>255 || !args.consumer_supported(base) || !writable(base+SUBMIT,0x1b40) {
+    if kind>255 || !args.consumer_supported(base,live_close_ring(base,args.kind)) || !writable(base+SUBMIT,0x1b40) {
         ENQUEUE.stats.skip();
         let f:SubmitFn=unsafe { std::mem::transmute(ENQUEUE.original()) };
         f(queue,kind,packets,capacity,first,count,credits,fence,arg,serial);
@@ -306,6 +351,7 @@ fn signal_fingerprint(base:usize,size:usize,t:StaticTlsInfo)->bool {
 pub(super) fn install(base:usize,size:usize,tls:Option<StaticTlsInfo>) {
     if base==0 || base.checked_add(size).is_none() || size<CLOSE+CLOSE_SIZE { return; }
     BASE.store(base,Relaxed);
+    check_close_rings(base,size);
     // The consumer's exact packet ABI is a dependency of either entry.
     let checked=matches(base,size,0x1f6330,0x260,0x295a3bb796a3dfc7) &&
         matches(base,size,0x2481e90,0x7c3,0xb944d4ec235ddc4c);
@@ -398,7 +444,7 @@ mod tests {
     fn producer_claims_then_publishes_under_lock_and_signals_after_unlock() {
         let mut f=Fake::default();f.put_dword(TAIL,95);f.put_dword(COUNT,95);
         let a=Submission::new(9,0,CLOSE+0x38,256,4,1,CLOSE+0x5040,0,0,0);
-        assert!(a.supported(0));assert!(enqueue(&mut f,0,a));
+        assert!(a.supported(CloseRing {at:CLOSE,kind:0,queue:9,fence:15}));assert!(enqueue(&mut f,0,a));
         assert_eq!(f.slots,[(0,a)]);assert_eq!(f.dword(COUNT),96);
         assert_eq!(f.trace,["claim","lock","write","unlock","signal"]);
         f.trace.clear();assert!(!enqueue(&mut f,0,a));

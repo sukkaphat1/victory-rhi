@@ -29,7 +29,7 @@ impl Submission {
         let slot = (u64::from(self.first) + u64::from(ordinal)) % u64::from(self.capacity);
         self.packets.checked_add((slot as usize).checked_mul(PACKET_BYTES)?)
     }
-    pub(super) fn consumer_supported(self, base: usize) -> bool {
+    pub(super) fn consumer_supported(self, base: usize, ring: Option<CloseRing>) -> bool {
         // The close-ring and the two directly submitted, single-packet
         // producers use separate ownership protocols. Do not infer an
         // arbitrary address's lifetime from a readable memory region.
@@ -38,7 +38,7 @@ impl Submission {
                 && self.first == 0 && self.count == 1 && self.credits == 0
                 && self.fence == 0 && self.fence_argument == 0 && self.serial == u64::MAX;
         }
-        if self.supported(base) { return true; }
+        if ring.is_some_and(|r|self.supported(r)) { return true; }
         if self.capacity != 1 || self.first != 0 || self.count != 1 || self.kind != 0 {
             return false;
         }
@@ -50,6 +50,7 @@ impl Submission {
 }
 
 trait Receiver: Memory {
+    fn close_ring(&self, kind:u8) -> Option<CloseRing>;
     fn claim_ready(&mut self);
     fn lock(&mut self);
     fn unlock(&mut self);
@@ -67,7 +68,7 @@ trait Receiver: Memory {
 // refusal restore that same ready credit and transfer the thread to the
 // original loop at a clean record boundary. Never replay a popped record.
 fn supported_packets(host: &impl Receiver, args: Submission, base: usize) -> bool {
-    if !args.consumer_supported(base) { return false; }
+    if !args.consumer_supported(base,host.close_ring(args.kind)) { return false; }
     if args.queue == 0 { return true; }
     let mut pending = 0;
     for i in 0..args.count {
@@ -295,6 +296,7 @@ fn fatal(message:&str)->! {
     std::process::abort();
 }
 impl Receiver for Live {
+    fn close_ring(&self,kind:u8)->Option<CloseRing>{live_close_ring(self.0,kind)}
     fn claim_ready(&mut self) { self.claim_credit(READY); }
     fn lock(&mut self) { Queue::lock(self); }
     fn unlock(&mut self) { Queue::unlock(self); }
@@ -386,7 +388,16 @@ mod tests {
     use std::collections::BTreeMap;
     struct Fake { mem:BTreeMap<usize,u8>, record:Submission, events:Vec<(String,u64)>, locked:bool }
     impl Fake {
-        fn new(record:Submission)->Self { Self {mem:BTreeMap::new(),record,events:Vec::new(),locked:false} }
+        fn new(record:Submission)->Self {
+            let mut f=Self {mem:BTreeMap::new(),record,events:Vec::new(),locked:false};
+            if record.capacity==256 {
+                let at=record.packets-0x38;
+                f.put_word(CLOSE_TABLE+usize::from(record.kind)*8,at as u64);
+                f.put_word(at,record.queue as u64);f.put_byte(at+8,record.kind);
+                f.put_word(at+0x10,record.fence as u64);
+            }
+            f
+        }
         fn event(&mut self,name:&str,v:u64) {self.events.push((name.into(),v));}
         fn packet(&mut self,i:u32,kind:u8,stamp:u8) {
             let p=self.record.packet(i).unwrap();
@@ -405,6 +416,9 @@ mod tests {
         fn put_word(&mut self,a:usize,v:u64) {for(i,b)in v.to_le_bytes().into_iter().enumerate(){self.put_byte(a+i,b);}}
     }
     impl Receiver for Fake {
+        fn close_ring(&self,kind:u8)->Option<CloseRing>{
+            close_ring_identity(0,kind,true,|a|Some(self.word(a) as usize),|a|Some(self.byte(a)))
+        }
         fn claim_ready(&mut self){self.event("claim",1);}
         fn lock(&mut self){assert!(!self.locked);self.locked=true;self.event("lock",0);}
         fn unlock(&mut self){assert!(self.locked);self.locked=false;self.event("unlock",0);}
@@ -417,7 +431,8 @@ mod tests {
         fn signal_fence(&mut self,_:usize,_:usize,s:u64){self.event("signal",s);}
         fn publish_serial(&mut self,_:usize,s:u64){self.event("serial",s);}
     }
-    fn record(n:u32)->Submission {Submission::new(9,2,CLOSE+0x38,256,254,n,CLOSE+0x5040,15,CLOSE+0x28,17)}
+    const SECONDARY:usize=0x100000;
+    fn record(n:u32)->Submission {Submission::new(9,2,SECONDARY+0x38,256,254,n,SECONDARY+0x5040,15,SECONDARY+0x28,17)}
     #[test]
     fn consumer_wrap_retirement_and_distinct_credits() {
         let mut f=Fake::new(record(5));
@@ -430,7 +445,7 @@ mod tests {
             ("marker",2),("retire",22),("execute",11),("retire",21),("special",3),
             ("execute",14),("retire",24),("packet",5),("signal",17),("serial",17)];
         let got:Vec<_>=f.events.iter().map(|(name,value)| {
-            let name=if name==&format!("credit:{FREE}") {"free"} else if name==&format!("credit:{}",CLOSE+0x5040) {"packet"} else {name.as_str()};
+            let name=if name==&format!("credit:{FREE}") {"free"} else if name==&format!("credit:{}",SECONDARY+0x5040) {"packet"} else {name.as_str()};
             (name,*value)
         }).collect();
         assert_eq!(got,expected);
@@ -476,11 +491,25 @@ mod tests {
         f.put_word(marker+8,11);
         assert!(!supported_packets(&f,f.record,0));
         let mut stop=Submission::new(0,255,0,0,0,1,0,0,0,u64::MAX);
-        assert!(stop.consumer_supported(0));
-        stop.serial=0; assert!(!stop.consumer_supported(0));
+        assert!(stop.consumer_supported(0,None));
+        stop.serial=0; assert!(!stop.consumer_supported(0,None));
         let frame=Submission::new(9,0,FRAME_PACKET,1,0,1,0,0,0,0);
-        assert!(frame.consumer_supported(0));
+        assert!(frame.consumer_supported(0,None));
         let present=Submission::new(9,0,PRESENT_PACKET,1,0,1,PRESENT_CREDIT,12,PRESENT_RECEIPT,4);
-        assert!(present.consumer_supported(0));
+        assert!(present.consumer_supported(0,None));
+    }
+
+    #[test]
+    fn secondary_ring_admission_rejects_stale_identity_before_dequeue() {
+        let mut f=Fake::new(record(1));f.packet(0,0,0);
+        assert!(supported_packets(&f,f.record,0));
+        for (address,value) in [(SECONDARY,99),(SECONDARY+0x10,88),(CLOSE_TABLE+16,CLOSE as u64)] {
+            let old=f.word(address);f.put_word(address,value);
+            f.put_dword(HEAD,3);f.put_dword(COUNT,1);
+            assert!(matches!(receive(&mut f,0),Receive::Original));
+            assert_eq!(f.dword(HEAD),3);assert_eq!(f.dword(COUNT),1);
+            f.put_word(address,old);
+        }
+        assert!(supported_packets(&f,f.record,0));
     }
 }

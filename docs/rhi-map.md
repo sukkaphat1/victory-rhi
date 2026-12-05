@@ -930,3 +930,9 @@ arguments; not needed while the inline path stays closed).
 All-busy allocator slot continuation and concurrent waiter/outer-lock contracts; what increments `[0xABCE29C]`; how the chain heads become
 the packet's `+0x50`/`+0x58`; which threads run the 28 pops and the pushes; the read in `0x5121690` and the readers of the
 visibility buffer and shadow classification; readers of descriptors in functions without unwind data.
+
+### 12.7 Class-selected close rings and compute packet ownership
+
+The compute producer entry 0x52234f0 tail-jumps to 0x5223500. Its arena is at ctx-0x150, not the graphics ctx-0x5d0. It reserves 0x7c bytes, consumes 0x78, updates the same packet-chain tail fields and transfers only the two compute pending chains into packet+0x60/+0x68. It must not read graphics-only chains at ctx+0x352b8/+0x352c0. The original arena slow allocator remains authoritative.
+
+The class-selected caller at 0x133150 invokes 0x5335cc0, which selects a ring from the table at 0x68929d0, calls 0x607530 and drains that same ring. Class zero is the static ring; the initializer at 0x24788e7 publishes classes one through four only after allocating and initializing each 0x6050-byte object. The original shutdown drains/waits the rings at 0x5eb2a00 before freeing dynamic owners. The selected dispatcher has no graphics depth/index/callback or A/B resolution steps: it takes the selected ring credit, stamps and attaches with the selected class, copies the packet, tags the type-zero serial with class in the high byte, stamps types zero/one, advances the selected tail and finally returns the root arena token. The existing caller retains its serialization and subsequent drain. The submission record carries the low 56-bit fence serial separately from the class. Other class identities remain unsupported, and readable addresses alone never prove ownership.

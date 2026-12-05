@@ -277,10 +277,10 @@
                     _ => unreachable!(),
                 })
             }, |pin| *pin);
-            let ok = super::apply_prepared_span_rewrites(plans, || {
+            let ok = super::apply_prepared_span_rewrites(plans.as_deref(), || {
                 events.borrow_mut().push(4);
                 staged
-            }, |span, slots| {
+            }, |_, _| true, |span, slots| {
                 assert!(!slots.is_empty());
                 events.borrow_mut().push(10 + span);
                 true
@@ -290,6 +290,18 @@
                 else if !staged { vec![1, 2, 3, 4] }
                 else { vec![1, 2, 3, 4, 11, 13] });
         }
+    }
+
+    #[test]
+    fn cpu_b149_late_span_refusal_precedes_every_descriptor_write() {
+        let plans = [(1, vec![10]), (2, vec![20])];
+        let mut writes = Vec::new();
+        assert!(!super::apply_prepared_span_rewrites(Some(&plans), || true,
+            |span, _| *span != 2, |span, _| { writes.push(*span); true }));
+        assert!(writes.is_empty());
+        assert!(super::apply_prepared_span_rewrites(Some(&plans), || true,
+            |_, _| true, |span, _| { writes.push(*span); true }));
+        assert_eq!(writes, [1, 2]);
     }
 
     #[test]

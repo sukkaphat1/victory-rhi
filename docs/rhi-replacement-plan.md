@@ -999,3 +999,7 @@ five-region allocation remains intact, and all-busy cases with open or
 held recordings, full waiter/outer-lock ownership, original unchecked
 pop races and physical GPU validation remain blockers. The strict pool
 gate remains hard-disabled.
+
+### Compute producer and class-selected dispatch integration
+
+The existing TRACK_DISPATCH switch also installs the fingerprinted compute packet body and alternate class dispatcher when their complete checked prerequisites match. TRACK_DRAIN, TRACK_SUBMIT_ENQUEUE and TRACK_SUBMIT_CONSUMER recognize the five initialized close-ring identities, requiring the exact class, queue, packet extent, credit cell, fence and receipt. A mismatch transfers to the original before dequeue; no pending record is replayed. This covers a previously missing production route, not an admission proof for untraced classes, failed Close callback retry semantics, arbitrary cross-thread writers or the complete tracker milestone. Native validation is still required.

@@ -251,6 +251,7 @@ struct SlotOwner {
 pub(crate) struct OrdinarySpanSlot {
     index: u32,
     pub(crate) old: std::sync::Arc<TextureDescriptorPin>,
+    new: std::sync::Arc<TextureDescriptorPin>,
     desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
 }
 
@@ -4593,7 +4594,7 @@ impl HostHeap {
         version: u64,
         serial: u64,
         resource: usize,
-        ordinary: &crate::resource::HostTexture,
+        ordinary: &std::sync::Arc<crate::resource::HostTexture>,
     ) -> Result<Vec<OrdinarySpanSlot>, ()> {
         if !self.private_span_current(first, count, version) {
             return Err(());
@@ -4614,7 +4615,12 @@ impl HostHeap {
             }
             drop(owner);
             let desc = pin.ordinary_fallback_desc(ordinary).ok_or(())?;
-            slots.push(OrdinarySpanSlot { index, old: pin, desc });
+            slots.try_reserve(1).map_err(|_| ())?;
+            let new = std::sync::Arc::new(TextureDescriptorPin {
+                copy: ordinary.clone(), resource: pin.resource, _identity: None,
+                desc: pin.desc, range: None, pending: None, requested: 0, single_native: false,
+            });
+            slots.push(OrdinarySpanSlot { index, old: pin, new, desc });
         }
         Ok(slots)
     }
@@ -4701,36 +4707,47 @@ impl HostHeap {
         true
     }
 
-    pub(crate) fn rewrite_ordinary_in_span(
+    /// Validate every planned slot without modifying its native descriptor.
+    /// The caller retains the sealed recording and all old/new owners.
+    pub(crate) fn validate_ordinary_in_span(
         &self,
         first: u32,
         count: u32,
         version: u64,
-        slots: Vec<OrdinarySpanSlot>,
+        slots: &[OrdinarySpanSlot],
         ordinary: &std::sync::Arc<crate::resource::HostTexture>,
     ) -> Result<(), ()> {
         if !self.private_span_current(first, count, version) {
             return Err(());
         }
         let end = first.checked_add(count).ok_or(())?;
-        let device = &host().ok_or(())?.device;
+        use windows::core::Interface;
         // All slots were inspected while this recording owned their
         // immutable reservation. Recheck exact slot ownership before
         // changing any descriptor in this span.
-        for slot in &slots {
-            if slot.index < first || slot.index >= end
-                || !self.kept.get(slot.index as usize).ok_or(())?
-                    .lock().unwrap_or_else(|e| e.into_inner()).texture.as_ref()
-                    .is_some_and(|pin| std::sync::Arc::ptr_eq(pin, &slot.old)) {
+        for slot in slots {
+            if slot.index < first || slot.index >= end || !std::sync::Arc::ptr_eq(&slot.new.copy, ordinary) {
+                return Err(());
+            }
+            let owner = self.kept.get(slot.index as usize).ok_or(())?
+                .lock().unwrap_or_else(|e| e.into_inner());
+            if !owner.texture.as_ref().is_some_and(|pin| std::sync::Arc::ptr_eq(pin, &slot.old))
+                || !owner.resource.as_ref().is_some_and(|native| native.as_raw() == slot.old.copy.texture.as_raw()) {
                 return Err(());
             }
         }
-        for OrdinarySpanSlot { index, old, desc } in slots {
+        Ok(())
+    }
+
+    pub(crate) fn rewrite_ordinary_in_span(
+        &self, first: u32, count: u32, version: u64,
+        slots: &[OrdinarySpanSlot], ordinary: &std::sync::Arc<crate::resource::HostTexture>,
+    ) -> Result<(), ()> {
+        self.validate_ordinary_in_span(first, count, version, slots, ordinary)?;
+        let device = &host().ok_or(())?.device;
+        for OrdinarySpanSlot { index, old, new, desc } in slots {
+            let index = *index;
             let view = View::Shader(old.resource, old.desc);
-            let pin = std::sync::Arc::new(TextureDescriptorPin {
-                copy: ordinary.clone(), resource: old.resource, _identity: None,
-                desc: old.desc, range: None, pending: None, requested: 0, single_native: false,
-            });
             // The paired guest lease belongs to the owning recording's
             // required prelude. Previous occurrences have landed before
             // this rewrite; no other recording can use this private slot.
@@ -4744,7 +4761,7 @@ impl HostHeap {
                 self.twin_made(index, false);
                 self.write_stride(index, view_stride_word(&view));
                 std::mem::replace(&mut *owner, SlotOwner {
-                    resource: Some(ordinary.texture.clone()), texture: Some(pin),
+                    resource: Some(ordinary.texture.clone()), texture: Some(new.clone()),
                 })
             };
             drop(retired);
