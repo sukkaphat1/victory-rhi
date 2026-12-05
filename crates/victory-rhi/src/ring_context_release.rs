@@ -11,7 +11,7 @@ use super::{
     tramp::{Jump, ShadowSite},
     tracker_close::{read, writable},
 };
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed}};
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static GRAPHICS: Shadow = Shadow::new("RING_CONTEXT_RELEASE_G", ShadowSite {
@@ -37,95 +37,153 @@ impl Path {
     fn hook(self) -> &'static Shadow { match self { Self::Graphics => &GRAPHICS, Self::Compute => &COMPUTE } }
 }
 
-// Verify the unpublished root/packet chain and the existing sideband
-// producer's fast reservation. The recording caller owns the cursor and
-// chain; the original producer remains authoritative for reclamation.
-fn sideband_ready(list: usize, path: Path) -> Option<Option<usize>> {
+/// The native seal at 0x55ac2f0 records a circular section length
+/// (including the leading four-byte header), advances the writer's
+/// section start and publishes a sequence/offset token in the root.
+/// 0x55ac400 advances the tagged reclaim frontier over released
+/// headers, stopping at the first unreleased header (zero for this
+/// still-recording section). The recording thread exclusively owns
+/// start/cursor/sequence and the unpublished root until the seal.
+struct Section {
+    base: usize,
+    cap: usize,
+    start: usize,
+    cursor: usize,
+    frontier: usize,
+}
+
+impl Section {
+    fn read(arena: usize) -> Option<Self> {
+        let base = read::<usize>(arena)?;
+        let [cap, start, cursor, sequence] = read::<[u32; 4]>(arena.checked_add(8)?)?;
+        let (cap, start, cursor) = (cap as usize, start as usize, cursor as usize);
+        if base == 0 || cap >= 0x80000000 || start.checked_add(4)? > cap
+            || cursor.checked_add(4)? > cap || start == cursor
+            || read::<u32>(base.checked_add(start)?)? != 0
+            || !writable(base.checked_add(start)?, 4)
+        { return None; }
+        base.checked_add(cap)?;
+        // The original release publishes offset and generation together
+        // through its 16-byte CAS. Read the aligned low qword atomically,
+        // never combine separately sampled offset/generation values.
+        let at = arena.checked_add(0x20)?;
+        if at & 7 != 0 { return None; }
+        read::<u64>(at)?;
+        let tagged = unsafe { (&*(at as *const AtomicU64)).load(Acquire) };
+        let frontier = tagged as u32 as usize;
+        let age = sequence.wrapping_sub((tagged >> 32) as u32) as i32;
+        if frontier.checked_add(4)? > cap || age < 0
+            || ((age == 0) != (frontier == start))
+        { return None; }
+        let s = Self { base, cap, start, cursor, frontier };
+        // Reclamation may advance toward this header but cannot enter
+        // the current unsealed interval. This excludes impossible or
+        // torn ownership states rather than guessing capacity credits.
+        if frontier != start && s.distance(frontier) <= s.distance(cursor) {
+            return None;
+        }
+        Some(s)
+    }
+
+    fn distance(&self, offset: usize) -> usize {
+        if offset >= self.start { offset - self.start }
+        else { self.cap - self.start + offset }
+    }
+
+    fn occupied(&self, at: usize, len: usize) -> Option<usize> {
+        let offset = at.checked_sub(self.base)?;
+        if at & 7 != 0 || offset.checked_add(len)? > self.cap { return None; }
+        let d = self.distance(offset);
+        (d >= 4 && d.checked_add(len)? <= self.distance(self.cursor)).then_some(d)
+    }
+
+    /// Only accept the native fast reservation or the immediate wrap
+    /// branch of 0xa370. The latter requires strict room before the
+    /// oldest outstanding header. Older releases can move the frontier
+    /// toward our still-zero header, never back into this free interval.
+    /// No parking/reset branch of 0xa370 is admitted by this proof.
+    fn sideband(&self) -> Option<usize> {
+        let next = self.base.checked_add(self.cursor)?.checked_add(7)? & !7;
+        let offset = next.checked_sub(self.base)?;
+        let end = offset.checked_add(0x7c)?;
+        let at = if end <= self.cap
+            && (self.frontier > end || self.cursor >= self.frontier) {
+            next
+        } else if end > self.cap && self.start < self.cursor
+            && self.frontier <= self.start {
+            let wrap = self.base.checked_add(7)? & !7;
+            let wrap_end = wrap.checked_sub(self.base)?.checked_add(0x7c)?;
+            if wrap_end >= self.frontier || wrap_end > self.cap { return None; }
+            wrap
+        } else { return None; };
+        // The four-byte reservation suffix is the next section header
+        // written by the caller's native seal, not usable packet space.
+        if !writable(at, 0x7c) { return None; }
+        Some(at)
+    }
+}
+
+// Verify both unpublished chains against the same active section.
+// The original producer and native seal/release retain authority over
+// the actual reservation and the subsequent frontier publication.
+fn sideband_ready(list: usize, path: Path, open: bool) -> Option<Option<usize>> {
     let arena = list.checked_sub(path.arena())?;
     let root = read::<usize>(list.checked_sub(path.packet())?)?;
-    let base = read::<usize>(arena)?;
-    let cap = read::<u32>(arena + 8)? as usize;
-    let cursor = read::<u32>(arena + 0x10)? as usize;
-    let limit = read::<u32>(arena + 0x20)? as usize;
-    let end = base.checked_add(cap)?;
-    let next = base.checked_add(cursor)?.checked_add(7)? & !7;
-    let next_end = next.checked_add(0x7c)?;
-    if base == 0 || cursor > cap || limit > cap || next_end > end
-        || !(limit > next_end - base || cursor >= limit)
-        || !writable(next, 0x78) || !writable(arena, path.arena() + 0x88)
-    { return None; }
+    let section = Section::read(arena)?;
+    section.sideband()?;
+    if !writable(arena, path.arena() + 0x88) { return None; }
     if matches!(path, Path::Graphics) {
         list.checked_add(0x352c8)?;
         if !writable(list + 0x352b8, 16) { return None; }
     }
-    let extent = |at: usize, len: usize| {
-        at >= base && at & 7 == 0 && at.checked_add(len).is_some_and(|e|
-            e <= end && (e <= next || at >= next_end))
-    };
-    if !extent(root, 0x70) || read::<usize>(root)? != arena { return None; }
-    let tail = read::<usize>(list + 0x58)?;
-    let mut field = root + 0x58;
-    let mut previous = 0;
+    let root_end = section.occupied(root, 0x70)?.checked_add(0x70)?;
+    if read::<usize>(root)? != arena || read::<u64>(root + 8)? != 0
+        || !writable(root, 0x70) { return None; }
+    // Keep ordinary small jobs allocation-free. Larger packet chains
+    // reserve bounded scratch fallibly before any native callback.
+    let mut inline = [0usize; 16];
+    let mut extra = Vec::<usize>::new();
+    let mut count = 0usize;
     let mut last = None;
-    for _ in 0..4096 {
-        let packet = read::<usize>(field)?;
-        if packet == 0 {
-            return (field == tail && writable(field, 8)
-                && (previous == 0 || read::<usize>(list + 0x60)? == previous)).then_some(last);
-        }
-        if !extent(packet, 0x78) || packet == root || packet + 0x70 == field { return None; }
-        previous = field;
-        last = Some(packet);
-        field = packet + 0x70;
-    }
-    None
-}
-
-/// Close appends each deferred packet to the main chain before releasing
-/// the list reference. For a nonempty deferred chain, prove both complete
-/// disjoint chains are within the same currently occupied, nonwrapping
-/// recording-arena interval. The original retains opaque packet payload
-/// semantics; we validate only the exact links it mutates.
-fn deferred_ready(list: usize, path: Path) -> Option<()> {
-    let deferred = read::<usize>(list + 0x68)?;
-    let deferred_tail = read::<usize>(list + 0x70)?;
-    if deferred == 0 {
-        return (deferred_tail == list + 0x68).then_some(());
-    }
-    let arena = list.checked_sub(path.arena())?;
-    let root = read::<usize>(list.checked_sub(path.packet())?)?;
-    let base = read::<usize>(arena)?;
-    let cursor = read::<u32>(arena + 0x10)? as usize;
-    let cap = read::<u32>(arena + 8)? as usize;
-    let used_end = base.checked_add(cursor)?;
-    let first_packet = root.checked_add(0x70)?;
-    if cursor > cap || root < base || first_packet > used_end { return None; }
-    // No allocation in the common empty case. The nonempty case bounds
-    // scratch and refuses on allocation failure before any native callback.
-    let mut extents = Vec::<usize>::new();
-    for (head, tail) in [(root + 0x58, read::<usize>(list + 0x58)?),
-        (list + 0x68, deferred_tail)] {
+    for (head, tail, main) in [(root + 0x58, read::<usize>(list + 0x58)?, true),
+        (list + 0x68, if open { read::<usize>(list + 0x70)? } else { 0 }, false)] {
+        if !main && !open { break; }
         let mut field = head;
+        let mut previous = 0;
         loop {
             let at = read::<usize>(field)?;
             if at == 0 {
                 if field != tail || !writable(field, 8) { return None; }
+                if main && previous != 0 && read::<usize>(list + 0x60)? != previous {
+                    return None;
+                }
                 break;
             }
-            if extents.len() >= 4096 || at & 7 != 0 || at < first_packet
-                || at.checked_add(0x78)? > used_end
-                || !writable(at, 0x78)
+            let distance = section.occupied(at, 0x78)?;
+            if count >= 4096 || distance < root_end
+                || !writable(at, 0x78) || at + 0x70 == field
             { return None; }
-            extents.try_reserve(1).ok()?;
-            extents.push(at);
+            if count < inline.len() {
+                inline[count] = distance;
+            } else {
+                if extra.is_empty() {
+                    extra.try_reserve(inline.len() + 1).ok()?;
+                    extra.extend_from_slice(&inline);
+                } else { extra.try_reserve(1).ok()?; }
+                extra.push(distance);
+            }
+            count += 1;
+            if main { last = Some(at); }
+            previous = field;
             field = at + 0x70;
         }
     }
     // Reject all aliasing, including cross-chain cycles, duplicate
     // packets and partially overlapping records, not just equal tails.
+    let extents = if extra.is_empty() { &mut inline[..count] } else { extra.as_mut_slice() };
     extents.sort_unstable();
     if extents.windows(2).any(|w| w[0] + 0x78 > w[1]) { return None; }
-    Some(())
+    Some(last)
 }
 
 /// The original Close derives its current packet from the tail minus
@@ -176,10 +234,9 @@ fn prepare(
     if allocator == 0 || node == 0 || read::<usize>(list + 0x10)? != node
         || (list_ref != 0 && (!open || table.node_for_pointer(list_ref) != Some(node)))
     { return None; }
-    let packet = sideband_ready(list, path)?;
+    let packet = sideband_ready(list, path, open)?;
     if open {
         open_packet(list, packet?, cache_owner)?;
-        deferred_ready(list, path)?;
         // With an existing recording, the original flush sends the
         // exact fixed-array groups through the existing list ABI and
         // clears counters. It cannot enter the title's lazy branch.
@@ -276,6 +333,9 @@ pub(super) fn install(base: usize, size: usize) {
         (0x4da9f50, 0x25, 0x9d73e7d2452de1b9),
         (0x4da9f80, 0x35, 0x64152ec2fec07a34),
         (0x55ac620, 4, 0xbb3d1fda605ed9f7),
+        (0x55ac2f0, 0x5a, 0x88d54727b37fde69),
+        (0x55ac400, 0x177, 0xac0222cde9ad52c1),
+        (0xa370, 0x261, 0xd735d27e8d4bf99d),
         (0x43c45ef, 0x1b, 0xc8ec16c9af20cdab),
     ]) { return; }
     BASE.store(base, Relaxed);
@@ -288,6 +348,8 @@ pub(super) fn install(base: usize, size: usize) {
             (0x4e34020, 0xe, 0x43ad880e6727470d),
             (0x320e0, 0x50, 0xba75fdaeb7001c42),
             (0x4e8a3a0, 0x3b, 0x4cc1064ae92d8ef2),
+            (0x4e8a560, 0xd3, 0x6ae4b2f068cc1007),
+            (0x7210, 0x58, 0x9080bc3e33930de4),
             (0x4daa1c0, 0x2b, 0xd603d301fbebb4f6),
             (0x4da9e70, 0x42, 0xc08dd19a4c235f65),
             (0x4f202c0, 0x5e, 0x4363a5f1e7db1adf),
@@ -301,6 +363,8 @@ pub(super) fn install(base: usize, size: usize) {
             (0x4da61a0, 0xe, 0x05044c401f59530b),
             (0x4da61b0, 0x44, 0x0623c1315def2968),
             (0x555e600, 0x3a, 0xab56255565fbea7e),
+            (0x4e89e00, 0xc7, 0x4010c4138c71d543),
+            (0x10e070, 0x3f, 0x9df7c9069e003a8c),
             (0x4fb3be0, 0x2b, 0x4ec4be76f5c77621),
             (0x4fb3ab0, 0x20, 0x6076c18b5f7bd9a4),
             (0x52234f0, 0x10, 0x75b9ff39ca556d69),
@@ -342,7 +406,8 @@ mod tests {
             let node = nodes.as_mut_ptr() as usize;
             let list = ctx + path.offset();
             let arena = list - path.arena();
-            let root = storage.as_mut_ptr() as usize;
+            let base = storage.as_mut_ptr() as usize;
+            let root = base + 8;
             let table = Table::test_table(node, 2, 0x100000, 0x1000);
             nodes[0x10 / 8] = 0x100000;
             nodes[0x18 / 8] = u64::MAX - 1;
@@ -352,9 +417,9 @@ mod tests {
             context[(0x12200) / 8] = (list + 0x80) as u64;
             unsafe { ((ctx + 0xc) as *mut u8).write(1) };
             put(ctx + 0x12198, 0x1111);
-            put(arena, root);
+            put(arena, base);
             put(arena + 8, 0x1000);
-            put(arena + 0x10, 0x70);
+            put(arena + 0x10, 0x78);
             put(root, arena);
             put(list - path.packet(), root);
             put(list + 8, 0x2222);
@@ -368,9 +433,10 @@ mod tests {
         fn ctx(&self) -> usize { self.context.as_ptr() as usize }
         fn list(&self) -> usize { self.ctx() + self.path.offset() }
         fn node(&self) -> usize { self.nodes.as_ptr() as usize }
+        fn root(&self) -> usize { read::<usize>(self.list() - self.path.packet()).unwrap() }
         fn open(&mut self, separate_ref: bool) -> usize {
             let list = self.list();
-            let root = self.storage.as_ptr() as usize;
+            let root = self.root();
             let packet = root + 0x70;
             let entry = list + 0x20;
             let com = 0x123456;
@@ -384,7 +450,7 @@ mod tests {
             put(packet + 8, com);
             put(packet + 0x10, entry);
             put(packet + 0x18, list + 0x20);
-            put(list - self.path.arena() + 0x10, 0xe8);
+            put(list - self.path.arena() + 0x10, 0xf0);
             if separate_ref {
                 self.nodes[0x20 / 8] = 2;
                 // The real Close passes this backing pointer to its
@@ -436,7 +502,7 @@ mod tests {
                 |l| {
                     assert_eq!(l, list);
                     assert_eq!((read_word(8), read_word(0x10)), (0, 0));
-                    assert_eq!(read_word(0x58), f.storage.as_ptr() as usize + 0x58);
+                    assert_eq!(read_word(0x58), f.root() + 0x58);
                     assert_eq!(read_word(0x80), node);
                     assert_eq!(read::<usize>(node + 0x40), Some(0));
                     assert_eq!(read::<u32>(node + 0x20), Some(0));
@@ -489,7 +555,7 @@ mod tests {
                 let mut f = Fixture::new(path);
                 let packet = f.open(separate_ref);
                 let (list, ctx, node) = (f.list(), f.ctx(), f.node());
-                let root = f.storage.as_ptr() as usize;
+                let root = f.root();
                 let calls = RefCell::new(Vec::new());
                 let result = relinquish(Some(f.table), list, path, 0,
                     |n, a, open| n == node && a == 0x2222 && open,
@@ -594,7 +660,7 @@ mod tests {
             f.recording(packet, com);
             f.barriers();
             let (list, ctx, node) = (f.list(), f.ctx(), f.node());
-            let root = f.storage.as_ptr() as usize;
+            let root = f.root();
             let calls = RefCell::new(Vec::new());
             let before_calls = FLUSH_CALLS.load(SeqCst);
             let result = relinquish(Some(f.table), list, path, 0,
@@ -691,7 +757,7 @@ mod tests {
         put(second + 0x60, 0x5678);
         put(list + 0x68, first);
         put(list + 0x70, second + 0x70);
-        put(list - path.arena() + 0x10, 0x1d8);
+        put(list - path.arena() + 0x10, 0x1e0);
         (f, packet, first, second)
     }
 
@@ -700,7 +766,7 @@ mod tests {
         for path in [Path::Graphics, Path::Compute] {
             let (f, packet, first, second) = deferred_fixture(path);
             let (list, ctx, node) = (f.list(), f.ctx(), f.node());
-            let root = f.storage.as_ptr() as usize;
+            let root = f.root();
             let result = relinquish(Some(f.table), list, path, 0,
                 |n, a, open| n == node && a == 0x2222 && open,
                 |l| {
@@ -768,9 +834,161 @@ mod tests {
                     2 => put(list + 0x68, packet),
                     3 => put(list + 0x68, packet + 8),
                     4 => put(first + 0x70, second + 8),
-                    5 => put(list - path.arena() + 0x10, 0xe8),
+                    5 => put(list - path.arena() + 0x10, 0xf0),
                     6 => put(list + 0x68, f.storage.as_ptr() as usize),
                     7 => put(list + 0x68, usize::MAX - 7),
+                    _ => unreachable!(),
+                }
+                let before = (f.context.clone(), f.nodes.clone(), f.storage.clone());
+                assert_eq!(relinquish(Some(f.table), list, path, 0, |_, _, _| true,
+                    |_| panic!("close"), |_, _| panic!("release"), |_| panic!("sideband"),
+                    || 42), 42, "case {case}");
+                assert_eq!((f.context, f.nodes, f.storage), before);
+            }
+        }
+    }
+
+    // Model the original recording-side section metadata exactly. The
+    // test's native callbacks stand in for the fingerprinted title
+    // helpers; never run the title or any GPU code.
+    fn late_section(path: Path, wrapped: bool) -> (Fixture, usize) {
+        let mut f = Fixture::new(path);
+        let base = f.storage.as_ptr() as usize;
+        let list = f.list();
+        let arena = list - path.arena();
+        let root = base + 0xd08;
+        put(root, arena);
+        put(list - path.packet(), root);
+        put(list + 0x58, root + 0x58);
+        let packet = f.open(true);
+        put(arena + 8, (0xd00usize << 32) | 0x1000);
+        put(arena + 0x10, (4usize << 32) | if wrapped { 0x200 } else { 0xfe0 });
+        // Older section sequence 3, still unretired. It can advance
+        // to current start/sequence 4 but not beyond its zero header.
+        put(arena + 0x20, (3usize << 32) | if wrapped { 0x900 } else { 0x200 });
+        (f, packet)
+    }
+
+    #[test]
+    fn b163_job_final_admits_native_immediate_wrap_and_keeps_section_token_unsealed() {
+        for path in [Path::Graphics, Path::Compute] {
+            let (f, packet) = late_section(path, false);
+            let (list, ctx, node) = (f.list(), f.ctx(), f.node());
+            let arena = list - path.arena();
+            let base = f.storage.as_ptr() as usize;
+            let root = f.root();
+            let result = relinquish(Some(f.table), list, path, 0,
+                |n, a, open| n == node && a == 0x2222 && open,
+                |l| {
+                    // Older dispatch finishes concurrently. Native
+                    // reclamation stops at our still-unsealed header.
+                    put(arena + 0x20, (4usize << 32) | 0xd00);
+                    put(l + 0x48, 0);
+                    let target = f.table.node_for_pointer(read::<usize>(l + 0x18).unwrap()).unwrap();
+                    assert_eq!(ring_owner_release::release(Some(f.table), ctx, target,
+                        || panic!("unexpected close fallback")), 0);
+                    put(l + 0x18, 0);
+                },
+                |c, n| {
+                    assert_eq!(ring_owner_release::release(Some(f.table), c, n,
+                        || panic!("unexpected release fallback")), 1);
+                },
+                |l| {
+                    assert_eq!(read::<usize>(l + 0x80), Some(node));
+                    let s = Section::read(arena).unwrap();
+                    // The original 0xa370 direct wrap branch reserves
+                    // 0x7c; its packet producer consumes only 0x78.
+                    assert_eq!(s.sideband(), Some(base));
+                    put(packet + 0x70, base);
+                    put(base, 1);
+                    unsafe { ((arena + 0x10) as *mut u32).write_unaligned(0x78) };
+                    put(l + 0x58, base + 0x70);
+                }, || panic!("unexpected original"));
+            assert_eq!(result, root);
+            assert_eq!(read::<u32>(base + 0xd00), Some(0));
+            assert_eq!(read::<u64>(root + 8), Some(0));
+            assert_eq!(read::<usize>(packet + 0x70), Some(base));
+            assert_eq!(read::<u32>(arena + 0x10), Some(0x78));
+            // Caller still owns the native circular seal and future
+            // dispatcher retirement; no new token was fabricated.
+            assert_eq!(read::<u64>(arena + 0x20), Some((4u64 << 32) | 0xd00));
+        }
+    }
+
+    #[test]
+    fn b163_job_final_wrapped_deferred_packets_stay_inside_current_section() {
+        for path in [Path::Graphics, Path::Compute] {
+            let (f, packet) = late_section(path, true);
+            let (list, ctx, node) = (f.list(), f.ctx(), f.node());
+            let base = f.storage.as_ptr() as usize;
+            let arena = list - path.arena();
+            let first = base + 0xf00;
+            let second = base + 0x80;
+            put(first + 0x70, second);
+            put(list + 0x68, first);
+            put(list + 0x70, second + 0x70);
+            let result = relinquish(Some(f.table), list, path, 0,
+                |n, a, open| n == node && a == 0x2222 && open,
+                |l| {
+                    put(l + 0x48, 0);
+                    // Original Close appends the high then low extent.
+                    put(packet + 0x70, first);
+                    put(l + 0x60, first + 0x70);
+                    put(l + 0x58, second + 0x70);
+                    put(l + 0x68, 0);
+                    put(l + 0x70, l + 0x68);
+                    assert_eq!(ring_owner_release::release(Some(f.table), ctx, node,
+                        || panic!("unexpected close fallback")), 0);
+                    put(l + 0x18, 0);
+                },
+                |c, n| {
+                    assert_eq!(ring_owner_release::release(Some(f.table), c, n,
+                        || panic!("unexpected release fallback")), 1);
+                },
+                |l| {
+                    let marker = Section::read(arena).unwrap().sideband().unwrap();
+                    assert_eq!(marker, base + 0x200);
+                    assert_eq!(read::<usize>(l + 0x58), Some(second + 0x70));
+                    put(second + 0x70, marker);
+                    put(marker, 1);
+                    unsafe { ((arena + 0x10) as *mut u32).write_unaligned(0x278) };
+                }, || panic!("unexpected original"));
+            assert_eq!(result, f.root());
+            assert_eq!(read::<usize>(packet + 0x70), Some(first));
+            assert_eq!(read::<usize>(first + 0x70), Some(second));
+            assert_eq!(read::<usize>(second + 0x70), Some(base + 0x200));
+            assert_eq!(read::<u64>(f.root() + 8), Some(0));
+        }
+    }
+
+    #[test]
+    fn b163_job_final_refuses_blocking_wrap_old_extent_and_stale_section_before_close() {
+        for path in [Path::Graphics, Path::Compute] {
+            for case in 0..10 {
+                let (f, packet) = late_section(path, case >= 5);
+                let list = f.list();
+                let arena = list - path.arena();
+                let base = f.storage.as_ptr() as usize;
+                match case {
+                    0 => put(arena + 0x20, (3usize << 32) | 0x7c), // exact boundary, native wait
+                    1 => put(arena + 0x20, (3usize << 32) | 0x40), // no room
+                    2 => put(arena + 0x20, (5usize << 32) | 0xd00), // stale sequence
+                    3 => put(base + 0xd00, 0x200), // already sealed
+                    4 => put(f.root() + 8, (4usize << 32) | 0xd00), // already tokenized
+                    5 => put(arena + 0x20, (3usize << 32) | 0x200), // frontier at cursor
+                    6 => put(arena + 0x20, (3usize << 32) | 0x100), // frontier in active extent
+                    7 => {
+                        put(list + 0x68, base + 0x900); // older allocation
+                        put(list + 0x70, base + 0x970);
+                    },
+                    8 => {
+                        put(list + 0x68, packet + 8); // overlap
+                        put(list + 0x70, packet + 0x78);
+                    },
+                    9 => {
+                        put(list + 0x68, base + 0xfe8); // crosses physical end
+                        put(list + 0x70, base + 0x1058);
+                    },
                     _ => unreachable!(),
                 }
                 let before = (f.context.clone(), f.nodes.clone(), f.storage.clone());

@@ -1489,3 +1489,34 @@ invalid or wrapped deferred chains, foreign node references and slow
 arena reservations still fall back before mutation. Arbitrary all-busy
 scheduler progress and outer-lock-safe waiting are not established.
 Strict pressure admission remains disabled.
+
+### B163: active circular section and native immediate wrap
+
+The genuine graphics/compute job-final release preflight now uses the
+actual recording arena's section start (+0xc), cursor (+0x10), writer
+sequence (+0x14) and atomic tagged reclaim frontier (+0x20). The
+unpublished section header and root retirement token must still be zero.
+The root and both packet chains must belong to that same circular
+occupied interval, follow the root in section order, fit physically
+without straddling the backing end, and have disjoint writable extents
+and exact null tails. Small jobs use inline scratch; larger chains
+reserve bounded scratch fallibly before the first callback.
+
+The final sideband reservation admits ordinary fast space and the
+immediate wrap branch of the original slow allocator (0xa370), only
+when its full 0x7c reservation has strict room before the oldest
+outstanding section header. Older releases can advance only to the
+current zero header; they cannot reclaim the unsealed recording. The
+four-byte reservation suffix remains available for the caller's
+original 0x55ac2f0 seal, which computes the circular span, increments
+the writer sequence and returns the exact offset/sequence token.
+The original caller stores that token in the root; the dispatcher
+still uses 0x55ac400 to retire it and advance the reclaim frontier
+using the native tagged CAS and wake protocol.
+
+Unknown section identity, sealed/duplicate tokens, physical aliasing,
+insufficient wrap space and native park/reset branches fall back
+before mutation. No extra close, wait, token, slot or credit is
+created. This is not proof of arbitrary all-busy scheduler progress
+or outer-lock-safe blocking reservations. Strict pressure admission
+remains disabled.
