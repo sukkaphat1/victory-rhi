@@ -414,6 +414,93 @@ fn capture_private_range(staging: &Staging, requested: u32)
     })
 }
 
+/// Check precisely the same ranges that the compact restore would
+/// read. This is a commitment preflight only, never a retained byte
+/// capture or a substitute for the submission-time source proof.
+fn selected_source_committed(layout: &victory_formats::texture::Layout,
+    coverage: u32, judgement: [u64; 2], base: usize, read: usize,
+    mut committed: impl FnMut(usize, usize) -> bool) -> bool {
+    if base == 0 || layout.size != read as u64 || base.checked_add(read).is_none() {
+        return false;
+    }
+    visit_private_blocks(layout, coverage, judgement, |_, range| {
+        if range.end > read { return None; }
+        let address = base.checked_add(range.start)?;
+        let bytes = range.len();
+        address.checked_add(bytes)?;
+        committed(address, bytes).then_some(())
+    }).is_some()
+}
+
+pub(crate) fn pending_selected_source_committed(resource: This, copy: &HostTexture,
+    coverage: u32) -> bool {
+    let Some(staging) = &copy.sparse_source else { return false; };
+    let Some(tiled) = copy.tiled.as_ref() else { return false; };
+    let all = tiled.every_level();
+    if coverage == 0 || coverage == all || coverage & !all != 0
+        || staging.serial != copy.serial || !staging.on_demand || staging.buffer.is_some()
+        || staging.first != 0 || staging.level0 != 0 || staging.read as u64 > INITIAL_LIMIT
+        || super::mip_mask(staging.layout.mips.len()) != Some(all)
+        || staging.layout.slices != tiled.layers()
+        || !staging.initial_source_current(resource) {
+        return false;
+    }
+    let committed = {
+        let _mapped = crate::watch::title_memory_reading();
+        let judgement = staging.judgement();
+        selected_source_committed(&staging.layout, coverage, judgement,
+            staging.memory as usize, staging.read,
+            |address, bytes| super::committed(address as *const u8, bytes))
+            && staging.judgement() == judgement
+    };
+    committed && staging.initial_source_current(resource)
+}
+
+#[test]
+fn cpu_b160_pending_commitment_checks_exact_selected_all_slice_blocks() {
+    use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    for element_bytes in [8, 16] {
+        let layout = Layout::new(&Desc { dimension: Dimension::Tex2d,
+            width: 1024, height: 1024, depth: 4, mips: 10, element_bytes,
+            block: 4, samples: 1, swizzle: Swizzle::SW_64KB_S }).unwrap();
+        let tail = layout.first_tail_mip;
+        assert!(tail > 1 && tail < 9);
+        let coverage = (1 << 1) | (1 << tail) | (1 << 9);
+        let base = 0x10000usize;
+        let read = layout.size as usize;
+        let mut checked = Vec::new();
+        assert!(selected_source_committed(&layout, coverage, [0, u64::MAX], base, read,
+            |address, bytes| {
+                checked.push((address, bytes));
+                true
+            }));
+        let mut expected = Vec::new();
+        for slice in 0..4 {
+            for mip in [1, tail] {
+                let block = layout.canonical_2d_source_block(mip, slice).unwrap();
+                expected.push((base + block.start, block.len()));
+            }
+        }
+        assert_eq!(checked, expected);
+        assert_eq!(checked.len(), 8);
+        assert!(checked.iter().map(|(_, bytes)| bytes).sum::<usize>() < read);
+        // Every exact slice and canonical packed block is necessary.
+        for &(missing, _) in &expected {
+            assert!(!selected_source_committed(&layout, coverage, [0, u64::MAX], base, read,
+                |address, _| address != missing));
+        }
+        assert!(!selected_source_committed(&layout, coverage, [2, u64::MAX], base, read,
+            |_, _| unreachable!()));
+        let (last, len) = *expected.last().unwrap();
+        assert!(!selected_source_committed(&layout, coverage, [0, (last + len - base - 1) as u64],
+            base, read, |_, _| true));
+        assert!(!selected_source_committed(&layout, coverage, [0, u64::MAX],
+            usize::MAX - 1, read, |_, _| unreachable!()));
+        assert!(!selected_source_committed(&layout, coverage, [0, u64::MAX],
+            base, read - 1, |_, _| unreachable!()));
+    }
+}
+
 struct CompactRestoreBlock {
     logical: std::ops::Range<usize>,
     packed: std::ops::Range<usize>,

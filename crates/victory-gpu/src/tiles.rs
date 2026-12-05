@@ -2477,9 +2477,92 @@ pub(crate) struct DemandPin {
     mask: u32,
 }
 
+/// Recording-time commitment requirement, not a source content or
+/// physical sampling proof. An issued restore can temporarily erase
+/// its snapshot, so retain the whole-source requirement in that case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingSourceScope {
+    Whole,
+    Selected(u32),
+}
+
+impl PendingSourceScope {
+    pub(crate) fn covers(self, later: Self) -> bool {
+        match (self, later) {
+            (Self::Whole, _) => true,
+            (Self::Selected(checked), Self::Selected(required)) =>
+                required != 0 && required & !checked == 0,
+            _ => false,
+        }
+    }
+}
+
+fn pending_restore_source_scope(standard: &[u32], packed: u32, levels: u32,
+    layers: u32, before: u32, requested: u32, retained_levels: bool)
+    -> Option<PendingSourceScope> {
+    let (coverage, _) = refresh_or_restore_plan(standard, packed, levels, layers, before, requested)?;
+    let all = (1u32 << levels) - 1;
+    Some(if retained_levels && coverage != all {
+        PendingSourceScope::Selected(coverage)
+    } else { PendingSourceScope::Whole })
+}
+
+#[test]
+fn cpu_b160_pending_scope_matches_restore_union_and_fallback() {
+    use PendingSourceScope::*;
+    let standard = [12, 4, 1];
+    // Demand a single standard mip, but the existing packed siblings
+    // and retained standard mip are also required for a restore.
+    let scope = |before, requested, retained|
+        pending_restore_source_scope(&standard, 2, 6, 4, before, requested, retained);
+    assert_eq!(scope(0b111100, 2, true), Some(Selected(0b111110)));
+    assert_eq!(scope(0b111100, 1, true), Some(Selected(0b111101)));
+    assert_eq!(scope(0b111100, 0b010000, true), Some(Selected(0b111100)));
+    assert_eq!(scope(0b111110, 1, true), Some(Whole));
+    assert_eq!(scope(0b111100, 2, false), Some(Whole));
+    assert_eq!(scope(0b010100, 2, true), None);
+    assert_eq!(scope(0b111100, 0, true), None);
+    assert_eq!(scope(0b111100, 1 << 6, true), None);
+    // A concurrent expansion, legacy fallback or in-flight operation
+    // must not be admitted by a now-incomplete selected check.
+    let checked = Selected(0b111110);
+    assert!(checked.covers(Selected(0b111100)));
+    assert!(checked.covers(checked));
+    assert!(!checked.covers(Selected(0b111101)));
+    assert!(!checked.covers(Whole));
+    assert!(!checked.covers(Selected(0)));
+    assert!(Whole.covers(checked));
+}
+
 impl DemandPin {
     pub(crate) fn mask(&self) -> u32 { self.mask }
     pub(crate) fn belongs_to(&self, owner: &Arc<Tiled>) -> bool { Arc::ptr_eq(&self.owner, owner) }
+
+    /// Recompute under the same owner lock as begin_submission_refresh.
+    /// A null slot must never rely on an unqualified or stale union.
+    /// Release the lock before checking guest pages; the caller checks
+    /// the scope again afterwards. Actual submission revalidates anew.
+    pub(crate) fn source_scope(&self) -> Option<PendingSourceScope> {
+        let owner = &self.owner;
+        let given = owner.given.lock().unwrap_or_else(|e| e.into_inner());
+        let all = owner.every_level();
+        if self.mask == 0 || self.mask & !all != 0
+            || self.mask & !given.pending_pins.mask() != 0
+            || given.failed || given.restore_quarantined || given.gpu_written
+            || given.reservation.active.is_some() || !owner.native_attached.load(Ordering::Acquire)
+            || owner.held.load(Ordering::Relaxed) != all
+            || owner.card.load(Ordering::Relaxed) != 0 || owner.claimed.load(Ordering::Relaxed) != 0 {
+            return None;
+        }
+        if given.restoring {
+            return (given.refreshing == 1).then_some(PendingSourceScope::Whole);
+        }
+        if given.refreshing != 0 || given.snapshot?.source_held != all { return None; }
+        let before = owner.sampleable_locked(&given);
+        if before == 0 || before != all & !owner.without_locked(&given, all) { return None; }
+        pending_restore_source_scope(&owner.standard, owner.packed, owner.levels,
+            owner.layers, before, self.mask, given.private_levels.is_some())
+    }
 }
 
 impl Drop for DemandPin {
@@ -5651,6 +5734,7 @@ void look() {
             extra_bytes: 0, prior_digest: crate::texture::digest(b"prior"),
             prior_digest_coherent: true, prior_levels: None, mapped: true, submission: false, required: false };
         let demand = owner.pin_pending(1).expect("existing restore accepts null demand");
+        assert_eq!(demand.source_scope(), Some(PendingSourceScope::Whole));
         assert!(owner.restore_in_progress());
         assert!(permit.pins_allowed(0, demand.mask()));
         assert!(!permit.pins_allowed(1, demand.mask()));
@@ -5660,12 +5744,14 @@ void look() {
         assert!(owner.pin_pending(2).is_none());
         permit.quarantine_transfer(false);
         assert!(owner.restore_uncertain());
+        assert_eq!(demand.source_scope(), None);
         assert!(owner.pin_pending(1).is_none());
         // Model retirement after an exact completion. This is not a
         // sampleability proof: the separate snapshot check still fails.
         permit.mapped = false;
         drop(permit);
         assert!(!owner.restore_in_progress());
+        assert_eq!(demand.source_scope(), None);
         assert!(owner.submission_demand_held(1));
         assert!(owner.pin_sampleable(1).is_none());
         assert!(owner.begin_required_restore(1).is_none());

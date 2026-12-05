@@ -4461,13 +4461,28 @@ pub(crate) fn single_native_pending_copy(this: This, requested: u32)
     require_private_restore_certain(&copy);
     if copy.single_native_fallback_requested.load(Acquire)
         || !single_native_refresh_owner(this, &copy) { return None; }
-    // The current restore implementation captures the full guest source.
-    // Refuse an already unavailable backing; this is not a byte/digest
-    // proof and the actual submission must still capture and validate it.
-    let (memory, desc) = texture_memory(this)?;
-    let bytes = usize::try_from(footprint(&desc)?.size).ok()?;
-    if bytes == 0 || !crate::texture::committed(memory, bytes) { return None; }
     let range = copy.tiled.as_ref()?.pin_pending(requested)?;
+    // Retain only a null demand while preflighting source commitment.
+    // The selected union includes all currently mapped groups, newly
+    // demanded groups and native packed siblings, not just the SRV.
+    // Legacy and in-flight owners retain the whole-source preflight.
+    use crate::tiles::PendingSourceScope;
+    let scope = range.source_scope()?;
+    let committed = match scope {
+        PendingSourceScope::Selected(coverage) =>
+            crate::texture::ahead::pending_selected_source_committed(this, &copy, coverage),
+        PendingSourceScope::Whole => {
+            let (memory, desc) = texture_memory(this)?;
+            let bytes = usize::try_from(footprint(&desc)?.size).ok()?;
+            bytes != 0 && (memory as usize).checked_add(bytes).is_some()
+                && crate::texture::committed(memory, bytes)
+        }
+    };
+    // The owner lock must not span the memory query. An overlapping
+    // submission could grow the mapped union during the check; refuse
+    // if that would require bytes we did not check. Commitment is not
+    // currency: the eventual submission must still restore and validate.
+    if !committed || !scope.covers(range.source_scope()?) { return None; }
     if copy.single_native_fallback_requested.load(Acquire)
         || !single_native_refresh_owner(this, &copy) { return None; }
     note_sparse_use(this, &copy);
