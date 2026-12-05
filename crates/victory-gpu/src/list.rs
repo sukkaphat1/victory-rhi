@@ -1900,7 +1900,7 @@ extern "system" fn copy_buffer_region(
     {
         if list.place_native_copy(dst, to as usize, src, from as usize, len as usize) {
             with_state_on(Some(list), this, |_, state| state.copied());
-        } else if len != 0 && (crate::resource::native_title_resource(dst) || crate::resource::native_title_resource(src)) {
+        } else if len != 0 && (crate::resource::ordered_shared_buffer(dst) || crate::resource::ordered_shared_buffer(src)) {
             crate::host::fail(format_args!("unsupported native CopyBufferRegion; CPU fallback would change command order"));
         } else {
             buffer_copy(this, list, to, from, len as usize);
@@ -1999,7 +1999,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             let len = a.min(b) as usize;
             if list.place_native_copy(dst, to as usize, src, from as usize, len) {
                 with_state_on(Some(list), this, |_, state| state.copied());
-            } else if len != 0 && (crate::resource::native_title_resource(dst) || crate::resource::native_title_resource(src)) {
+            } else if len != 0 && (crate::resource::ordered_shared_buffer(dst) || crate::resource::ordered_shared_buffer(src)) {
                 crate::host::fail(format_args!("unsupported native CopyResource; CPU fallback would change command order"));
             } else {
                 buffer_copy(this, list, to, from, len);
@@ -2138,7 +2138,7 @@ extern "system" fn copy_texture_region(
             static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             let made = read_back(list, dst, x, y, z, src, source_box);
-            if crate::resource::native_title_resource(dst.resource) && let Err(reason) = made {
+            if crate::resource::ordered_shared_buffer(dst.resource) && let Err(reason) = made {
                 crate::host::fail(format_args!("unsupported native texture readback: {reason}"));
             }
             if n <= 16 || n.is_multiple_of(4096) || made.is_err() {
@@ -2166,7 +2166,7 @@ extern "system" fn copy_texture_region(
         };
         let to = &to_copy.texture;
         if unlike(dst.resource, src.resource) {
-            if crate::resource::native_title_resource(src.resource) || crate::resource::native_title_resource(dst.resource) {
+            if crate::resource::ordered_shared_buffer(src.resource) || crate::resource::ordered_shared_buffer(dst.resource) {
                 crate::host::fail(format_args!("unsupported native texture transfer between unlike formats"));
             }
             return;
@@ -2177,7 +2177,7 @@ extern "system" fn copy_texture_region(
         let source_dimensions;
         let _upload; // keeps the source alive while this call records it
         let mut native_source = None;
-        let is_native_source = crate::resource::native_title_resource(src.resource);
+        let is_native_source = crate::resource::ordered_shared_buffer(src.resource);
         if is_native_source && src.kind != FOOTPRINT {
             crate::host::fail(format_args!("native texture source has no placed footprint"));
         }
@@ -2197,7 +2197,7 @@ extern "system" fn copy_texture_region(
             // Native source bytes may have been written by a previous GPU
             // command in this same list. Match the actual destination plane
             // before recording a direct source or exact row repack.
-            let native = if dst.kind == 0 && crate::resource::native_title_resource(src.resource) {
+            let native = if dst.kind == 0 && is_native_source {
                 use windows::Win32::Graphics::Direct3D12::*;
                 let desc = unsafe { to.GetDesc() };
                 let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 0 };
@@ -2423,7 +2423,7 @@ fn read_back(
     }
     // Native buffers are the title's actual storage. The selected source
     // plane and destination footprint govern which bytes are written.
-    if crate::resource::native_title_resource(dst.resource) && src.kind == 0 {
+    if crate::resource::ordered_shared_buffer(dst.resource) && src.kind == 0 {
         let host = crate::host::host().ok_or("no host")?;
         let texture_copy = crate::resource::host_copy(src.resource).ok_or("no host texture")?;
         let texture = &texture_copy.texture;
@@ -2479,7 +2479,7 @@ fn read_back(
             }
         }
     }
-    if crate::resource::native_title_resource(dst.resource) {
+    if crate::resource::ordered_shared_buffer(dst.resource) {
         return Err("native destination requires a supported command-position readback");
     }
     if (x, y, z) != (0, 0, 0) {

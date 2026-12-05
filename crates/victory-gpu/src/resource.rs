@@ -6927,6 +6927,17 @@ pub(crate) fn native_title_resource(this: This) -> bool {
     native_title_used() && !this.is_null() && matches!(resource(this).backing, Backing::Native { .. })
 }
 
+/// Explicit shared buffer commands must keep their GPU command position.
+/// Resolve a section resource by its live object, not a guessed address
+/// alias. The native allocation case remains independent of the port.
+#[cfg(windows)]
+pub(crate) fn ordered_shared_buffer(this: This) -> bool {
+    if native_title_resource(this) { return true; }
+    if !crate::port::ordering() { return false; }
+    let Some((base, len)) = buffer_bytes(this) else { return false; };
+    len != 0 && crate::shadow::ordered_section_resource(this as usize, base as u64, base as u64, 1).is_some()
+}
+
 impl Resource {
     fn data(&self) -> *mut u8 {
         match self.backing {

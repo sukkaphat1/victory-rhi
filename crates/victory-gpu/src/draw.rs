@@ -5446,7 +5446,7 @@ impl State {
             // before the copy; never overwrite the old table's live slots.
             // Capture the address-only records once in native mode; do
             // not classify one descriptor then build from a changed one.
-            let native_views = crate::resource::native_title_used().then(|| {
+            let native_views = (crate::resource::native_title_used() || crate::port::ordering()).then(|| {
                 (0..n).map(|k| {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: the table's complete span was checked above.

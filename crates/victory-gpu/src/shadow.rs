@@ -4147,6 +4147,17 @@ impl Shadow {
         self.section?.subrange(offset, len as u64)
     }
 
+    /// Descriptor bounds remain those of the guest view, even when the
+    /// native resource covers the entire physical section.
+    pub(crate) fn view_width(&self) -> u64 {
+        let width = self.width();
+        if self.ordered_section() {
+            width.min(self.offset(self.start).saturating_add(self.len))
+        } else {
+            width
+        }
+    }
+
     /// A direct CBV may name the same section only for a complete,
     /// 256-byte-aligned view within the logical and physical bounds.
     /// Do not round into neighbouring guest bytes or create a new alias.
@@ -6522,6 +6533,18 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// open a new heap, or extend the copy to the rounded host allocation.
 pub(crate) fn peek_section_source(resource: usize, start: u64, address: u64, len: u64) -> Option<Arc<Shadow>> {
     section_source(&buffers_read(), resource, start, address, len)
+}
+
+/// Resolve the explicit live resource for an ordered section command.
+/// First use may open the canonical section, but never create an ordinary
+/// mirror just to discover whether this is a shared resource.
+pub(crate) fn ordered_section_resource(resource: usize, start: u64, address: u64, len: u64) -> Option<Arc<Shadow>> {
+    if !crate::port::ordering() || resource == 0 || len == 0 || address < start { return None; }
+    let end = address.checked_add(len)?;
+    let mut map = buffers();
+    let entry = map.get_mut(&(start, resource))?;
+    if end > entry.end || entry.native.is_some() { return None; }
+    make_section_shadow(BufferKey { start, resource }, entry).filter(|s| s.ordered_section())
 }
 
 /// Resolve a live explicit copy resource, not whichever address alias

@@ -140,6 +140,14 @@ impl SectionBytes {
         (span.end <= self.end).then_some(span)
     }
 
+    pub(crate) fn same_section(self, other: Self) -> bool {
+        self.section == other.section
+    }
+
+    pub(crate) fn matches_bytes(self, offset: u64, len: u64) -> bool {
+        self.offset == offset && offset.checked_add(len) == Some(self.end)
+    }
+
     fn overlaps(self, other: Self) -> bool {
         self.section == other.section && self.offset < other.end && other.offset < self.end
     }
@@ -411,6 +419,13 @@ pub fn title_memory_section_owned(section: usize, bytes: u64, committed: bool,
 
 pub(crate) fn section_commit_owner(section: usize) -> Option<std::sync::Arc<dyn Send + Sync>> {
     views().section_charges.get(&section).cloned()
+}
+
+/// Capacity of the registered physical allocation, independent of the
+/// virtual view through which a caller reached it. Caller holds the
+/// title mapping read guard while creating or reusing a native heap.
+pub(crate) fn section_capacity(section: usize) -> Option<u64> {
+    views().sections.iter().find(|s| s.0 == section).map(|s| s.1)
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title

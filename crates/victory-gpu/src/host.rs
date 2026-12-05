@@ -3055,9 +3055,28 @@ impl Deferred {
     fn native_cpu_conflict(&self) -> Option<usize> {
         use native_order::{EarlierGpu, Span};
         let mut earlier = EarlierGpu::default();
+        let mut section_backings = crate::port::canonical_backings();
+        // Retained recording owners may outlive the registry entry. Keep
+        // their exact physical ranges in the conservative alias check.
+        for (i, step) in self.copies.iter().enumerate() {
+            if let Step::Refresh(shadow, at, len) | Step::GpuWrite(shadow, at, len) = step
+                && shadow.ordered_section() && *len != 0 {
+                let Some(bytes) = shadow.section_bytes(*at, *len) else { return Some(i); };
+                section_backings.push(bytes);
+            }
+        }
         let mut section_reads = Vec::new();
         let mut section_writes = Vec::new();
         for (i, step) in self.copies.iter().enumerate() {
+            // An independently copied resource over the same physical
+            // bytes would miss GPU writes that never touch CPU write
+            // watching. Reject that mixed backing regardless of whether
+            // its first refresh comes before or after a section command.
+            if let Step::Refresh(shadow, at, len) | Step::GpuWrite(shadow, at, len) = step
+                && !shadow.ordered_section()
+                && crate::inplace::section_cpu_conflict(&section_backings, *at, *len) {
+                return Some(i);
+            }
             let reads = |at, len| Span::new(at, len)
                 .is_some_and(|span| earlier.cpu_read_conflicts(span))
                 || crate::inplace::section_cpu_conflict(&section_writes, at, len);

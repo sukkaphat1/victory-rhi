@@ -1028,3 +1028,50 @@ synthetic credit, allocator pop or new switch is added. Strict admission
 remains closed for all-busy open/held work and unchecked original pop races.
 The five-region writable backing and section-backed serialization remain
 unchanged pending complete consumer and physical GPU validation.
+
+### B150 candidate: canonical writable section and explicit command copies
+
+The ordered port now admits one native buffer for the complete registered
+physical section, rather than one overlapping placed buffer per logical
+guest resource. Initial admission requires the complete contiguous low
+guest mapping, exact registered section capacity, a committed secondary
+view, and successful owned heap and buffer creation. Later low virtual
+aliases resolve by physical section offset. The native buffer retains the
+heap and section commitment, and the cached backing survives virtual
+remaps until the actual section is closed. Existing logical resource
+extents still bound descriptor views. No independent exact-byte descriptor
+mirror is made for an ordered section.
+
+Explicit section buffer copies resolve both live resource identities.
+Identical physical ranges in the same native buffer need no copy. Other
+ranges in that buffer use a bounded temporary and direction-sensitive
+chunks to preserve overlapping source bytes; distinct sections copy
+directly. Both paths retain the exact owners and require enhanced
+barriers. Texture transfers use the existing checked plane/row footprint
+path, with section bytes read or written at the command position rather
+than through a CPU staging or landing copy. Table CBVs now take the
+recording-local native descriptor route when a unique section owner is
+established, including bounded GPU copies for unaligned constants.
+An independently mirrored buffer touching canonical section bytes is
+refused at submission; unknown or unsupported explicit shared transfers
+cannot silently take the old CPU copy route.
+
+These paths remain under the existing default-off ordered port. The
+original five guest mappings and address arithmetic are retained.
+Unaligned raw/structured descriptor consumers that cannot name the
+canonical resource, mixed ordinary/section buffer transfers, unregistered
+or high-address aliases, unobserved bindless and raw CPU consumers, and
+mapping changes during CPU preparation remain unresolved. The cache holds
+the full section until section closure, so native pinning can outlive a
+particular virtual view. Device-side barrier behavior and physical
+execution remain unverified. Section-backed submission serialization
+and strict ring admission remain unchanged.
+
+The all-busy allocator case cannot be completed by resizing the original
+fixed slot array or borrowing node credits: published chain records
+contain actual slot pointers, retirement derives the index from the
+original pool base, and the lazy publisher can reuse its current ring
+block. Resetting a quiescent host epoch alone cannot prove that an active
+title context has relinquished its slot. Forcing the close path can
+recursively invoke the same lazy entry. No speculative continuation or
+new allocator credit is introduced.

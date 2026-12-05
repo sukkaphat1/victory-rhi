@@ -105,12 +105,26 @@ struct Region {
     section: usize,
     offset: u64,
     heap: ID3D12Heap,
+    // Ordered shared sections use one resource for the whole allocation.
+    // Every logical Shadow has its own bias into this physical buffer.
+    canonical: Option<ID3D12Resource>,
 }
 
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Region {}
 
 static REGIONS: Mutex<Vec<Region>> = Mutex::new(Vec::new());
+
+/// Physical ranges that must not acquire an independent GPU mirror.
+/// Copy only metadata while holding the region mutex; alias lookup then
+/// takes the view registry separately.
+pub(crate) fn canonical_backings() -> Vec<crate::inplace::SectionBytes> {
+    if !ordering_used() { return Vec::new(); }
+    REGIONS.lock().unwrap_or_else(|e| e.into_inner()).iter()
+        .filter(|r| r.canonical.is_some())
+        .filter_map(|r| crate::inplace::SectionBytes::new(r.section, r.offset, r.end - r.start))
+        .collect()
+}
 
 /// The lowest start and highest end of every region (both 0: none), for a
 /// quick look on the paths that run thousands of times a frame.
@@ -198,6 +212,32 @@ fn place_current(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, 
     let asked_offset = offset.checked_add(at - first as u64)
         .ok_or_else(|| (3, "section offset overflow".to_owned()))?;
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if ordering() {
+        let capacity = crate::inplace::section_capacity(section)
+            .ok_or_else(|| (3, "missing physical section registration".to_owned()))?;
+        let bias = section_bias(asked_offset, start - at, len, capacity)
+            .ok_or_else(|| (3, "invalid whole-section extent".to_owned()))?;
+        if let Some(region) = regions.iter().find(|r| r.section == section && r.canonical.is_some()) {
+            return canonical_placement(region, bias, len, capacity);
+        }
+        // Do not open a second heap on an already published allocation.
+        // Initial admission needs the entire contiguous original low
+        // mapping and a committed secondary view of the entire section.
+        if regions.iter().any(|r| r.section == section)
+            || !whole_section(first as u64, bytes as u64, offset, capacity) {
+            return Err((3, "whole physical section not admitted".to_owned()));
+        }
+        let mut region = open_region(device, section, (first as u64, capacity, 0))?;
+        let resource = crate::inplace::place_owned(device, &region.heap, 0, capacity)
+            .map_err(|e| (6, format!("no whole-section buffer: {e}")))?;
+        region.canonical = Some(resource);
+        let placed = canonical_placement(&region, bias, len, capacity)?;
+        STATS[0].fetch_add(1, Ordering::Relaxed);
+        STATS[1].fetch_add(capacity, Ordering::Relaxed);
+        regions.push(region);
+        bounds(&regions);
+        return Ok(placed);
+    }
     if let Some(region) = regions.iter().find(|r| matches_region(r.start, r.end, r.section, r.offset, at, end, section, asked_offset)) {
         return place_region(device, region, start, at, end);
     }
@@ -210,6 +250,35 @@ fn place_current(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, 
     regions.push(region);
     bounds(&regions);
     Ok(placed)
+}
+
+fn whole_section(start: u64, bytes: u64, offset: u64, capacity: u64) -> bool {
+    offset == 0 && bytes == capacity && capacity != 0 && capacity <= MOST
+        && start.is_multiple_of(K64) && capacity.is_multiple_of(K64)
+        && start.checked_add(capacity).is_some_and(|end| end <= LOW)
+}
+
+fn section_bias(aligned_offset: u64, intra_page: u64, len: u64, capacity: u64) -> Option<u64> {
+    if !aligned_offset.is_multiple_of(K64) || intra_page >= K64 || len == 0 {
+        return None;
+    }
+    let bias = aligned_offset.checked_add(intra_page)?;
+    (bias.checked_add(len)? <= capacity).then_some(bias)
+}
+
+fn canonical_placement(region: &Region, bias: u64, len: u64, capacity: u64) -> Result<Placed, (usize, String)> {
+    let invalid = || (6, "invalid canonical section placement".to_owned());
+    let buffer = region.canonical.as_ref().ok_or_else(invalid)?;
+    if region.offset != 0 || region.end - region.start != capacity
+        || bias.checked_add(len).is_none_or(|end| end > capacity) {
+        return Err(invalid());
+    }
+    let base = unsafe { buffer.GetGPUVirtualAddress() };
+    let gpu = base.checked_add(bias).filter(|_| base != 0 && base.checked_add(capacity).is_some())
+        .ok_or_else(invalid)?;
+    let section = crate::inplace::SectionBytes::new(region.section, bias, len).ok_or_else(invalid)?;
+    Ok(Placed { buffer: buffer.clone(), heap: region.heap.clone(), gpu, bias,
+        section_backed: true, section: Some(section) })
 }
 
 fn place_region(device: &ID3D12Device, region: &Region, start: u64, at: u64, end: u64)
@@ -295,7 +364,7 @@ fn open_region(device: &ID3D12Device, section: usize, layout: (u64, u64, u64)) -
                 view = format_args!("{view:#x}"),
                 "renderer port 1: a stretch of the title's graphics memory opened as a host heap through a view of ours"
             );
-            Ok(Region { start: first, end: first + bytes, section, offset, heap })
+            Ok(Region { start: first, end: first + bytes, section, offset, heap, canonical: None })
         }
         Err(e) => Err((5, format!("refused by the host: {e}"))),
     }
@@ -493,7 +562,11 @@ fn bounds(regions: &[Region]) {
 pub(crate) fn forget(at: usize, len: usize) {
     let (at, end) = (at as u64, (at as u64).saturating_add(len as u64));
     if at >= end { return; }
-    forget_where(|r| at < r.end && r.start < end);
+    // The canonical resource owns the actual physical section, not the
+    // virtual mapping that first found it. A changed VA invalidates the
+    // corresponding Shadows, but cannot create a second resource over
+    // pages retained by descriptors/recordings. Section closure removes it.
+    forget_where(|r| r.canonical.is_none() && at < r.end && r.start < end);
 }
 
 /// A physical section's numeric handle is about to be closed. Its cached
@@ -569,6 +642,24 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn b150_whole_section_aliases_use_physical_offsets() {
+        let capacity = 8 * K64;
+        assert!(whole_section(2 * K64, capacity, 0, capacity));
+        assert!(!whole_section(2 * K64, capacity - K64, 0, capacity));
+        assert!(!whole_section(2 * K64, capacity, K64, capacity));
+        assert!(!whole_section(LOW - K64, capacity, 0, capacity));
+        assert!(!whole_section(K64, MOST + K64, 0, MOST + K64));
+        // Different guest mappings of a page share one canonical bias.
+        let a = section_bias(3 * K64, 64, 256, capacity);
+        let b = section_bias(3 * K64, 64, 256, capacity);
+        assert_eq!(a, Some(3 * K64 + 64));
+        assert_eq!(a, b);
+        assert_eq!(section_bias(7 * K64, K64 - 16, 17, capacity), None);
+        assert_eq!(section_bias(0, K64, 1, capacity), None);
+        assert_eq!(section_bias(0, 0, 0, capacity), None);
+    }
 
     #[test]
     fn native18_exact_region_bounds_and_section_identity() {
