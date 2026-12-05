@@ -1075,3 +1075,36 @@ block. Resetting a quiescent host epoch alone cannot prove that an active
 title context has relinquished its slot. Forcing the close path can
 recursively invoke the same lazy entry. No speculative continuation or
 new allocator credit is introduced.
+
+### B150 candidate: first-use state resolution and fix-up finish
+
+The existing TRACK_RESOLVE_A hook now resolves supported chain A nodes
+directly instead of delegating every node to the original child. It
+checks the texture record identity and bounded packed payload, reads
+the ten-bit usage/flag fields in original live traversal order, and
+uses the full-range shape with an independently implemented concrete
+index inverse. That inverse preserves the original array/level fields
+and one-plane selection, including formats whose full-range flag is
+different. Single-subresource nodes use the all-ones range and retain
+usage zero; the rectangular multi-subresource walk skips zero usages.
+The tracker probes only while no fix-up is pending. A true probe starts
+the original required context initialization/recording helper before
+the recording call. Each subsequent transition re-reads pending.
+
+The fix-up finish clears the exact pending byte before calling the
+checked close/dispatch helper, without overwriting a new pending state
+created by recursive dispatch. Caller TLS restoration and after-child
+next-link traversal are unchanged. All compatible entry/dependency
+fingerprints are checked at installation; the tracker entry may be the
+known successfully installed layer rather than original bytes. Each
+unsupported node is refused before its first mutation and uses the
+original child, never replays the whole chain. Node replacement and
+fallback counts are separate from successful outer-chain traversal.
+
+The original begin/close lifecycle helpers and caller serialization
+remain necessary. Memory readability checks do not prove new ownership:
+the node and texture layout must remain caller-owned across recursive
+callbacks, just as in the original traversal. Aliasing and barrier
+overflow, original all-busy progress, full callback equivalence and
+runtime state/white-flash comparisons are not closed by this candidate.
+The existing default-off switch and strict admission gates are retained.

@@ -1113,6 +1113,12 @@ pub(super) fn install(base: usize, size: usize) {
     }
 }
 
+/// The entry and core were installed together (or the verified check
+/// wrappers were installed). Do not infer this from the requested mode.
+pub(super) fn compatible_track_entry(base: usize) -> bool {
+    BASE.load(Relaxed) == base && matches!(INSTALLED.load(Relaxed), 1 | 2)
+}
+
 /// The summary line figures (none when the layer is not installed).
 #[cfg(feature = "diagnostics")]
 pub(super) fn summary() -> Option<String> {

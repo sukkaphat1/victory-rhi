@@ -6,6 +6,8 @@ use super::{
     ring_outer::fingerprint,
     shadow::{self, Shadow},
     tracker_close::{read, writable},
+    tracker_model::{self as model, Range, Rect},
+    batch2::{self, RangeTex},
     tramp::{Jump, ShadowSite},
 };
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -13,7 +15,12 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 const A_RVA: usize = 0x2474f80;
 const B_RVA: usize = 0x4da9930;
 const RESOLVE_NODE: usize = 0x4e3b090;
+const RECORD_COUNT: usize = 0xa943ab8;
+const MAX_SUBRESOURCES: usize = 2048;
+const TRACK: usize = 0x4dbd6c0;
+const BEGIN_FIXUP: usize = 0x36bc0;
 const FINISH_FIXUP: usize = 0x4e9e100;
+const CLOSE_FIXUP: usize = 0x60780;
 const PUBLISH_NODE: usize = 0x4da9960;
 const DEFAULT_CONTEXT: usize = 0x75defe8;
 const FIXUP_PENDING: usize = 0x75deff0;
@@ -23,6 +30,9 @@ const MAX_CHAIN: usize = 65536;
 const TLS_LOAD: [u8; 9] = [0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0, 0, 0];
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static TLS_INDEX: AtomicUsize = AtomicUsize::new(usize::MAX);
+static NODE_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static NODES_REPLACED: AtomicUsize = AtomicUsize::new(0);
+static NODES_FALLBACK: AtomicUsize = AtomicUsize::new(0);
 
 static A: Shadow = Shadow::new("TRACK_RESOLVE_A", ShadowSite {
     site: Site {
@@ -132,6 +142,181 @@ fn next(node: usize) -> usize {
     unsafe { (node as *const usize).read_unaligned() }
 }
 
+// Chain A is ten bits per entry, unlike the nine-bit close-publication
+// chain. Each entry fits in two consecutive bytes (even bit offsets).
+fn packed_a(bytes: [u8; 2], index: usize) -> (u16, u32) {
+    let value = (u16::from_le_bytes(bytes) >> ((index * 10) % 8)) & 0x3ff;
+    (value & 0x1ff, u32::from(value >> 9))
+}
+
+#[derive(Clone, Copy)]
+enum NodeRange {
+    Single,
+    Multi { slices: u16, levels: u8 },
+}
+impl NodeRange {
+    fn checked(nsub: usize, fields: RangeTex) -> Option<Self> {
+        if nsub == 1 { return Some(Self::Single); }
+        let slices = if fields.dim == 3 { 1 } else { fields.array };
+        let levels = fields.levels;
+        // The original full-range normalizer truncates the packed fields.
+        // Admit only shapes whose decoded rectangular iteration is exact.
+        if slices == 0 || slices > 2047 || !(1..=15).contains(&levels) {
+            return None;
+        }
+        let rect = Rect::of(Range::from_bytes(batch2::range_pack(model::FULL.to_bytes(), &fields)))?;
+        if rect.first_mip != 0 || rect.first_slice != 0
+            || rect.slices != u32::from(slices) || rect.mips != u32::from(levels)
+            || rect.levels != u32::from(levels)
+            || usize::from(slices) * usize::from(levels) > nsub {
+            return None;
+        }
+        Some(Self::Multi { slices, levels })
+    }
+    fn count(self) -> usize {
+        match self {
+            Self::Single => 1,
+            Self::Multi { slices, levels } => usize::from(slices) * usize::from(levels),
+        }
+    }
+    fn range(self, index: usize) -> Range {
+        match self {
+            Self::Single => model::FULL,
+            Self::Multi { slices, levels } => {
+                // Original inverse for a concrete index in the first
+                // plane, not the all-subresources sentinel. The full-range
+                // walk visits exactly slice * levels + mip; even special
+                // formats use a single-plane selection for each such index.
+                let levels16 = u16::from(levels);
+                let i = index as u16;
+                Range { w0: (i / levels16) << 5 | (i % levels16),
+                    w1: 0x21, w2: (levels16 << 12) | slices }
+            }
+        }
+    }
+}
+
+trait Fixup {
+    fn pending(&mut self) -> bool;
+    fn track(&mut self, usage: u16, flag: u32, range: Range, probe: bool) -> bool;
+    fn begin(&mut self);
+}
+fn resolve_entries(shape: NodeRange, mut entry: impl FnMut(usize) -> (u16, u32), host: &mut impl Fixup) {
+    for i in 0..shape.count() {
+        let (usage, flag) = entry(i);
+        if usage == 0 && !matches!(shape, NodeRange::Single) { continue; }
+        let range = shape.range(i);
+        if !host.pending() {
+            if !host.track(usage, flag, range, true) { continue; }
+            host.begin();
+        }
+        host.track(usage, flag, range, false);
+    }
+}
+
+struct NodePlan {
+    texture: usize,
+    payload: usize,
+    context: usize,
+    shape: NodeRange,
+}
+fn plan_node(base: usize, node: usize) -> Option<NodePlan> {
+    let count = read::<usize>(base.checked_add(RECORD_COUNT)?)?;
+    let table = read::<usize>(base.checked_add(model::RECORD_TABLE)?)?;
+    let context = read::<usize>(base.checked_add(DEFAULT_CONTEXT)?)?;
+    if read::<u8>(base.checked_add(FIXUP_PENDING)?).is_none() { return None; }
+    plan_layout(node, table, count, context)
+}
+fn plan_layout(node: usize, table: usize, count: usize, context: usize) -> Option<NodePlan> {
+    if context == 0 { return None; }
+    let texture = read::<usize>(node.checked_add(8)?)?;
+    if texture == 0 { return None; }
+    let id = usize::from(read::<u16>(texture.checked_add(0x12)?)?);
+    if id == 0 || id > count || table == 0 { return None; }
+    let record = read::<usize>(table.checked_add((id - 1).checked_mul(8)?)?)?;
+    if record == 0 { return None; }
+    let nsub = usize::from(read::<u16>(record.checked_add(0x80)?)?);
+    if nsub == 0 || nsub > MAX_SUBRESOURCES { return None; }
+    let shape = if nsub == 1 { NodeRange::Single } else {
+        let [lo, hi, dim, format, _, _, levels] = read::<[u8; 7]>(texture.checked_add(0x3c)?)?;
+        NodeRange::checked(nsub, RangeTex { array: u16::from_le_bytes([lo, hi]), dim, format, levels })?
+    };
+    let payload = node.checked_add(0x10)?;
+    // The original caller owns this writable arena until resolution
+    // returns. Verify the entire packed extent before any tracker call.
+    if !writable(payload, (nsub * 10).div_ceil(8)) { return None; }
+    Some(NodePlan { texture, payload, context, shape })
+}
+
+struct LiveFixup { base: usize, context: usize, texture: usize }
+impl Fixup for LiveFixup {
+    fn pending(&mut self) -> bool {
+        // Re-read after each callback. Begin or recursive fix-up activity
+        // may have changed this byte since the previous transition.
+        unsafe { ((self.base + FIXUP_PENDING) as *const u8).read_volatile() == 1 }
+    }
+    fn track(&mut self, usage: u16, flag: u32, range: Range, probe: bool) -> bool {
+        type Track = extern "win64" fn(usize, u32, usize, *const u8, usize, usize) -> u32;
+        let f: Track = unsafe { std::mem::transmute(self.base + TRACK) };
+        let bytes = range.to_bytes();
+        f(self.context, flag, self.texture, bytes.as_ptr(), usize::from(usage), usize::from(probe)) as u8 != 0
+    }
+    fn begin(&mut self) { child(self.base, BEGIN_FIXUP)(self.context); }
+}
+fn resolve_node(base: usize, node: usize) {
+    let plan = NODE_SUPPORTED.load(Relaxed).then(|| plan_node(base, node)).flatten();
+    let Some(plan) = plan else {
+        NODES_FALLBACK.fetch_add(1, Relaxed);
+        child(base, RESOLVE_NODE)(node);
+        return;
+    };
+    let mut host = LiveFixup { base, context: plan.context, texture: plan.texture };
+    resolve_entries(plan.shape, |i| {
+        // Keep the original live read order under the caller's arena
+        // ownership, without retaining a Rust reference across callbacks.
+        let at = plan.payload + i * 10 / 8;
+        let bytes = unsafe { (at as *const [u8; 2]).read_unaligned() };
+        packed_a(bytes, i)
+    }, &mut host);
+    NODES_REPLACED.fetch_add(1, Relaxed);
+}
+
+// The original finish clears pending before calling the close helper.
+// That helper can recursively dispatch and establish a new pending
+// state; never clear the byte a second time when it returns.
+unsafe fn finish_pending(pending: *mut u8, close: impl FnOnce()) {
+    if unsafe { pending.read_volatile() } == 1 {
+        unsafe { pending.write_volatile(0) };
+        close();
+    }
+}
+fn finish_fixup(base: usize, context: usize) {
+    if NODE_SUPPORTED.load(Relaxed) {
+        unsafe {
+            finish_pending((base + FIXUP_PENDING) as *mut u8, || child(base, CLOSE_FIXUP)(context));
+        }
+    } else {
+        child(base, FINISH_FIXUP)(context);
+    }
+}
+fn node_dependencies(base: usize, size: usize) -> bool {
+    fn check<const N: usize>(base: usize, size: usize, rva: usize, hash: u64) -> bool {
+        rva.checked_add(N).is_some_and(|end| end <= size)
+            && base.checked_add(rva).and_then(read::<[u8; N]>)
+                .is_some_and(|bytes| fingerprint(&bytes) == hash)
+    }
+    size >= model::RECORD_TABLE + 8
+        && check::<0x357>(base, size, RESOLVE_NODE, 0x21d7750eb3486461)
+        && check::<0x3d>(base, size, 0x4e3b3f0, 0xf3663bec974ae34f)
+        && check::<0xaf>(base, size, 0x4dbe210, 0x444d9916bc2dbe8e)
+        && check::<0xfb>(base, size, 0x4da9b70, 0x849d435a747aa758)
+        && check::<0xee>(base, size, BEGIN_FIXUP, 0x494b9081d52ff557)
+        && check::<0x16>(base, size, FINISH_FIXUP, 0x14718f41487ead7a)
+        && check::<0x37>(base, size, CLOSE_FIXUP, 0x46f506f059b59639)
+        && (super::layer_tracker::compatible_track_entry(base)
+            || check::<0x3c>(base, size, TRACK, 0xddef365da8022b1d))
+}
+
 extern "win64" fn resolve_a(head: usize) {
     let base = BASE.load(Relaxed);
     let stats = &A.stats;
@@ -149,14 +334,15 @@ extern "win64" fn resolve_a(head: usize) {
     let Some(slot) = tls_slot().filter(|_| supported_chain(head, read::<usize>)) else {
         stats.skip(); original(&A, head); return;
     };
-    let resolve = child(base, RESOLVE_NODE);
-    let finish = child(base, FINISH_FIXUP);
+    if NODE_SUPPORTED.load(Relaxed) && !writable(base + FIXUP_PENDING, 1) {
+        stats.skip(); original(&A, head); return;
+    }
     // No fallback after mutation: fix-up close can recursively enqueue
     // packets. Retain its original callback and caller-owned ordering.
     unsafe {
         with_tls_context(slot as *mut usize, context, || {
-            walk(head, |node| resolve(node), next);
-            finish(context);
+            walk(head, |node| resolve_node(base, node), next);
+            finish_fixup(base, context);
         });
     }
     stats.matches.fetch_add(1, Relaxed);
@@ -182,6 +368,11 @@ pub(super) fn install(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
             if read::<[u8; 0x81]>(base + A_RVA).is_some_and(|code|
                 a_fingerprint(code, base + A_RVA, t.index, read::<[u8; 17]>)) {
                 TLS_INDEX.store(t.index as usize, Relaxed);
+                let node_ok = node_dependencies(base, size);
+                NODE_SUPPORTED.store(node_ok, Relaxed);
+                if !node_ok {
+                    eprintln!("VIctory: TRACK_RESOLVE_A node dependencies mismatched; retaining original node resolver");
+                }
                 let _ = shadow::install_replacement(base, size, &A, resolve_a as *const () as usize);
             } else { eprintln!("VIctory: TRACK_RESOLVE_A fingerprint mismatch; original retained"); }
         } else { eprintln!("VIctory: TRACK_RESOLVE_A TLS metadata unavailable; original retained"); }
@@ -195,9 +386,13 @@ pub(super) fn install(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
 
 #[cfg(feature = "diagnostics")]
 pub(super) fn summary() -> Option<String> {
-    let lines: Vec<_> = [&A,&B].into_iter().filter(|s| s.stats.installed.load(Relaxed))
+    let mut lines: Vec<_> = [&A,&B].into_iter().filter(|s| s.stats.installed.load(Relaxed))
         .map(|s| format!("{} replaced={} fallback={}", s.name,
             s.stats.matches.load(Relaxed), s.stats.skipped.load(Relaxed))).collect();
+    if A.stats.installed.load(Relaxed) {
+        lines.push(format!("TRACK_RESOLVE_A nodes replaced={} fallback={}",
+            NODES_REPLACED.load(Relaxed), NODES_FALLBACK.load(Relaxed)));
+    }
     (!lines.is_empty()).then(|| lines.join("; "))
 }
 
@@ -205,6 +400,121 @@ pub(super) fn summary() -> Option<String> {
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn b150_packed_a_matches_ten_bit_fields() {
+        let values = [0x200u16, 0x1ff, 0x355, 0x0a9, 0x3ff, 0, 0x201, 0x142];
+        let mut bytes = [0u8; 10];
+        for (i, value) in values.into_iter().enumerate() {
+            for bit in 0..10 {
+                let at = i * 10 + bit;
+                bytes[at / 8] |= (((value >> bit) & 1) as u8) << (at % 8);
+            }
+        }
+        for (i, value) in values.into_iter().enumerate() {
+            let at = i * 10 / 8;
+            assert_eq!(packed_a([bytes[at], bytes[at+1]], i), (value & 0x1ff, u32::from(value >> 9)));
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Event { Pending, Probe(u16, u32, Range), Begin, Record(u16, u32, Range) }
+    #[derive(Default)]
+    struct Fixture { pending: bool, events: Vec<Event> }
+    impl Fixup for Fixture {
+        fn pending(&mut self) -> bool { self.events.push(Event::Pending); self.pending }
+        fn track(&mut self, usage: u16, flag: u32, range: Range, probe: bool) -> bool {
+            self.events.push(if probe { Event::Probe(usage, flag, range) } else { Event::Record(usage, flag, range) });
+            usage == 2
+        }
+        fn begin(&mut self) { self.events.push(Event::Begin); self.pending = true; }
+    }
+
+    #[test]
+    fn b150_resolver_records_only_after_required_fixup_begin() {
+        let shape = NodeRange::checked(4, RangeTex { array: 2, dim: 2, levels: 2, format: 0x14 }).unwrap();
+        let mut host = Fixture::default();
+        resolve_entries(shape, |i| [(0,1),(1,0),(2,1),(3,0)][i], &mut host);
+        use Event::*;
+        assert_eq!(host.events, vec![Pending, Probe(1,0,shape.range(1)),
+            Pending, Probe(2,1,shape.range(2)), Begin, Record(2,1,shape.range(2)),
+            Pending, Record(3,0,shape.range(3))]);
+        // A pre-existing fixup skips the probe even for usage zero on a
+        // single-subresource record, with the original full sentinel.
+        host.events.clear();
+        resolve_entries(NodeRange::Single, |_| (0,1), &mut host);
+        assert_eq!(host.events, vec![Pending, Record(0,1,model::FULL)]);
+        host.pending = false;
+        host.events.clear();
+        resolve_entries(NodeRange::Single, |_| (0,1), &mut host);
+        assert_eq!(host.events, vec![Pending, Probe(0,1,model::FULL)]);
+    }
+
+    #[test]
+    fn b150_resolver_inverse_preserves_exact_array_mip_and_plane_fields() {
+        for format in [0,0x14,0x28,0x37,0x76,0xff] {
+            let fields = RangeTex { array: 3, dim: 2, levels: 4, format };
+            let shape = NodeRange::checked(12, fields).unwrap();
+            assert_eq!(shape.count(), 12);
+            for i in 0..12 {
+                assert_eq!(shape.range(i), Range { w0: ((i / 4) * 32 + i % 4) as u16, w1: 0x21, w2: 0x4003 });
+            }
+            assert!(NodeRange::checked(11, fields).is_none());
+            assert!(NodeRange::checked(12, RangeTex { levels: 0, ..fields }).is_none());
+            assert!(NodeRange::checked(12, RangeTex { levels: 16, ..fields }).is_none());
+            assert!(NodeRange::checked(12, RangeTex { array: 0, ..fields }).is_none());
+            let volume = NodeRange::checked(4, RangeTex { dim: 3, ..fields }).unwrap();
+            assert_eq!(volume.count(), 4);
+            assert_eq!(volume.range(3), Range { w0: 3, w1: 0x21, w2: 0x4001 });
+        }
+    }
+
+    #[test]
+    fn b150_resolver_preflight_refuses_invalid_record_without_mutation() {
+        let mut texture = [0u8; 0x44];
+        texture[0x12..0x14].copy_from_slice(&1u16.to_le_bytes());
+        texture[0x3c..0x3e].copy_from_slice(&2u16.to_le_bytes());
+        texture[0x3e] = 2;
+        texture[0x42] = 2;
+        let mut record = [0u8; 0x82];
+        record[0x80..].copy_from_slice(&4u16.to_le_bytes());
+        let table = [record.as_ptr() as usize];
+        let mut node = [0u8; 24];
+        node[8..16].copy_from_slice(&(texture.as_ptr() as usize).to_le_bytes());
+        node[16..21].fill(0xff);
+        let at = node.as_ptr() as usize;
+        let tab = table.as_ptr() as usize;
+        let plan = plan_layout(at, tab, 1, 42).unwrap();
+        assert_eq!(plan.shape.count(), 4);
+        assert_eq!(plan.payload, at + 16);
+        assert_eq!(plan.texture, texture.as_ptr() as usize);
+        let before = node;
+        assert!(plan_layout(at, tab, 0, 42).is_none());
+        assert!(plan_layout(at, tab, 1, 0).is_none());
+        assert!(plan_layout(at, 0, 1, 42).is_none());
+        record[0x80..].copy_from_slice(&3u16.to_le_bytes());
+        assert!(plan_layout(at, tab, 1, 42).is_none());
+        assert_eq!(node, before);
+    }
+
+    #[test]
+    fn b150_fixup_finish_clears_before_recursive_close_only_once() {
+        let pending = Cell::new(1u8);
+        let count = Cell::new(0);
+        unsafe {
+            finish_pending(pending.as_ptr(), || {
+                assert_eq!(pending.get(), 0);
+                finish_pending(pending.as_ptr(), || panic!("recursive close without pending"));
+                count.set(count.get()+1);
+                pending.set(1);
+            });
+        }
+        assert_eq!(pending.get(), 1);
+        assert_eq!(count.get(), 1);
+        pending.set(2);
+        unsafe { finish_pending(pending.as_ptr(), || panic!("non-one flag closed")); }
+        assert_eq!(pending.get(), 2);
+    }
 
     #[test]
     fn resolver_chain_refuses_cycle_or_unreadable_link() {
