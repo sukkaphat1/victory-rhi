@@ -2282,6 +2282,9 @@ struct Given {
     // Weak so the exact issued transfer (which retains this owner)
     // can be joined without creating a native lifetime cycle.
     background_restore: Option<std::sync::Weak<crate::texture::ahead::BackgroundRestore>>,
+    // The unpublished native texture is retained by its initial flight.
+    // Weak ownership prevents a cycle through the native tile notice.
+    initial_receipt: Option<std::sync::Weak<crate::texture::ahead::InitialQueueReceipt>>,
     reservation: MappingSlot,
 }
 
@@ -3375,6 +3378,7 @@ impl Tiled {
                 restoring: false,
                 restore_quarantined: false,
                 background_restore: None,
+                initial_receipt: None,
                 reservation: MappingSlot::default(),
             }),
             standard,
@@ -3485,6 +3489,50 @@ impl Tiled {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         if given.restoring || given.pending_pins.mask() != 0 { return RequiredMapping::Refused; }
         self.map_required_locked(&mut given, queue, device, texture, requested, required, room)
+    }
+
+    /// A fresh unpublished native generation cannot inherit mapped or
+    /// initialized contents. Bind its sole initial transfer before the
+    /// first possible mapping; no bare queue or fence can certify it.
+    pub(crate) fn map_initial_receipt(&self,
+        receipt: &Arc<crate::texture::ahead::InitialQueueReceipt>, room: bool) -> RequiredMapping {
+        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let all = self.every_level();
+        let held = receipt.coverage();
+        if given.failed { return RequiredMapping::Uncertain; }
+        if !self.matches_native(receipt.destination())
+            || self.private_coverage(held).map(|(mask, _)| mask) != Some(held)
+            || given.initial_receipt.is_some() || given.upload_fence.is_some()
+            || given.initial_after.is_some() || given.snapshot.is_some()
+            || given.private_levels.is_some() || given.initialized.ordered() != 0
+            || given.gpu_written || given.refreshing != 0 || given.restoring
+            || given.reservation.active.is_some() || given.pins.mask() != 0
+            || given.pending_pins.mask() != 0 || self.card.load(Ordering::Relaxed) != 0
+            || self.claimed.load(Ordering::Relaxed) != 0 || self.held.load(Ordering::Relaxed) != 0
+            || !given.leases.is_empty() || self.without_locked(&given, all) != all
+            || !native_mapping_idle(self.native) || !receipt.begin_mapping() {
+            return RequiredMapping::Refused;
+        }
+        given.initial_receipt = Some(Arc::downgrade(receipt));
+        let result = self.map_required_locked(&mut given, receipt.mapping_queue(), receipt.device(),
+            receipt.destination(), held, 0, room);
+        match result {
+            RequiredMapping::Ready { mapped, changed: true } if mapped == held && receipt.mark_mapped(mapped) => result,
+            RequiredMapping::Refused => {
+                // The transaction returned all unissued leases.
+                given.initial_receipt = None;
+                result
+            }
+            _ => {
+                // The mapping registry still owns any issued native
+                // mapping and leases; no copy command may be issued.
+                given.failed = true;
+                given.initialized = MipInitialization::default();
+                given.snapshot = None;
+                given.private_levels = None;
+                RequiredMapping::Uncertain
+            }
+        }
     }
 
     fn matches_native(&self, texture: &ID3D12Resource) -> bool {
@@ -3875,27 +3923,18 @@ impl Tiled {
         initialized & !self.without_locked(&given, self.every_level())
     }
 
-    /// Publish the exact full-chain source initialization of a private,
-    /// not-yet-exposed native owner. The private DIRECT queue must have
-    /// finished its final COMMON transition before its signal.
-    pub(crate) fn accept_initial_snapshot(&self, held: u32, digest: crate::texture::Digest,
-        fence: &ID3D12Fence, after: u64) -> bool {
-        held == self.every_level() && self.accept_private_snapshot(held, digest, fence, after)
-    }
-
     /// The digest covers the complete source, but only the mapped and
-    /// copied groups qualify as readable native contents.
-    pub(crate) fn accept_private_snapshot(&self, held: u32, digest: crate::texture::Digest,
-        fence: &ID3D12Fence, after: u64) -> bool {
-        self.accept_private_snapshot_levels(held, digest, None, fence, after)
-    }
-
+    /// copied groups qualify as readable native contents. Only the
+    /// receipt bound before initial mapping can establish publication.
     pub(crate) fn accept_private_snapshot_levels(&self, held: u32, digest: crate::texture::Digest,
         levels: Option<Box<[crate::texture::Digest; 16]>>,
-        fence: &ID3D12Fence, after: u64) -> bool {
+        receipt: &Arc<crate::texture::ahead::InitialQueueReceipt>) -> bool {
+        let Some(fence) = receipt.completed_fence(self.native, held) else { return false; };
+        let after = 1;
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         let all = self.every_level();
-        if !self.native_attached.load(Ordering::Acquire)
+        if !self.matches_native(receipt.destination())
+            || !initial_receipt_matches(given.initial_receipt.as_ref(), receipt)
             || self.private_coverage(held).map(|(mask, _)| mask) != Some(held)
             || given.failed || given.upload_fence.is_some() || given.initial_after.is_some()
             || given.snapshot.is_some() || given.initialized.ordered() != 0
@@ -3903,7 +3942,7 @@ impl Tiled {
             || given.pins.mask() != 0 || given.pending_pins.mask() != 0 || self.card.load(Ordering::Relaxed) != 0
             || self.claimed.load(Ordering::Relaxed) != 0 || self.held.load(Ordering::Relaxed) != 0
             || all & !self.without_locked(&given, all) != held
-            || after != 1 || unsafe { fence.GetCompletedValue() } != 1
+            || !native_mapping_idle(self.native) || unsafe { fence.GetCompletedValue() } != 1
         {
             return false;
         }
@@ -3913,6 +3952,7 @@ impl Tiled {
         given.snapshot = Some(ResidentSnapshot { held, source_held: all, mapped: held, digest,
             digest_coherent: true, after, reusable: held == all });
         given.private_levels = levels;
+        given.initial_receipt = None;
         self.held.store(all, Ordering::Relaxed);
         self.update_required_shown(held, held);
         true
@@ -4631,6 +4671,23 @@ impl Tiled {
         let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         given.leases.iter().flat_map(|(_, lease)| &lease.runs).map(|run| u64::from(run.1) * TILE).sum()
     }
+}
+
+fn initial_receipt_matches<T>(bound: Option<&std::sync::Weak<T>>, receipt: &Arc<T>) -> bool {
+    bound.is_some_and(|bound| std::sync::Weak::ptr_eq(bound, &Arc::downgrade(receipt)))
+}
+
+#[test]
+fn cpu_b166_initial_receipt_requires_the_bound_occurrence() {
+    let first = Arc::new(7u32);
+    let other = Arc::new(7u32);
+    let bound = Arc::downgrade(&first);
+    assert!(initial_receipt_matches(Some(&bound), &first.clone()));
+    assert!(!initial_receipt_matches(Some(&bound), &other));
+    assert!(!initial_receipt_matches(None, &first));
+    drop(first);
+    assert!(bound.upgrade().is_none());
+    assert!(!initial_receipt_matches(Some(&bound), &other));
 }
 
 impl Drop for Tiled {
@@ -5625,7 +5682,7 @@ void look() {
             given: Mutex::new(Given { levels: vec![false], packed: false, leases: Vec::new(), failed: false,
                 initialized: MipInitialization::default(), upload_fence: None, initial_after: None, snapshot: None, private_levels: None, gpu_written: false,
                 pins: MipPins::default(), pending_pins: MipPins::default(), refreshing: 0, restoring: false,
-                restore_quarantined: false, background_restore: None, reservation: MappingSlot::default() }),
+                restore_quarantined: false, background_restore: None, initial_receipt: None, reservation: MappingSlot::default() }),
             shown: AtomicU32::new(u32::MAX), held: AtomicU32::new(0),
             card: AtomicU32::new(0), claimed: AtomicU32::new(0),
         }
@@ -6946,6 +7003,7 @@ void look() {
                 restoring: false,
                 restore_quarantined: false,
                 background_restore: None,
+                initial_receipt: None,
                 reservation: MappingSlot::default(),
             }),
             shown: AtomicU32::new(u32::MAX),

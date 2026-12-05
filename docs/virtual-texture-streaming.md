@@ -485,3 +485,21 @@ quarantine. Source proof and full-union copy on alias activation are
 unchanged. CPU fixtures cover role and fence identity, one-use mapping
 and issue, refusal, and failed transfer/mapping. Physical native behavior
 remains unproved; no admission gate is opened.
+
+B166 binds the unpublished initial native generation to one retained
+queue receipt before mapping. The initial tile ledger refuses existing
+mapped contents, other mapping receipts and prior consumers; it binds
+a weak reference to the exact occurrence without a native ownership
+cycle. The receipt retains the actual destination, mapping device and
+DIRECT queue, optional distinct COPY queue, closed lists and exact
+mapping/final fences. Source and destination parent devices and queue
+roles are checked before mapping. Only exact newly mapped coverage
+advances the one-use issue phase. Initial publication requires the same
+bound receipt, native identity, complete mapped coverage, successful
+issue and all exact fences, plus existing full-source revalidation.
+Ordinary committed replacement also uses the one-use receipt without
+tile mapping. Refused publication keeps the flight in its wrapper so
+pending or uncertain native ownership follows quarantine. The existing
+mapping registry retains uncertain mapping leases; no transfer is sent
+on a contradictory mapping. Packed-tail and all-slice initialization
+remain unchanged. No native admission gate is opened.

@@ -219,13 +219,7 @@ struct InitialFlight {
     // completion. Retain the exact pool slice through the private fence.
     _source_piece: Option<crate::pool::StagingPiece>,
     quarantine: Option<QuarantineSlot<InitialFlight>>,
-    _command: ClosedTransferList,
-    _queue: ID3D12CommandQueue,
-    // Retain the alias command, mapping signal and COPY queue even if
-    // any step of the cross-queue transfer fails after the first send.
-    handoff: Option<PrivateCopyHandoff>,
-    fence: ID3D12Fence,
-    signalled: bool,
+    receipt: Arc<InitialQueueReceipt>,
     began: std::time::Instant,
 }
 
@@ -234,6 +228,25 @@ struct PrivateCopyHandoff {
     alias: ClosedTransferList,
     mapped: ID3D12Fence,
 }
+
+/// Exact unpublished destination, mapping queue and closed transfer.
+/// The tile owner binds a weak receipt before mapping; the flight owns
+/// the strong reference through publication or quarantine.
+pub(crate) struct InitialQueueReceipt {
+    device: ID3D12Device,
+    mapping_queue: ID3D12CommandQueue,
+    destination: ID3D12Resource,
+    coverage: u32,
+    command: ClosedTransferList,
+    handoff: Option<PrivateCopyHandoff>,
+    final_fence: ID3D12Fence,
+    phase: RestoreIssuePhase,
+}
+
+// SAFETY: D3D12 objects are free-threaded, command lists never reset,
+// and the phase and private queue lock exclude a second issue.
+unsafe impl Send for InitialQueueReceipt {}
+unsafe impl Sync for InitialQueueReceipt {}
 
 // These fences are private to a single occurrence and can only be
 // signalled with 1. An impossible value is not a completion receipt.
@@ -292,12 +305,10 @@ fn cpu_b144_private_staging_checks_exact_rebased_extent() {
 }
 impl InitialFlight {
     fn completion_seen(&self) -> u64 {
-        let copied = private_fence_seen(unsafe { self.fence.GetCompletedValue() });
-        self.handoff.as_ref().map_or(copied, |handoff|
-            initial_copy_completion(unsafe { handoff.mapped.GetCompletedValue() }, copied))
+        self.receipt.completion_seen()
     }
     fn retirement_seen(&self) -> u64 {
-        private_retirement_seen(self.signalled, self.completion_seen())
+        self.receipt.retirement_seen()
     }
 }
 
@@ -319,6 +330,79 @@ fn send_private_copy<E>(mut step: impl FnMut(PrivateCopyStep) -> Result<(), E>) 
         step(op)?;
     }
     Ok(())
+}
+
+fn initial_identity_matches(expected: usize, actual: usize, coverage: u32, mapped: u32) -> bool {
+    expected != 0 && expected == actual && coverage != 0 && coverage == mapped
+}
+
+fn initial_resource_on_device(resource: &ID3D12Resource, device: &ID3D12Device) -> bool {
+    let mut owner: Option<ID3D12Device> = None;
+    (unsafe { resource.GetDevice(&mut owner).is_ok() })
+        && owner.is_some_and(|owner| owner.as_raw() == device.as_raw())
+}
+
+impl InitialQueueReceipt {
+    pub(crate) fn device(&self) -> &ID3D12Device { &self.device }
+    pub(crate) fn mapping_queue(&self) -> &ID3D12CommandQueue { &self.mapping_queue }
+    pub(crate) fn destination(&self) -> &ID3D12Resource { &self.destination }
+    pub(crate) fn coverage(&self) -> u32 { self.coverage }
+    pub(crate) fn begin_mapping(&self) -> bool { self.phase.begin_mapping() }
+    pub(crate) fn mark_mapped(&self, mapped: u32) -> bool {
+        mapped == self.coverage && mapped != 0 && self.phase.mapped()
+    }
+    fn issue(&self, locked_queue: &ID3D12CommandQueue) -> bool {
+        if self.mapping_queue.as_raw() != locked_queue.as_raw() { return false; }
+        self.phase.issue(|| {
+            if let Some(handoff) = &self.handoff {
+                send_private_copy(|step| unsafe {
+                    match step {
+                        PrivateCopyStep::Alias => self.mapping_queue.ExecuteCommandLists(&[Some(handoff.alias.list.clone())]),
+                        PrivateCopyStep::SignalMapping => self.mapping_queue.Signal(&handoff.mapped, 1)?,
+                        PrivateCopyStep::WaitMapping => handoff.queue.Wait(&handoff.mapped, 1)?,
+                        PrivateCopyStep::Copy => handoff.queue.ExecuteCommandLists(&[Some(self.command.list.clone())]),
+                        PrivateCopyStep::SignalComplete => handoff.queue.Signal(&self.final_fence, 1)?,
+                    }
+                    Ok::<(), windows::core::Error>(())
+                }).is_ok()
+            } else {
+                unsafe {
+                    self.mapping_queue.ExecuteCommandLists(&[Some(self.command.list.clone())]);
+                    self.mapping_queue.Signal(&self.final_fence, 1).is_ok()
+                }
+            }
+        })
+    }
+    fn signalled(&self) -> bool { self.phase.signalled() }
+    fn completion_seen(&self) -> u64 {
+        let copied = private_fence_seen(unsafe { self.final_fence.GetCompletedValue() });
+        self.handoff.as_ref().map_or(copied, |handoff|
+            initial_copy_completion(unsafe { handoff.mapped.GetCompletedValue() }, copied))
+    }
+    fn retirement_seen(&self) -> u64 {
+        private_retirement_seen(self.signalled(), self.completion_seen())
+    }
+    pub(crate) fn completed_fence(&self, native: usize, held: u32) -> Option<&ID3D12Fence> {
+        (initial_identity_matches(self.destination.as_raw() as usize, native, self.coverage, held)
+            && self.retirement_seen() == 1).then_some(&self.final_fence)
+    }
+}
+
+#[test]
+fn cpu_b166_initial_receipt_requires_exact_destination_and_mapped_coverage() {
+    assert!(initial_identity_matches(1, 1, 0b110, 0b110));
+    assert!(!initial_identity_matches(1, 2, 0b110, 0b110));
+    assert!(!initial_identity_matches(0, 0, 0b110, 0b110));
+    assert!(!initial_identity_matches(1, 1, 0b110, 0b100));
+    assert!(!initial_identity_matches(1, 1, 0b110, 0b111));
+    assert!(!initial_identity_matches(1, 1, 0, 0));
+    let phase = RestoreIssuePhase::new();
+    assert!(phase.begin_mapping());
+    assert!(!phase.issue(|| panic!("mapping not admitted")));
+    assert!(phase.mapped());
+    assert!(phase.issue(|| true));
+    assert!(phase.signalled());
+    assert!(!phase.issue(|| panic!("initial receipt must not issue twice")));
 }
 
 fn private_copy_requested() -> bool {
@@ -1173,6 +1257,9 @@ impl InitialSparse {
             }).ok().map(|queue| Queue(Mutex::new(queue)))
         }).as_ref()?.0.lock().unwrap_or_else(|e| e.into_inner());
         if INITIAL_DISABLED.load(Acquire) || !crate::tiles::private_candidate_room() { return None; }
+        if !queue_on_device(&queue, &host.device, D3D12_COMMAND_LIST_TYPE_DIRECT)
+            || !initial_resource_on_device(&copy.texture, &host.device)
+            || !initial_resource_on_device(&source, &host.device) { return None; }
         let record_copy = |list: &ID3D12GraphicsCommandList| {
             if let Some(plan) = &mip_upload {
                 plan.record_at(list, &copy.texture, &source, source_base);
@@ -1193,6 +1280,10 @@ impl InitialSparse {
                         Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default()
                     }).ok().map(|queue| Queue(Mutex::new(queue)))
                 }).as_ref()?.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if copy_queue.as_raw() == queue.as_raw()
+                    || !queue_on_device(&copy_queue, &host.device, D3D12_COMMAND_LIST_TYPE_COPY) {
+                    return None;
+                }
                 let alias = ClosedTransferList::record(&host.device, D3D12_COMMAND_LIST_TYPE_DIRECT, |list| {
                     unsafe { list.ResourceBarrier(&[crate::host::aliasing_barrier(&copy)]) };
                 }).ok()?;
@@ -1220,10 +1311,20 @@ impl InitialSparse {
                 D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]) };
             }).ok()?, None)
         };
-        let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()? };
+        let final_fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()? };
+        if handoff.as_ref().is_some_and(|handoff| handoff.mapped.as_raw() == final_fence.as_raw()) {
+            return None;
+        }
+        let receipt = Arc::new(InitialQueueReceipt {
+            device: host.device.clone(), mapping_queue: queue.clone(), destination: copy.texture.clone(),
+            coverage, command, handoff, final_fence, phase: RestoreIssuePhase::new(),
+        });
         let quarantine = QuarantineSlot::reserve(&INITIAL_QUARANTINE)?;
+        if INITIAL_DISABLED.load(Acquire) || !crate::tiles::private_candidate_room()
+            || copy.state.load(Acquire) != 0 || copy.host_written.load(Acquire)
+            || !staging.initial_source_current(resource) { return None; }
         use crate::tiles::RequiredMapping;
-        if let Some(tiled) = tiled { match tiled.map_required_checked_on(&queue, &host.device, &copy.texture, coverage, 0,
+        if let Some(tiled) = tiled { match tiled.map_initial_receipt(&receipt,
             crate::resource::room(host.video_memory())) {
             RequiredMapping::Ready { mapped, .. } if mapped == coverage => {}
             RequiredMapping::Refused => return None,
@@ -1233,41 +1334,23 @@ impl InitialSparse {
                 INITIAL_DISABLED.store(true, Release);
                 return None;
             }
-        }}
+        }} else if !receipt.begin_mapping() || !receipt.mark_mapped(all) {
+            // Independently committed, unpublished ordinary replacement.
+            return None;
+        }
         // All owners exist before execution; retain them even if Signal
         // fails, because ExecuteCommandLists does not return a result.
-        let mut flight = InitialFlight { copy, staging, coverage, mip_upload, upload_bytes,
+        let flight = InitialFlight { copy, staging, coverage, mip_upload, upload_bytes,
             digest, levels, raw_digest, origin, resource: resource as usize, _charge: charge,
             _source: source, _source_piece: source_piece, quarantine: Some(quarantine),
-            _command: command, _queue: queue.clone(), handoff, fence,
-            signalled: false, began: std::time::Instant::now() };
-        flight.signalled = if let Some(handoff) = &flight.handoff {
-            // A failed wait/signal is uncertain ownership. Never execute
-            // a DIRECT retry on the same destination after this sequence
-            // starts. Drop moves the whole flight to quarantine.
-            send_private_copy(|step| unsafe {
-                match step {
-                    PrivateCopyStep::Alias => queue.ExecuteCommandLists(&[Some(handoff.alias.list.clone())]),
-                    PrivateCopyStep::SignalMapping => queue.Signal(&handoff.mapped, 1)?,
-                    PrivateCopyStep::WaitMapping => handoff.queue.Wait(&handoff.mapped, 1)?,
-                    PrivateCopyStep::Copy => handoff.queue.ExecuteCommandLists(&[Some(flight._command.list.clone())]),
-                    PrivateCopyStep::SignalComplete => handoff.queue.Signal(&flight.fence, 1)?,
-                }
-                Ok::<(), windows::core::Error>(())
-            }).is_ok()
-        } else {
-            unsafe {
-                queue.ExecuteCommandLists(&[Some(flight._command.list.clone())]);
-                queue.Signal(&flight.fence, 1).is_ok()
-            }
-        };
-        if !flight.signalled { INITIAL_DISABLED.store(true, Release); }
+            receipt, began: std::time::Instant::now() };
+        if !flight.receipt.issue(&queue) { INITIAL_DISABLED.store(true, Release); }
         Some(Self { flight: Some(flight) })
     }
 
     pub(crate) fn status(&self) -> InitialStatus {
         let Some(flight) = &self.flight else { return InitialStatus::Failed; };
-        initial_status(flight.signalled, flight.completion_seen(),
+        initial_status(flight.receipt.signalled(), flight.completion_seen(),
             flight.began.elapsed().as_secs() >= 2)
     }
 
@@ -1315,10 +1398,10 @@ impl InitialSparse {
         // wrapper until a fresh exact queue receipt is observed; a failed
         // or removed device must follow its normal quarantine path.
         if self.status() != InitialStatus::Complete { return None; }
-        let mut flight = self.flight.take()?;
+        let flight = self.flight.as_mut()?;
         if let Some(tiled) = &flight.copy.tiled {
             if !tiled.accept_private_snapshot_levels(flight.coverage, flight.digest,
-                flight.levels.take(), &flight.fence, 1) { return None; }
+                flight.levels.take(), &flight.receipt) { return None; }
             // The sparse generation is a completed immutable snapshot too.
             // Dynamic SRV consumers revalidate its source digest at submit;
             // never refresh this native identity in place while descriptor
@@ -1326,6 +1409,7 @@ impl InitialSparse {
             flight.copy.sparse_source = Some(flight.staging.clone());
             flight.copy.ahead.store(DONE, Release);
         } else {
+            flight.receipt.completed_fence(flight.copy.texture.as_raw() as usize, all)?;
             // Strict ordinary preparation can reuse this worker-only
             // completed proof without using a fictitious ordinary fence
             // or sharing the private staging allocation.
@@ -1339,6 +1423,7 @@ impl InitialSparse {
         } else {
             flight.staging.full_upload_traffic().publish(&COMPLETED_UPLOAD_PAYLOAD);
         }
+        let flight = self.flight.take()?;
         Some(flight.copy)
     }
 }
