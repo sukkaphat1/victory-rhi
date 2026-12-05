@@ -599,3 +599,35 @@ released private reservation; it is not evidence that ordinary writes or
 unsynchronized native providers are excluded, nor measured speedup.
 CPU tests exercise actual private decommit during an exact source read,
 overlap, unknown mutation, in-progress mutation, journal gaps and wrap.
+
+### B156: coordinate private CPU backing and required nonlocal native growth
+
+Reviewed public Hydra main at 60d36c72792e60643b6905947444af4ea98c0c58,
+GPLv3 / GPL-3.0-or-later, specifically shadow.rs commit_range,
+pin_all_mode and decommit_all. Do not import its approximate repeated
+commit accounting or unconditional whole-mirror discard: our exact
+missing-page ledger, fallible recommit, immutable send and lossless
+historical baseline remain authoritative. No upstream code copied.
+
+Extend B153's in-flight OS commit admission to eager private mirrors,
+page-exact required mirror recommits, new SEC_COMMIT native title
+sections, committed L0 shared buffer fallback, readbacks, and compact
+copy-only required send fallback. Private pages reserve their rounded
+native page span; D3D buffers and committed sections reserve at 64 KiB.
+Already committed mirror pages, merely reserved address space, existing
+section views and pool suballocations do not acquire another charge.
+Optional eager mirror/section and compact send requests retain the
+existing sub-1-GiB request limit and 1-GiB post-growth reserve at the
+actual native boundary, using the rounded backing size. Mandatory
+recommit/readback/shared fallback keeps its native allocation policy
+and participates in pending growth without a new speculative refusal.
+Reservations invalidate OS snapshots before entry and after return.
+Native commitment-limit/E_OUTOFMEMORY evidence informs the shared
+cooldown; successful mirror decommit/release invalidates cached OS
+samples, never credits guessed bytes. Existing required mirror retry and
+lossless page reconstruction remain unchanged. Local GPU_UPLOAD and
+DEFAULT heaps are not charged as host RAM by this change. This is not
+a total physical commitment ledger; arbitrary providers/driver overhead
+remain outside the accounting. CPU tests cover exact rounded private
+and concurrent upload requests, existing cooldown and refusal, native
+page reconstruction and native section ownership. No new safety gate.

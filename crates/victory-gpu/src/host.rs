@@ -12073,6 +12073,11 @@ impl Host {
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             ..Default::default()
         };
+        // A required readback consumes nonlocal backing too. Account
+        // its in-flight growth against optional texture/mirror admission,
+        // but preserve the original native decision for this caller.
+        let _growth = crate::residency::begin_upload_growth(desc.Width,
+            crate::residency::UploadGrowth::ExistingRequired)?;
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a read-back buffer.
         let made = unsafe {
@@ -12088,6 +12093,7 @@ impl Host {
         match made {
             Ok(()) => buffer,
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no read-back buffer");
                 None
             }
@@ -12098,8 +12104,8 @@ impl Host {
         self.upload_buffer_impl(size, true, crate::residency::upload_growth_policy(), &mut false)
     }
 
-    pub(crate) fn upload_buffer_committed(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        self.upload_buffer_impl(size, false, crate::residency::upload_growth_policy(), &mut false)
+    fn upload_buffer_protected_send(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.upload_buffer_impl(size, false, crate::residency::UploadGrowth::ReserveProtected, &mut false)
     }
 
     fn upload_buffer_impl(&self, size: u64, pooled: bool, policy: crate::residency::UploadGrowth,
@@ -13390,6 +13396,10 @@ impl Host {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
+        // The committed L0 fallback is another real CPU-visible backing,
+        // not the same memory as the placed pool. Reserve its own growth.
+        let _growth = crate::residency::begin_upload_growth(desc.Width,
+            crate::residency::UploadGrowth::ExistingRequired)?;
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
@@ -13419,6 +13429,7 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
             }

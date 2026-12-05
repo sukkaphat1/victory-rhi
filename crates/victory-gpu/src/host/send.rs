@@ -427,8 +427,7 @@ fn take_inner(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>
         // Only the failed required send uses this exact allocation path.
         // A bounded fresh commit check protects other required memory.
         if adaptive_pressure() { trim_completed(0); }
-        if !crate::residency::private_mirror_room(at) { return None; }
-        let (buffer, data) = host.upload_buffer_committed(at)?;
+        let (buffer, data) = host.upload_buffer_protected_send(at)?;
         name(&buffer, || "exact required card send".into());
         Memory::new(buffer, data, at, false)
     };

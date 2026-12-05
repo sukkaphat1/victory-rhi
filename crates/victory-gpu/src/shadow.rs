@@ -424,8 +424,20 @@ impl PrivateCardCpu {
         }
         // SAFETY: fresh private zero-initialized allocation owned by Self.
         let flags = MEM_RESERVE | if demand { 0 } else { MEM_COMMIT };
+        // Demand-only reservations have no committed payload yet. Charge
+        // eager mirror bytes at the actual OS allocation boundary.
+        let growth = if demand { None } else {
+            Some(crate::residency::begin_private_mirror_growth(size, KERNEL_PAGE, false)?)
+        };
         let address = unsafe { VirtualAlloc(std::ptr::null(), size, flags, PAGE_READWRITE) } as usize;
-        if address == 0 { return None; }
+        if address == 0 {
+            if unsafe { windows_sys::Win32::Foundation::GetLastError() }
+                == windows_sys::Win32::Foundation::ERROR_COMMITMENT_LIMIT {
+                crate::residency::note_host_commit_limit();
+            }
+            return None;
+        }
+        drop(growth);
         let committed = if demand { 0 } else { size };
         PRIVATE_CARD_CPU_RESERVED.fetch_add(size as u64, Ordering::Relaxed);
         PRIVATE_CARD_CPU_BYTES.fetch_add(committed as u64, Ordering::Relaxed);
@@ -465,12 +477,22 @@ impl PrivateCardCpu {
             }
             let bytes = (page - first) * KERNEL_PAGE;
             let address = self.address + first * KERNEL_PAGE;
+            // Required recommit must remain possible during speculative
+            // cooldown. Account only the missing pages, never the entire
+            // reserved mirror or pages already present in the OS sample.
+            let Some(growth) = crate::residency::begin_private_mirror_growth(bytes, KERNEL_PAGE, true)
+                else { return false; };
             // SAFETY: exact missing run within this live reservation. The
             // mutex excludes concurrent commits; earlier successful runs
             // remain valid even if a subsequent run cannot be committed.
             if unsafe { VirtualAlloc(address as *const _, bytes, MEM_COMMIT, PAGE_READWRITE) } as usize != address {
+                if unsafe { windows_sys::Win32::Foundation::GetLastError() }
+                    == windows_sys::Win32::Foundation::ERROR_COMMITMENT_LIMIT {
+                    crate::residency::note_host_commit_limit();
+                }
                 return false;
             }
+            drop(growth);
             for i in first..page {
                 if let Some(&pattern) = pages.patterns.get(i) {
                     if pattern != 0 {
@@ -510,6 +532,7 @@ impl PrivateCardCpu {
         });
         let bytes = released * KERNEL_PAGE;
         if bytes != 0 {
+            crate::residency::note_host_commit_changed();
             self.committed.fetch_sub(bytes, Ordering::Release);
             PRIVATE_CARD_CPU_BYTES.fetch_sub(bytes as u64, Ordering::Relaxed);
             PRIVATE_CARD_CPU_RECLAIMED.fetch_add(bytes as u64, Ordering::Relaxed);
@@ -570,6 +593,7 @@ impl PrivateCardCpu {
             let Some(encoded) = encoded else { continue; };
             // SAFETY: exact private page with no outstanding CPU pointers.
             if unsafe { VirtualFree(address as *mut _, KERNEL_PAGE, MEM_DECOMMIT) } == 0 { continue; }
+            crate::residency::note_host_commit_changed();
             let index = pages.encoded.len();
             pages.encoded.push(encoded);
             pages.patterns[page] = COLD_RUN_TAG | index as u64;
@@ -591,6 +615,7 @@ impl Drop for PrivateCardCpu {
         use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
         // SAFETY: the exact owned reservation; all Arc-held readers are gone.
         if unsafe { VirtualFree(self.address as *mut _, 0, MEM_RELEASE) } != 0 {
+            if *self.committed.get_mut() != 0 { crate::residency::note_host_commit_changed(); }
             PRIVATE_CARD_CPU_BYTES.fetch_sub(*self.committed.get_mut() as u64, Ordering::Relaxed);
             PRIVATE_CARD_CPU_RESERVED.fetch_sub(self.size as u64, Ordering::Relaxed);
         }

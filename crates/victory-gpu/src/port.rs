@@ -458,7 +458,7 @@ fn owned_title_view(bytes: u64) -> Option<(usize, owner::View)> {
     // This section is genuinely new committed backing, unlike a second
     // view of an existing title section. Check the real OS reserve at
     // the allocation boundary, not the stale frame or logical heap sum.
-    if !crate::residency::private_mirror_room(bytes) { return None; }
+    let growth = crate::residency::begin_upload_growth(bytes, crate::residency::UploadGrowth::ReserveProtected)?;
     // SAFETY: a new pagefile-backed, committed section of checked size.
     let section = unsafe { mem::CreateFileMappingW(
         INVALID_HANDLE_VALUE, std::ptr::null(),
@@ -471,7 +471,7 @@ fn owned_title_view(bytes: u64) -> Option<(usize, owner::View)> {
         }
         return None;
     }
-    crate::residency::note_host_commit_changed();
+    drop(growth);
     let mut requirements = mem::MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: LOW as *mut _,
         HighestEndingAddress: ((1u64 << 40) - 1) as *mut _,

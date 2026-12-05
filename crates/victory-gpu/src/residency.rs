@@ -54,6 +54,7 @@ pub(crate) enum UploadGrowth {
     ExistingRequired,
     Speculative,
     BoundedRecovery,
+    ReserveProtected,
 }
 
 impl CommitAdmission {
@@ -91,7 +92,13 @@ impl CommitAdmission {
 
     fn begin_growth(&self, bytes: u64, policy: UploadGrowth, now: u64,
         query: impl FnOnce() -> Option<u64>) -> Option<CommitGrowth<'_>> {
-        let bytes = bytes.checked_next_multiple_of(65536)?;
+        self.begin_aligned_growth(bytes, 65536, policy, now, query)
+    }
+
+    fn begin_aligned_growth(&self, bytes: u64, alignment: u64, policy: UploadGrowth, now: u64,
+        query: impl FnOnce() -> Option<u64>) -> Option<CommitGrowth<'_>> {
+        if !alignment.is_power_of_two() { return None; }
+        let bytes = bytes.checked_next_multiple_of(alignment)?;
         if bytes == 0 { return None; }
         if matches!(policy, UploadGrowth::Speculative) && self.refused(now) {
             return None;
@@ -108,6 +115,11 @@ impl CommitAdmission {
             UploadGrowth::Speculative => self.fresh_room(query).is_some_and(|left| left >= GIB)
                 && !self.refused(now),
             UploadGrowth::BoundedRecovery => bytes <= 64 * MIB
+                && self.fresh_room(query).is_some_and(|left| left >= GIB),
+            // Preserve the existing optional mirror/section and exact
+            // copy-only send limit and actual post-commit reserve. This
+            // policy is independent of speculative upload cooldown.
+            UploadGrowth::ReserveProtected => bytes < GIB
                 && self.fresh_room(query).is_some_and(|left| left >= GIB),
         };
         admitted.then_some(permit)
@@ -157,6 +169,15 @@ static COMMIT: CommitAdmission = CommitAdmission::new();
 pub(crate) fn begin_upload_growth(bytes: u64, policy: UploadGrowth) -> Option<CommitGrowth<'static>> {
     COMMIT.begin_growth(bytes, policy, crate::host::coarse_ms(),
         || memory_status().map(|status| status.ullAvailPageFile))
+}
+
+/// Private mirror backing uses native page commitments, not D3D heap
+/// granularity. New optional mirrors must leave the reserve; restoring
+/// an existing mirror is required and retains the native failure policy.
+pub(crate) fn begin_private_mirror_growth(bytes: usize, page: usize, required: bool) -> Option<CommitGrowth<'static>> {
+    COMMIT.begin_aligned_growth(bytes as u64, page as u64,
+        if required { UploadGrowth::ExistingRequired } else { UploadGrowth::ReserveProtected },
+        crate::host::coarse_ms(), || memory_status().map(|status| status.ullAvailPageFile))
 }
 
 pub(crate) fn upload_growth_policy() -> UploadGrowth {
@@ -442,6 +463,29 @@ mod tests {
         assert_eq!(admission.pending_growth.load(Ordering::Acquire), 0);
         assert!(admission.begin_growth(u64::MAX, UploadGrowth::ExistingRequired, 2,
             || None).is_none());
+    }
+
+    #[test]
+    fn cpu_b156_private_mirror_growth_coordinates_native_page_and_upload_commit() {
+        let admission = CommitAdmission::new();
+        let mirror = admission.begin_aligned_growth(4097, 4096, UploadGrowth::ReserveProtected, 0,
+            || Some(GIB + 65536 + 4096)).unwrap();
+        assert_eq!(admission.pending_growth.load(Ordering::Acquire), 8192);
+        assert!(admission.begin_growth(65536, UploadGrowth::Speculative, 1,
+            || Some(GIB + 65536 + 4096)).is_none());
+        admission.defer(2);
+        let restore = admission.begin_aligned_growth(4096, 4096, UploadGrowth::ExistingRequired, 3,
+            || panic!("required restoration must not become optional")).unwrap();
+        assert_eq!(admission.pending_growth.load(Ordering::Acquire), 12288);
+        assert!(admission.begin_aligned_growth(GIB, 4096, UploadGrowth::ReserveProtected, 3,
+            || panic!("mirror limit")).is_none());
+        assert!(admission.begin_aligned_growth(4096, 4096, UploadGrowth::ReserveProtected, 3,
+            || Some(GIB + 12288)).is_none());
+        drop(mirror);
+        drop(restore);
+        assert_eq!(admission.pending_growth.load(Ordering::Acquire), 0);
+        assert!(admission.refused(3));
+        assert!(admission.begin_aligned_growth(1, 0, UploadGrowth::ReserveProtected, 3, || None).is_none());
     }
 
     #[test]
