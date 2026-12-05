@@ -388,7 +388,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     // (the title uses its GPU heap). Sub-allocate from a
     // reservation below 2^40 if one does.
     // SAFETY: the layout has a non-zero size.
-    let block = unsafe { alloc(layout) };
+    let block = native_heap::default_allocate(title_memory::enabled(), layout.size(), || unsafe { alloc(layout) });
     if title_memory::enabled() { victory_gpu::note_host_commit_changed(); }
     if block.is_null() {
         tracing::warn!(size, "XMemAllocDefault: the host heap is out of memory");
@@ -423,10 +423,10 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
         title_memory::heap_free(size);
-        dealloc(
-            user.sub(align),
-            Layout::from_size_align_unchecked(size, align),
-        );
+        let block = user.sub(align);
+        native_heap::default_release(title_memory::enabled(), block, || dealloc(
+            block, Layout::from_size_align_unchecked(size, align),
+        ));
         if title_memory::enabled() { victory_gpu::note_host_commit_changed(); }
     }
 }
@@ -3131,6 +3131,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             let owned = title_memory::sample();
             let native_owned = native_heap::sample();
             let native_commitment = if on_wine() { None } else { native_heap::commitment_sample() };
+            let shared_commitment = if on_wine() { None } else { native_heap::shared_commitment_sample() };
             let crt_owned = if on_wine() { None } else { native_heap::crt_sample() };
             let local_owned = if on_wine() { None } else { native_heap::local_sample() };
             let global_owned = if on_wine() { None } else { native_heap::global_sample() };
@@ -3165,6 +3166,15 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             } else {
                 tracing::info!(target: "victory_hle::native_heap_commitment",
                     sample_valid = false, present_sample, "native heap backing sample unavailable");
+            }
+            if let Some(heap) = shared_commitment {
+                tracing::info!(target: "victory_hle::shared_heap_commitment",
+                    sample_valid = true, present_sample, candidates = heap.candidates,
+                    measured = heap.measured, committed_bytes = heap.committed,
+                    "observed individually backed process-heap blocks; excludes ordinary shared pages");
+            } else {
+                tracing::info!(target: "victory_hle::shared_heap_commitment",
+                    sample_valid = false, present_sample, "shared heap backing sample unavailable");
             }
             if let Some(crt) = crt_owned {
                 tracing::info!(target: "victory_hle::crt_heap_accounting",

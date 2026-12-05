@@ -215,6 +215,29 @@ pub(super) fn sample() -> Option<Sample> {
 }
 
 mod commitment;
+mod shared;
+pub(super) use shared::sample as shared_commitment_sample;
+
+/// XMemDefault uses the runtime's Rust allocator. It is not necessarily
+/// a native heap allocation (e.g. over-aligned requests can return an
+/// interior pointer). Only the exact raw block returned by the real
+/// allocator and verified by the shared heap walk may own a charge.
+pub(super) fn default_allocate(observe: bool, bytes: usize, make: impl FnOnce() -> *mut u8) -> *mut u8 {
+    let ticket = if observe {
+        shared::process_heap().and_then(|heap| shared::begin(heap, 0, Op::Alloc))
+    } else { None };
+    let ptr = make();
+    shared::finish(ticket, !ptr.is_null(), ptr as usize, Some(bytes));
+    ptr
+}
+
+pub(super) fn default_release(observe: bool, ptr: *mut u8, free: impl FnOnce()) {
+    let ticket = if observe {
+        shared::process_heap().and_then(|heap| shared::begin(heap, 0, Op::Free(ptr as usize)))
+    } else { None };
+    free();
+    shared::finish(ticket, true, 0, None);
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct CommitmentSample {
@@ -341,35 +364,45 @@ extern "system" fn create(flags: u32, initial: usize, maximum: usize) -> *mut c_
 
 extern "system" fn alloc(heap: *mut c_void, flags: u32, bytes: usize) -> *mut c_void {
     let ticket = book(|l| l.begin(heap as usize, flags, Op::Alloc));
+    let shared = shared::begin(heap as usize, flags, Op::Alloc);
     let ptr = unsafe { HeapAlloc(heap, flags, bytes) };
+    shared::finish(shared, !ptr.is_null(), ptr as usize, Some(bytes));
     finish_native(ticket, !ptr.is_null(), ptr as usize, bytes);
     ptr
 }
 
 extern "system" fn realloc(heap: *mut c_void, flags: u32, old: *const c_void, bytes: usize) -> *mut c_void {
     let ticket = book(|l| l.begin(heap as usize, flags, Op::Realloc(old as usize)));
+    let shared = shared::begin(heap as usize, flags, Op::Realloc(old as usize));
     let ptr = unsafe { HeapReAlloc(heap, flags, old, bytes) };
+    shared::finish(shared, !ptr.is_null(), ptr as usize, Some(bytes));
     finish_native(ticket, !ptr.is_null(), ptr as usize, bytes);
     ptr
 }
 
 extern "system" fn free(heap: *mut c_void, flags: u32, ptr: *const c_void) -> i32 {
     let ticket = book(|l| l.begin(heap as usize, flags, Op::Free(ptr as usize)));
+    let shared = shared::begin(heap as usize, flags, Op::Free(ptr as usize));
     let ok = unsafe { HeapFree(heap, flags, ptr) };
+    shared::finish(shared, ok != 0, 0, None);
     finish_native(ticket, ok != 0, 0, 0);
     ok
 }
 
 extern "system" fn destroy(heap: *mut c_void) -> i32 {
     let ticket = book(|l| l.begin(heap as usize, 0, Op::Destroy));
+    let shared = shared::begin(heap as usize, 0, Op::Destroy);
     let ok = unsafe { HeapDestroy(heap) };
+    shared::finish(shared, ok != 0, 0, None);
     finish_native(ticket, ok != 0, 0, 0);
     ok
 }
 
 extern "system" fn compact(heap: *mut c_void, flags: u32) -> usize {
     let ticket = book(|l| l.begin(heap as usize, flags, Op::Compact));
+    let shared = shared::begin(heap as usize, flags, Op::Compact);
     let result = unsafe { HeapCompact(heap, flags) };
+    shared::finish(shared, result != 0, 0, None);
     // Zero also denotes no large free block. Compaction can mutate
     // backing even when there is no such block.
     finish_native(ticket, result != 0, 0, 0);
@@ -428,13 +461,16 @@ fn finish_information(heap: usize, class: i32, ticket: Option<Ticket>, ok: bool)
 
 extern "system" fn set_information(heap: *mut c_void, class: i32, info: *const c_void, bytes: usize) -> i32 {
     let ticket = begin_information(heap as usize, class);
+    let shared = shared::information_begin(heap as usize, class);
     let ok = unsafe { HeapSetInformation(heap, class, info, bytes) };
+    shared::finish(shared, ok != 0, 0, None);
     finish_information(heap as usize, class, ticket, ok != 0);
     ok
 }
 
 pub(super) fn exports() -> [crate::HleExport; 7] {
     commitment::init();
+    let _ = shared::process_heap();
     [
         crate::HleExport { name: "HeapCreate", address: create as *const () as usize },
         crate::HleExport { name: "HeapAlloc", address: alloc as *const () as usize },
@@ -473,48 +509,61 @@ extern "system" fn rtl_create(flags: u32, base: *const c_void, reserve: usize, c
 
 extern "system" fn rtl_alloc(heap: *const c_void, flags: u32, bytes: usize) -> *mut c_void {
     let ticket = book(|l| l.begin(heap as usize, flags, Op::Alloc));
+    let shared = shared::begin(heap as usize, flags, Op::Alloc);
     let ptr = unsafe { RtlAllocateHeap(heap, flags, bytes) };
+    shared::finish(shared, !ptr.is_null(), ptr as usize, Some(bytes));
     finish_native(ticket, !ptr.is_null(), ptr as usize, bytes);
     ptr
 }
 
 extern "system" fn rtl_realloc(heap: *const c_void, flags: u32, old: *const c_void, bytes: usize) -> *mut c_void {
     let ticket = book(|l| l.begin(heap as usize, flags, Op::Realloc(old as usize)));
+    let shared = shared::begin(heap as usize, flags, Op::Realloc(old as usize));
     let ptr = unsafe { RtlReAllocateHeap(heap, flags, old, bytes) };
+    shared::finish(shared, !ptr.is_null(), ptr as usize, Some(bytes));
     finish_native(ticket, !ptr.is_null(), ptr as usize, bytes);
     ptr
 }
 
 extern "system" fn rtl_free(heap: *const c_void, flags: u32, ptr: *const c_void) -> u32 {
     let ticket = book(|l| l.begin(heap as usize, flags, Op::Free(ptr as usize)));
+    let shared = shared::begin(heap as usize, flags, Op::Free(ptr as usize));
     let result = unsafe { RtlFreeHeap(heap, flags, ptr) };
+    shared::finish(shared, result != 0, 0, None);
     finish_native(ticket, result != 0, 0, 0);
     result
 }
 
 extern "system" fn rtl_destroy(heap: *const c_void) -> *mut c_void {
     let ticket = book(|l| l.begin(heap as usize, 0, Op::Destroy));
+    let shared = shared::begin(heap as usize, 0, Op::Destroy);
     let result = unsafe { RtlDestroyHeap(heap) };
+    shared::finish(shared, result.is_null(), 0, None);
     finish_native(ticket, result.is_null(), 0, 0);
     result
 }
 
 extern "system" fn rtl_compact(heap: *const c_void, flags: u32) -> usize {
     let ticket = book(|l| l.begin(heap as usize, flags, Op::Compact));
+    let shared = shared::begin(heap as usize, flags, Op::Compact);
     let result = unsafe { RtlCompactHeap(heap, flags) };
+    shared::finish(shared, result != 0, 0, None);
     finish_native(ticket, result != 0, 0, 0);
     result
 }
 
 extern "system" fn rtl_set_information(heap: *const c_void, class: i32, info: *mut c_void, bytes: usize) -> i32 {
     let ticket = begin_information(heap as usize, class);
+    let shared = shared::information_begin(heap as usize, class);
     let status = unsafe { RtlSetHeapInformation(heap, class, info, bytes) };
+    shared::finish(shared, status >= 0, 0, None);
     finish_information(heap as usize, class, ticket, status >= 0);
     status
 }
 
 pub(super) fn rtl_exports() -> [crate::HleExport; 7] {
     commitment::init();
+    let _ = shared::process_heap();
     [
         crate::HleExport { name: "RtlCreateHeap", address: rtl_create as *const () as usize },
         crate::HleExport { name: "RtlAllocateHeap", address: rtl_alloc as *const () as usize },
@@ -554,6 +603,11 @@ mod crt {
         aligned_free: unsafe extern "C" fn(P),
         strdup: Option<unsafe extern "C" fn(*const i8) -> P>,
         wcsdup: Option<unsafe extern "C" fn(*const u16) -> P>,
+        malloc_base: Option<unsafe extern "C" fn(usize) -> P>,
+        calloc_base: Option<unsafe extern "C" fn(usize, usize) -> P>,
+        realloc_base: Option<unsafe extern "C" fn(P, usize) -> P>,
+        free_base: Option<unsafe extern "C" fn(P)>,
+        heap_handle: Option<unsafe extern "C" fn() -> isize>,
         errno: unsafe extern "C" fn() -> *mut i32,
         doserrno: unsafe extern "C" fn() -> *mut u32,
     }
@@ -565,6 +619,12 @@ mod crt {
             macro_rules! host {
                 ($name:literal) => {
                     unsafe { std::mem::transmute(crate::host::function("ucrtbase.dll", $name)?) }
+                };
+            }
+            macro_rules! optional {
+                ($name:literal, $ty:ty) => {
+                    crate::host::function("ucrtbase.dll", $name)
+                        .map(|address| unsafe { std::mem::transmute::<usize, $ty>(address) })
                 };
             }
             Some(Api {
@@ -581,13 +641,18 @@ mod crt {
                     .map(|p| unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*const i8) -> P>(p) }),
                 wcsdup: crate::host::function("ucrtbase.dll", "_wcsdup")
                     .map(|p| unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*const u16) -> P>(p) }),
+                malloc_base: optional!("_malloc_base", unsafe extern "C" fn(usize) -> P),
+                calloc_base: optional!("_calloc_base", unsafe extern "C" fn(usize, usize) -> P),
+                realloc_base: optional!("_realloc_base", unsafe extern "C" fn(P, usize) -> P),
+                free_base: optional!("_free_base", unsafe extern "C" fn(P)),
+                heap_handle: optional!("_get_heap_handle", unsafe extern "C" fn() -> isize),
                 errno: host!("_errno"), doserrno: host!("__doserrno"),
             })
         }).as_ref()
     }
 
-    fn book<T>(f: impl FnOnce(&mut Ledger) -> T) -> T {
-        let error = unsafe { GetLastError() };
+    fn preserve<T>(f: impl FnOnce(bool) -> T) -> T {
+        let errors = commitment::Errors::capture();
         let a = api().expect("registered UCRT provider");
         // The actual CRT's thread-local error locations, not a Rust or
         // another CRT's errno. No heap call occurs inside the ledger lock.
@@ -595,16 +660,42 @@ mod crt {
         let doserrno = unsafe { (a.doserrno)() };
         let e = (!errno.is_null()).then(|| unsafe { errno.read() });
         let d = (!doserrno.is_null()).then(|| unsafe { doserrno.read() });
-        let result = book_on(BOOK.get_or_init(|| Mutex::new(Ledger::default())), |l| {
-            if e.is_none() || d.is_none() { l.invalid = true; }
-            f(l)
-        });
+        let result = f(e.is_some() && d.is_some());
         unsafe {
             if let Some(e) = e { errno.write(e); }
             if let Some(d) = d { doserrno.write(d); }
-            SetLastError(error);
         }
+        errors.restore();
         result
+    }
+
+    fn book<T>(f: impl FnOnce(&mut Ledger) -> T) -> T {
+        preserve(|error_locations_valid| {
+            book_on(BOOK.get_or_init(|| Mutex::new(Ledger::default())), |l| {
+                if !error_locations_valid { l.invalid = true; }
+                f(l)
+            })
+        })
+    }
+
+    fn shared_begin(family: usize, op: Op) -> Option<shared::Ticket> {
+        if family != NORMAL { return None; }
+        preserve(|valid| {
+            // _get_heap_handle identifies the actual UCRT heap, never
+            // assume every CRT/provider uses the default process heap.
+            if !valid { return None; }
+            let a = api()?;
+            let handle = unsafe { (a.heap_handle?)() } as usize;
+            shared::begin(handle, 0, op)
+        })
+    }
+
+    fn shared_finish(ticket: Option<shared::Ticket>, success: bool, ptr: P, bytes: Option<usize>) {
+        if ticket.is_none() { return; }
+        preserve(|valid| {
+            if valid { shared::finish(ticket, success, ptr as usize, bytes); }
+            else { shared::cancel(ticket); }
+        });
     }
 
     fn allocate(family: usize, bytes: Option<usize>, make: impl FnOnce() -> P) -> P {
@@ -613,10 +704,12 @@ mod crt {
 
     fn allocate_measured(family: usize, make: impl FnOnce() -> P, measure: impl FnOnce(P) -> Option<usize>) -> P {
         let ticket = book(|l| l.begin(family, 0, Op::Alloc));
+        let shared = shared_begin(family, Op::Alloc);
         let ptr = make();
         victory_gpu::note_host_commit_changed();
+        let bytes = if ptr.is_null() { None } else { preserve(|_| measure(ptr)) };
+        shared_finish(shared, !ptr.is_null(), ptr, bytes);
         if let Some(ticket) = ticket {
-            let bytes = if ptr.is_null() { None } else { measure(ptr) };
             book(|l| {
                 if !ptr.is_null() && bytes.is_none() { l.invalid = true; }
                 l.finish(ticket, !ptr.is_null(), ptr as usize, bytes.unwrap_or(0));
@@ -635,8 +728,10 @@ mod crt {
         let releases = frees_zero && bytes == Some(0);
         let op = if releases { Op::Free(old as usize) } else { Op::Realloc(old as usize) };
         let ticket = book(|l| l.begin(family, 0, op));
+        let shared = shared_begin(family, op);
         let ptr = make();
         victory_gpu::note_host_commit_changed();
+        shared_finish(shared, releases || !ptr.is_null(), ptr, bytes);
         if let Some(ticket) = ticket {
             book(|l| {
                 if (releases && !ptr.is_null()) || (!ptr.is_null() && bytes.is_none()) {
@@ -653,8 +748,10 @@ mod crt {
         let ticket = if ptr.is_null() { None } else {
             book(|l| l.begin(family, 0, Op::Free(ptr as usize)))
         };
+        let shared = if ptr.is_null() { None } else { shared_begin(family, Op::Free(ptr as usize)) };
         free();
         if !ptr.is_null() { victory_gpu::note_host_commit_changed(); }
+        shared_finish(shared, true, std::ptr::null_mut(), None);
         if let Some(ticket) = ticket {
             book(|l| l.finish(ticket, true, 0, 0));
         }
@@ -697,6 +794,18 @@ mod crt {
     }
     extern "C" fn free(ptr: P) {
         release(NORMAL, ptr, || unsafe { (api().unwrap().free)(ptr) });
+    }
+    extern "C" fn malloc_base(bytes: usize) -> P {
+        allocate(NORMAL, Some(bytes), || unsafe { (api().unwrap().malloc_base.unwrap())(bytes) })
+    }
+    extern "C" fn calloc_base(n: usize, bytes: usize) -> P {
+        allocate(NORMAL, n.checked_mul(bytes), || unsafe { (api().unwrap().calloc_base.unwrap())(n, bytes) })
+    }
+    extern "C" fn realloc_base(old: P, bytes: usize) -> P {
+        resize(NORMAL, old, Some(bytes), true, || unsafe { (api().unwrap().realloc_base.unwrap())(old, bytes) })
+    }
+    extern "C" fn free_base(ptr: P) {
+        release(NORMAL, ptr, || unsafe { (api().unwrap().free_base.unwrap())(ptr) });
     }
     extern "C" fn strdup(source: *const i8) -> P {
         allocate_measured(NORMAL, || unsafe { (api().unwrap().strdup.unwrap())(source) }, |ptr| {
@@ -757,7 +866,41 @@ mod crt {
         ];
         if api.strdup.is_some() { exports.push(export!("_strdup", strdup)); }
         if api.wcsdup.is_some() { exports.push(export!("_wcsdup", wcsdup)); }
+        if api.malloc_base.is_some() { exports.push(export!("_malloc_base", malloc_base)); }
+        if api.calloc_base.is_some() { exports.push(export!("_calloc_base", calloc_base)); }
+        if api.realloc_base.is_some() { exports.push(export!("_realloc_base", realloc_base)); }
+        if api.free_base.is_some() { exports.push(export!("_free_base", free_base)); }
         Some(exports)
+    }
+
+    #[test]
+    fn cpu_b150_actual_ucrt_base_imports_share_normal_ownership_and_errors() {
+        let a = api().unwrap();
+        assert!(a.calloc_base.is_some() && a.free_base.is_some());
+        let exports = exports().unwrap();
+        assert!(exports.iter().any(|e| e.name == "_calloc_base"));
+        assert!(exports.iter().any(|e| e.name == "_free_base"));
+        let before = sample().unwrap();
+        let shared_before = shared::sample().unwrap();
+        let p = calloc_base(2, 1 << 20);
+        assert!(!p.is_null());
+        assert!(unsafe { std::slice::from_raw_parts(p.cast::<u8>(), 256) }.iter().all(|&x| x == 0));
+        assert_eq!(sample().unwrap().logical_bytes, before.logical_bytes + (2 << 20));
+        let observed = shared::sample().unwrap();
+        if unsafe { (a.heap_handle.unwrap())() } as usize == shared::process_heap().unwrap() {
+            assert_eq!(observed.candidates, shared_before.candidates + 1);
+            assert_eq!(observed.measured, shared_before.measured + 1);
+        }
+        free(p);
+        assert_eq!(sample().unwrap(), before);
+        assert_eq!(shared::sample().unwrap(), shared_before);
+        let p = malloc(128);
+        assert!(!p.is_null());
+        unsafe { (a.errno)().write(42); (a.doserrno)().write(43); SetLastError(44); }
+        free_base(p);
+        assert_eq!(unsafe { (a.errno)().read() }, 42);
+        assert_eq!(unsafe { (a.doserrno)().read() }, 43);
+        assert_eq!(sample().unwrap(), before);
     }
 
     #[test]

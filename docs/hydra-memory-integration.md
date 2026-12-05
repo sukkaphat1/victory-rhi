@@ -422,3 +422,71 @@ established from this observation boundary. The existing guest-facing
 budget and DXGI/OS pressure authority remain unchanged. See Microsoft
 HeapLock, HeapWalk, PROCESS_HEAP_ENTRY and HeapSetInformation API
 contracts for the enumeration and serialization constraints.
+
+B150 verifies actual import coverage instead of extrapolating from
+available Windows APIs. A read-only PE32+ import-directory scan of the
+local title executable (SHA256
+e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993,
+120181760 bytes) enumerated 68 normal descriptors and 587 entries, with
+no delay-import directory. Its memory imports include XMemAlloc,
+XMemAllocDefault, XMemFree, XMemFreeDefault, XMemAllocatePhysicalPages,
+XMemFreePhysicalPages, XMemVirtualAlloc, native VirtualAlloc/VirtualFree,
+UCRT calloc/free/malloc/realloc, LocalFree and CoTaskMemFree. The retained
+Codex_Analysis/binary_dependencies.csv and cross-checked per-library
+PE import evidence establish XCurl's _calloc_base/_free_base and
+GetProcessHeap/HeapAlloc/HeapReAlloc/HeapFree, vccorlib140 and vcomp140's
+GetProcessHeap/HeapAlloc/HeapFree, and ordinary UCRT allocation imports
+across other middleware. The main executable also imports dynamic
+loader functions, so these are static import observations, not proof
+of executed calls or complete runtime coverage. The normal HLE
+registry resolves the matching API-set imports before host fallback.
+The new optional UCRT base exports resolve their actual System32
+provider and use the existing normal CRT ownership ledger. No allocator
+is substituted, and missing exports retain the original fallback.
+
+The process heap is shared with the runtime, UCRT, and middleware.
+GetProcessHeap and the actual UCRT _get_heap_handle establish its
+identity, not guest ownership of the entire heap. On a successful
+observed native or normal UCRT allocation/reallocation, the shared
+ledger may prove an independently backed large allocation before the
+result is published. XMemAllocDefault's existing Rust allocator is
+also observed at its exact raw pointer; the returned aligned user
+pointer is never substituted for a heap entry. XMemFreeDefault removes
+the matching raw candidate before deallocation. The same shared
+ledger handles both Win32/Rtl and CRT base/normal observations,
+including release and failed reallocation; numeric-address reuse or
+overlap cannot introduce a duplicate charge.
+
+A complete bounded HeapLock/HeapWalk enumeration proves an exact busy
+entry with a unique region index and no ordinary region header or
+other entry in its private reservation. VirtualQuery determines the
+actual committed extent, including allocator overhead. Shared ordinary
+segments and ambiguous interior pointers are excluded. No Rust
+allocation or ledger lock is held within the native heap lock.
+Observed concurrent mutations invalidate a proof before publication.
+The work bound is eight walks per reporting epoch, 1 MiB minimum
+candidate request, 1024 tracked candidates, and bounded native
+enumeration; these are observation bounds, not a definition of native
+large blocks. An unproved candidate cannot acquire a charge later
+merely because its address is reused. A vanished or changed extent
+permanently loses its proof; compaction or heap-information mutations
+clear existing proofs. Samples reject any overlap with standalone
+heaps or the tracked private VM ledger. Native Win32/NT/CRT error
+state remains preserved. OS commitment generation/refusal handling
+remains the admission authority; no shared-heap subtotal is added to
+guest-visible usage or used to subtract from OS headroom.
+
+Relevant native contracts: Microsoft HeapAlloc, HeapLock, HeapWalk,
+PROCESS_HEAP_ENTRY and _get_heap_handle documentation. Rechecked
+pinned Hydra 60d36c72792e60643b6905947444af4ea98c0c58 (GPLv3 root,
+GPL-3.0-or-later workspace); its logical XMem allocation request
+counter still is not a complete physical commitment ledger.
+Remaining exclusions include ordinary shared segments, aligned CRT
+interior pointers, unobserved allocator internals and dynamic calls,
+other shared providers, unsupported heap implementations, and
+unobserved same-address/same-extent reuse. ApuCreateHeap in the main
+import table is the HLE audio device-address heap initializer, not a
+native allocation of its requested capacity; audio blocks allocated
+separately by the APU allocator are not claimed here. The separate
+shared_heap_commitment log reports candidate and measured counts,
+not a complete title budget or physical residency.
