@@ -2078,7 +2078,8 @@ fn claim_copy(resource: This, copy: Arc<HostTexture>, first: u32, there: u64, ma
     let job = Arc::new(Job { staging, copy: copy.clone(), resource: resource as usize, _resource: resource_pin, charge, asked: std::time::Instant::now(), then: Mutex::new(Callbacks::Pending(Vec::new())) });
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        if DISABLED.load(Acquire) || job.copy.ahead.load(Acquire) != PENDING || !current() {
+        if DISABLED.load(Acquire) || job.copy.ahead.load(Acquire) != PENDING || !current()
+            || way.try_reserve(1).is_err() {
             BYTES.fetch_sub(charge, AcqRel);
             refuse(&job.copy.ahead);
             return turned_down();
@@ -2092,9 +2093,10 @@ fn claim_copy(resource: This, copy: Arc<HostTexture>, first: u32, there: u64, ma
 /// Sends a job of [`take`] on its way.
 pub(crate) fn send(job: &Arc<Job>) {
     let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
-    if DISABLED.load(Acquire) || job.copy.ahead.load(Acquire) != PENDING {
+    if DISABLED.load(Acquire) || job.copy.ahead.load(Acquire) != PENDING
+        || queue.try_reserve(1).is_err() {
         drop(queue);
-        reject(std::slice::from_ref(&job));
+        reject(std::slice::from_ref(job));
     } else {
         queue.push_back(job.clone());
         QUEUE.1.notify_one();

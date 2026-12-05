@@ -9,8 +9,10 @@
 
 use super::{
     Mode, Site, shadow,
-    tramp::{self, Jump, ShadowSite},
+    tramp::{Jump, ShadowSite},
 };
+#[cfg(test)]
+use super::tramp;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 const REMAP_CPU: usize = 0x9E1_DAC0;

@@ -315,7 +315,7 @@ pub(crate) fn instrument(source: &[*const (); 160], table: u16) -> *const *const
             out.push(target);
             continue;
         }
-        let bytes = assemble(u32::from(id(table, i)), note as usize, target as usize);
+        let bytes = assemble(u32::from(id(table, i)), note as *const () as usize, target as usize);
         // SAFETY: inside the region: slot `i` owns `STUB` bytes.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), code.add(i * STUB), bytes.len()) };
         out.push(code.wrapping_add(i * STUB).cast());

@@ -91,8 +91,8 @@ configurations, compiles the four library test executables with
 `scripts/memory_cpu_allowlist.json`, and executes only that explicit
 selection, in small groups with one test thread. It also runs the
 synthetic benchmark parser regressions. All cargo commands are locked
-and offline. The B144 manifest contains 437 selected Rust tests and
-the parser has 16 tests. The native GPU suite requires separate validation.
+and offline. B146 validated 449 selected Rust tests and 17 parser tests.
+The native GPU suite requires separate validation.
 Do not broaden the selection by substring, module prefix or blanket
 test execution. Any new test must be reviewed for indirect native GPU
 initialization before adding it to the manifest.
@@ -167,3 +167,24 @@ thread, not a reported replacement success. Contradictory queue counts are
 terminal invariant failures rather than silent lost submissions. The actual
 present/queue/callback and original-versus-replacement equivalence contracts
 still require separately authorized native validation.
+
+## B146 shared pressure and retirement
+
+Actual Windows system commitment-limit failures now feed the existing
+upload refusal cooldown, without rewriting the guest working-set budget.
+A fresh bounded OS sample is required for speculative admission. The
+ordinary ahead-copy worker reserves batch and quarantine ownership before
+submission, uses bounded stack collection for exact landed fences, and
+retires retained charges only after native completion. A removed device
+or unproved signal does not grant a completion. Queued cancellation
+transfers the existing queue without allocating a second collection.
+
+Late ordinary recovery of a sole sparse generation can be finalized at
+the ordinary lookup or by the bounded periodic sweep, independent of
+whether the texture is hot or accessed again. Both paths use the same
+generation, alias, completed-initialization and old-owner exclusion
+requirements. The replacement is retained intact; no memory credit is
+asserted merely because retirement was requested. This path remains
+behind the existing closed single-native admission gate. Native sparse
+sampling, original ring relocation, strict all-busy progress, and
+physical performance and image equivalence remain open.
