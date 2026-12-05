@@ -356,7 +356,7 @@ pub(super) struct Own {
 const RUNS_AT_A_TIME: usize = 4096;
 
 /// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
     pass(host)?;
     take_inner(host, dirty, true)
 }
@@ -364,7 +364,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
 /// If a private CPU mirror has no persistent GPU-visible source, a
 /// failed scatter/snapshot allocation may still use one compact exact
 /// copy-only upload. Do not need the scatter pipeline or round to 8 MiB.
-pub(super) fn take_direct(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+pub(super) fn take_direct(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
     // Do not turn a failed scatter allocation into unbounded command recording.
     if dirty.iter().try_fold(0usize, |n, (_, ranges)| n.checked_add(ranges.len()))? > 32768 {
         return None;
@@ -408,7 +408,7 @@ fn cpu_b99_copy_only_snapshot_preserves_exact_dirty_ranges_without_scatter() {
     assert!(snapshot_layout(&[(0,4)], &mut overflow, false).is_none());
 }
 
-fn take_inner(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)], scatter: bool) -> Option<Own> {
+fn take_inner(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)], scatter: bool) -> Option<Own> {
     let began = std::time::Instant::now();
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
@@ -491,7 +491,7 @@ impl Own {
         &self,
         host: &Host,
         list: &ID3D12GraphicsCommandList,
-        dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+        dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
         looked: impl Fn(&Shadow) -> bool,
     ) {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;

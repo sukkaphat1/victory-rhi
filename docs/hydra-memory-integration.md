@@ -809,3 +809,17 @@ No changed protection range, stale source allowance or new copyback
 mapping-lifetime proof. CPU regression compares actual range outputs
 with the former per-piece algorithm including adjacency, overlap,
 clipping, full protection and scratch reuse.
+
+### B166: share exact dirty-send range ownership
+
+Reviewed Hydra's actual DirtyRanges, SentRuns::note_joined, card_dirty
+and joined in shadow.rs at verified public main revision
+60d36c72792e60643b6905947444af4ea98c0c58, GPL-3.0-or-later.
+Adapt immutable shared range ownership across ordinary sends, private
+mirror snapshot sends and relay history; same-number merges preserve
+prior owners, recycle an exclusively held vector when possible, and
+coalesce in place without a second range allocation. All send variants
+consume the same sorted exact ranges, existing upload lifetime/pins and
+queue order remain. No new CPU mirror or GPU source data is retained.
+CPU regression proves identical allocation for joining, shared Arc
+identity, independent older snapshot and exact later-send filtering.

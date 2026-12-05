@@ -1600,22 +1600,33 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
 
 /// What went up, by send: its number, and the offsets, in order and joined
 /// (a refresh sends thousands of runs of a few words).
+/// Immutable metadata shared by the send and its relay history. Neither
+/// owner may mutate a range while the other is recording or landing.
+pub(crate) type DirtyRanges = Arc<Vec<(usize, usize)>>;
+
 #[derive(Default)]
-struct SentRuns(Vec<(u64, Vec<(usize, usize)>)>);
+struct SentRuns(Vec<(u64, DirtyRanges)>);
 
 impl SentRuns {
     #[cfg(test)]
     fn note(&mut self, number: u64, ranges: Vec<(usize, usize)>) {
-        self.note_joined(number, joined(ranges));
+        self.note_joined(number, Arc::new(joined(ranges)));
     }
 
     /// `ranges` are in order and joined.
-    fn note_joined(&mut self, number: u64, ranges: Vec<(usize, usize)>) {
+    fn note_joined(&mut self, number: u64, ranges: DirtyRanges) {
         if ranges.is_empty() {
             return;
         }
         match self.0.iter_mut().find(|s| s.0 == number) {
-            Some((_, all)) => *all = joined([std::mem::take(all), ranges].concat()),
+            Some((_, all)) => {
+                // Build a distinct union; earlier consumers retain the
+                // exact original snapshot, even for the same send.
+                let old = std::mem::take(all);
+                let mut merged = Arc::try_unwrap(old).unwrap_or_else(|old| (*old).clone());
+                merged.extend_from_slice(&ranges);
+                *all = Arc::new(joined(merged));
+            }
             None => self.0.push((number, ranges)),
         }
     }
@@ -1654,8 +1665,8 @@ impl SentRuns {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
-pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
-    let mut out: Vec<(Arc<Shadow>, Vec<(usize, usize)>)> = Vec::new();
+pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
+    let mut out: Vec<(Arc<Shadow>, DirtyRanges)> = Vec::new();
     let mut touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
     touched.sort_unstable_by_key(|weak| weak.as_ptr() as usize);
     touched.dedup_by(|a, b| a.ptr_eq(b));
@@ -1670,16 +1681,15 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
+                let ranges = Arc::new(joined(std::mem::take(&mut *dirty)));
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
                     sent.note_joined(sent_as, ranges.clone());
                 }
                 ranges
-            })
-            .unwrap_or_default();
-        if !ranges.is_empty() {
+            });
+        if let Some(ranges) = ranges && !ranges.is_empty() {
             out.push((shadow, ranges));
         }
     }
@@ -1788,15 +1798,48 @@ pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
 fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     // (The sort that finds what is in order already: they come as a few
     // stretches of tens of thousands in order, put behind one another.)
-    ranges.sort();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    if ranges.len() < 2 { return ranges; }
+    if !ranges.is_sorted() { ranges.sort_unstable(); }
+    let mut kept = 0;
+    for i in 1..ranges.len() {
+        let (from, to) = ranges[i];
+        if from <= ranges[kept].1 {
+            ranges[kept].1 = ranges[kept].1.max(to);
+        } else {
+            kept += 1;
+            ranges[kept] = (from, to);
         }
     }
-    out
+    ranges.truncate(kept + 1);
+    ranges
+}
+
+#[test]
+fn cpu_b166_dirty_send_shares_immutable_ranges_and_retains_exact_history() {
+    let mut raw = vec![(90, 120), (4, 16), (10, 20), (20, 24), (80, 90)];
+    let allocation = raw.as_ptr();
+    let ranges = Arc::new(joined(std::mem::take(&mut raw)));
+    assert_eq!(ranges.as_ptr(), allocation);
+    assert_eq!(&**ranges, &[(4, 24), (80, 120)]);
+    let mut sent = SentRuns::default();
+    sent.note_joined(10, ranges.clone());
+    assert!(Arc::ptr_eq(&sent.0[0].1, &ranges));
+    sent.note_joined(10, Arc::new(vec![(0, 8), (40, 48), (116, 140)]));
+    assert_eq!(&**ranges, &[(4, 24), (80, 120)]);
+    assert_eq!(&*sent.0[0].1, &[(0, 24), (40, 48), (80, 140)]);
+    let later = Arc::new(vec![(25, 30)]);
+    sent.note_joined(12, later.clone());
+    let mut found = Vec::new();
+    sent.near(9, 20, 81, &mut found);
+    assert_eq!(found, [(0, 24), (40, 48), (80, 140), (25, 30)]);
+    sent.forget(10);
+    assert_eq!(Arc::strong_count(&ranges), 1);
+    assert!(Arc::ptr_eq(&sent.0[0].1, &later));
+    found.clear();
+    sent.near(10, 0, 200, &mut found);
+    assert_eq!(found, [(25, 30)]);
+    sent.forget(12);
+    assert_eq!(Arc::strong_count(&later), 1);
 }
 
 /// Runs of pieces to hash again (`Host::card_before`), those that overlap
