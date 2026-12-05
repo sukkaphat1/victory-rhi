@@ -408,6 +408,161 @@ fn capture_private_range(staging: &Staging, requested: u32)
     })
 }
 
+/// Read only the selected canonical source blocks into the existing
+/// logical-addressed scratch. Clear the other bytes so a detile can
+/// never consume stale scratch from another texture. The same block
+/// geometry supplies both the bytes and their per-level proof.
+fn capture_restore_blocks(layout: &victory_formats::texture::Layout,
+    coverage: u32, judgement: [u64; 2], scratch: &mut [u8],
+    mut read: impl FnMut(usize, &mut [u8]) -> Option<()>)
+    -> Option<Box<[super::Digest; 16]>> {
+    if scratch.len() as u64 != layout.size { return None; }
+    scratch.fill(0);
+    private_level_blocks(layout, coverage, judgement, |start, end| {
+        let block = scratch.get_mut(start..end)?;
+        read(start, block)?;
+        Some(super::digest(block))
+    })
+}
+
+fn selected_levels_match(coverage: u32, expected: &[super::Digest; 16],
+    actual: &[super::Digest; 16]) -> bool {
+    coverage != 0 && coverage & !0xffff == 0
+        && expected.iter().zip(actual.iter()).enumerate().all(|(mip, (a, b))|
+            coverage & (1 << mip) == 0 || a == b)
+}
+
+enum RetainedRestore<R> {
+    Ready(R),
+    Changed,
+}
+
+/// Reconstruct a mapped union from fresh bytes matching its retained
+/// full-source lineage. The historical full digest remains valid for
+/// those bytes; it must not be replaced by a hash of zero-filled gaps.
+/// Changed selected blocks require the original full capture. An
+/// unreadable selected block is a refusal, not a speculative fallback.
+fn capture_restore_source<R>(staging: &Staging, permit: &crate::tiles::RestorePermit,
+    all: u32, accept: impl FnOnce(&[u8], super::Digest, Option<Box<[super::Digest; 16]>>, bool) -> Option<R>)
+    -> Option<R> {
+    let coverage = permit.coverage();
+    if coverage == 0 || coverage & !all != 0 { return None; }
+    let mut accept = Some(accept);
+    if coverage != all && let Some((digest, expected)) = permit.retained_source() {
+        let selected = super::with_reserved_read(staging.read, |scratch| {
+            let actual = {
+                let _mapped = crate::watch::title_memory_reading();
+                capture_restore_blocks(&staging.layout, coverage, staging.judgement(), scratch,
+                    |offset, out| {
+                        let address = (staging.memory as usize).checked_add(offset)?;
+                        address.checked_add(out.len())?;
+                        let address = address as *const u8;
+                        if !super::committed(address, out.len()) { return None; }
+                        crate::host::read_into(address, out).then_some(())
+                    })?
+            };
+            if !selected_levels_match(coverage, expected, &actual) {
+                return Some(RetainedRestore::Changed);
+            }
+            accept.take()?(scratch, digest, Some(Box::new(*expected)), true)
+                .map(RetainedRestore::Ready)
+        })?;
+        match selected {
+            RetainedRestore::Ready(result) => return Some(result),
+            RetainedRestore::Changed => {}
+        }
+    }
+    staging.capture_initial(all, |read, digest| {
+        let levels = private_source_levels(&staging.layout, read);
+        accept.take()?(read, digest, levels, false)
+    })
+}
+
+#[test]
+fn cpu_b157_retained_restore_capture_detiles_exact_union_without_unmapped_reads() {
+    use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    for element_bytes in [8, 16] {
+        let layout = Layout::new(&Desc { dimension: Dimension::Tex2d,
+            width: 1024, height: 1024, depth: 4, mips: 10, element_bytes,
+            block: 4, samples: 1, swizzle: Swizzle::SW_64KB_S }).unwrap();
+        let tail = layout.first_tail_mip as usize;
+        assert!(tail > 1 && tail < 10);
+        let all = super::mip_mask(layout.mips.len()).unwrap();
+        let coverage = (1 << 1) | (all & !((1 << tail) - 1));
+        let mut original = vec![0; layout.size as usize];
+        let mut footprints = Vec::new();
+        let mut rows = Vec::new();
+        let mut row_bytes = Vec::new();
+        for (sub, shape) in layout.mips.iter().cycle().take(40).enumerate() {
+            let row = shape.width as usize * element_bytes as usize;
+            let linear = vec![sub as u8 + 1; row * shape.height as usize];
+            layout.tile(&mut original, (sub % 10) as u32, (sub / 10) as u32,
+                &linear, row, linear.len()).unwrap();
+            footprints.push(D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Width: (layout.desc.width >> (sub % 10)).max(1),
+                    Height: (layout.desc.height >> (sub % 10)).max(1),
+                    Depth: 1, RowPitch: row.next_multiple_of(256) as u32,
+                    ..Default::default()
+                },
+            });
+            rows.push(shape.height);
+            row_bytes.push(row as u64);
+        }
+        let old_levels = private_source_levels(&layout, &original).unwrap();
+        let plan = super::PrivateMipUpload::new(10, 4, coverage,
+            &footprints, &rows, &row_bytes).unwrap();
+        let mut expected = vec![0; plan.bytes as usize];
+        plan.detile(&layout, &original, &mut expected).unwrap();
+        let mut current = original.clone();
+        let unmapped = layout.mips[0].offset as usize;
+        let slice_bytes = layout.slice_size as usize;
+        current[unmapped] ^= 0xff;
+        assert_ne!(super::digest(&current), super::digest(&original));
+        let mut scratch = vec![0xff; original.len()];
+        let capture = |source: &[u8], scratch: &mut [u8], missing: Option<usize>| {
+            let mut reads = 0;
+            let mut read_bytes = 0;
+            let levels = capture_restore_blocks(&layout, coverage, [0, u64::MAX], scratch,
+                |start, out| {
+                    let slice = start / slice_bytes;
+                    // No standard mip zero read, and the shared tail
+                    // is captured once per slice.
+                    assert!(start + out.len() <= slice * slice_bytes + unmapped);
+                    if missing == Some(slice) { return None; }
+                    reads += 1;
+                    read_bytes += out.len();
+                    out.copy_from_slice(&source[start..start + out.len()]);
+                    Some(())
+                });
+            if levels.is_some() {
+                assert_eq!(reads, 8);
+                assert!(read_bytes < source.len());
+            }
+            levels
+        };
+        let actual = capture(&current, &mut scratch, None).unwrap();
+        assert!(selected_levels_match(coverage, &old_levels, &actual));
+        assert_eq!(scratch[unmapped], 0);
+        let mut restored = vec![0xff; plan.bytes as usize];
+        plan.detile(&layout, &scratch, &mut restored).unwrap();
+        assert_eq!(restored, expected);
+        assert!(capture(&current, &mut scratch, Some(3)).is_none());
+        // A changed retained standard mip or packed-tail block cannot
+        // reuse the historical full-source lineage.
+        let mapped = 3 * slice_bytes + layout.mips[1].offset as usize;
+        current[mapped] ^= 0x55;
+        let actual = capture(&current, &mut scratch, None).unwrap();
+        assert!(!selected_levels_match(coverage, &old_levels, &actual));
+        current[mapped] ^= 0x55;
+        current[2 * slice_bytes] ^= 0x55;
+        let actual = capture(&current, &mut scratch, None).unwrap();
+        assert!(!selected_levels_match(coverage, &old_levels, &actual));
+        assert!(capture_restore_blocks(&layout, coverage, [2, u64::MAX],
+            &mut scratch, |_, _| unreachable!()).is_none());
+    }
+}
+
 /// An issued restore has a frozen full source snapshot, but its native
 /// proof covers only the mapped union. Revalidate exactly that union
 /// before reporting background completion. Unmapped source changes are
@@ -419,8 +574,7 @@ fn restore_source_matches(coverage: u32, all: u32, digest: super::Digest,
     if coverage == 0 || all & !0xffff != 0 || coverage & !all != 0 { return false; }
     match levels {
         Some(expected) => capture_levels(coverage).is_some_and(|actual|
-            expected.iter().zip(actual.iter()).enumerate().all(|(mip, (a, b))|
-                coverage & (1 << mip) == 0 || a == b)),
+            selected_levels_match(coverage, expected, &actual)),
         None => capture_full() == Some(digest),
     }
 }
@@ -1406,17 +1560,18 @@ impl InPlaceRestore {
         let host = crate::host::host_made()?;
         let staging = copy.sparse_source.as_ref()?;
         let all = copy.tiled.as_ref()?.every_level();
-        if staging.serial != copy.serial || !staging.initial_source_current(resource)
+        if staging.serial != copy.serial || !staging.on_demand || staging.buffer.is_some()
+            || !staging.initial_source_current(resource)
             || staging.read as u64 > INITIAL_LIMIT { return None; }
-        let (source, digest, levels, copied, plan, charge) = staging.capture_initial(all, |read, digest| {
+        let (source, digest, levels, copied, plan, charge, retained) =
+            capture_restore_source(staging, &permit, all, |read, digest, levels, retained| {
             if recovery.is_some_and(|owner| !owner.still_admitted()) { return None; }
-            let levels = private_source_levels(&staging.layout, read);
             let copied = permit.copy_mask(digest, levels.as_deref());
             if copied == 0 {
                 // Source-only change (e.g. a nonresident finer mip) or
                 // redundant request. Preserve the completed native proof,
                 // but independently revalidate the exact backing below.
-                return Some((None, digest, levels, 0, None, None));
+                return Some((None, digest, levels, 0, None, None, retained));
             }
             let plan = staging.private_mip_upload(copied)?;
             let bytes = permit.extra_bytes().checked_add(plan.bytes)?;
@@ -1450,10 +1605,13 @@ impl InPlaceRestore {
             if data.is_null() || !plan.source_base_valid(base, unsafe { buffer.GetDesc() }.Width) { return None; }
             let dest = unsafe { std::slice::from_raw_parts_mut(data, usize::try_from(plan.bytes).ok()?) };
             plan.detile(&staging.layout, read, dest)?;
-            Some((Some((piece, buffer, base)), digest, levels, copied, Some(plan), Some(charge)))
+            Some((Some((piece, buffer, base)), digest, levels, copied, Some(plan), Some(charge), retained))
         })?;
         if copied == 0 {
-            if !copy.host_written.load(Acquire) && staging.initial_source_current(resource)
+            // The selected capture matched the existing historical
+            // lineage exactly. There is no metadata or native mutation
+            // to publish; mandatory readers independently check source.
+            if !retained && !copy.host_written.load(Acquire) && staging.initial_source_current(resource)
                 && staging.capture_initial(all, |_, digest| Some(digest)) == Some(digest)
                 && staging.initial_source_current(resource) {
                 permit.finish_unchanged(digest, levels);

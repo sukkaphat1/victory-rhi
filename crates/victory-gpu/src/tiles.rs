@@ -2567,6 +2567,14 @@ impl RestorePermit {
         self.changes_mapping() || digest != self.prior_digest
     }
 
+    /// The prior full-source capture is historical evidence, not a
+    /// statement that every guest mip is still current. A restore may
+    /// reuse this lineage only after freshly capturing and matching
+    /// every block in the new mapped union, including newly mapped mips.
+    pub(crate) fn retained_source(&self) -> Option<(crate::texture::Digest, &[crate::texture::Digest; 16])> {
+        Some((self.prior_digest, self.prior_levels.as_deref()?))
+    }
+
     /// Remapping still reinitializes the entire union. With unchanged
     /// mapping, completed and unchanged source groups can stay resident.
     pub(crate) fn copy_mask(&self, digest: crate::texture::Digest,
