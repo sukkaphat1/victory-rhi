@@ -8225,6 +8225,24 @@ fn collect_span_rewrites<S: Copy, T>(
     (expected == &found).then_some(planned)
 }
 
+/// Every retained sparse owner must be represented in a sealed physical
+/// slot, and every sparse slot must belong to this recording. Copied
+/// descriptors may share an owner but not the same physical slot.
+fn sealed_sparse_slots_match(
+    expected: &std::collections::HashSet<usize>,
+    slots: impl IntoIterator<Item = (u64, u32, usize)>,
+) -> bool {
+    let mut found = std::collections::HashSet::new();
+    let mut physical = std::collections::HashSet::new();
+    if found.try_reserve(expected.len()).is_err() { return false; }
+    for (heap, index, pin) in slots {
+        if !expected.contains(&pin) || physical.try_reserve(1).is_err()
+            || !physical.insert((heap, index)) { return false; }
+        found.insert(pin);
+    }
+    &found == expected
+}
+
 /// Discovery must succeed for every span, and required ordinary staging
 /// must be acquired once, before any slot of the private recording changes.
 fn apply_prepared_span_rewrites<S, T>(
@@ -10326,29 +10344,47 @@ impl HostList {
     }
 
     fn pending_private_ready(&self) -> bool {
-        let (spans, expected) = {
+        let (spans, expected, pairs) = {
             let deferred = self.deferred();
-            let pins = deferred.sparse_descriptor_pins.values()
-                .filter(|pin| pin.single_native()).cloned().collect::<Vec<_>>();
-            (deferred.private_spans.clone(), pins)
+            if deferred.sparse_descriptor_pins.iter().any(|(&key, pin)|
+                key != Arc::as_ptr(pin) as usize || !deferred.descriptor_pins.contains_key(&key)
+                    || pin.pending()) { return false; }
+            let pins = deferred.sparse_descriptor_pins.values().cloned().collect::<Vec<_>>();
+            (deferred.private_spans.clone(), pins, deferred.sparse_fallback_states.clone())
         };
-        // No private table may execute a pending slot which lacks its
-        // exact recorded demand owner (including after a fallback rewrite).
-        if expected.iter().any(|pin| pin.pending()) { return false; }
+        let keys = expected.iter().map(|pin| Arc::as_ptr(pin) as usize).collect();
+        let mut observed = Vec::new();
         for span in spans {
             let Some(Some(pins)) = crate::descriptor::with_heap(span.heap, |heap| {
                 let host = heap.host()?;
                 if host.id() != span.heap_id { return None; }
-                host.pending_pins_in_span(span.first, span.count, span.version)
+                host.sparse_slots_in_span(span.first, span.count, span.version)
             }) else { return false; };
-            if !pins.is_empty() { return false; }
+            if observed.try_reserve(pins.len()).is_err() { return false; }
+            observed.extend(pins.iter().map(|(index, pin)| (span.heap_id, *index, Arc::as_ptr(pin) as usize)));
         }
+        if !sealed_sparse_slots_match(&keys, observed) { return false; }
         let mut groups = std::collections::BTreeMap::<u64, Vec<_>>::new();
         for pin in expected {
             groups.entry(pin.serial()).or_default().push(pin);
         }
-        groups.iter().all(|(&serial, pins)| self.can_release_sparse_descriptor_pins(serial)
-            && crate::descriptor::host::TextureDescriptorPin::source_group_current(pins))
+        // Both paired and single-native readers must retain current source
+        // proof through the last pre-send boundary. Paired fallback owners
+        // also have to remain exact and free of intervening native writes.
+        groups.iter().all(|(&serial, pins)| {
+            let pair = pairs.get(&serial);
+            let paired = if pins[0].single_native() {
+                pair.is_none()
+            } else {
+                pair.is_some_and(|pair| pair.resource == pins[0].resource() as usize
+                    && crate::resource::is_current_copy(pair.resource as crate::object::This, &pair.copy)
+                    && !pair.copy.host_written.load(Ordering::Acquire)
+                    && pair.copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                    && self.ordinary_fallback_read_state(pair).is_some())
+            };
+            paired && self.can_release_sparse_descriptor_pins(serial)
+                && crate::descriptor::host::TextureDescriptorPin::source_group_current(pins)
+        })
     }
 
     fn prelude_uploads(&self, batch: &mut Batch, snapshots: &mut crate::texture::SnapshotPlan,

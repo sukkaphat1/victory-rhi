@@ -257,6 +257,12 @@
             |span| (span == 1).then_some(vec![101, 102]), |pin| *pin).is_none());
         assert!(super::collect_span_rewrites(&[1], &expected,
             |_| Some(vec![101, 102, 103]), |pin| *pin).is_none());
+        assert!(super::sealed_sparse_slots_match(&expected, [(1, 3, 101), (1, 4, 102), (2, 3, 101)]));
+        assert!(!super::sealed_sparse_slots_match(&expected, [(1, 3, 101)]));
+        assert!(!super::sealed_sparse_slots_match(&expected, [(1, 3, 101), (1, 4, 102), (1, 5, 103)]));
+        assert!(!super::sealed_sparse_slots_match(&expected, [(1, 3, 101), (1, 3, 102)]));
+        assert!(super::sealed_sparse_slots_match(&HashSet::new(), []));
+        assert!(!super::sealed_sparse_slots_match(&HashSet::new(), [(1, 3, 101)]));
     }
 
     #[test]

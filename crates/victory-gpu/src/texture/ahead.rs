@@ -2278,11 +2278,28 @@ pub(crate) fn ordinary_upload_allowed(state: &AtomicU8) -> bool {
 pub(crate) fn publication_deferred(copy: &HostTexture) -> bool {
     ordinary_landed(copy);
     matches!(copy.ahead.load(Acquire), PENDING | REFUSED | RECOVERY_NEEDED | ABANDONED)
+        || (copy.single_native_recovery() && !external_recovery_ready(copy))
 }
 
 /// Static descriptors must not wait or admit an unfinished recovery.
 pub(crate) fn static_admission(copy: &HostTexture) -> bool {
+    if copy.single_native_recovery() { return external_recovery_ready(copy); }
     static_admission_state(&copy.ahead)
+}
+
+// An ordinary recovery created for a sole sparse owner starts with no
+// initialized bytes. Neither a state label nor a zero snapshot serial
+// is evidence of landing. Require both real logical receipts to have
+// completed before exposing this identity outside a prepared list.
+fn external_recovery_landed(state: u8, recovery: u64, snapshot: u64, finished: u64) -> bool {
+    state == RECOVERED && finished != u64::MAX
+        && recovery != 0 && recovery <= finished
+        && snapshot != 0 && snapshot <= finished
+}
+
+pub(crate) fn external_recovery_ready(copy: &HostTexture) -> bool {
+    external_recovery_landed(copy.ahead.load(Acquire), copy.recovery_after.load(Acquire),
+        copy.snapshot_after.load(Acquire), crate::host::submissions().1)
 }
 
 fn static_admission_state(state: &AtomicU8) -> bool {
@@ -2999,6 +3016,14 @@ mod tests {
         assert!(!publication_matches(state.load(Acquire), 12, 11, false));
         let unknown = AtomicU8::new(ABANDONED);
         assert!(!ordinary_published(&unknown, 10, 10));
+        assert!(external_recovery_landed(RECOVERED, 10, 9, 10));
+        assert!(external_recovery_landed(RECOVERED, 10, 12, 12));
+        assert!(!external_recovery_landed(DONE, 10, 10, 10));
+        assert!(!external_recovery_landed(RECOVERED, 0, 10, 10));
+        assert!(!external_recovery_landed(RECOVERED, 10, 0, 10));
+        assert!(!external_recovery_landed(RECOVERED, 11, 10, 10));
+        assert!(!external_recovery_landed(RECOVERED, 10, 11, 10));
+        assert!(!external_recovery_landed(RECOVERED, 10, 10, u64::MAX));
     }
 
     #[test]

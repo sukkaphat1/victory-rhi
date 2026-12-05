@@ -2985,6 +2985,7 @@ fn recovered_ordinary_pair(this: This, old: &Made, new: &Made, extra: usize, fin
         && !sparse.host_written.load(Acquire) && !has_alias_target(this)
         && single_native_fallback_permitted(sparse)
         && ordinary_fallback_ready(ordinary) && ordinary.snapshot_after.load(Acquire) <= finished
+        && crate::texture::ahead::external_recovery_ready(ordinary)
         && std::sync::Arc::strong_count(sparse) == 1 + extra
         && crate::host::references(&sparse.texture) == 1
         && sparse.tiled.as_ref().is_some_and(|tiled| std::sync::Arc::strong_count(tiled) == 2)
@@ -4815,6 +4816,9 @@ pub(crate) fn publication_copy(this: This, serial: u64, worker: bool) -> Option<
     }
     let (copy, _) = hosted_candidate(this, false)?;
     crate::texture::ahead::ordinary_landed(&copy);
+    if copy.single_native_recovery() && !crate::texture::ahead::external_recovery_ready(&copy) {
+        return None;
+    }
     if !crate::texture::ahead::publication_matches(
         copy.ahead.load(std::sync::atomic::Ordering::Acquire), copy.serial, serial, worker,
     ) || !crate::texture::worker_publication_current(this, &copy) {
@@ -6360,13 +6364,11 @@ impl HostTexture {
     /// identities permanently from future one-native migration, and never
     /// let a lazy recovery's uninitialized native copy escape this way.
     fn raw_ordinary_borrow(&self) -> bool {
-        use std::sync::atomic::Ordering::{Acquire, Release};
+        use std::sync::atomic::Ordering::Release;
         if self.tiled.is_some() { return false; }
         if self.single_native_recovery {
             crate::texture::ahead::ordinary_landed(self);
-            if !matches!(self.ahead.load(Acquire),
-                crate::texture::ahead::DONE | crate::texture::ahead::RECOVERED)
-                || self.snapshot_after.load(Acquire) > crate::host::submissions().1 {
+            if !crate::texture::ahead::external_recovery_ready(self) {
                 return false;
             }
         }

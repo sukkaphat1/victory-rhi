@@ -4440,17 +4440,57 @@ impl HostHeap {
                 if self.static_blocked(index) { self.mirror_snapshot(index, handle, words); }
                 continue;
             };
+            // A raw-copied record may already have an ordinary partner
+            // and therefore never enter blocked_static. That does not
+            // prove the host slot was mirrored from this exact record.
+            // Require an ordinary native SRV for every sparse-related
+            // texture record even when the old slot was not blocked.
+            let sparse_related = reserved_view_resource(&view).is_some_and(|resource|
+                crate::resource::descriptor_generations(resource).1.is_some());
             if reserved_view_refused(&view) {
                 if index >= self.count { return false; }
                 self.block_static(index);
                 if !ordinary_view_available(&view) { return false; }
             }
-            if self.static_blocked(index) {
+            if sparse_related {
+                if index >= self.count || !required_texture_view(&view) { return false; }
+                if !self.static_sparse_ordinary_current(index, handle, words, &view) {
+                    self.mirror_snapshot(index, handle, words);
+                    if !self.static_sparse_ordinary_current(index, handle, words, &view) { return false; }
+                }
+            } else if self.static_blocked(index) {
                 self.mirror_snapshot(index, handle, words);
                 if self.static_blocked(index) { return false; }
             }
         }
         !self.has_blocked_static()
+    }
+
+    fn static_sparse_ordinary_current(&self, index: u32, handle: u64,
+        words: [u32; 3], view: &View) -> bool {
+        use windows::core::Interface;
+        if self.static_blocked(index) || words[0] != VIEW_TAG { return false; }
+        let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+        let _held = self.made.lock(index);
+        let Some(slot) = self.kept.get(index as usize) else { return false; };
+        let pin = {
+            let owner = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(pin) = owner.texture.as_ref() else { return false; };
+            if pin.sparse() || pin.copy.tiled.is_some() || pin.copy.base != 0
+                || !owner.resource.as_ref().is_some_and(|native| native.as_raw() == pin.copy.texture.as_raw()) {
+                return false;
+            }
+            pin.clone()
+        };
+        if !descriptor_identity_matches(self.made.get(index).unwrap_or(0), key,
+            self.made.get_serial(index), Some(pin.serial()))
+            || !pin.current(view)
+            || (pin.copy.single_native_recovery() && !crate::texture::ahead::external_recovery_ready(&pin.copy)) {
+            return false;
+        }
+        let mut bytes = [0u8; 12];
+        crate::host::read_into(handle as *const u8, &mut bytes)
+            && words == std::array::from_fn(|i| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()))
     }
 
     fn block_static(&self, index: u32) {
@@ -4625,24 +4665,25 @@ impl HostHeap {
         Ok(slots)
     }
 
-    /// Inspect the sealed private span without treating a demand lease as
-    /// a sampleable descriptor. The submitter compares the exact set of
-    /// pending owners against its recording before issuing any commands.
-    pub(crate) fn pending_pins_in_span(&self, first: u32, count: u32, version: u64)
-        -> Option<Vec<std::sync::Arc<TextureDescriptorPin>>> {
+    /// Inspect every sparse slot in the sealed occurrence, not merely
+    /// pending placeholders. Native identity and slot ownership must
+    /// match the recording ledger even when no rewrite was necessary.
+    pub(crate) fn sparse_slots_in_span(&self, first: u32, count: u32, version: u64)
+        -> Option<Vec<(u32, std::sync::Arc<TextureDescriptorPin>)>> {
         use windows::core::Interface;
         if !self.private_span_current(first, count, version) { return None; }
-        let mut pending = Vec::new();
+        let mut slots = Vec::new();
         for index in first..first.checked_add(count)? {
             let owner = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pin) = owner.texture.as_ref().filter(|pin| pin.pending()) {
-                if !owner.resource.as_ref().is_some_and(|native| native.as_raw() == pin.copy.texture.as_raw()) {
+            if let Some(pin) = owner.texture.as_ref().filter(|pin| pin.sparse()) {
+                if pin.pending() || !owner.resource.as_ref().is_some_and(|native| native.as_raw() == pin.copy.texture.as_raw()) {
                     return None;
                 }
-                pending.push(pin.clone());
+                slots.try_reserve(1).ok()?;
+                slots.push((index, pin.clone()));
             }
         }
-        Some(pending)
+        Some(slots)
     }
 
     /// Acquire all replacement sampleable leases before any null
