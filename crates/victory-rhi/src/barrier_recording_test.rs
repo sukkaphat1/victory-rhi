@@ -283,3 +283,81 @@ fn recording17_disabled_wrappers_leave_original_in_control() {
     assert_eq!(trace(), [Event::OriginalAdd(f.obj(), f.ptr()), Event::OriginalFlush(f.obj())]);
     assert_eq!(f.ctx, before);
 }
+
+fn compute_overflow_fixture() -> Fixture {
+    // The list-object arrays and method are identical for both flavours.
+    // Populate the complete fixed array with interleaved buffer and
+    // texture groups, including the actual final texture slot.
+    let mut f = Fixture::new();
+    let t = f.obj() + 0x1160 + 64;
+    let b = f.obj() + 0x11178 + 40;
+    f.put(0xA0, (1023u64 << 32) | 1);
+    f.put(0xA8, t as u64);
+    f.put(0xB0, (2u64 << 32) | 2);
+    f.put(0xB8, b as u64);
+    f.put(0xC0, (1u64 << 32) | 1);
+    f.put(0xC8, (t + 1023 * 64) as u64);
+    f.put(0x1B1A0, 3);
+    f.put(0x1B1A8, (2u64 << 32) | 1024);
+    f.put(0x1B1B0, 0xBEEF);
+    for i in 0..2 {
+        for j in 0..5 {
+            f.put(0x11178 + (i + 1) * 40 + j * 8, 0xAB00 + (i * 5 + j) as u64);
+        }
+    }
+    f
+}
+
+#[test]
+fn b155_compute_overflow_sends_exact_live_groups_and_clears_after_callback() {
+    let _lock = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = compute_overflow_fixture();
+    let mut expected = f.ctx.clone();
+    let start = (0x12780 + 0x1B1A0) / 8;
+    expected[start..start + 3].fill(0);
+    let headers = (0..3).map(|i| [f.get(0xA0 + i * 16), f.get(0xA8 + i * 16)]).collect();
+    let records = vec![f.record(1), f.record(2)];
+    assert!(unsafe { flush_tracker_overflow(f.obj()) });
+    assert_eq!(trace(), [Event::Send {
+        list: f.list(), headers, records, counts: [3, (2u64 << 32) | 1024, 0xBEEF],
+    }]);
+    assert_eq!(f.ctx, expected);
+    // Empty arrays cannot issue a second call or invent another flush.
+    assert!(!unsafe { flush_tracker_overflow(f.obj()) });
+    assert!(trace().is_empty());
+    assert_eq!(f.ctx, expected);
+    // The scheduler may reuse the old list object for a fresh group.
+    f.put(0x1B1A0, 1);
+    f.put(0x1B1A8, 1u64 << 32);
+    f.put(0xA0, (1u64 << 32) | 2);
+    f.put(0xA8, (f.obj() + 0x11178 + 40) as u64);
+    assert!(unsafe { flush_tracker_overflow(f.obj()) });
+    assert_eq!(trace().len(), 1);
+}
+
+#[test]
+fn b155_compute_overflow_refusal_preserves_every_byte_and_calls_nothing() {
+    let _lock = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for case in 0..12 {
+        let mut f = compute_overflow_fixture();
+        match case {
+            0 => f.put(0x48, 0), // original lazy path
+            1 => f.list[0] = 0,
+            2 => f.table[0x490 / 8] = 0,
+            3 => f.put(0x1B1A0, 257),
+            4 => f.put(0x1B1A0, (1u64 << 32) | 3),
+            5 => f.put(0x1B1A8, (2u64 << 32) | 1025),
+            6 => f.put(0xA0, (1023u64 << 32) | 0),
+            7 => f.put(0xA0, 1), // empty group
+            8 => f.put(0xB8, 0), // external/missing storage
+            9 => f.put(0xC8, f.get(0xA8)), // overlaps prior group
+            10 => f.put(0x1B1A8, (3u64 << 32) | 1024), // uncovered record
+            11 => f.put(0xC0, (2u64 << 32) | 1), // overrun
+            _ => unreachable!(),
+        }
+        let before = f.ctx.clone();
+        assert!(!unsafe { flush_tracker_overflow(f.obj()) }, "case {case}");
+        assert!(trace().is_empty(), "case {case}");
+        assert_eq!(f.ctx, before, "case {case}");
+    }
+}

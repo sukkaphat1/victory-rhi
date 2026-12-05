@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static INSTALLED: AtomicU8 = AtomicU8::new(0);
 /// Calls of the replaced entries, and the slow cases ours leaves to the title.
-static STATS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 const S_FRONT: usize = 0;
 const S_TRACK: usize = 1;
 const S_FIRST_USE: usize = 2;
@@ -40,7 +40,22 @@ const S_LAYOUT: usize = 10;
 const S_COMPUTE_ALIAS: usize = 11;
 const S_CHECK_NESTED: usize = 12;
 const S_COMPUTE_ALIAS_REPLACED: usize = 13;
+const S_COMPUTE_OVERFLOW_REPLACED: usize = 14;
 static COMPUTE_ALIAS_CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static COMPUTE_OVERFLOW_CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// The compute wrapper's nonempty branch calls the existing-list leaf.
+// Its lazy-list branch remains original, so only the existing-list
+// instructions and wrapper need to match for this bounded path.
+fn compute_overflow_dependencies(base: usize, size: usize) -> bool {
+    fn check<const N: usize>(base: usize, size: usize, rva: usize, hash: u64) -> bool {
+        rva.checked_add(N).is_some_and(|end| end <= size)
+            && base.checked_add(rva).and_then(super::tracker_close::read::<[u8; N]>)
+                .is_some_and(|bytes| super::ring_outer::fingerprint(&bytes) == hash)
+    }
+    check::<0xe>(base, size, 0x4da61a0, 0x05044c401f59530b)
+        && check::<0x44>(base, size, 0x4da61b0, 0x0623c1315def2968)
+}
 
 // Check the exact original member wrapper, its tracker-core adapter and
 // range normalizer before installing the existing tracker layer.
@@ -102,6 +117,22 @@ fn title<T: Copy>(rva: usize) -> T {
 
 struct Live;
 
+/// Preserve the original scheduler's decision and wait predicate. A
+/// retirement is allowed only after the pressure callback requests it and
+/// the actual phase word reports the scheduler's retirement phase.
+fn finish_overflow_pressure(
+    mut read_word: impl FnMut() -> u32,
+    pressure: impl FnOnce() -> bool,
+    mut wait: impl FnMut(),
+    retire: impl FnOnce(),
+) {
+    if read_word() & 0xC00_0000 != 0 || !pressure() { return; }
+    while read_word() & 0xE00_0000 != 0x200_0000 {
+        wait();
+    }
+    retire();
+}
+
 impl Host for Live {
     fn r8(&self, a: usize) -> u8 {
         rd(a)
@@ -140,16 +171,28 @@ impl Host for Live {
         } else {
             (0x4DA_61A0, 0x4F2_5D00, 0x56A_4940)
         };
-        title::<extern "win64" fn(usize)>(flush)(list);
+        let replaced = fl == COMPUTE && COMPUTE_OVERFLOW_CHECKED.load(Relaxed)
+            && unsafe { super::batch3::flush_tracker_overflow(list) };
+        if replaced {
+            STATS[S_COMPUTE_OVERFLOW_REPLACED].fetch_add(1, Relaxed);
+        } else {
+            title::<extern "win64" fn(usize)>(flush)(list);
+        }
         let word = rd::<usize>(list - fl.pressure_off);
-        if rd::<u32>(word) & 0xC00_0000 == 0 {
-            let pending = title::<extern "win64" fn(usize) -> u32>(pressure)(ctx) & 0xFF != 0;
-            if pending {
-                while rd::<u32>(word) & 0xE00_0000 != 0x200_0000 {
-                    title::<extern "win64" fn(usize, u32, u32)>(0x3_7A50)(word, 0, 1);
-                }
-                title::<extern "win64" fn(usize)>(retire)(ctx);
-            }
+        finish_overflow_pressure(
+            || rd::<u32>(word),
+            || title::<extern "win64" fn(usize) -> u32>(pressure)(ctx) & 0xFF != 0,
+            || title::<extern "win64" fn(usize, u32, u32)>(0x3_7A50)(word, 0, 1),
+            || title::<extern "win64" fn(usize)>(retire)(ctx),
+        );
+        // The caller reserves slot one immediately after this return.
+        // The original scheduler owns retirement; if it unexpectedly
+        // published another set of groups, never overwrite those or
+        // replay the already emitted flush.
+        if replaced && [m::L_GROUP_COUNT, m::L_GROUP_COUNT + 4, m::L_TEX_COUNT, m::L_BUF_COUNT]
+            .into_iter().any(|off| rd::<u32>(list + off) != 0) {
+            eprintln!("VIctory: compute overflow retirement left pending barrier groups");
+            std::process::abort();
         }
     }
 
@@ -1102,6 +1145,7 @@ pub(super) fn install(base: usize, size: usize) {
         return;
     }
     COMPUTE_ALIAS_CHECKED.store(mode == Mode::On && compute_alias_dependencies(base, size), Relaxed);
+    COMPUTE_OVERFLOW_CHECKED.store(mode == Mode::On && compute_overflow_dependencies(base, size), Relaxed);
     let rvas: Vec<usize> = if mode == Mode::On {
         replaces().iter().map(|r| r.site.rva).collect()
     } else {
@@ -1142,8 +1186,8 @@ pub(super) fn install(base: usize, size: usize) {
     INSTALLED.store(if mode == Mode::On { 1 } else { 2 }, Relaxed);
     if mode == Mode::On {
         eprintln!(
-            "VIctory: VICTORY_LAYER_TRACKER=1: {} functions replaced (front end, tracker, first use, emit on both lists, chain B, layout, texture barrier append); the flush of a full barrier array, the pool's slow path and the resolver at list close stay the title's",
-            replaces().len()
+            "VIctory: VICTORY_LAYER_TRACKER=1: {} functions replaced (front end, tracker, first use, emit on both lists, chain B, layout, texture barrier append); exact existing-list compute overflow flush checked={}, scheduler pressure, pool slow path and resolver remain the title's",
+            replaces().len(), COMPUTE_OVERFLOW_CHECKED.load(Relaxed)
         );
     } else {
         eprintln!(
@@ -1166,7 +1210,7 @@ pub(super) fn summary() -> Option<String> {
     let get = |i: usize| STATS[i].load(Relaxed);
     match kind {
         1 => Some(format!(
-            "layer 2 tracker coverage (cumulative): mode=1 replacement_sites={} front={} track_or_core={} first_use={} emit_or_thunk={} barrier_or_thunk={} b_node={} publish_b={} layout={}; original_full_array_flush={} original_pool_slow={} original_virtual_emit={} original_compute_alias={} compute_alias_replaced={}; resolver_uninstrumented",
+            "layer 2 tracker coverage (cumulative): mode=1 replacement_sites={} front={} track_or_core={} first_use={} emit_or_thunk={} barrier_or_thunk={} b_node={} publish_b={} layout={}; original_full_array_flush={} original_pool_slow={} original_virtual_emit={} original_compute_alias={} compute_alias_replaced={} compute_overflow_replaced={}; resolver_uninstrumented",
             replaces().len(),
             get(S_FRONT),
             get(S_TRACK),
@@ -1176,11 +1220,12 @@ pub(super) fn summary() -> Option<String> {
             get(S_B_NODE),
             get(S_PUBLISH_B),
             get(S_LAYOUT),
-            get(S_OVERFLOW),
+            get(S_OVERFLOW).saturating_sub(get(S_COMPUTE_OVERFLOW_REPLACED)),
             get(S_POOL_SLOW),
             get(S_VIRTUAL),
             get(S_COMPUTE_ALIAS),
-            get(S_COMPUTE_ALIAS_REPLACED)
+            get(S_COMPUTE_ALIAS_REPLACED),
+            get(S_COMPUTE_OVERFLOW_REPLACED)
         )),
         2 => Some(format!(
             "layer 2 tracker coverage (cumulative): mode=check replacement_sites=0 wrapped_sites={} original_nested_calls={} original_top_level_calls={}; scratch comparisons: {} [skipped: {}]; {} [skipped: {}]; resolver_uninstrumented",
@@ -1199,6 +1244,41 @@ pub(super) fn summary() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn b155_overflow_retirement_requires_real_pressure_and_scheduler_phase() {
+        use std::cell::RefCell;
+        // The mock scheduler supplies the actual changing word. The
+        // continuation never manufactures a phase or free-list credit.
+        let events = RefCell::new(Vec::new());
+        let word = Cell::new(0x400_0000);
+        finish_overflow_pressure(
+            || word.get(),
+            || panic!("pressure must be skipped by original phase mask"),
+            || panic!("no wait"),
+            || panic!("no retirement"),
+        );
+        word.set(0);
+        finish_overflow_pressure(
+            || word.get(),
+            || false,
+            || panic!("no wait without pressure"),
+            || panic!("no retirement without pressure"),
+        );
+        finish_overflow_pressure(
+            || { events.borrow_mut().push("read"); word.get() },
+            || { events.borrow_mut().push("pressure"); true },
+            || {
+                events.borrow_mut().push("wait");
+                word.set(if word.get() == 0 { 0x600_0000 } else { 0x200_0000 });
+            },
+            || {
+                assert_eq!(word.get(), 0x200_0000);
+                events.borrow_mut().push("retire");
+            },
+        );
+        assert_eq!(*events.borrow(), ["read", "pressure", "read", "wait", "read", "wait", "read", "retire"]);
+    }
 
     #[cfg(feature = "diagnostics")]
     #[test]

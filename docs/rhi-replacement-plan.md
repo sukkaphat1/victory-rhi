@@ -1260,3 +1260,27 @@ under the host submission lock. The separate reserved-mapping callback
 combination retains its previous preflight; no claim is made that an
 arbitrary remap after issue or a raw title CPU write is excluded. The
 existing synchronous landing contract and all hard gates are unchanged.
+
+### B155: compute overflow existing-list barrier flush
+
+The compute tracker overflow path now handles a checked existing-list
+flush directly. Both the original nonempty wrapper and the existing-list
+leaf must match the observed function fingerprints. The candidate admits
+only complete, contiguous texture/buffer group coverage of the fixed
+arrays, validates counts, pointers, memory extents and the live list
+method, then sends the original group pointer and count exactly once.
+It clears the 24 counter bytes only after the virtual call returns.
+Missing lists, global groups and other unproved layouts use the original
+flush before any mutation. Graphics overflow continues to use its
+existing path.
+
+The original pressure helper still decides whether retirement is needed.
+The original wait helper supplies scheduler progress; retirement occurs
+only after the actual phase word reports the expected phase. No slot,
+credit or phase is synthesized. If a directly flushed list unexpectedly
+has pending groups after that handshake, the continuation fails closed
+rather than overwriting those groups or replaying the emitted flush.
+The strict all-busy retained allocator gate remains closed: host
+quiescence does not establish release of the context's retained slot.
+Physical execution and the remaining lazy/pressure branches are not
+established by the CPU fixture.

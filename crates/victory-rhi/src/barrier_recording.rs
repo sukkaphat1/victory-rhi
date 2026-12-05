@@ -130,6 +130,49 @@ pub(super) unsafe fn prepare_flush(obj: usize) -> Option<Flush> {
     }
 }
 
+/// A compute tracker overflow with a live list can send the complete
+/// existing texture/buffer groups without entering the title's lazy path.
+/// Validate the published array coverage before the single virtual call.
+/// Global or externally stored groups retain the original flush.
+pub(super) unsafe fn prepare_tracker_overflow(obj: usize) -> Option<Flush> {
+    use crate::tracker_close::{read, writable};
+    use crate::tracker_model::{L_BUF_BARRIERS, L_TEX_BARRIERS};
+    if obj == 0 { return None; }
+    let counters = obj.checked_add(COUNTERS)?;
+    let [groups, globals, textures, buffers] = read::<[u32; 4]>(counters)?;
+    if groups == 0 || groups > MAX_GROUPS || globals != 0
+        || textures > MAX_RECORDS || buffers > MAX_RECORDS
+        || !writable(counters, 24) { return None; }
+    let group_base = obj.checked_add(GROUPS)?;
+    let mut seen = [0u32; 2];
+    for i in 0..groups as usize {
+        let at = group_base.checked_add(i.checked_mul(16)?)?;
+        let [kind, ptr] = read::<[u64; 2]>(at)?;
+        let (index, records, stride, total) = match kind as u32 {
+            1 => (0, L_TEX_BARRIERS, 64, textures),
+            2 => (1, L_BUF_BARRIERS, 40, buffers),
+            _ => return None,
+        };
+        let count = (kind >> 32) as u32;
+        if count == 0 || seen[index].checked_add(count)? > total { return None; }
+        let first = obj.checked_add(records)?.checked_add(
+            (seen[index] as usize + 1).checked_mul(stride)?)?;
+        if ptr != first as u64 { return None; }
+        if !writable(first, (count as usize).checked_mul(stride)?) { return None; }
+        seen[index] += count;
+    }
+    if seen != [textures, buffers] { return None; }
+    // The tracker owns this list object and its arrays throughout the
+    // flush, as required by the original entry. Read the exact live ABI.
+    let list = read::<usize>(obj.checked_add(0x48)?)?;
+    if list == 0 { return None; }
+    let table = read::<usize>(list)?;
+    if table == 0 { return None; }
+    let entry = read::<usize>(table.checked_add(0x490)?)?;
+    if entry == 0 { return None; }
+    Some(Flush { list, obj, entry, count: groups })
+}
+
 /// This is also the barrier operation in the compute flush plan. Keep the
 /// call before clearing counters, exactly as the original did.
 pub(super) unsafe fn execute_flush(p: Flush) {
