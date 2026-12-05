@@ -28,7 +28,7 @@ pub(super) fn dependent_range(
 ) -> bool {
     let Some(wanted) = Span::new(at, len) else { return len != 0; };
     writes.into_iter().any(|(start, bytes)| {
-        Span::new(start, bytes).is_some_and(|written| written.overlaps(wanted))
+        bytes != 0 && Span::new(start, bytes).is_none_or(|written| written.overlaps(wanted))
     })
 }
 
@@ -83,7 +83,9 @@ pub(super) fn mixed_access(owner: usize, at: usize, len: usize,
     let Some(wanted) = Span::new(at, len) else { return (false, len != 0); };
     let mut exact = false;
     for (held, start, bytes) in endpoints {
-        if Span::new(start, bytes).is_some_and(|range| range.overlaps(wanted)) {
+        if bytes == 0 { continue; }
+        let Some(range) = Span::new(start, bytes) else { return (exact, true); };
+        if range.overlaps(wanted) {
             if held != owner { return (exact, true); }
             exact = true;
         }
@@ -150,6 +152,9 @@ mod tests {
         assert!(!dependent(0x1020, 16));
         assert!(!dependent(0x1000, 0));
         assert!(dependent(usize::MAX - 1, 16));
+        assert!(dependent_range(0x1000, 16, [(usize::MAX, 2)].into_iter()));
+        assert!(!dependent_range(0x1000, 16, [(usize::MAX, 0)].into_iter()));
+        assert_eq!(mixed_access(7, 0x1000, 16, [(7, usize::MAX, 2)].into_iter()), (false, true));
     }
 
     #[test]

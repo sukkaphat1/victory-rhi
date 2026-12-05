@@ -115,15 +115,55 @@ unsafe impl Send for Region {}
 
 static REGIONS: Mutex<Vec<Region>> = Mutex::new(Vec::new());
 
+/// Short-lived physical metadata snapshot, not native ownership.
+/// Keep common small sets on the stack; larger sets spill fallibly.
+/// Never truncate a conflict set on allocation failure.
+pub(crate) struct CanonicalBackings {
+    inline: [Option<crate::inplace::SectionBytes>; 16],
+    count: usize,
+    extra: Vec<crate::inplace::SectionBytes>,
+}
+
+impl CanonicalBackings {
+    fn new() -> Self {
+        Self { inline: [None; 16], count: 0, extra: Vec::new() }
+    }
+
+    pub(crate) fn push(&mut self, span: crate::inplace::SectionBytes) -> Option<()> {
+        if self.count < self.inline.len() {
+            self.inline[self.count] = Some(span);
+            self.count += 1;
+        } else {
+            self.extra.try_reserve(1).ok()?;
+            self.extra.push(span);
+        }
+        Some(())
+    }
+
+    pub(crate) fn conflicts(&self, at: usize, len: usize) -> bool {
+        crate::inplace::section_write_conflict(
+            self.inline[..self.count].iter().copied()
+                .chain(self.extra.iter().copied().map(Some)), at, len)
+    }
+}
+
 /// Physical ranges that must not acquire an independent GPU mirror.
 /// Copy only metadata while holding the region mutex; alias lookup then
-/// takes the view registry separately.
-pub(crate) fn canonical_backings() -> Vec<crate::inplace::SectionBytes> {
-    if !ordering_used() { return Vec::new(); }
-    REGIONS.lock().unwrap_or_else(|e| e.into_inner()).iter()
-        .filter(|r| r.canonical.is_some())
-        .filter_map(|r| crate::inplace::SectionBytes::new(r.section, r.offset, r.end - r.start))
-        .collect()
+/// takes the view registry separately. Missing evidence refuses.
+pub(crate) fn canonical_backings() -> Option<CanonicalBackings> {
+    let mut backings = CanonicalBackings::new();
+    if ordering_used() {
+        let regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+        for r in regions.iter().filter(|r| r.canonical.is_some()) {
+            backings.push(crate::inplace::SectionBytes::new(
+                r.section, r.offset, r.end.checked_sub(r.start)?)?)?;
+        }
+    }
+    Some(backings)
+}
+
+pub(crate) fn canonical_conflict(at: usize, len: usize) -> bool {
+    len != 0 && canonical_backings().is_none_or(|backings| backings.conflicts(at, len))
 }
 
 /// The lowest start and highest end of every region (both 0: none), for a
@@ -676,6 +716,30 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn b164_canonical_conflict_snapshot_keeps_inline_and_spilled_aliases() {
+        use crate::inplace::{SectionBytes, title_memory_view, views_gone};
+        let base = 0x7ff3_0000_0000usize;
+        let alias = base + K64 as usize;
+        title_memory_view(base, K64 as usize, 0x91, 0);
+        title_memory_view(alias, K64 as usize, 0x91, 0);
+        let mut spans = CanonicalBackings::new();
+        for i in 0..16u64 {
+            spans.push(SectionBytes::new(0x91, i * 32, 16).unwrap()).unwrap();
+        }
+        let inline = spans.extra.capacity() == 0
+            && spans.conflicts(alias + 32, 1)
+            && !spans.conflicts(base + 16, 1);
+        spans.push(SectionBytes::new(0x91, 512, 16).unwrap()).unwrap();
+        let spill = spans.extra.len() == 1
+            && spans.conflicts(base + 512, 1)
+            && spans.conflicts(alias + 480, 1)
+            && !spans.conflicts(alias + 528, 1);
+        views_gone(base, K64 as usize);
+        views_gone(alias, K64 as usize);
+        assert!(inline && spill);
+    }
 
     #[test]
     fn b154_raw_canonical_offset_stays_inside_exact_mapping_and_capacity() {

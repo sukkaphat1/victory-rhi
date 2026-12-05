@@ -759,3 +759,20 @@ physical write extents now conservatively block an early CPU snapshot.
 Existing mapping lock order, alias conflict tests and descriptor fallback
 remain intact. No new CPU/GPU ordering admission. Regression fixtures
 cover distinct aliases, disjoint ranges, unknown writes and zero sizes.
+
+### B164: bounded canonical backing snapshots at recording and send
+
+Canonical physical conflict snapshots keep the first 16 exact ranges
+inline; larger sets spill with fallible reservation. The region lock
+is released before taking the physical view registry, retaining the
+existing lock order. All three consumers use the new snapshot, including
+the send preflight's retained recording owners. Malformed metadata or
+failed spill allocation refuses admission rather than silently dropping
+an alias. Native direct write/endpoints with nonempty overflow ranges
+also refuse an early CPU snapshot. Tests exercise inline and spill
+coverage through actual alias metadata and overflow refusal. Reviewed
+Hydra range-specific mapping API at 60d36c72792e60643b6905947444af4ea98c0c58
+GPL-3.0-or-later; retain existing mapping serialization instead of
+importing range locks before all remap footprints are proved.
+This does not open the constant-position ownership gate or establish
+measured frame-time or memory savings.

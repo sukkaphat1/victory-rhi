@@ -84,6 +84,7 @@
                       "host::place::tests::b150_section_copy_chunks_preserve_overlapping_bytes",
                       "port::tests::b150_whole_section_aliases_use_physical_offsets",
                       "port::tests::b154_raw_canonical_offset_stays_inside_exact_mapping_and_capacity",
+                      "port::tests::b164_canonical_conflict_snapshot_keeps_inline_and_spilled_aliases",
                       "host::place::tests::native_readback_rows_preserve_padding_and_reject_invalid_extents",
                       "host::place::tests::native_table_constant_owner_holds_exact_title_allocation",
                       "inplace::tests::b146_section_alias_hazards_across_five_views",

@@ -670,7 +670,7 @@ impl HostList {
     /// Native-owned ranges also need recording-local constant descriptors.
     pub(crate) fn native_constant_sensitive(&self, address: u64, len: u64) -> bool {
         if crate::port::ordering_used()
-            && crate::inplace::section_cpu_conflict(&crate::port::canonical_backings(), address as usize, len as usize) {
+            && crate::port::canonical_conflict(address as usize, len as usize) {
             return true;
         }
         if crate::port::ordering() && crate::port::wanted(address, len)
@@ -928,7 +928,7 @@ fn copy_backing(shadow: &Shadow, address: usize, len: usize) -> Option<CopyBacki
     } else if shadow.direct_title() {
         Some(CopyBacking::Direct(shadow.native_generation()?))
     } else if !shadow.in_place()
-        && !crate::inplace::section_cpu_conflict(&crate::port::canonical_backings(), address, len) {
+        && !crate::port::canonical_conflict(address, len) {
         Some(CopyBacking::Ordinary)
     } else { None }
 }
