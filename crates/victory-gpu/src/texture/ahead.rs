@@ -1116,7 +1116,10 @@ impl RequiredRestoreAttempt {
                     InitialStatus::Pending => std::thread::sleep(std::time::Duration::from_millis(1)),
                 }
             }
-            let _ = flight.finish(resource);
+            // Land the actual copied bytes first. The exact requested
+            // source check below is sufficient for a mandatory reader;
+            // do not reread the whole texture just to discard its result.
+            let _ = flight.land_native(resource);
         }
         if copy.tiled.as_ref().is_some_and(|tiled| tiled.restore_uncertain()) {
             return (Uncertain, false, false);
@@ -1509,8 +1512,28 @@ impl InPlaceRestore {
         use SubmissionRefresh::*;
         let identity = crate::resource::pin_texture_identity_live(resource).ok_or(Refused)?;
         let Some(tiled) = copy.tiled.as_ref() else { return Err(Refused); };
+        // A null pending descriptor may have been recorded while this
+        // same native owner was being restored by a private worker. Join
+        // its exact permit before attempting another mutation. No other
+        // texture, resource identity lock or GPU queue lock is involved.
+        let began = std::time::Instant::now();
+        while tiled.restore_in_progress() {
+            if tiled.restore_uncertain() || began.elapsed().as_secs() >= 2 {
+                return Err(Uncertain);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         if tiled.restore_uncertain() { return Err(Uncertain); }
         if !crate::resource::single_native_refresh_owner(resource, &copy) { return Err(Refused); }
+        // The earlier flight may already have supplied the complete
+        // demanded range. Revalidate the actual source and exact demand
+        // before allocating/capturing another full-chain upload.
+        if tiled.submission_demand_held(requested)
+            && crate::resource::single_native_source_current(resource, &copy, requested) {
+            return Ok(SubmissionRestore { proof, identity, resource, copy, requested, bytes: 0,
+                attempt: RequiredRestoreAttempt { flight: None, uncertain: false,
+                    allocation_refused: false, charge_refused: false } });
+        }
         let Some(permit) = tiled.begin_submission_refresh(requested, proof) else { return Err(Refused); };
         let bytes = permit.extra_bytes();
         let attempt = Self::begin_required_inner(resource, &copy, permit, None, Some(proof));
@@ -1603,6 +1626,16 @@ impl InPlaceRestore {
 
     pub(crate) fn expired(&self) -> bool {
         self.flight.as_ref().is_none_or(|flight| flight.began.elapsed().as_secs() >= 2)
+    }
+
+    /// Record physical contents from the completed immutable transfer.
+    /// This alone never authorizes a source-current descriptor.
+    fn land_native(mut self, resource: This) -> Option<u32> {
+        if self.status() != InitialStatus::Complete { return None; }
+        let mut flight = self.flight.take()?;
+        let exact = resource as usize == flight.resource;
+        let completed = flight.record_completed_contents();
+        (exact && completed).then_some(flight.permit.coverage())
     }
 
     pub(crate) fn finish(mut self, resource: This) -> Option<u32> {

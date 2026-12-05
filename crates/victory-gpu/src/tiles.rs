@@ -2469,7 +2469,9 @@ impl Drop for SampleablePin {
 /// A sealed private slot's demand, NOT evidence of initialized native
 /// data. The slot remains a null placeholder until the exact submission
 /// restores and validates its range. It protects already mapped siblings
-/// and excludes any non-submission refresh until the reservation retires.
+/// and excludes the start of a new non-submission refresh until the
+/// reservation retires. An already admitted restore retains mutation
+/// ownership; a demand acquired during it is still only a null slot.
 pub(crate) struct DemandPin {
     owner: Arc<Tiled>,
     mask: u32,
@@ -2553,9 +2555,13 @@ impl RestorePermit {
             }
         }
     }
-    fn pins_allowed(&self, pinned: u32, pending: u32) -> bool {
+    fn pins_allowed(&self, pinned: u32, _pending: u32) -> bool {
+        // A demand lease is a null descriptor, not a native read.
+        // Quiescent restore starts with no leases, but new demand may
+        // arrive while this exact permit holds sampling exclusion. It
+        // cannot expand the issued copy; its submission must restore
+        // any additional groups independently.
         restore_pins_allowed(self.submission, self.before, self.coverage, pinned)
-            && (self.submission || pending == 0)
     }
     pub(crate) fn needs_copy(&self, digest: crate::texture::Digest) -> bool {
         self.changes_mapping() || digest != self.prior_digest
@@ -3761,14 +3767,38 @@ impl Tiled {
     pub(crate) fn pin_pending(self: &Arc<Self>, requested: u32) -> Option<DemandPin> {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         let all = self.every_level();
-        if given.failed || given.gpu_written || given.refreshing != 0
+        if given.failed || given.restore_quarantined || given.gpu_written
             || given.reservation.active.is_some() || !self.native_attached.load(Ordering::Acquire)
             || self.held.load(Ordering::Relaxed) != all
             || self.card.load(Ordering::Relaxed) != 0 || self.claimed.load(Ordering::Relaxed) != 0
+        { return None; }
+        // A live RestorePermit was admitted from a completed full-source
+        // snapshot. It exclusively owns native mutation even when that
+        // snapshot is temporarily invalidated by mapping. A new demand
+        // can retain the same identity, but never sample it in flight.
+        if given.restoring {
+            if given.refreshing != 1 { return None; }
+        } else if given.refreshing != 0
             || !given.snapshot.is_some_and(|proof| proof.source_held == all)
-            || self.sampleable_locked(&given) == 0
-            || !given.pending_pins.acquire(requested, all) { return None; }
+            || self.sampleable_locked(&given) == 0 { return None; }
+        if !given.pending_pins.acquire(requested, all) { return None; }
         Some(DemandPin { owner: self.clone(), mask: requested })
+    }
+
+    /// Observe only this native generation's mutation. A settled consumer
+    /// can join its actual restore without waiting on unrelated work.
+    pub(crate) fn restore_in_progress(&self) -> bool {
+        self.given.lock().unwrap_or_else(|e| e.into_inner()).restoring
+    }
+
+    /// Required read demand must still be owned by the sealed occurrence.
+    /// Physical completion and source currency are checked separately.
+    pub(crate) fn submission_demand_held(&self, requested: u32) -> bool {
+        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        requested != 0 && requested & !self.every_level() == 0
+            && !given.failed && !given.restore_quarantined && !given.restoring
+            && given.refreshing == 0 && given.reservation.active.is_none()
+            && requested & !(given.pins.mask() | given.pending_pins.mask()) == 0
     }
 
     /// Quarantined work and failed mappings cannot use the fallback path
@@ -5458,6 +5488,41 @@ void look() {
         drop(pending);
         assert_eq!(owner.given.lock().unwrap().pending_pins.mask(), 0);
         assert!(owner.begin_refresh(1).is_some());
+
+        // Simulate a real admitted restore's exclusion, after mapping
+        // has invalidated its prior snapshot. No device or fence is
+        // created here. A new demand may retain it, never sample it.
+        owner.native_attached.store(true, Ordering::Release);
+        owner.held.store(1, Ordering::Relaxed);
+        {
+            let mut given = owner.given.lock().unwrap();
+            given.restoring = true;
+            given.refreshing = 1;
+        }
+        let mut permit = RestorePermit { owner: owner.clone(), before: 1, coverage: 1,
+            extra_bytes: 0, prior_digest: crate::texture::digest(b"prior"),
+            prior_levels: None, mapped: true, submission: false, required: false };
+        let demand = owner.pin_pending(1).expect("existing restore accepts null demand");
+        assert!(owner.restore_in_progress());
+        assert!(permit.pins_allowed(0, demand.mask()));
+        assert!(!permit.pins_allowed(1, demand.mask()));
+        assert!(!owner.submission_demand_held(1));
+        assert!(owner.pin_sampleable(1).is_none());
+        assert!(!owner.permits_ordinary_recovery());
+        assert!(owner.pin_pending(2).is_none());
+        permit.quarantine_transfer(false);
+        assert!(owner.restore_uncertain());
+        assert!(owner.pin_pending(1).is_none());
+        // Model retirement after an exact completion. This is not a
+        // sampleability proof: the separate snapshot check still fails.
+        permit.mapped = false;
+        drop(permit);
+        assert!(!owner.restore_in_progress());
+        assert!(owner.submission_demand_held(1));
+        assert!(owner.pin_sampleable(1).is_none());
+        assert!(owner.begin_required_restore(1).is_none());
+        drop(demand);
+        assert!(!owner.submission_demand_held(1));
     }
 
     #[test]

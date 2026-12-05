@@ -4341,6 +4341,13 @@ pub(crate) fn single_native_read_copy(this: This, requested: u32)
             note_sparse_use(this, &copy);
             return Some((copy, range));
         }
+        // The private-table caller can retain a null demand descriptor
+        // for this exact in-flight restore. Do not block the recording
+        // thread or trigger independent ordinary backing merely because
+        // the worker has not published its completed proof yet.
+        if exact.is_some() && copy.tiled.as_ref().is_some_and(|tiled| tiled.restore_in_progress()) {
+            return None;
+        }
     }
     if let Some(serial) = exact {
         // A mandatory miss must not start another speculative flight
@@ -4438,7 +4445,9 @@ fn restore_single_native_required(this: This, serial: u64, requested: u32)
         require_private_restore_certain(&current);
         // Release the local native owner before a queued worker can
         // acquire its own exclusive permit. Pending is not a successful
-        // recovery; a timeout returns to the mandatory fallback path.
+        // recovery; once the actual permit exists, the private-table
+        // caller can record a null demand instead of waiting here.
+        if tiled.restore_in_progress() { return None; }
         drop(current);
         if began.elapsed() >= PENDING_WAIT || !exact_single_native_pending(r, serial) { return None; }
         std::thread::sleep(std::time::Duration::from_millis(1));
