@@ -155,10 +155,26 @@ impl PrivateLedger {
     }
 
     fn free(&mut self, base: usize, size: usize, kind: u32, free: impl FnOnce() -> i32) -> i32 {
+        let owner = (kind == MEM_RELEASE && size == 0).then(|| {
+            self.owners.partition_point(|owner| owner.base <= base).checked_sub(1)
+                .map(|index| self.owners[index]).filter(|owner| base < owner.end)
+        }).flatten();
+        let rounded = owner.and_then(|owner| {
+            if base == owner.base { return Some(base); }
+            // VirtualQuery returns the page-rounded query address.
+            // A successful release through the first page belongs to
+            // the exact reservation, not the unaligned caller pointer.
+            let info = query(base)?;
+            (info.AllocationBase as usize == owner.base
+                && info.BaseAddress as usize == owner.base
+                && matches!(info.State, MEM_RESERVE | MEM_COMMIT)
+                && info.Type == MEM_PRIVATE).then_some(owner.base)
+        });
         let ok = free();
         if ok != 0 {
             if kind == MEM_RELEASE && size == 0 {
-                self.forget(base);
+                if let Some(base) = rounded { self.forget(base); }
+                else if owner.is_some() { self.invalid = true; }
             } else if kind == (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) {
                 self.restore_placeholder(base);
             }
@@ -769,8 +785,8 @@ fn cpu_b144_native_private_ex_and_alloc2_share_exact_owner_lifetime() {
         || unsafe { VirtualAlloc2(null_mut(), null(), PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, null_mut(), 0) });
     assert!(!base.is_null());
     assert_eq!(ledger.lock().unwrap().sample(), Some((PAGE, PAGE)));
-    assert_ne!(private_free_in(&ledger, process_scope(real, false), base as usize, 0, MEM_RELEASE,
-        || unsafe { VirtualFreeEx(real, base, 0, MEM_RELEASE) }), 0);
+    assert_ne!(private_free_in(&ledger, process_scope(real, false), base as usize + 1, 0, MEM_RELEASE,
+        || unsafe { VirtualFreeEx(real, base.wrapping_byte_add(1), 0, MEM_RELEASE) }), 0);
     assert_eq!(ledger.lock().unwrap().sample(), Some((0, 0)));
     assert_ne!(unsafe { CloseHandle(limited) }, 0);
     assert_ne!(unsafe { CloseHandle(real) }, 0);
@@ -785,10 +801,11 @@ fn cpu_b154_native_free_ex_preserves_native_errors_and_scope() {
     assert!(!a.is_null() && !b.is_null());
     for (size, kind) in [(1, MEM_RELEASE), (1, MEM_DECOMMIT), (0, MEM_RELEASE)] {
         unsafe { SetLastError(0x154) };
-        let expected = unsafe { VirtualFreeEx(process, a, size, kind) };
+        let offset = usize::from(kind == MEM_RELEASE && size == 0);
+        let expected = unsafe { VirtualFreeEx(process, a.wrapping_byte_add(offset), size, kind) };
         let expected_error = unsafe { GetLastError() };
         unsafe { SetLastError(0x154) };
-        let actual = free_ex(process, b, size, kind);
+        let actual = free_ex(process, b.wrapping_byte_add(offset), size, kind);
         let actual_error = unsafe { GetLastError() };
         assert_eq!((actual, actual_error), (expected, expected_error));
     }

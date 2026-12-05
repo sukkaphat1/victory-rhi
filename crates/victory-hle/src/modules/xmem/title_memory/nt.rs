@@ -120,8 +120,9 @@ fn record(ledger: &mut PrivateLedger, op: Operation, before: Range, after: Range
                     || end.is_some_and(|end| after.base < owner.end && owner.base < end)
             });
             if let Some(owner) = owner {
-                let exact = before.base == owner.base && after.base == owner.base
-                    && ((before.size == 0 && after.size == 0) || end == Some(owner.end));
+                let exact = after.base == owner.base
+                    && ((before.base == owner.base && before.size == 0 && after.size == 0)
+                        || (owner.base <= before.base && before.base < owner.end && end == Some(owner.end)));
                 if exact { ledger.forget(owner.base); }
                 else { ledger.invalid = true; }
             }
@@ -362,10 +363,14 @@ fn cpu_b154_nt_free_preserves_outputs_and_native_thread_errors() {
     let api = api().unwrap();
     let process = unsafe { GetCurrentProcess() };
     let a = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
-    let b = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    let before = PRIVATE.lock().unwrap().sample().unwrap();
+    let mut b = std::ptr::null_mut();
+    let mut allocated = PAGE;
+    assert!(allocate(process, &raw mut b, 0, &raw mut allocated, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) >= 0);
+    assert_eq!(PRIVATE.lock().unwrap().sample(), Some((before.0 + PAGE, before.1 + PAGE)));
     assert!(!a.is_null() && !b.is_null());
     let errors = ThreadErrors { win32: 0x154, nt: 0xc000000du32 as i32 };
-    for (offset, size, kind) in [(4096, 0, MEM_RELEASE), (1, 1, MEM_DECOMMIT), (0, 0, MEM_RELEASE)] {
+    for (offset, size, kind) in [(4096, 0, MEM_RELEASE), (1, 1, MEM_DECOMMIT), (1, 0, MEM_RELEASE)] {
         let mut left = a.wrapping_byte_add(offset);
         let mut right = b.wrapping_byte_add(offset);
         let mut left_size = size;
@@ -373,7 +378,7 @@ fn cpu_b154_nt_free_preserves_outputs_and_native_thread_errors() {
         errors.restore(api);
         let expected = unsafe { (api.free)(process, &raw mut left, &raw mut left_size, kind) };
         let expected_errors = ThreadErrors::capture(api);
-        assert_eq!(expected >= 0, offset == 0 || kind == MEM_DECOMMIT);
+        assert_eq!(expected >= 0, offset == 1);
         errors.restore(api);
         let actual = free(process, &raw mut right, &raw mut right_size, kind);
         assert_eq!(ThreadErrors::capture(api), expected_errors);
@@ -381,6 +386,7 @@ fn cpu_b154_nt_free_preserves_outputs_and_native_thread_errors() {
         assert_eq!(right_size, left_size);
         assert_eq!(right as usize - b as usize, left as usize - a as usize);
     }
+    assert_eq!(PRIVATE.lock().unwrap().sample(), Some(before));
 }
 
 #[test]

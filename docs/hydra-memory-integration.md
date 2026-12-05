@@ -559,3 +559,12 @@ https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-virtualfree
 https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-virtualfreeex
 https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-virtualquery
 https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwfreevirtualmemory
+
+Additional B154 native probe on the actual host: both Win32 VirtualFree
+and NtFreeVirtualMemory accepted a release at allocation base + 1,
+with NT returning the rounded base and full 65536-byte extent. Match
+that observed kernel rounding rather than assuming the caller pointer
+must equal the reservation base byte-for-byte. Whole releases resolve
+the first host page, known Win32 ledger owners use the pre-call query,
+NT owners use exact returned extent, and the diagnostic census uses the
+resolved range only after success. No caller argument is rewritten.

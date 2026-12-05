@@ -3274,7 +3274,12 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     let output_error = unsafe { GetLastError() };
     // Do not report a rejected free as a released allocation. Keep the
     // write lease across native mutation and accounting publication.
-    if result != 0 { census::virtual_free(address as usize, size, kind); }
+    if result != 0 {
+        let (at, bytes) = changing.as_ref().and_then(|free| free.span())
+            .map(|(at, bytes)| (at, if kind == MEM_RELEASE && size == 0 { 0 } else { bytes }))
+            .unwrap_or((address as usize, size));
+        census::virtual_free(at, bytes, kind);
+    }
     drop(changing);
     unsafe { SetLastError(output_error) };
     result
@@ -3376,10 +3381,11 @@ mod tests {
         assert!(!a.is_null() && !b.is_null());
         for (size, kind) in [(1, MEM_RELEASE), (1, MEM_DECOMMIT), (0, MEM_RELEASE)] {
             unsafe { SetLastError(0x154) };
-            let expected = unsafe { VirtualFree(a, size, kind) };
+            let offset = usize::from(kind == MEM_RELEASE && size == 0);
+            let expected = unsafe { VirtualFree(a.wrapping_byte_add(offset), size, kind) };
             let expected_error = unsafe { GetLastError() };
             unsafe { SetLastError(0x154) };
-            let actual = title_virtual_free(b, size, kind);
+            let actual = title_virtual_free(b.wrapping_byte_add(offset), size, kind);
             let actual_error = unsafe { GetLastError() };
             assert_eq!((actual, actual_error), (expected, expected_error));
         }

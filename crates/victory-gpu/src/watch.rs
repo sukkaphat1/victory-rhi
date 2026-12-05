@@ -2939,7 +2939,9 @@ fn native_free_span(at: usize, len: usize, kind: u32) -> Option<(usize, usize)> 
     if !page.is_power_of_two() { return None; }
     if preserve && (at % page != 0 || len % page != 0) { return None; }
     let (start, requested_end) = if len == 0 {
-        (at, None)
+        // Native Windows accepts an address within the reservation's
+        // first page and rounds it down, for both Win32 and NT release.
+        (at & !(page - 1), None)
     } else {
         (at & !(page - 1), Some(at.checked_add(len)?.checked_next_multiple_of(page)?))
     };
@@ -2981,10 +2983,21 @@ fn native_free_span(at: usize, len: usize, kind: u32) -> Option<(usize, usize)> 
 /// operation. Existing snapshot/readback readers must finish before any
 /// address ownership is invalidated, and new readers cannot start until
 /// the OS has returned. The native return value remains authoritative.
-pub fn title_memory_preparing_free(at: usize, len: usize, kind: u32) -> Remapping {
+pub struct PreparedNativeFree {
+    _mapping: Remapping,
+    span: Option<(usize, usize)>,
+}
+
+impl PreparedNativeFree {
+    /// Exact pre-mutation extent, for success-only accounting.
+    pub fn span(&self) -> Option<(usize, usize)> { self.span }
+}
+
+pub fn title_memory_preparing_free(at: usize, len: usize, kind: u32) -> PreparedNativeFree {
     use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, MEM_RELEASE};
     let changing = title_memory_remapping();
-    if let Some((start, bytes)) = native_free_span(at, len, kind) {
+    let span = native_free_span(at, len, kind);
+    if let Some((start, bytes)) = span {
         crate::shadow::write_combined_freed(start, bytes);
         crate::texback::remapped(start, bytes);
         crate::resource::forget_address_aliases(start, bytes);
@@ -3005,7 +3018,7 @@ pub fn title_memory_preparing_free(at: usize, len: usize, kind: u32) -> Remappin
         // not retire an adjacent texture/readback on a rejected call.
         forget_freed_guards(at, len);
     }
-    changing
+    PreparedNativeFree { _mapping: changing, span }
 }
 
 #[cfg(test)]
@@ -3805,6 +3818,7 @@ mod tests {
             assert_eq!(unsafe { VirtualAlloc((at + offset) as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE) } as usize, at + offset);
         }
         assert_eq!(native_free_span(at, 0, MEM_RELEASE), Some((at, 3 * BLOCK)));
+        assert_eq!(native_free_span(at + 1, 0, MEM_RELEASE), Some((at, 3 * BLOCK)));
         assert_eq!(native_free_span(at, 0, MEM_DECOMMIT), Some((at, 3 * BLOCK)));
         assert!(native_free_span(at + BLOCK, 0, MEM_RELEASE).is_none());
         assert!(native_free_span(at, 1, MEM_RELEASE).is_none());
@@ -3826,10 +3840,10 @@ mod tests {
         assert!(title_memory_reading_now().is_some());
         assert_eq!(unsafe { VirtualAlloc((at + 2 * BLOCK) as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE) } as usize, at + 2 * BLOCK);
         let new_tail = crate::texback::test_ticket_validity(15404, at + 2 * BLOCK, at + 3 * BLOCK);
-        let changing = title_memory_preparing_free(at, 0, MEM_RELEASE);
+        let changing = title_memory_preparing_free(at + 1, 0, MEM_RELEASE);
         assert!(!first() && !new_tail() && adjacent());
         assert!(title_memory_reading_now().is_none());
-        assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
+        assert_ne!(unsafe { VirtualFree(raw.wrapping_byte_add(1), 0, MEM_RELEASE) }, 0);
         drop(changing);
         assert!(no_guard_notes(at, 3 * BLOCK));
         assert!(adjacent());
