@@ -39,14 +39,19 @@ static LAST: AtomicU64 = AtomicU64::new(0);
 static FALLBACK: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
-struct Table {
+pub(super) struct Table {
     start: usize,
-    count: usize,
+    pub(super) count: usize,
     backing: usize,
     block: usize,
 }
 impl Table {
-    fn live(base: usize) -> Option<Self> {
+    #[cfg(test)]
+    pub(super) fn test_table(start: usize, count: usize, backing: usize, block: usize) -> Self {
+        Self { start, count, backing, block }
+    }
+
+    pub(super) fn live(base: usize) -> Option<Self> {
         if base == 0 { return None; }
         let t = Self {
             start: read(base.checked_add(TABLE)?)?,
@@ -62,7 +67,7 @@ impl Table {
             && self.count.checked_mul(STRIDE).and_then(|n| self.start.checked_add(n)).is_some()
             && self.count.checked_mul(self.block).and_then(|n| self.backing.checked_add(n)).is_some()
     }
-    fn node(self, at: usize) -> Option<()> {
+    pub(super) fn node(self, at: usize) -> Option<()> {
         let delta = at.checked_sub(self.start)?;
         if delta % STRIDE != 0 || delta / STRIDE >= self.count { return None; }
         let expected = self.backing.checked_add((delta / STRIDE).checked_mul(self.block)?)?;

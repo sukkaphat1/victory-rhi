@@ -54,7 +54,7 @@ const CHECKS: &[(usize, usize, u64)] = &[
 // The loader rewrites the lock's RAX static TLS load at +0x12.
 // Checking the raw prefix would reject a valid nonzero TLS index;
 // blindly ignoring the relocated bytes would admit the wrong lock owner.
-fn lock_checked(base: usize, size: usize, tls: Option<StaticTlsInfo>) -> bool {
+pub(super) fn lock_checked(base: usize, size: usize, tls: Option<StaticTlsInfo>) -> bool {
     let Some(tls) = tls.filter(|t| t.index_rva == 0x6e08b2c && t.block_size >= 0x1458) else {
         return false;
     };

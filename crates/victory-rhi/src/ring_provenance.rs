@@ -120,6 +120,10 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 // publisher and during the original hand-out without replacing either
 // publisher. This is separate from strict ownership admission.
 static POOL_PROGRESS_ACTIVE: AtomicBool = AtomicBool::new(false);
+// Separate from speculative pressure recovery: this executes only at
+// an original selected node's serial-wait call position.
+static SELECTED_RETIRE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SELECTED_RETIREMENTS: AtomicU64 = AtomicU64::new(0);
 // The original credit wake does not by itself publish an allocator slot.
 // The normal empty-pool continuation must be proven before any of the
 // strict replacements can alter original node/serial ownership.
@@ -906,6 +910,13 @@ pub(super) fn install(base: usize, size: usize) {
     if progress_requested && !progress {
         eprintln!("VIctory: original allocator pool progress refused (missing checked retirement dependencies)");
     }
+    let selected_requested =
+        std::env::var_os("VICTORY_RING_SELECTED_RETIRE").is_some_and(|v| v == "1");
+    let selected = selected_requested && retirement_checked();
+    SELECTED_RETIRE_ACTIVE.store(selected, Release);
+    if selected_requested && !selected {
+        eprintln!("VIctory: selected-node retirement refused (missing checked dependencies)");
+    }
     if std::env::var_os("VICTORY_RING_SERIAL_RETIRE").is_some_and(|v| v == "1") {
         let ok = strict_admission(|| retirement_checked()
             && std::env::var_os("VICTORY_RING_POOL_ACQUIRE").is_some_and(|v| v == "1")
@@ -1056,22 +1067,36 @@ unsafe fn ready(base: usize, lifetime: &PoolLifetime, stamp: &Stamp) -> bool {
         && stamp.epoch.ready_to_retire(stamp.com)
 }
 unsafe fn retire(base: usize, lifetime: &PoolLifetime, stamp: &Stamp) -> bool {
+    unsafe { retire_outcome(base, lifetime, stamp) == Retirement::Done }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Retirement { Refused, Done, LostPublication }
+
+unsafe fn retire_outcome(base: usize, lifetime: &PoolLifetime, stamp: &Stamp) -> Retirement {
     let Some(slot) = (unsafe { slot_for(base, lifetime, stamp) }) else {
-        return false;
+        return Retirement::Refused;
     };
     if serial_passed(unsafe { slot.completed() }, stamp.link.serial) {
-        return stamp.epoch.retired();
+        return if stamp.epoch.retired() { Retirement::Done } else { Retirement::Refused };
     }
     let unlock: Unlock = unsafe { std::mem::transmute(base + SLOT_UNLOCK) };
-    unsafe {
+    let mut attempted = false;
+    let done = unsafe {
         retire_slot_transaction(
             slot,
             stamp.link.serial,
             unlock,
             || stamp.epoch.retired(),
-            |publish| (get(slot.at) == stamp.com) && stamp.epoch.try_retire_with(stamp.com, publish),
+            |publish| (get(slot.at) == stamp.com) && stamp.epoch.try_retire_with(stamp.com, || {
+                // Host epoch changed before this callback. A refused
+                // publication is no longer a pre-mutation refusal.
+                attempted = true;
+                publish()
+            }),
         )
-    }
+    };
+    if done { Retirement::Done } else if attempted { Retirement::LostPublication } else { Retirement::Refused }
 }
 
 /// The exact checked slot operation, shared by production and CPU
@@ -1123,6 +1148,35 @@ unsafe fn retire_slot_transaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn b158_selected_retirement_requires_exact_handoff_fence_and_chain_record() {
+        let old = Node { at: 0x1000, generation: u32::MAX, start: 0x2000, size: 0x1000 };
+        let live = Node { generation: 0, ..old };
+        let token = (2u64 << 56) | 19;
+        assert!(selected_identity(old, live, 7, 7, 0, [0, 0], token));
+        assert!(!selected_identity(old, old, 7, 7, 0, [0, 0], token));
+        assert!(!selected_identity(old, live, 8, 7, 0, [0, 0], token));
+        assert!(!selected_identity(old, live, 7, 7, 1, [0, 0], token));
+        assert!(!selected_identity(old, live, 7, 7, 0, [1, 0], token));
+        assert!(!selected_identity(old, live, 7, 7, 0, [0, 0], u64::MAX - 1));
+        assert!(!selected_identity(old, Node { start: 0x3000, ..live }, 7, 7, 0, [0, 0], token));
+        assert!(ordinary_fence_passed(token, 19));
+        assert!(!ordinary_fence_passed(token, 18));
+        assert!(!ordinary_fence_passed(token, u64::MAX));
+        assert!(!ordinary_fence_passed((5u64 << 56) | 19, 19));
+        assert!(ordinary_fence_passed((1u64 << 56) - 1, 0));
+        let a = Link { at: 0x2018, next: 0x2000, allocator: 0x4000, serial: 11 };
+        let b = Link { at: 0x2000, next: 0, allocator: 0x5000, serial: 12 };
+        let links = [a, b];
+        let lookup = |at| links.iter().copied().find(|s| s.at == at);
+        assert_eq!(selected_chain_index(a.at, links.into_iter(), b.at, b.allocator, b.serial, lookup), Some(1));
+        assert_eq!(selected_chain_index(a.at, links.into_iter(), b.at, a.allocator, b.serial, lookup), None);
+        assert_eq!(selected_chain_index(a.at, links.into_iter(), b.at, b.allocator, 13, lookup), None);
+        assert_eq!(selected_chain_index(a.at, [a].into_iter(), a.at, a.allocator, a.serial, lookup), None);
+        assert_eq!(selected_chain_index(a.at, links.into_iter(), a.at, a.allocator, a.serial,
+            |at| if at == b.at { Some(Link { serial: 13, ..b }) } else { lookup(at) }), None);
+    }
+
     #[test]
     fn b144_original_lazy_returns_exact_slot_before_original_pop() {
         use std::cell::Cell;
@@ -1546,6 +1600,94 @@ pub(super) unsafe fn retire_for_pool(at: usize, class: PoolClass) -> bool {
     }
 }
 
+/// Original hand-out increments the generation and assigns the owner
+/// before the old serial chain is consumed. Its old block extent and
+/// chain must still match the exact preceding publication.
+fn selected_identity(previous: Node, current: Node, owner: usize, ctx: usize,
+    refs: u32, links: [usize; 2], token: u64) -> bool {
+    ctx != 0 && owner == ctx && refs == 0 && links == [0, 0]
+        && token != u64::MAX - 1
+        && previous.at == current.at && previous.start == current.start
+        && previous.size == current.size
+        && previous.generation.wrapping_add(1) == current.generation
+}
+
+fn ordinary_fence_passed(token: u64, cached: u64) -> bool {
+    token >> 56 <= 4 && cached != u64::MAX && (cached.wrapping_sub(token) >> 55) & 1 == 0
+}
+
+/// The original selector has polled the fence already. Refuse the
+/// exceptional/missing queue path, removed-device sentinel, or cached
+/// token that does not actually cover this ordinary queue serial.
+fn selected_fence_complete(base: usize, token: u64) -> bool {
+    use super::tracker_close::read;
+    let queue = (token >> 56) as usize;
+    if queue > 4 { return false; }
+    let Some(record) = base.checked_add(0x68929D0 + queue * 8).and_then(read::<usize>)
+        .filter(|&r| r != 0) else { return false; };
+    let Some(fence) = record.checked_add(0x10).and_then(read::<usize>) else { return false; };
+    fence != 0 && record.checked_add(0x18).and_then(read::<u64>)
+        .is_some_and(|cached| ordinary_fence_passed(token, cached))
+}
+
+fn selected_chain_index(mut head: usize, links: impl Iterator<Item = Link>, record: usize,
+    allocator: usize, serial: u32, mut read_link: impl FnMut(usize) -> Option<Link>) -> Option<usize> {
+    let mut target = None;
+    for (i, link) in links.enumerate() {
+        if head == 0 || head != link.at || read_link(head)? != link { return None; }
+        if head == record && link.allocator == allocator && link.serial == serial {
+            if target.replace(i).is_some() { return None; }
+        }
+        head = link.next;
+    }
+    if head == 0 { target } else { None }
+}
+
+/// Called exclusively from the checked ring-block consumer, AFTER the
+/// original selector has admitted the actual node fence and handed out
+/// this node. No new pressure wait, earlier release, or inference from
+/// an idle epoch. The old serial chain is intact until this call returns.
+/// If the exact nonblocking reset/publication cannot be admitted, the
+/// existing original serial wait remains authoritative.
+pub(super) unsafe fn retire_selected(ctx: usize, at: usize, record: usize,
+    allocator: usize, serial: u32) -> bool {
+    if !SELECTED_RETIRE_ACTIVE.load(Acquire) || POOL_QUARANTINED.load(Acquire) {
+        return false;
+    }
+    let base = BASE.load(Relaxed);
+    if base == 0 || unsafe { *((base + WAIT_DISABLED) as *const u8) } & 1 != 0 {
+        return false;
+    }
+    let Ok(lifetime) = pool_lifetime().try_read() else { return false; };
+    let Ok(ledger) = ledger().try_lock() else { return false; };
+    let Some(current) = (unsafe { node_at(base, at) }) else { return false; };
+    let Some(chain) = ledger.0.get(&at) else { return false; };
+    let token = unsafe { get(at + 0x18) as u64 };
+    if !chain.complete || !selected_identity(chain.node, current,
+        unsafe { get(at + 0x40) }, ctx, unsafe { get32(at + 0x20) },
+        [unsafe { get(at) }, unsafe { get(at + 8) }],
+        token) || !selected_fence_complete(base, token) {
+        return false;
+    }
+    let Some(index) = selected_chain_index(unsafe { get(at + 0x48) },
+        chain.links.iter().map(|s| s.link), record, allocator, serial,
+        |head| unsafe { read_link(current, head) }) else { return false; };
+    if POOL_QUARANTINED.load(Acquire) { return false; }
+    match unsafe { retire_outcome(base, &lifetime, &chain.links[index]) } {
+        Retirement::Done => {
+            SELECTED_RETIREMENTS.fetch_add(1, Relaxed);
+            true
+        }
+        Retirement::Refused => false,
+        Retirement::LostPublication => {
+            // The epoch was advanced and the original transaction
+            // quarantined it. Never replay Reset on that owner.
+            eprintln!("VIctory: selected-node retirement lost publication; refusing original replay");
+            std::process::abort();
+        }
+    }
+}
+
 /// Snapshot one independently landing, current allocator epoch in this
 /// still-linked free node. The node token is checked again by the normal
 /// retirement pass; observing host landing alone cannot authorize reuse.
@@ -1666,6 +1808,6 @@ pub(super) unsafe fn observe_before_selection(at: usize) {
 #[cfg(feature = "diagnostics")]
 pub(super) fn summary() -> Option<String> {
     enabled().then(|| format!(
-        "ring serial provenance: observed={} unknown={} retired_observations={} unproved={} guarded_selection={} pool_progress={} exact_retirements={} refused={}",
-        CAPTURED.load(Relaxed), MISSING.load(Relaxed), PROVEN.load(Relaxed), UNPROVEN.load(Relaxed),active(),pressure_progress_enabled(),RETIRED.load(Relaxed),REFUSED.load(Relaxed)))
+        "ring serial provenance: observed={} unknown={} retired_observations={} unproved={} guarded_selection={} pool_progress={} exact_retirements={} refused={} selected_retirement={} selected_waits={}",
+        CAPTURED.load(Relaxed), MISSING.load(Relaxed), PROVEN.load(Relaxed), UNPROVEN.load(Relaxed),active(),pressure_progress_enabled(),RETIRED.load(Relaxed),REFUSED.load(Relaxed), SELECTED_RETIRE_ACTIVE.load(Acquire), SELECTED_RETIREMENTS.load(Relaxed)))
 }

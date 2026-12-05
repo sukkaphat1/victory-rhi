@@ -1338,3 +1338,43 @@ is changed, no node is published on the global free list, and no
 pressure credit is fabricated. The normal scheduler submission and
 retirement still own the subsequent transfer. This is not proof of
 all-busy retained-slot recovery; the strict gate stays closed.
+
+### B158: original pending-retirement packet consumer and selected serial wait
+
+The original packet attachment helper is the consumer of the
+context's pending retirement chain. The dispatcher invokes it at the
+existing packet publication position with the real class and fence
+serial. It acquires the original shared ring lock, updates the
+class/frame stamp, marks the allocation chain, and appends the
+retirement chain to the shared ring with its exact packet token.
+
+The independent default-off `VICTORY_HOOK_RING_RETIRE_PACKET=1`
+implements that complete supported helper. It checks the original
+attachment/stamp/lock fingerprints (including the actual static TLS
+lock relocation), then validates both bounded chains under the
+original lock. Allocation uses fallible scratch reservation before
+mutation. A live allocation-chain node must retain its exact owner
+and positive references; a zero-owner overlap must be in the same
+packet's final-reference chain. Retire nodes must be unlinked,
+owner-free, zero-reference, in-use nodes of the live ring table. The
+original frame, class stamp, flag and token writes occur in their
+original order, preserving the allocator serial chain and pending
+links. Unsupported packet state unlocks and calls the original once
+before writes. No scheduler credit, fence completion or allocator
+return is inferred from attachment.
+
+The independent default-off `VICTORY_RING_SELECTED_RETIRE=1`
+also uses the existing checked provenance/host allocator dependencies
+at the actual selected-node serial-wait position in both block
+consumers. The original selector has already unlinked the node and
+assigned its next generation and current context. Require that exact
+handoff, a real ordinary queue record/fence and cached completed
+token, the complete prior generation's unchanged chain, and the
+specific record/slot/serial/epoch. A successful owner-locked host
+Reset publishes the genuine tagged pool slot using the existing
+transaction; an already retired exact epoch is also accepted. A
+pre-mutation refusal retains the original serial wait, including all
+unsupported queue classes. A failed publication after actual epoch
+advance poisons the epoch and cannot replay Reset. This does not
+replace original blocking waits or prove the all-busy retained
+context continuation, and does not open the strict admission gate.

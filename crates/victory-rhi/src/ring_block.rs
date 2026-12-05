@@ -116,7 +116,7 @@ unsafe fn block(
     base_out: usize,
     room_out: usize,
     select: impl FnOnce(usize) -> usize,
-    mut wait: impl FnMut(usize, u32),
+    mut wait: impl FnMut(usize, usize, usize, u32),
     block_size: impl FnOnce() -> u32,
     serial: impl FnOnce(usize) -> u32,
     publish: impl FnOnce(usize, usize, usize),
@@ -145,7 +145,7 @@ unsafe fn block(
     while link != 0 {
         let old_allocator = unsafe { get(link + 8) };
         let old_serial = unsafe { get32(link + 0x10) };
-        wait(old_allocator, old_serial);
+        wait(node, link, old_allocator, old_serial);
         // Read the next pointer *after* waiting, as the original does.
         link = unsafe { get(link) };
     }
@@ -198,10 +198,11 @@ fn run(p: &Path, l: usize, base_out: usize, room_out: usize) -> usize {
             base_out,
             room_out,
             |ctx| select(ctx),
-            |a, s| {
+            |node, link, a, s| {
                 // With the separately gated selector, every old record
                 // already retired before unlink. Do not reset it again.
-                if !super::ring_provenance::active() {
+                if !super::ring_provenance::active()
+                    && !super::ring_provenance::retire_selected(l - p.offset, node, link, a, s) {
                     wait(a, s);
                 }
             },
@@ -336,7 +337,9 @@ mod tests {
                         put(l + 8, 0xDDDD);
                         n
                     },
-                    |a, s| {
+                    |selected, link, a, s| {
+                        assert_eq!(selected, n);
+                        assert_eq!(link, if a == 0xAAAA { first_at } else { last.as_ptr() as usize });
                         assert_eq!(get(b), 0x11);
                         assert_eq!(get(r), 0x22);
                         assert_eq!(get(n + 0x48), first_at);
@@ -399,7 +402,7 @@ mod tests {
                 &mut b as *mut usize as usize,
                 &mut r as *mut usize as usize,
                 |_| node.as_mut_ptr() as usize,
-                |a, s| {
+                |_, _, a, s| {
                     seen.push((a, s));
                     if a == 0xA {
                         put(f, tail);
@@ -434,7 +437,7 @@ mod tests {
                 &mut b as *mut usize as usize,
                 &mut r as *mut usize as usize,
                 |_| node.as_mut_ptr() as usize,
-                |a, s| assert_eq!((a, s), (0xAAA, 13)),
+                |_, _, a, s| assert_eq!((a, s), (0xAAA, 13)),
                 || 128,
                 |_| panic!("no allocator"),
                 |_, record, allocator| assert_eq!((record, allocator), (0, 0)),
@@ -459,7 +462,7 @@ mod tests {
                 &mut b as *mut usize as usize,
                 &mut r as *mut usize as usize,
                 |_| 0,
-                |_, _| panic!("wait"),
+                |_, _, _, _| panic!("wait"),
                 || panic!("size"),
                 |_| panic!("serial"),
                 |_, _, _| panic!("publish"),
@@ -487,7 +490,7 @@ mod tests {
                     b,
                     r,
                     |_| panic!("select"),
-                    |_, _| panic!("wait"),
+                    |_, _, _, _| panic!("wait"),
                     || panic!("size"),
                     |_| panic!("serial"),
                     |_, _, _| panic!("publish"),

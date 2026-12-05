@@ -30,6 +30,7 @@ mod tracker_submit;
 mod ring_provenance;
 mod ring_pressure;
 mod ring_owner_release;
+mod ring_retire_packet;
 pub mod shadow;
 pub mod snap;
 pub mod tracker_model;
@@ -219,6 +220,7 @@ pub fn install_hooks(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
     // Other ring hooks check the original release leaf during install.
     // Install the optional exact owner release only after those checks.
     ring_owner_release::install(base, size);
+    ring_retire_packet::install(base, size, tls);
 }
 
 /// The summary line of the hooks that are installed (one INFO line; nothing when none is). Registered with
@@ -290,6 +292,9 @@ fn log_summary() {
         tracing::info!("{line}");
     }
     if let Some(line) = ring_owner_release::summary() {
+        tracing::info!("{line}");
+    }
+    if let Some(line) = ring_retire_packet::summary() {
         tracing::info!("{line}");
     }
     if let Some(line) = batch2::address_summary() {
