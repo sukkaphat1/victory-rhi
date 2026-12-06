@@ -218,6 +218,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cpu_b180_physical_writer_capacity_and_history_fail_closed() {
+        let mut index = WriterIndex::new();
+        let span = SectionBytes::new(0x1800f2, 0, 16).unwrap();
+        let registration = index.begin(Some(&vec![span; MAX_ACTIVE])).unwrap();
+        let overflow = index.begin(Some(&[span])).unwrap();
+        assert!(matches!(overflow, Registration::Unknown));
+        assert_eq!(index.active.len(), MAX_ACTIVE);
+        assert_eq!(index.unknown, 1);
+        index.end(overflow);
+        index.end(registration);
+        assert!(index.active.is_empty());
+        assert_eq!(index.unknown, 0);
+        let v = VIEWS.read().unwrap();
+        let epoch = index.epoch;
+        assert!(index.clear(&v, 0x180100000, 16));
+        for _ in 0..=HISTORY {
+            let write = index.begin(Some(&[span])).unwrap();
+            index.end(write);
+        }
+        assert!(!index.unchanged(&v, 0x180100000, 16, epoch));
+        assert!(index.unchanged(&v, 0x180100000, 16, index.epoch));
+        index.epoch = u64::MAX;
+        assert!(index.begin(Some(&[span])).is_none());
+        assert!(index.sealed);
+        assert!(!index.clear(&v, 0x180100000, 16));
+    }
+
+    #[test]
     fn cpu_b180_physical_writer_alias_and_transient_receipts() {
         let handle = 0x1800f1;
         let a = 0x180010000usize;

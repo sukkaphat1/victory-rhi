@@ -105,6 +105,7 @@
                       "inplace::tests::b162_recorded_section_write_scan_refuses_unknown_and_finds_alias",
                       "inplace::tests::cpu_b178_section_generation_separates_reused_handles_and_watcher_aliases",
                       "inplace::writers::tests::cpu_b180_physical_writer_alias_and_transient_receipts",
+                      "inplace::writers::tests::cpu_b180_physical_writer_capacity_and_history_fail_closed",
                       "host::relay_tests::cpu_b80_host_discovers_all_spans_and_rejects_missing_pins",
                       "host::relay_tests::cpu_b80_host_replays_recorded_and_appended_fallback_intents",
                       "host::relay_tests::cpu_b80_host_requires_owned_spans_and_no_duplicate_sparse_occurrence",
@@ -661,6 +662,8 @@
         "tests":  [
                       "modules::xmem::title_memory::cpu_b116_owned_sections_count_commit_once_and_retain_until_last_owner",
                       "modules::xmem::tests::cpu_b154_virtual_free_preserves_native_result_and_last_error",
+                      "modules::xmem::tests::cpu_b180_physical_write_ranges_cover_exact_captured_runs",
+                      "modules::xmem::tests::cpu_b180_physical_write_guard_shared_by_prefix_clone_and_window",
                       "modules::xmem::title_memory::cpu_b154_native_free_ex_preserves_native_errors_and_scope",
                       "modules::xmem::title_memory::nt::cpu_b154_nt_free_preserves_outputs_and_native_thread_errors",
                       "modules::xmem::title_memory::cpu_b116_private_extent_counts_real_commit_not_repeated_requests",
