@@ -240,8 +240,9 @@ impl TextureDescriptorPin {
         let alias_receipt = crate::resource::private_span_receipt(first.resource())?;
         let stamp = ReadSourceStamp::observe(&first.copy, paired.as_deref());
         if !stamp.epoch.is_multiple_of(2) { return None; }
+        let producer = first.copy.sparse_source.as_ref()?.producer_receipt()?;
         let union = Self::source_group_union(&pins)?;
-        let group = PrivateReadGroup { pins, union, paired, stamp, alias_receipt };
+        let group = PrivateReadGroup { pins, union, paired, stamp, alias_receipt, producer };
         group.current().then_some(group)
     }
 
@@ -293,6 +294,7 @@ pub(crate) struct PrivateReadGroup {
     paired: Option<std::sync::Arc<crate::resource::HostTexture>>,
     stamp: ReadSourceStamp,
     alias_receipt: crate::resource::alias_ownership::SpanReceipt,
+    producer: crate::inplace::PhysicalSourceReadReceipt,
 }
 
 /// This receipt excludes registered remaps, not unsynchronized CPU stores.
@@ -333,6 +335,7 @@ impl PrivateReadGroup {
     fn current(&self) -> bool {
         let first = &self.pins[0];
         self.unchanged()
+            && self.producer.current()
             && crate::resource::private_read_identity_current(first.resource(), &first.copy, self.paired.as_ref())
             && crate::resource::private_span_current(first.resource(), self.alias_receipt)
             && self.union.current(&first.copy.texture)
@@ -446,16 +449,17 @@ pub(crate) struct PrivateSubmissionReads {
     retention: Option<QuarantineSlot<RetiredPrivateReads>>,
 }
 
-/// Both exclusions are short-lived, only through actual native issue and
-/// Signal. Drop the alias index first; do not hold either across a wait.
+/// All exclusions are short-lived, only through actual native issue and
+/// Signal. Drop leaf indices first; do not hold them across a wait.
 pub(crate) struct PrivateIssueLease {
     _alias: Option<crate::resource::alias_ownership::IssueLease>,
+    _producer: Option<crate::inplace::PrivateProducerIssue>,
     _mapping: crate::watch::Reading,
 }
 
 impl PrivateIssueLease {
     pub(crate) fn section(mapping: crate::watch::Reading) -> Self {
-        Self { _alias: None, _mapping: mapping }
+        Self { _alias: None, _producer: None, _mapping: mapping }
     }
 }
 
@@ -525,6 +529,8 @@ impl PrivateSubmissionReads {
         // Section validation may inspect its own registries. Complete it
         // before taking the leaf alias lock, never while holding both.
         if !section_current() { return None; }
+        let producer = crate::inplace::private_producer_issue(
+            owner.groups.iter().map(|group| &group.producer), &reading)?;
         let alias = crate::resource::alias_ownership::issue_for_receipts(
             owner.groups.iter().map(|group| group.alias_receipt))?;
         // Only atomics here: no resource registry/tile locks beneath the
@@ -532,7 +538,7 @@ impl PrivateSubmissionReads {
         if owner.groups.iter().any(|group| !group.unchanged()) { return None; }
         self.issue.begin(queue.as_raw() as usize, fence.as_raw() as usize, target,
             unsafe { owner.fence.GetCompletedValue() })
-            .then_some(PrivateIssueLease { _alias: Some(alias), _mapping: reading })
+            .then_some(PrivateIssueLease { _alias: Some(alias), _producer: Some(producer), _mapping: reading })
     }
 
     /// Called only after the actual queue's Signal returned success.

@@ -465,7 +465,8 @@ fn capture_section_spans(v: &Views, at: usize, len: usize) -> Option<Vec<Section
 #[path = "inplace_writers.rs"]
 mod writers;
 pub use writers::{begin_physical_section_write, PhysicalSectionWrite};
-pub(crate) use writers::{begin_virtual_write, begin_unknown_write, physical_source_read_receipt, PhysicalSourceReadReceipt};
+pub(crate) use writers::{begin_virtual_write, begin_unknown_write, physical_source_read_receipt,
+    PhysicalSourceReadReceipt, private_producer_issue, PrivateProducerIssue};
 
 /// Test the currently registered CPU views of an extent against the
 /// section bytes retained by a recorded GPU access. A reused numeric

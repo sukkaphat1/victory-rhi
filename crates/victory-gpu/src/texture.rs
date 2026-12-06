@@ -2803,6 +2803,13 @@ impl Staging {
         (self.judgement() == judgement && crate::watch::changes() == epoch).then_some(result)
     }
 
+    /// Before a final static sparse digest, keep the independent
+    /// producer receipt for this exact staging source. The group
+    /// rechecks it under the actual native issue lease.
+    pub(crate) fn producer_receipt(&self) -> Option<crate::inplace::PhysicalSourceReadReceipt> {
+        Some(crate::watch::PrivateSourceRead::new(self.memory as usize, self.read)?.into_producer())
+    }
+
     /// A committed replacement uses the ordinary strict snapshot's raw
     /// digest as well as the sparse canonical digest. Both must be made
     /// from the *same* full read, not two independent reads of guest data.

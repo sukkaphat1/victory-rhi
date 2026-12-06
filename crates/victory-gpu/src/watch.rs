@@ -2850,6 +2850,10 @@ impl PrivateSourceRead {
     pub(crate) fn epoch(&self) -> u64 { self.epoch }
 
     pub(crate) fn current(&self) -> bool { self.producer.current() }
+
+    pub(crate) fn into_producer(self) -> crate::inplace::PhysicalSourceReadReceipt {
+        self.producer
+    }
 }
 
 /// A preflight for new sparse identities. Do not change the ordinary

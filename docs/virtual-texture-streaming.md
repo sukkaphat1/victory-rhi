@@ -870,6 +870,12 @@ Private-only selected capture now checks the same active/transient
 producer receipt before accepting bytes; ordinary replacement capture
 also checks retained native import history. Registration and capture
 locks are metadata-only and never held over writes or materialization.
-This remains a capture-time exclusion, not a proof against arbitrary
-raw stores or a reservation through native submission. Shared physical
-sources still cannot enter the sparse private path.
+The final static private reader now retains a producer receipt obtained
+before its digest. At callback-free native issue, it takes one
+nonblocking producer-index lease covering every exact group, after
+the title mapping lease and before the alias index. The short leaf
+lease prevents new registered producer writes until Execute and Signal
+have returned. The general view registry is not held across the driver
+calls, and no writer lock survives the GPU wait. This still does not
+prove arbitrary raw CPU stores; shared physical sources cannot enter
+the sparse private path.

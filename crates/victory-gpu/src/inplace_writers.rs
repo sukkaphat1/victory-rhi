@@ -276,9 +276,57 @@ pub(crate) fn physical_source_read_receipt(at: usize, len: usize) -> Option<Phys
     })
 }
 
+/// Hold only the producer index during actual native issue. The caller
+/// already owns the stable title mapping lease. This path intentionally
+/// admits only independent private sources, not section-backed aliases.
+pub(crate) struct PrivateProducerIssue(#[allow(dead_code)] std::sync::MutexGuard<'static, WriterIndex>);
+
+pub(crate) fn private_producer_issue<'a>(
+    receipts: impl IntoIterator<Item = &'a PhysicalSourceReadReceipt>,
+    _mapping: &crate::watch::Reading,
+) -> Option<PrivateProducerIssue> {
+    let v = VIEWS.try_read().ok()?;
+    let index = WRITERS.try_lock().ok()?;
+    let mapping = crate::watch::changes();
+    let mut any = false;
+    for receipt in receipts {
+        let (source, epoch) = receipt.tracked.as_ref()?;
+        if !source.spans.is_empty() || receipt.native.is_some()
+            || source.revision != v.view_revision || source.mapping != mapping
+            || !index.unchanged(source, *epoch) { return None; }
+        any = true;
+    }
+    // The mapping lease protects the actual private backing. Do not
+    // retain the general view registry across native driver calls.
+    drop(v);
+    (any && mapping % 2 == 0).then_some(PrivateProducerIssue(index))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_b181_private_producer_issue_retains_all_exact_capture_receipts() {
+        let a = 0x181400000usize;
+        let b = 0x181500000usize;
+        let first = physical_source_read_receipt(a, 64).unwrap();
+        let second = physical_source_read_receipt(b, 64).unwrap();
+        let unrelated = begin_virtual_write(b+64, 16);
+        let mapping = crate::watch::title_memory_reading_now().unwrap();
+        let issue = private_producer_issue([&first, &second], &mapping).unwrap();
+        assert!(WRITERS.try_lock().is_err());
+        assert!(private_producer_issue([&first], &mapping).is_none());
+        drop(issue);
+        drop(mapping);
+        drop(unrelated);
+        let transient = begin_virtual_write(b+16, 16);
+        drop(transient);
+        let mapping = crate::watch::title_memory_reading_now().unwrap();
+        assert!(private_producer_issue([&first], &mapping).is_some());
+        assert!(private_producer_issue([&first, &second], &mapping).is_none());
+        assert!(private_producer_issue(std::iter::empty(), &mapping).is_none());
+    }
 
     #[test]
     fn cpu_b181_virtual_producer_receipts_cover_private_and_physical_destinations() {
