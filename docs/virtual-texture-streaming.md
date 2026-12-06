@@ -684,3 +684,34 @@ Its ordinary soft-view/materialization and unlocked refresh behavior is
 not an immutable sparse-source proof; the checked native placement
 extent and callback-free capture here are independent adaptations,
 not a blanket merge or removal of ordinary source storage.
+
+B176 retains ordered native section conflict metadata for the actual
+secondary mapping lifetime, not merely the current address lookup
+entry. The bounded physical ledger stores the section byte extent and
+the existing heap-notice weak token. A descriptor-only COM reference,
+or a queued/failed unmap, therefore keeps the independent-mirror
+exclusion active even after the cache forgets a region. Publish the
+receipt and sticky ordered-use flag before exposing the native buffer;
+refuse a second canonical owner for the same numeric handle while the
+old mapping is retained. Handle reuse can conservatively refuse, not
+establish new ownership. The ledger never owns the allocation or
+calls the driver, and its lock is released before taking the view
+registry. A CPU regression uses two real Windows section views and
+the actual IUnknown notice/collection path. Ordinary nonordered
+placements and all sparse shared-source admissions remain unchanged.
+
+Reviewed the pinned GPL-3.0-or-later Hydra `port.rs` region creation,
+address-based cache lookup and remap-forget paths at
+`60d36c72792e60643b6905947444af4ea98c0c58`. They do not by themselves
+prove retirement of descriptor-only references or current physical
+identity. This is an independent adaptation of the existing replacement
+renderer, not a wholesale import of Hydra's address-based cache.
+
+B176 also binds in-place restoration to the exact native destination,
+pre-map and final coverage, copied mask, and successful COPY signal.
+When COPY and its predecessor have positively landed, a retiring or
+quarantined flight can release the staging slice and its exact charge
+while retaining the destination, mapping permit and final transition
+contract. Live pending ordinary flights still retain their upload.
+No shared-source admission, arbitrary CPU-store exclusion, hard gate
+change or measured memory saving is claimed.
