@@ -26,7 +26,14 @@ fn stop_pressure() {
 struct PressureConsumerScope(bool);
 impl PressureConsumerScope {
     fn enter() -> Self {
-        if !PRESSURE_DRAIN_CHECKED.load(Relaxed) { return Self(false); }
+        // The audited wake graph is only a capability. Do not change
+        // the ordinary consumer lifecycle when either of the existing
+        // allocator-progress opt-ins or a producer hook is absent.
+        if !PRESSURE_DRAIN_CHECKED.load(Relaxed)
+            || !DRAIN.stats.installed.load(Relaxed) || !ENQUEUE.stats.installed.load(Relaxed)
+            || !super::super::ring_provenance::bounded_landing_progress_enabled() {
+            return Self(false);
+        }
         if PRESSURE_CONSUMER.compare_exchange(0, 1, SeqCst, SeqCst).is_err() {
             PRESSURE_CONSUMER.store(2, SeqCst);
             return Self(false);

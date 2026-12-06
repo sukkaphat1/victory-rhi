@@ -69,6 +69,13 @@ static FULL: AtomicU64 = AtomicU64::new(0);
 static PRESSURE_DRAIN_CHECKED: AtomicBool = AtomicBool::new(false);
 static PRESSURE_SIGNAL_GENERATION: AtomicUsize = AtomicUsize::new(0);
 static PRESSURE_SIGNAL_TLS: AtomicUsize = AtomicUsize::new(usize::MAX);
+static PRESSURE_RELEASE_EXPORT: AtomicUsize = AtomicUsize::new(0);
+static PRESSURE_WAIT_EXPORT: AtomicUsize = AtomicUsize::new(0);
+const WAKE_POOL: usize = 0x71c0f10;
+const WAKE_POOL_POINTER: usize = 0x71c1390;
+const WAKE_POOL_SLOTS: usize = 127;
+const RELEASE_IAT: usize = 0x6793b08;
+const WAIT_IAT: usize = 0x6793b20;
 static DRAIN: Shadow = Shadow::new("TRACK_DRAIN", ShadowSite {
     site: Site { name: "TRACK_DRAIN", rva: 0x50bb280,
         expected: &[0x41,0x57,0x41,0x56,0x56,0x57,0x55,0x53,0x48,0x83,0xec,0x58] },
@@ -281,8 +288,7 @@ fn pressure_drain_locked(host: &mut impl PressureQueue, base: usize,
     // READY is a signed credit count, independent of the queue mutex.
     // One checked live consumer may be asleep (-1) or about to sleep
     // (0). A larger deficit is not evidence of this single consumer.
-    let ready_count = (ready >> 32) as i32;
-    if !host.consumer_live() || ready_count < -1 || ready_count > count as i32
+    if !host.consumer_live() || !pressure_ready_valid(ready, count)
         || (free as i64) < CREDIT as i64 || (free >> 32) > u64::from(SLOTS - count) {
         return false;
     }
@@ -309,6 +315,15 @@ fn pressure_drain_locked(host: &mut impl PressureQueue, base: usize,
     host.put_word(ring.at + 0x30, args.serial.wrapping_add(1) & MASK);
     host.put_dword(ring.at + 0x5038, next);
     true
+}
+
+fn pressure_ready_valid(ready: u64, count: u32) -> bool {
+    let credits = (ready >> 32) as i32;
+    // The final low-seven-bit value is the unassigned pool sentinel,
+    // not a handle index. A genuinely parked native wait always owns
+    // a reference to one of the 127 initialized semaphore handles.
+    credits >= -1 && credits <= count as i32
+        && (credits >= 0 || (ready & 0x7f) < WAKE_POOL_SLOTS as u64)
 }
 
 fn take_pressure_credit(word: &AtomicU64, observed: u64) -> bool {
@@ -435,7 +450,7 @@ pub(super) fn try_pressure_drain(base: usize, at: usize) -> bool {
     if !PRESSURE_DRAIN_CHECKED.load(Relaxed) || BASE.load(Relaxed) != base
         || !DRAIN.stats.installed.load(Relaxed) || !ENQUEUE.stats.installed.load(Relaxed)
         || !consumer::CONSUMER.stats.installed.load(Relaxed)
-        || !consumer::pressure_live() || !pressure_signal_initialized()
+        || !consumer::pressure_live() || !pressure_signal_initialized(base)
         || !writable(base + SUBMIT, 0x1b40) {
         return false;
     }
@@ -526,10 +541,63 @@ fn signal_epoch_initialized(global: i32, local: i32) -> bool {
     global > i32::MIN && global < -1 && global <= local
 }
 
-fn pressure_signal_initialized() -> bool {
+// Complete initialized wake graph, including the native mutex's
+// contended unlock and the pooled waiter's slot ownership leaves.
+// The release path itself ends at the OS ReleaseSemaphore import,
+// not a title lock or the waiting thread's scheduler.
+const PRESSURE_WAKE_GRAPH: &[(usize,usize,u64)] = &[
+    (0x4e9b630,0xb,0x25c748940aad666f),
+    (0x5c330,0x5e,0x1240f0c3784d5bd1),
+    (0x4e9b640,0x13,0x3b56e310f3332e03),
+    (0x5c390,0x65,0x250248e7c5d3b806),
+    (0x4daa210,0xf,0x138e73129cb437c7),
+    (0x4daa220,0x5,0xa13d9ced7e7a8d98),
+    (0x7330,0xa,0xc39c99f52998791a),
+    (0x55aa340,0x6b,0xa81e31f3b515e617),
+    (0x55aa3b0,0x2e,0xc81a3dc2c0b1310b),
+    (0x4e7f340,0x28,0x0009123ad24f93fa),
+    (0x4e7f370,0x9a,0x2d3e622bed1e85b2),
+    (0x569f0,0x29,0xc356eee1595cfdb7),
+    (0x1f675f0,0x60,0x08c498f6112d4966),
+];
+
+unsafe extern "system" {
+    fn GetModuleHandleA(name: *const u8) -> *mut std::ffi::c_void;
+    fn GetProcAddress(module: *mut std::ffi::c_void, name: *const u8) -> Option<unsafe extern "system" fn() -> isize>;
+}
+
+// Resolve outside the scheduler locks, during installation. Comparing
+// the mapped IAT is important: the timeline diagnostic can wrap both
+// imports and add a different, unaudited host lock path.
+fn kernel_export(name: &std::ffi::CStr, bound: usize) -> Option<usize> {
+    if bound == 0 { return None; }
+    for dll in [c"kernelbase.dll", c"kernel32.dll"] {
+        let module = unsafe { GetModuleHandleA(dll.as_ptr().cast()) };
+        if module.is_null() { continue; }
+        let address = unsafe { GetProcAddress(module, name.as_ptr().cast()) }
+            .map(|f| f as usize);
+        if address == Some(bound) { return address; }
+    }
+    None
+}
+
+fn wake_binding_matches(expected: usize, actual: Option<usize>) -> bool {
+    expected != 0 && actual == Some(expected)
+}
+
+fn wake_pool_matches(base: usize, pointer: Option<usize>, handles: Option<[usize;WAKE_POOL_SLOTS]>) -> bool {
+    base.checked_add(WAKE_POOL).is_some_and(|at| pointer == Some(at))
+        && handles.is_some_and(|handles| handles.iter().all(|&h| h != 0 && h != usize::MAX))
+}
+
+fn pressure_signal_initialized(base: usize) -> bool {
     let at = PRESSURE_SIGNAL_GENERATION.load(Relaxed);
     let index = PRESSURE_SIGNAL_TLS.load(Relaxed);
     if at == 0 || index == usize::MAX { return false; }
+    if !wake_binding_matches(PRESSURE_RELEASE_EXPORT.load(Relaxed), read::<usize>(base+RELEASE_IAT))
+        || !wake_binding_matches(PRESSURE_WAIT_EXPORT.load(Relaxed), read::<usize>(base+WAIT_IAT)) {
+        return false;
+    }
     let array: usize;
     #[cfg(all(windows, target_arch = "x86_64"))]
     unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
@@ -539,7 +607,15 @@ fn pressure_signal_initialized() -> bool {
     let Some(slot) = index.checked_mul(8).and_then(|n| array.checked_add(n)) else { return false; };
     let Some(block) = read::<usize>(slot).filter(|&p| p != 0) else { return false; };
     let Some(local) = block.checked_add(4).and_then(read::<i32>) else { return false; };
-    read::<i32>(at).is_some_and(|global| signal_epoch_initialized(global, local))
+    if !read::<i32>(at).is_some_and(|global| signal_epoch_initialized(global, local)) {
+        return false;
+    }
+    // The initialized static guard and pointer identify the permanent
+    // native semaphore table. The actual handles are checked before
+    // any mutex acquisition, so a new parked claim during the transfer
+    // can choose any valid slot, not merely the previously sampled one.
+    wake_pool_matches(base, read::<usize>(base+WAKE_POOL_POINTER),
+        read::<[usize;WAKE_POOL_SLOTS]>(base+WAKE_POOL))
 }
 
 pub(super) fn install(base:usize,size:usize,tls:Option<StaticTlsInfo>) {
@@ -568,22 +644,29 @@ pub(super) fn install(base:usize,size:usize,tls:Option<StaticTlsInfo>) {
     // The startup body establishes the original single submit thread.
     // The complete native unlock/slow acquisition bodies and relocated
     // semaphore helpers are separately checked by the installed entries.
-    let signal = tls.filter(|t| t.block_size >= 8 && signal_fingerprint(base,size,*t))
+    let signal = tls.filter(|t| t.block_size >= 8 && signal_fingerprint(base,size,*t)
+        && wait_fingerprint(base,size,*t))
         .and_then(|t| signal_generation_address(base,size,read::<[u8;6]>(base+0x62d0+0x18)?)
             .map(|at| (at, t.index)));
     if let Some((at,index)) = signal {
         PRESSURE_SIGNAL_GENERATION.store(at,Relaxed);
         PRESSURE_SIGNAL_TLS.store(index as usize,Relaxed);
     }
-    // The initialized signal path avoids the static-init lock, but
-    // the complete native wake/release and transitive outer-lock
-    // relationship has not been established. Keep this separate
-    // experimental continuation opt-in; do not inherit B178's flag.
-    let wake_requested = std::env::var_os("VICTORY_RING_POOL_NATIVE_WAKE_PROGRESS")
-        .is_some_and(|v| v == "1");
-    PRESSURE_DRAIN_CHECKED.store(wake_requested && checked && signal.is_some()
+    let imports = (|| {
+        if size < WAKE_POOL_POINTER+8 || size < WAIT_IAT+8 { return None; }
+        Some((kernel_export(c"ReleaseSemaphore",read::<usize>(base+RELEASE_IAT)?)?,
+              kernel_export(c"WaitForSingleObject",read::<usize>(base+WAIT_IAT)?)?))
+    })();
+    if let Some((release,wait)) = imports {
+        PRESSURE_RELEASE_EXPORT.store(release,Relaxed);
+        PRESSURE_WAIT_EXPORT.store(wait,Relaxed);
+    }
+    // Reuse the existing two pool-progress opt-ins at the call site.
+    // B179's additional wake flag is no longer required: the audited
+    // initialized wake graph and exact OS imports are the admission.
+    PRESSURE_DRAIN_CHECKED.store(checked && signal.is_some() && imports.is_some()
         && matches(base,size,0x5caba60,0xa0,0xeab4ce55a70f2258)
-        && matches(base,size,0x5c390,0x65,0x250248e7c5d3b806),
+        && PRESSURE_WAKE_GRAPH.iter().all(|&(a,n,h)|matches(base,size,a,n,h)),
         Relaxed);
 }
 #[cfg(feature="diagnostics")]
@@ -629,7 +712,13 @@ mod tests {
         fn unlock(&mut self){
             Queue::unlock(self);
             if self.consume_ready && !self.slots.is_empty() {
-                self.pressure_ready.fetch_sub(CREDIT,SeqCst);
+                let old=self.pressure_ready.load(SeqCst);
+                let next=if old as i64 >= CREDIT as i64 { old-CREDIT } else {
+                    // The original slow claim installs a real pool index
+                    // before decrementing a zero-credit word.
+                    (old & 0x7fffff80) | 0xffff_ffff_0000_0012
+                };
+                self.pressure_ready.store(next,SeqCst);
             }
         }
         fn free(&self)->u64{self.pressure_free.load(SeqCst)}
@@ -651,7 +740,10 @@ mod tests {
                 // CPU stand-in for the native slow signal: debit
                 // exactly one real parked claim and wake it once.
                 assert_eq!((*old >> 32) as i32,-1);
-                match word.compare_exchange(*old,old.wrapping_add(CREDIT),SeqCst,SeqCst) {
+                // At zero deficit the native release clears the handle
+                // index to the unassigned sentinel, preserving spin bits.
+                let next=(*old & 0x7fffff80) | 0x7f;
+                match word.compare_exchange(*old,next,SeqCst,SeqCst) {
                     Ok(_)=>{*wakes+=1;true}
                     Err(now)=>{*old=now;false}
                 }
@@ -668,8 +760,8 @@ mod tests {
         f.put_dword(CLOSE+0x503c,1);
         f.put_dword(HEAD,94);f.put_dword(TAIL,95);f.put_dword(COUNT,1);
         f.put_word(SUBMIT+0x10+95*0x48,9);
-        f.pressure_free.store(95*CREDIT+0x43,SeqCst);
-        f.pressure_ready.store(CREDIT+0x12,SeqCst);
+        f.pressure_free.store(95*CREDIT+0x17f,SeqCst);
+        f.pressure_ready.store(CREDIT+0x27f,SeqCst);
         for slot in [254,255,0] {
             let at=CLOSE+0x38+slot*0x50;
             f.put_word(at+8,1);f.put_word(at+0x10,2);
@@ -685,8 +777,8 @@ mod tests {
         assert!(pressure_drain(&mut f,0,ring));
         assert_eq!(f.trace,["lock","pressure_claim","write","unlock","pressure_signal"]);
         assert_eq!(f.slots,[(0,Submission::new(9,0,CLOSE+0x38,256,254,3,CLOSE+0x5040,15,CLOSE+0x28,MASK))]);
-        assert_eq!(f.free(),94*CREDIT+0x43);
-        assert_eq!(f.ready(),CREDIT+0x12);
+        assert_eq!(f.free(),94*CREDIT+0x17f);
+        assert_eq!(f.ready(),CREDIT+0x27f);
         assert_eq!(f.dword(COUNT),2);assert_eq!(f.dword(TAIL),0);
         assert_eq!(f.dword(CLOSE+0x5038),1);assert_eq!(f.dword(CLOSE+0x503c),1);
         assert_eq!(f.word(CLOSE+0x20),MASK);assert_eq!(f.word(CLOSE+0x30),0);
@@ -702,7 +794,7 @@ mod tests {
     }
     #[test]
     fn b178_pressure_drain_refuses_held_credit_callback_and_packet_hazards() {
-        for hazard in 0..13 {
+        for hazard in 0..14 {
             let (mut f,ring)=pressure_fixture();
             match hazard {
                 0=>f.locked=true,
@@ -717,7 +809,8 @@ mod tests {
                 9=>f.put_word(CLOSE+0x38+0x20,0),
                 10=>f.consumer_live=false,
                 11=>f.put_dword(HEAD,93),
-                _=>f.put_word(SUBMIT+0x10+95*0x48,0),
+                12=>f.put_word(SUBMIT+0x10+95*0x48,0),
+                _=>f.pressure_ready.store(0xffff_ffff_0000_007f,SeqCst),
             }
             let before=f.bytes.clone();
             let ready=f.ready();let free=f.free();
@@ -731,19 +824,19 @@ mod tests {
     #[test]
     fn b179_idle_or_sleeping_submit_consumer_gets_one_real_credit_after_unlock() {
         for (initial,park_after_check,wakes,remaining) in [
-            (0x12,false,0,CREDIT+0x12),
-            (0x12,true,1,0x12),
-            (0xffff_ffff_0000_0012,false,1,0x12),
+            (0x27f,false,0,CREDIT+0x27f),
+            (0x27f,true,1,0x27f),
+            (0xffff_ffff_0000_0212,false,1,0x27f),
         ] {
             let (mut f,ring)=pressure_fixture();
             f.put_dword(HEAD,u32::MAX);f.put_dword(TAIL,u32::MAX);f.put_dword(COUNT,0);
-            f.pressure_free.store(96*CREDIT+0x43,SeqCst);
+            f.pressure_free.store(96*CREDIT+0x17f,SeqCst);
             f.pressure_ready.store(initial,SeqCst);f.consume_ready=park_after_check;
             assert!(pressure_drain(&mut f,0,ring));
             assert_eq!(f.trace,["lock","pressure_claim","write","unlock","pressure_signal"]);
             assert_eq!(f.slots.len(),1);assert_eq!(f.slots[0].0,0);
             assert_eq!(f.dword(HEAD),u32::MAX);assert_eq!(f.dword(TAIL),0);
-            assert_eq!(f.dword(COUNT),1);assert_eq!(f.free(),95*CREDIT+0x43);
+            assert_eq!(f.dword(COUNT),1);assert_eq!(f.free(),95*CREDIT+0x17f);
             assert_eq!(f.ready(),remaining);assert_eq!(f.wakes,wakes);
             assert!(!pressure_drain(&mut f,0,ring));assert_eq!(f.slots.len(),1);
         }
@@ -769,19 +862,96 @@ mod tests {
     }
     #[test]
     fn b179_ready_signal_retries_if_other_producer_already_woke_consumer() {
-        let word=AtomicU64::new(0xffff_ffff_0000_0012);
+        let word=AtomicU64::new(0xffff_ffff_0000_0212);
         let mut attempts=0;
         return_credit_transaction(&word,1,|old| {
             assert_eq!((*old >> 32) as i32,-1);
             attempts+=1;
             // Another real producer won the wake. The original slow
             // helper reports the new observed word and refuses replay.
-            word.store(0x12,SeqCst);
+            word.store(0x27f,SeqCst);
             *old=word.load(SeqCst);
             false
         });
         assert_eq!(attempts,1);
-        assert_eq!(word.load(SeqCst),CREDIT+0x12);
+        assert_eq!(word.load(SeqCst),CREDIT+0x27f);
+    }
+    #[test]
+    fn b180_wake_admission_rejects_rebound_import_uninitialized_pool_and_parked_sentinel() {
+        let base=0x100000;
+        let mut handles=[0x1000;WAKE_POOL_SLOTS];
+        assert!(wake_binding_matches(0x1234,Some(0x1234)));
+        assert!(!wake_binding_matches(0x1234,Some(0x1235)));
+        assert!(!wake_binding_matches(0x1234,None));
+        assert!(!wake_binding_matches(0,Some(0)));
+        assert!(wake_pool_matches(base,Some(base+WAKE_POOL),Some(handles)));
+        assert!(!wake_pool_matches(base,Some(base+WAKE_POOL+8),Some(handles)));
+        assert!(!wake_pool_matches(base,Some(base+WAKE_POOL),None));
+        handles[WAKE_POOL_SLOTS-1]=0;
+        assert!(!wake_pool_matches(base,Some(base+WAKE_POOL),Some(handles)));
+        handles[WAKE_POOL_SLOTS-1]=usize::MAX;
+        assert!(!wake_pool_matches(base,Some(base+WAKE_POOL),Some(handles)));
+        assert!(pressure_ready_valid(0xffff_ffff_0000_027e,0));
+        assert!(!pressure_ready_valid(0xffff_ffff_0000_027f,0));
+        assert!(pressure_ready_valid(0x27f,0));
+        assert!(!pressure_ready_valid(CREDIT+0x27f,0));
+        assert!(!pressure_ready_valid(0xffff_fffe_0000_0212,0));
+    }
+    #[test]
+    fn b180_direct_kernel_release_preserves_wake_without_waiting_for_outer_owner() {
+        // CPU-only host semaphore, not a title semaphore or native
+        // title call. Resolve precisely the same host API identities
+        // as the admission check, and keep the unrelated outer lock
+        // held until the actual waiter receives its credit.
+        unsafe extern "system" {
+            fn CreateSemaphoreW(attributes: *const std::ffi::c_void,
+                initial: i32, maximum: i32, name: *const u16) -> isize;
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        struct Semaphore(isize);
+        impl Drop for Semaphore {
+            fn drop(&mut self) { unsafe { CloseHandle(self.0); } }
+        }
+        let host=unsafe { GetModuleHandleA(c"kernel32.dll".as_ptr().cast()) };
+        assert!(!host.is_null());
+        let release=unsafe { GetProcAddress(host,c"ReleaseSemaphore".as_ptr().cast()) }.unwrap() as usize;
+        let wait=unsafe { GetProcAddress(host,c"WaitForSingleObject".as_ptr().cast()) }.unwrap() as usize;
+        assert_eq!(kernel_export(c"ReleaseSemaphore",release),Some(release));
+        assert_eq!(kernel_export(c"WaitForSingleObject",wait),Some(wait));
+        assert_eq!(kernel_export(c"ReleaseSemaphore",0),None);
+        let release:unsafe extern "system" fn(isize,i32,*mut i32)->i32=unsafe { std::mem::transmute(release) };
+        let wait:unsafe extern "system" fn(isize,u32)->u32=unsafe { std::mem::transmute(wait) };
+        let sem=Semaphore(unsafe { CreateSemaphoreW(std::ptr::null(),0,1,std::ptr::null()) });
+        assert_ne!(sem.0,0);
+        let outer=std::sync::Mutex::new(());
+        let guard=outer.lock().unwrap();
+        // First release before the waiter starts: exactly one credit
+        // is preserved, with no extra credit after it is consumed.
+        assert_ne!(unsafe { release(sem.0,1,std::ptr::null_mut()) },0);
+        assert_eq!(unsafe { wait(sem.0,0) },0);
+        assert_eq!(unsafe { wait(sem.0,0) },258);
+        std::thread::scope(|scope| {
+            let (started,starting)=std::sync::mpsc::channel();
+            let (awoke,awake)=std::sync::mpsc::channel();
+            let handle=sem.0;
+            let outer=&outer;
+            scope.spawn(move || {
+                started.send(()).unwrap();
+                let result=unsafe { wait(handle,2000) };
+                awoke.send(result).unwrap();
+                let _guard=outer.lock().unwrap();
+            });
+            let result=(|| {
+                starting.recv_timeout(std::time::Duration::from_secs(2)).ok()?;
+                if unsafe { release(sem.0,1,std::ptr::null_mut()) } == 0 { return None; }
+                awake.recv_timeout(std::time::Duration::from_secs(3)).ok()
+            })();
+            // Always relinquish the independent lock before joining,
+            // including on a refused or timed-out real wake.
+            drop(guard);
+            assert_eq!(result,Some(0));
+        });
+        assert_eq!(unsafe { wait(sem.0,0) },258);
     }
     #[test]
     fn drain_wrapped_range_fence_and_callbacks() {

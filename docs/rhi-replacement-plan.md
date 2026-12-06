@@ -2167,3 +2167,53 @@ desired allocator. Genuinely open, held, unsubmitted or foreign
 recordings still cannot be force-closed; the original unchecked pop
 race is unresolved. The existing bounded receipt scans and strict
 all-busy gate are unchanged.
+
+### B180: checked native wake leaf and mutex release graph
+
+The remaining B179 wake question is resolved for the initialized
+native semaphore protocol. A read-only local static audit (no title
+execution) found that the initialized slow READY signal uses a
+compare/exchange on the existing credit word, selects the existing
+pooled semaphore handle, and tail-transfers through two leaf thunks
+to the host ReleaseSemaphore import. There is no title scheduler
+mutex acquisition, callback, or wait on the awoken thread along this
+branch. The native submit mutex's contended unlock performs its
+credit CAS or enters that same slow signal, and likewise does not
+wait for the next mutex owner. The cold static-initialization branch
+is still excluded by the actual calling thread's initialized epoch.
+The pooled waiter allocation, reference, native wait, and reference
+release leaves and the pool initializer are also fingerprinted;
+the waiter alone may block in the host WaitForSingleObject.
+
+The optional continuation verifies the exact full wake/lock leaf
+fingerprints, both relocated semaphore helper fingerprints, and the
+mapped release/wait imports against the actual host exports resolved
+at installation. Both imports are checked again before admission;
+diagnostic timeline wrappers, null/rebound imports and unknown
+targets refuse before any queue mutation. The initialized static
+pool pointer must identify the exact native table and its 127
+handles must be non-null, non-invalid values. A negative READY
+credit with the unassigned slot sentinel is not a valid parked
+claim. The native helper remains responsible for the actual
+CAS, slot-index reset on the last wake, and one real semaphore
+release; no independent wake or completion is fabricated.
+
+The extra B179 VICTORY_RING_POOL_NATIVE_WAKE_PROGRESS flag is
+removed. Admission remains under the two existing pool-progress
+opt-ins, exact producer/consumer hooks, live single consumer, and
+runtime wake preflight. The consumer does not enter this optional
+lifecycle when the existing opt-ins or producer hooks are absent.
+Strict all-busy admission remains disabled. Native semaphore pool
+exhaustion/corruption, platform API failure or third-party changes
+to the host exports are outside the checked native contract.
+
+The CPU fixtures now check the actual low-bit slot-sentinel reset
+and competing wake, reject rebound imports, invalid table identity,
+invalid handles and the invalid parked sentinel, and use a separate
+host-owned Windows semaphore to verify real release-before-wait
+and waking without waiting on an independent outer lock owner.
+No title semaphore or GPU is executed by these tests. This closes
+the initialized native release-side lock dependency, not the
+remaining arbitrary open/held/foreign recording closure, exact
+allocator ownership of the drained range, or original unchecked
+pool-pop race.

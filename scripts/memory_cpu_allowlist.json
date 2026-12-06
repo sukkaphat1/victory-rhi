@@ -634,6 +634,8 @@
                       "tracker_submit::tests::b179_idle_or_sleeping_submit_consumer_gets_one_real_credit_after_unlock",
                       "tracker_submit::tests::b179_signal_preflight_requires_exact_operand_and_initialized_thread_epoch",
                       "tracker_submit::tests::b179_ready_signal_retries_if_other_producer_already_woke_consumer",
+                      "tracker_submit::tests::b180_wake_admission_rejects_rebound_import_uninitialized_pool_and_parked_sentinel",
+                      "tracker_submit::tests::b180_direct_kernel_release_preserves_wake_without_waiting_for_outer_owner",
                       "tracker_submit::consumer::tests::consumer_wrap_retirement_and_distinct_credits",
                       "tracker_submit::consumer::tests::secondary_ring_admission_rejects_stale_identity_before_dequeue",
                       "tracker_submit::consumer::tests::consumer_handoff_restores_ready_without_popping_or_replaying",
