@@ -104,6 +104,7 @@
                       "inplace::tests::b162_private_free_view_exclusion_requires_exact_nonoverlap",
                       "inplace::tests::b162_recorded_section_write_scan_refuses_unknown_and_finds_alias",
                       "inplace::tests::cpu_b178_section_generation_separates_reused_handles_and_watcher_aliases",
+                      "inplace::writers::tests::cpu_b180_physical_writer_alias_and_transient_receipts",
                       "host::relay_tests::cpu_b80_host_discovers_all_spans_and_rejects_missing_pins",
                       "host::relay_tests::cpu_b80_host_replays_recorded_and_appended_fallback_intents",
                       "host::relay_tests::cpu_b80_host_requires_owned_spans_and_no_duplicate_sparse_occurrence",

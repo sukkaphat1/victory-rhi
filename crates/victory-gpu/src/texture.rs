@@ -2786,9 +2786,12 @@ impl Staging {
         with_reserved_read(self.read, |canonical| {
             let (canonical_digest, raw_digest) = {
                 let _mapped = crate::watch::title_memory_reading();
+                let physical = crate::inplace::physical_source_read_receipt(self.memory as usize, self.read)?;
                 if !committed(self.memory, self.read)
                     || !crate::host::read_into(self.memory, raw) { return None; }
-                full_replacement_source(&self.layout, self.judgement(), all, raw, canonical)?
+                let captured = full_replacement_source(&self.layout, self.judgement(), all, raw, canonical)?;
+                if !physical.current() { return None; }
+                captured
             };
             accept(canonical, canonical_digest, Some(raw_digest))
         })

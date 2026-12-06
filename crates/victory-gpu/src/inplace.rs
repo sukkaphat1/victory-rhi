@@ -374,6 +374,7 @@ type View = (usize, usize, u64, u64);
 
 struct Views {
     views: BTreeMap<usize, View>,
+    view_revision: u64,
     // Generation and whether the allocation has an unambiguous current
     // registration. Watcher aliases keep the original generation even
     // when a duplicate registration invalidates native admission.
@@ -400,6 +401,7 @@ struct Views {
 /// runtime maps or unmaps.
 static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     views: BTreeMap::new(),
+    view_revision: 0,
     section_generations: BTreeMap::new(),
     last_generation: 0,
     pages: BTreeMap::new(),
@@ -421,6 +423,11 @@ fn registered_generation(v: &Views, section: usize) -> Option<u64> {
     let &(generation, known) = v.section_generations.get(&section)?;
     (known && generation != 0).then_some(generation)
 }
+
+#[path = "inplace_writers.rs"]
+mod writers;
+pub use writers::{begin_physical_section_write, PhysicalSectionWrite};
+pub(crate) use writers::physical_source_read_receipt;
 
 /// Test the currently registered CPU views of an extent against the
 /// section bytes retained by a recorded GPU access. A reused numeric
@@ -575,6 +582,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
         let mut v = views_mut();
         let generation = v.section_generations.get(&section).map_or(0, |entry| entry.0);
+        v.view_revision = v.view_revision.saturating_add(1);
         v.views.insert(at, (len, section, offset, generation));
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, generation, offset + (k * K64) as u64)).or_default();
@@ -603,6 +611,9 @@ pub(crate) fn views_gone(at: usize, len: usize) {
     }
     let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
     let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
+    if !gone.is_empty() {
+        v.view_revision = v.view_revision.saturating_add(1);
+    }
     for base in gone {
         let Some((bytes, section, offset, generation)) = v.views.remove(&base) else {
             continue;
