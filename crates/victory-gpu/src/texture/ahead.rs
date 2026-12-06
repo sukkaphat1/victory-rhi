@@ -14,7 +14,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::{Acquire, AcqRel, Release, Relaxed}};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
@@ -1247,6 +1247,7 @@ impl InitialSparse {
         // against current local budget headroom, including other pending
         // candidates. Conservative double counting is preferable to
         // spending the ordinary renderer's reserve.
+        collect_live_restore_sources();
         let limit = INITIAL_LIMIT.min(crate::tiles::private_candidate_limit());
         if !charge_bytes(&INITIAL_BYTES, bytes, limit) { return None; }
         let charge = InitialCharge(bytes, &INITIAL_BYTES);
@@ -1490,7 +1491,7 @@ fn collect_initial_quarantine() {
     };
     // Returning pool slices and dropping native allocations can acquire
     // other locks; never do either under the quarantine lock.
-    drop(sources);
+    for source in sources.into_iter().flatten() { source.release_landed(); }
     for mut flight in restored.into_iter().flatten() {
         // The GPU copy physically landed even if its worker timed out.
         // Preserve the exact copied-byte proof, not a claim that the
@@ -1879,7 +1880,7 @@ struct RestoreFlight {
     _charge: InitialCharge,
     // An independent private queue may outlive ordinary submission
     // retirement. Keep the exact pool slice until its own COPY fence lands.
-    source: Option<RestoreUploadSource>,
+    source: Arc<RestoreUploadOwner>,
     quarantine: Option<QuarantineSlot<RestoreFlight>>,
     receipt: Arc<RestoreQueueReceipt>,
     restored_state: u32,
@@ -1890,6 +1891,149 @@ struct RestoreUploadSource {
     _resource: ID3D12Resource,
     _piece: Option<crate::pool::StagingPiece>,
     _charge: InitialCharge,
+}
+
+// SAFETY: the allocation and its unique pool slice move together; native
+// resources are free-threaded and the bytes are immutable until COPY lands.
+unsafe impl Send for RestoreUploadSource {}
+
+impl RestoreUploadSource {
+    fn release_landed(mut self) {
+        // SAFETY: only a source extracted using its exact successful
+        // COPY receipt reaches here. No ordinary list owns this slice.
+        if let Some(piece) = self._piece.take() {
+            unsafe { piece.return_private_completed(); }
+        }
+    }
+}
+
+struct RestoreUploadOwner {
+    receipt: Arc<RestoreQueueReceipt>,
+    source: Mutex<Option<RestoreUploadSource>>,
+}
+
+impl RestoreUploadOwner {
+    fn take_landed(&self) -> Option<RestoreUploadSource> {
+        take_landed_restore_source(&self.source, || self.receipt.source_landed())
+    }
+
+    fn poll(&self) {
+        if let Some(source) = self.take_landed() { source.release_landed(); }
+    }
+}
+
+fn take_landed_restore_source<T>(slot: &Mutex<Option<T>>, landed: impl FnOnce() -> bool) -> Option<T> {
+    // A collector racing final retirement must not block the mandatory
+    // reader or recycle the same source twice.
+    slot.try_lock().ok()?.take_if(|_| landed())
+}
+
+const LIVE_RESTORE_SOURCES: usize = 64;
+
+// A bounded weak index cannot keep an unissued or already retired flight
+// alive. Saturation falls back to the flight's own polling/retirement.
+struct LiveRestoreSources<T> {
+    entries: [Option<Weak<T>>; LIVE_RESTORE_SOURCES],
+}
+
+impl<T> LiveRestoreSources<T> {
+    const fn new() -> Self { Self { entries: [const { None }; LIVE_RESTORE_SOURCES] } }
+
+    fn register(&mut self, owner: &Arc<T>) -> bool {
+        let Some(slot) = self.entries.iter_mut().find(|entry|
+            entry.as_ref().is_none_or(|weak| weak.strong_count() == 0)) else { return false; };
+        *slot = Some(Arc::downgrade(owner));
+        true
+    }
+
+    fn snapshot(&self) -> [Option<Weak<T>>; LIVE_RESTORE_SOURCES] {
+        self.entries.clone()
+    }
+}
+
+static LIVE_RESTORE_UPLOADS: Mutex<LiveRestoreSources<RestoreUploadOwner>> =
+    Mutex::new(LiveRestoreSources::new());
+
+fn collect_live_restore_sources() {
+    let snapshot = LIVE_RESTORE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).snapshot();
+    // Upgrade, query native fences, return pool ranges and release COM
+    // ownership outside the registry mutex.
+    for weak in snapshot.into_iter().flatten() {
+        if let Some(owner) = weak.upgrade() { owner.poll(); }
+    }
+}
+
+#[test]
+fn cpu_b178_live_restore_source_retirement_preserves_pending_flight() {
+    static LEDGER: AtomicU64 = AtomicU64::new(0);
+    struct Flight {
+        source: Mutex<Option<InitialCharge>>,
+        _mapping: InitialCharge,
+        copied: AtomicU64,
+    }
+    let make = || {
+        assert!(charge_bytes(&LEDGER, 48, 96));
+        let mut mapping = InitialCharge(48, &LEDGER);
+        let source = mapping.split(32);
+        Arc::new(Flight { source: Mutex::new(Some(source)), _mapping: mapping,
+            copied: AtomicU64::new(0) })
+    };
+    let a = make();
+    let b = make();
+    let mut index = LiveRestoreSources::new();
+    assert!(index.register(&a));
+    assert!(index.register(&b));
+    let collect = |index: &LiveRestoreSources<Flight>| {
+        for weak in index.snapshot().into_iter().flatten() {
+            if let Some(flight) = weak.upgrade() {
+                drop(take_landed_restore_source(&flight.source, ||
+                    restore_source_landed(true, 1, flight.copied.load(Acquire), 0)));
+            }
+        }
+    };
+    collect(&index);
+    assert_eq!(LEDGER.load(Acquire), 96);
+    assert!(!charge_bytes(&LEDGER, 32, 96));
+    a.copied.store(1, Release);
+    // A competing owner of the same slot must not block collection
+    // or allow a second caller to return the range.
+    let locked = a.source.lock().unwrap();
+    collect(&index);
+    assert_eq!(LEDGER.load(Acquire), 96);
+    drop(locked);
+    collect(&index);
+    assert_eq!(LEDGER.load(Acquire), 64);
+    assert!(charge_bytes(&LEDGER, 32, 96));
+    drop(InitialCharge(32, &LEDGER));
+    collect(&index);
+    assert_eq!(LEDGER.load(Acquire), 64);
+    assert!(a.source.lock().unwrap().is_none());
+    assert!(b.source.lock().unwrap().is_some());
+    assert!(!restored_contents_complete(true, restore_copy_completion(1, 1, 0), false));
+    b.copied.store(1, Release);
+    collect(&index);
+    assert_eq!(LEDGER.load(Acquire), 32);
+    drop(a);
+    drop(b);
+    assert_eq!(LEDGER.load(Acquire), 0);
+    assert!(index.snapshot().into_iter().flatten().all(|weak| weak.upgrade().is_none()));
+}
+
+#[test]
+fn cpu_b178_live_restore_index_is_bounded_and_weak() {
+    let mut index = LiveRestoreSources::new();
+    let owners: Vec<_> = (0..LIVE_RESTORE_SOURCES).map(Arc::new).collect();
+    for owner in &owners { assert!(index.register(owner)); }
+    let extra = Arc::new(LIVE_RESTORE_SOURCES);
+    assert!(!index.register(&extra));
+    let mut owners = owners;
+    let old = owners.pop().unwrap();
+    let weak = Arc::downgrade(&old);
+    drop(old);
+    assert!(weak.upgrade().is_none());
+    assert!(index.register(&extra));
+    assert!(index.snapshot().into_iter().flatten().any(|weak|
+        weak.upgrade().is_some_and(|owner| Arc::ptr_eq(&owner, &extra))));
 }
 
 // SAFETY: exact immutable source, destination, queue and mapping exclusion
@@ -1906,7 +2050,7 @@ impl RestoreFlight {
     }
 
     fn take_landed_source(&mut self) -> Option<RestoreUploadSource> {
-        self.source.take_if(|_| self.receipt.source_landed())
+        self.source.take_landed()
     }
 
     fn record_completed_contents(&mut self, seen: u64) -> bool {
@@ -1936,7 +2080,7 @@ impl RestoreFlight {
             let failed = !self.receipt.signalled() || seen == u64::MAX;
             if failed { INITIAL_DISABLED.store(true, Release); }
             self.permit.quarantine_transfer(failed);
-            drop(self.take_landed_source());
+            self.source.poll();
             self.quarantine.take().expect("preissued quarantine slot").park(self);
             return None;
         }
@@ -2396,6 +2540,9 @@ impl InPlaceRestore {
         settled: Option<&crate::host::SettledPrivateSubmission<'_>>) -> Option<Self> {
         let submission = permit.submission_refresh();
         let required = permit.required_restore();
+        // Reclaim exact earlier COPY sources before either the charge
+        // check or the staging allocator can refuse this new restore.
+        collect_live_restore_sources();
         let alias_receipt = crate::resource::private_span_receipt(resource)?;
         if INITIAL_DISABLED.load(Acquire)
             || (!required && !crate::tiles::private_candidate_room())
@@ -2565,6 +2712,10 @@ impl InPlaceRestore {
             destination: copy.texture.clone(), before: permit.before(), coverage: permit.coverage(), copied,
             final_fence, copy_signalled: AtomicBool::new(false), phase: RestoreIssuePhase::new(),
         });
+        let source = Arc::new(RestoreUploadOwner { receipt: receipt.clone(),
+            source: Mutex::new(Some(RestoreUploadSource {
+                _resource: source, _piece: source_piece, _charge: charge.split(plan.bytes),
+            })) });
         let quarantine = QuarantineSlot::reserve(&RESTORE_QUARANTINE)?;
         if INITIAL_DISABLED.load(Acquire)
             || (!required && !crate::tiles::private_candidate_room())
@@ -2585,9 +2736,11 @@ impl InPlaceRestore {
                 return None;
             }
         }
-        let source = RestoreUploadSource { _resource: source, _piece: source_piece, _charge: charge.split(plan.bytes) };
+        if receipt.handoff.is_some() {
+            LIVE_RESTORE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).register(&source);
+        }
         let flight = RestoreFlight { copy, permit, plan, proof: Some(proof), copied, resource: resource as usize,
-            _charge: charge, source: Some(source), quarantine: Some(quarantine),
+            _charge: charge, source, quarantine: Some(quarantine),
             receipt, restored_state: state.0 as u32, began: std::time::Instant::now() };
         if !flight.receipt.issue(&queue) {
             INITIAL_DISABLED.store(true, Release);
@@ -2729,6 +2882,7 @@ impl InPlaceRestore {
 
     pub(crate) fn status(&self) -> InitialStatus {
         let Some(flight) = &self.flight else { return InitialStatus::Failed; };
+        flight.source.poll();
         initial_status(flight.receipt.signalled(), flight.completion_seen(),
             flight.began.elapsed().as_secs() >= 2)
     }
@@ -3570,6 +3724,7 @@ static QUARANTINE: Mutex<FlightQuarantine<Quarantined>> = Mutex::new(FlightQuara
 /// completed fence. Drop outside the lock because a guest reference's final
 /// Release may acquire resource/descriptor registry locks.
 pub(crate) fn collect_quarantine() {
+    collect_live_restore_sources();
     collect_initial_quarantine();
     let completed = {
         let mut pending = QUARANTINE.lock().unwrap_or_else(|e| e.into_inner());

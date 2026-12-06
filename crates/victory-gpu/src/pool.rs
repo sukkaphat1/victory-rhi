@@ -532,6 +532,15 @@ impl<B: Clone> Pool<B> {
         self.resting.push_back((now.saturating_add(REST), submission, piece));
     }
 
+    // The caller owns this exact private upload range and has observed
+    // its last native reader complete. No ordinary submission can name
+    // it, so neither an unrelated watermark nor the resting delay is
+    // needed. Keep the block's used_to history for the next handout.
+    fn give_completed_private(&mut self, piece: Piece) {
+        let block = self.blocks[piece.block].as_mut().expect("live private staging block");
+        block.free.give(piece.start, piece.len);
+    }
+
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past [`SPARE`].
     fn rested(&mut self, now: u64) {
@@ -1234,6 +1243,15 @@ pub(crate) fn memory() -> [u64; 2] {
 /// Part of a block of mapped upload memory, back in the pool when dropped.
 pub(crate) struct StagingPiece(Piece);
 
+impl StagingPiece {
+    /// SAFETY: the caller must prove completion of every native reader
+    /// of this exclusive slice; no ordinary recording may retain it.
+    pub(crate) unsafe fn return_private_completed(self) {
+        let piece = std::mem::ManuallyDrop::new(self).0;
+        lock(&STAGING).give_completed_private(piece);
+    }
+}
+
 impl Drop for StagingPiece {
     fn drop(&mut self) {
         let after = return_after();
@@ -1308,6 +1326,24 @@ fn cpu_b96_staging_reuse_never_grows_or_changes_backoff() {
     assert_eq!(other.start, 512);
     assert_eq!(pool.retry_growth_at, 500);
     assert_eq!(pool.blocks(), 1);
+}
+
+#[test]
+fn cpu_b178_private_completed_slice_reuses_without_ordinary_watermark() {
+    let mut pool = Pool::new(0);
+    pool.add(7u8, 0);
+    let len = BLOCK / 2;
+    let (private, _, _) = pool.take_existing(len, 512, 0, 0).unwrap();
+    let (ordinary, _, _) = pool.take_existing(len, 512, 0, 0).unwrap();
+    pool.give_after(ordinary, 0, 10);
+    assert!(pool.take_existing(len, 512, 0, 0).is_none());
+    pool.give_completed_private(private);
+    let (reused, owner, again) = pool.take_existing(len, 512, 0, 0).unwrap();
+    assert_eq!(reused, private);
+    assert_eq!(owner, 7);
+    assert!(again);
+    assert!(pool.take_existing(len, 512, REST, 9).is_none());
+    assert_eq!(pool.take_existing(len, 512, REST, 10).unwrap().0, ordinary);
 }
 
 #[test]
