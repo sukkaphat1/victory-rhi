@@ -173,6 +173,8 @@ impl SectionBytes {
 
     pub(crate) fn len(self) -> u64 { self.end - self.offset }
 
+    pub(crate) fn bounds(self) -> (u64, u64) { (self.offset, self.end) }
+
     pub(crate) fn matches_bytes(self, offset: u64, len: u64) -> bool {
         self.offset == offset && offset.checked_add(len) == Some(self.end)
     }

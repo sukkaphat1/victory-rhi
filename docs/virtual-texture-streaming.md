@@ -788,3 +788,34 @@ contracts. Keep this technique unmerged until physical aliases,
 per-resource usage/barriers and lifetime-accounted heap retirement
 are jointly proven. Its source is GPL-3.0-or-later; no measured savings
 or compatible render-target admission are inferred from source review.
+
+B179 extends the retained physical-section ledger from canonical
+whole-section resources to every secondary section heap opened by the
+existing memory port. Each entry describes the actual imported extent,
+allocation generation, canonical/nonordered mode and weak mapping
+lifetime. The heap's private-data notice retains that lifetime through
+the last native reference and successful unmap, including queued or
+failed unmaps. Publication precedes native resource exposure; bounded
+registry failure refuses the new import rather than dropping evidence.
+
+When opening a new nonordered region, the actual aligned request is
+resolved against this ledger. If previously imported pages intersect
+the surrounding stretch but not the request, import only the available
+contiguous gap containing the request. If the request itself overlaps a
+retained heap, preserve its legacy eligibility but import only the
+explicit requested aligned range. The virtual base is translated by the
+same physical offset, so the existing placement/descriptor bias remains
+unchanged. Canonical admission excludes all retained heaps of the same
+allocation; ordered conflict snapshots still contain only canonical
+owners. Do not treat nonordered imports as GPU producer proofs or enable
+mapped sparse sources on this basis.
+
+Hydra's pinned GPL-3.0-or-later port implementation was reviewed again:
+its Region cache identifies virtual stretches and opens a secondary
+view of the stretch. This adaptation uses our generation-aware mapping
+lifetime and bounds new imports by actual retained physical extents
+instead of copying its virtual-only cache or creating additional shared
+allocations. The CPU regression exercises a real Windows file mapping,
+descriptor-only notice ownership, queued unmap, disjoint gaps, requested
+overlap, and canonical exclusion. Physical memory or FPS savings remain
+unmeasured.

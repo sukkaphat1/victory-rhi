@@ -105,9 +105,6 @@ struct Region {
     section: SectionIdentity,
     offset: u64,
     heap: ID3D12Heap,
-    // The heap notice owns this token through the actual unmap, even
-    // after all cached regions and Rust Shadow owners are gone.
-    mapping_lifetime: Option<Weak<()>>,
     // Ordered shared sections use one resource for the whole allocation.
     // Every logical Shadow has its own bias into this physical buffer.
     canonical: Option<ID3D12Resource>,
@@ -122,15 +119,18 @@ static REGIONS: Mutex<Vec<Region>> = Mutex::new(Vec::new());
 /// cache. A descriptor-only native buffer can keep the old heap and its
 /// view alive after section closure. Never lose that exclusion merely
 /// because the original Region is removed.
-struct CanonicalLifetime {
+struct SectionLifetime {
     section: SectionIdentity,
     span: crate::inplace::SectionBytes,
+    // The heap notice owns this token through actual unmap, even after
+    // all cached regions and Rust Shadow owners are gone.
     mapping: Weak<()>,
+    canonical: bool,
 }
 
-struct CanonicalLifetimes(Vec<CanonicalLifetime>);
+struct SectionLifetimes(Vec<SectionLifetime>);
 
-impl CanonicalLifetimes {
+impl SectionLifetimes {
     const MAX: usize = 4096;
 
     fn prune(&mut self) {
@@ -143,34 +143,71 @@ impl CanonicalLifetimes {
     }
 
     fn publish(&mut self, section: SectionIdentity, offset: u64, len: u64,
-        mapping: Weak<()>) -> Option<()> {
+        mapping: Weak<()>, canonical: bool) -> Option<()> {
         let span = crate::inplace::SectionBytes::with_identity(section, offset, len)?;
-        // Reject another owner of the same allocation. A reused handle
-        // with a proven new generation is a different physical section.
-        if mapping.strong_count() == 0 || self.retains_section(section)
+        self.prune();
+        // Canonical means one resource owns the entire physical allocation.
+        // Do not mix a whole-section import with retained nonordered heaps.
+        if mapping.strong_count() == 0 || self.0.iter().any(|owner|
+            owner.section == section && (canonical || owner.canonical))
             || self.0.len() >= Self::MAX {
             return None;
         }
         self.0.try_reserve(1).ok()?;
-        self.0.push(CanonicalLifetime { section, span, mapping });
+        self.0.push(SectionLifetime { section, span, mapping, canonical });
         Some(())
+    }
+
+    // Do not pin surrounding pages that are already imported by an
+    // independently retained heap. A requested overlapping range keeps
+    // the legacy placement contract, but cannot enlarge the overlap by
+    // preemptively importing other pages of the stretch.
+    fn layout_for(&mut self, section: SectionIdentity, layout: (u64, u64, u64),
+        asked_offset: u64, asked_bytes: u64) -> Option<(u64, u64, u64)> {
+        self.prune();
+        let (first, bytes, offset) = layout;
+        let end = offset.checked_add(bytes)?;
+        let asked_end = asked_offset.checked_add(asked_bytes)?;
+        if asked_bytes == 0 || asked_offset < offset || asked_end > end
+            || !offset.is_multiple_of(K64) || !bytes.is_multiple_of(K64)
+            || !asked_offset.is_multiple_of(K64) || !asked_bytes.is_multiple_of(K64) {
+            return None;
+        }
+        let (mut lo, mut hi) = (offset, end);
+        for owner in self.0.iter().filter(|owner| owner.section == section) {
+            if owner.canonical { return None; }
+            let (a, b) = owner.span.bounds();
+            if b <= offset || a >= end { continue; }
+            if a < asked_end && asked_offset < b {
+                // The exact request was already eligible in the old
+                // nonordered route. Do not add another alias admission.
+                lo = asked_offset;
+                hi = asked_end;
+                break;
+            }
+            if b <= asked_offset { lo = lo.max(b); }
+            if a >= asked_end { hi = hi.min(a); }
+        }
+        if lo > asked_offset || hi < asked_end
+            || !lo.is_multiple_of(K64) || !hi.is_multiple_of(K64) { return None; }
+        Some((first.checked_add(lo.checked_sub(offset)?)?, hi.checked_sub(lo)?, lo))
     }
 
     fn snapshot(&mut self) -> Option<CanonicalBackings> {
         self.prune();
         let mut backings = CanonicalBackings::new();
-        for owner in &self.0 {
+        for owner in self.0.iter().filter(|owner| owner.canonical) {
             backings.push(owner.span)?;
         }
         Some(backings)
     }
 }
 
-// Lock order: REGIONS -> CANONICAL_LIFETIMES. Snapshots never hold
+// Lock order: REGIONS -> SECTION_LIFETIMES. Snapshots never hold
 // this leaf lock while acquiring the title view registry. Actual COM
 // retirement only drops the unit Arc; it never enters this ledger.
-static CANONICAL_LIFETIMES: Mutex<CanonicalLifetimes> =
-    Mutex::new(CanonicalLifetimes(Vec::new()));
+static SECTION_LIFETIMES: Mutex<SectionLifetimes> =
+    Mutex::new(SectionLifetimes(Vec::new()));
 
 /// Short-lived physical metadata snapshot, not native ownership.
 /// Keep common small sets on the stack; larger sets spill fallibly.
@@ -210,7 +247,7 @@ impl CanonicalBackings {
 /// Missing evidence refuses.
 pub(crate) fn canonical_backings() -> Option<CanonicalBackings> {
     if !ordering_used() { return Some(CanonicalBackings::new()); }
-    CANONICAL_LIFETIMES.lock().ok()?.snapshot()
+    SECTION_LIFETIMES.lock().ok()?.snapshot()
 }
 
 pub(crate) fn canonical_conflict(at: usize, len: usize) -> bool {
@@ -318,27 +355,19 @@ fn place_current(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, 
             || !whole_section(first as u64, bytes as u64, offset, capacity) {
             return Err((3, "whole physical section not admitted".to_owned()));
         }
-        if CANONICAL_LIFETIMES.lock().map_err(|_| (3, "canonical lifetime registry unavailable".to_owned()))?
+        if SECTION_LIFETIMES.lock().map_err(|_| (3, "section lifetime registry unavailable".to_owned()))?
             .retains_section(section) {
             return Err((3, "previous canonical section mapping still retained".to_owned()));
         }
-        let mut region = open_region(device, section, (first as u64, capacity, 0))?;
+        let mut region = open_region(device, section, (first as u64, capacity, 0), true)?;
         let resource = crate::inplace::place_owned(device, &region.heap, 0, capacity)
             .map_err(|e| (6, format!("no whole-section buffer: {e}")))?;
         region.canonical = Some(resource);
         let placed = canonical_placement(&region, bias, len, capacity)?;
-        // Publish exclusion before any native view can escape. The
-        // sticky flag must be visible before releasing this same ledger
-        // lock, not later in the caller after the Region is visible.
-        {
-            let mut owners = CANONICAL_LIFETIMES.lock()
-                .map_err(|_| (3, "canonical lifetime registry unavailable".to_owned()))?;
-            let lifetime = region.mapping_lifetime.as_ref().ok_or_else(||
-                (3, "canonical section lacks mapping lifetime".to_owned()))?;
-            owners.publish(section, 0, capacity, lifetime.clone()).ok_or_else(||
-                (3, "canonical mapping lifetime admission refused".to_owned()))?;
-            ORDERED_USED.store(true, Ordering::Release);
-        }
+        // The heap is already registered, but do not permanently mark
+        // ordered execution used until a real canonical resource exists.
+        // Both publications precede returning any native view.
+        ORDERED_USED.store(true, Ordering::Release);
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(capacity, Ordering::Relaxed);
         regions.push(region);
@@ -351,7 +380,11 @@ fn place_current(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, 
     }
     // Do not keep a newly opened mapping if the first native buffer could
     // not be created, attached to its owner, or addressed.
-    let region = open_region(device, section, layout)?;
+    let layout = SECTION_LIFETIMES.lock()
+        .map_err(|_| (3, "section lifetime registry unavailable".to_owned()))?
+        .layout_for(section, layout, asked_offset, end - at)
+        .ok_or_else(|| (3, "physical import layout refused".to_owned()))?;
+    let region = open_region(device, section, layout, false)?;
     let placed = place_region(device, &region, start, at, end)?;
     STATS[0].fetch_add(1, Ordering::Relaxed);
     STATS[1].fetch_add(region.end - region.start, Ordering::Relaxed);
@@ -472,13 +505,14 @@ fn region_layout(mut first: u64, mut bytes: u64, mut offset: u64, at: u64, end: 
 }
 
 /// Opens the selected range through a view of ours of the same pages.
-fn open_region(device: &ID3D12Device, section: SectionIdentity, layout: (u64, u64, u64)) -> Result<Region, (usize, String)> {
+fn open_region(device: &ID3D12Device, section: SectionIdentity, layout: (u64, u64, u64),
+    canonical: bool) -> Result<Region, (usize, String)> {
     let (first, bytes, offset) = layout;
     let (view, charge) = crate::inplace::map_native_section(section, offset, bytes)
         .map_err(|why| (5, why))?;
     // SAFETY: successful, exclusively owned MapViewOfFile above.
     let mut mapping = unsafe { owner::View::from_raw(view) }.with_section_charge(charge);
-    let mapping_lifetime = ordering().then(|| mapping.track_lifetime());
+    let mapping_lifetime = mapping.track_lifetime();
     if !committed(view, bytes as usize) {
         return Err((4, "pages of the stretch are not committed".to_owned()));
     }
@@ -494,6 +528,15 @@ fn open_region(device: &ID3D12Device, section: SectionIdentity, layout: (u64, u6
                 drop(notice);
                 return Err((5, format!("cannot retain native heap mapping: {e}")));
             }
+            // Record the actual imported extent, not the logical Shadow
+            // slice, before any resource can retain or expose this heap.
+            // The weak token survives cache removal and queued unmap.
+            {
+                let mut owners = SECTION_LIFETIMES.lock()
+                    .map_err(|_| (3, "section lifetime registry unavailable".to_owned()))?;
+                owners.publish(section, offset, bytes, mapping_lifetime, canonical)
+                    .ok_or_else(|| (3, "section mapping lifetime admission refused".to_owned()))?;
+            }
             tracing::info!(
                 start = format_args!("{first:#x}"),
                 bytes,
@@ -503,7 +546,7 @@ fn open_region(device: &ID3D12Device, section: SectionIdentity, layout: (u64, u6
                 "renderer port 1: a stretch of the title's graphics memory opened as a host heap through a view of ours"
             );
             Ok(Region { start: first, end: first + bytes, section, offset, heap,
-                mapping_lifetime, canonical: None })
+                canonical: None })
         }
         Err(e) => Err((5, format!("refused by the host: {e}"))),
     }
@@ -800,15 +843,15 @@ mod tests {
         let life = mapping.track_lifetime();
         let notice = mapping.into_notice();
         let descriptor_only = notice.clone();
-        let mut owners = CanonicalLifetimes(Vec::new());
-        assert!(owners.publish(identity, 0, K64, life.clone()).is_some());
+        let mut owners = SectionLifetimes(Vec::new());
+        assert!(owners.publish(identity, 0, K64, life.clone(), true).is_some());
         assert!(owners.snapshot().unwrap().conflicts(at + 16, 32));
         assert!(!owners.snapshot().unwrap().conflicts(at + K64 as usize, 1));
         // No Region or Shadow owner exists: only the native notice.
         drop(notice);
         owner::collect();
         assert!(owners.retains_section(identity));
-        assert!(owners.publish(identity, 0, K64, life.clone()).is_none());
+        assert!(owners.publish(identity, 0, K64, life.clone(), true).is_none());
         assert!(owners.snapshot().unwrap().conflicts(at, 1));
         drop(descriptor_only);
         // The queued view still owns its identity until actual unmap.
@@ -819,7 +862,7 @@ mod tests {
         assert!(!owners.snapshot().unwrap().conflicts(at, 1));
         let replacement = std::sync::Arc::new(());
         assert!(owners.publish(identity, 0, K64,
-            std::sync::Arc::downgrade(&replacement)).is_some());
+            std::sync::Arc::downgrade(&replacement), true).is_some());
         views_gone(at, K64 as usize);
         title_memory_section_gone(section as usize);
         assert_ne!(unsafe { mem::UnmapViewOfFile(alias) }, 0);
@@ -836,8 +879,8 @@ mod tests {
         title_memory_view(old_at, K64 as usize, handle, 0);
         let (_, _, old, _) = native_section_backing(old_at, 1).unwrap();
         let old_mapping = std::sync::Arc::new(());
-        let mut owners = CanonicalLifetimes(Vec::new());
-        assert!(owners.publish(old, 0, K64, std::sync::Arc::downgrade(&old_mapping)).is_some());
+        let mut owners = SectionLifetimes(Vec::new());
+        assert!(owners.publish(old, 0, K64, std::sync::Arc::downgrade(&old_mapping), true).is_some());
         title_memory_section_gone(handle);
         title_memory_section(handle, K64, true);
         title_memory_view(new_at, K64 as usize, handle, 0);
@@ -848,8 +891,8 @@ mod tests {
         assert!(owners.snapshot().unwrap().conflicts(old_at, 1));
         assert!(!owners.snapshot().unwrap().conflicts(new_at, 1));
         let new_mapping = std::sync::Arc::new(());
-        assert!(owners.publish(new, 0, K64, std::sync::Arc::downgrade(&new_mapping)).is_some());
-        assert!(owners.publish(new, 0, K64, std::sync::Arc::downgrade(&new_mapping)).is_none());
+        assert!(owners.publish(new, 0, K64, std::sync::Arc::downgrade(&new_mapping), true).is_some());
+        assert!(owners.publish(new, 0, K64, std::sync::Arc::downgrade(&new_mapping), true).is_none());
         assert!(owners.snapshot().unwrap().conflicts(new_at, 1));
         drop(old_mapping);
         assert!(!owners.snapshot().unwrap().conflicts(old_at, 1));
@@ -857,6 +900,59 @@ mod tests {
         views_gone(old_at, K64 as usize);
         views_gone(new_at, K64 as usize);
         title_memory_section_gone(handle);
+    }
+
+    #[test]
+    fn cpu_b179_nonordered_import_layout_respects_retained_physical_pages() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use crate::inplace::{title_memory_section, title_memory_section_gone, title_memory_view, views_gone};
+        let k = K64;
+        let handle = unsafe { mem::CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(),
+            mem::PAGE_READWRITE, 0, (8*k) as u32, std::ptr::null()) };
+        assert!(!handle.is_null());
+        let alias = unsafe { mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, 0, (8*k) as usize) };
+        assert!(!alias.Value.is_null());
+        let at = alias.Value as usize;
+        title_memory_section(handle as usize, 8*k, true);
+        title_memory_view(at, (8*k) as usize, handle as usize, 0);
+        let (_, _, identity, _) = native_section_backing(at, 1).unwrap();
+        let (view, charge) = crate::inplace::map_native_section(identity, 2*k, 2*k).unwrap();
+        let mut mapping = unsafe { owner::View::from_raw(view) }.with_section_charge(charge);
+        let life = mapping.track_lifetime();
+        let notice = mapping.into_notice();
+        let last_native_ref = notice.clone();
+        let mut owners = SectionLifetimes(Vec::new());
+        assert!(owners.publish(identity, 2*k, 2*k, life.clone(), false).is_some());
+        let whole = (at as u64, 8*k, 0);
+        let before = (at as u64, 2*k, 0);
+        let after = (at as u64 + 4*k, 4*k, 4*k);
+        assert_eq!(owners.layout_for(identity, whole, k, k), Some(before));
+        assert_eq!(owners.layout_for(identity, whole, 5*k, k), Some(after));
+        // A straddling request retains only the explicit overlapping
+        // extent. Never accidentally expand a request to the whole run.
+        assert_eq!(owners.layout_for(identity, whole, 3*k, 2*k), Some((at as u64+3*k, 2*k, 3*k)));
+        assert_eq!(owners.layout_for(identity, whole, 7*k, 2*k), None);
+        assert_eq!(owners.layout_for(identity, whole, 1, k), None);
+        assert!(!owners.snapshot().unwrap().conflicts(at+2*k as usize, 1),
+            "nonordered metadata is not an ordered GPU producer proof");
+        assert!(owners.publish(identity, 0, 8*k, life.clone(), true).is_none());
+        drop(notice);
+        owner::collect();
+        assert_eq!(owners.layout_for(identity, whole, k, k), Some(before));
+        drop(last_native_ref);
+        assert_eq!(owners.layout_for(identity, whole, k, k), Some(before),
+            "queued unmap still owns physical pages");
+        owner::collect();
+        assert_eq!(life.strong_count(), 0);
+        assert_eq!(owners.layout_for(identity, whole, k, k), Some(whole));
+        let next = std::sync::Arc::new(());
+        assert!(owners.publish(identity, 0, 8*k, std::sync::Arc::downgrade(&next), true).is_some());
+        assert!(owners.layout_for(identity, whole, k, k).is_none());
+        assert!(owners.publish(identity, 2*k, 2*k, std::sync::Arc::downgrade(&next), false).is_none());
+        views_gone(at, (8*k) as usize);
+        title_memory_section_gone(handle as usize);
+        assert_ne!(unsafe { mem::UnmapViewOfFile(alias) }, 0);
+        assert_ne!(unsafe { CloseHandle(handle) }, 0);
     }
 
     #[test]
