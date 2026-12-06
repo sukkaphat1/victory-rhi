@@ -272,6 +272,7 @@
                       "shadow::cpu_b99_private_card_cpu_exact_commit_and_lifetime",
                       "shadow::remap_tests::thin_address22_bound_lookup_does_not_switch_to_later_alias",
                       "texture::ahead::cpu_b104_required_restore_reuses_committed_source_before_growth",
+                      "texture::ahead::cpu_b183_tile_retry_preserves_exact_source_charge_and_growth_allowance",
                       "texture::ahead::cpu_b106_group_restore_never_retries_uncertain_or_unissued_charge_without_group",
                       "texture::ahead::cpu_b108_independent_restore_queue_never_blocks_next_mapping_preparation",
                       "texture::ahead::cpu_b111_union_source_validation_preserves_each_requested_mip_and_reads_tail_once",
