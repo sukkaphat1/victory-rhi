@@ -12408,6 +12408,9 @@ impl Meter {
             let [logical_readback_idle_charge_bytes, readback_reuse_hits_total,
                 readback_native_allocations_total, readback_idle_trimmed_charge_bytes_total] =
                 crate::texback::reuse_stats();
+            let [readback_footprint_cached_plans, logical_readback_footprint_cache_bytes,
+                readback_footprint_hits_total, readback_footprint_queries_total] =
+                crate::texback::footprint_stats();
             let [texture_pool_mib, staging_pool_mib] = crate::pool::memory();
             let tile_pool = crate::tiles::pool_memory_snapshot();
             let [tile_pool_capacity_bytes, tile_pool_live_bytes, tile_pool_pending_bytes, tile_pool_free_bytes] =
@@ -12450,6 +12453,9 @@ impl Meter {
                 readback_reuse_enabled = crate::texback::reuse_readbacks(),
                 logical_readback_idle_charge_bytes, readback_reuse_hits_total,
                 readback_native_allocations_total, readback_idle_trimmed_charge_bytes_total,
+                readback_footprint_cache_enabled = crate::texback::cache_footprints(),
+                readback_footprint_cached_plans, logical_readback_footprint_cache_bytes,
+                readback_footprint_hits_total, readback_footprint_queries_total,
                 logical_mirrorless_bytes, mirrorless_entries, mirrorless_prepared_bytes_total,
                 texture_pool_block_bytes = texture_pool_mib << 20,
                 staging_pool_block_bytes = staging_pool_mib << 20,

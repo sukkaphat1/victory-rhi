@@ -220,10 +220,27 @@ type CachedFootprint = (ID3D12Device, Arc<FootprintPlan>);
 static FOOTPRINT_CACHE: Mutex<FootprintCache<CachedFootprint>> =
     Mutex::new(FootprintCache::new());
 
-fn cache_footprints() -> bool {
+#[cfg(feature = "diagnostics")]
+static FOOTPRINT_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+static FOOTPRINT_QUERIES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn cache_footprints() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HYDRA_READBACK_FOOTPRINTS")
         .is_some_and(|v| v == "1"))
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn footprint_stats() -> [u64; 4] {
+    let retained = FOOTPRINT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    // Array payload capacity only; shared active plans and process
+    // commitment overlap this accounting and must not be added to it.
+    let bytes = retained.entries.iter().map(|(_, _, (_, plan))|
+        plan.footprints.capacity() as u64 * std::mem::size_of::<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>() as u64
+        + plan.rows.capacity() as u64 * std::mem::size_of::<u32>() as u64).sum();
+    [retained.entries.len() as u64, bytes, FOOTPRINT_HITS.load(Ordering::Relaxed),
+        FOOTPRINT_QUERIES.load(Ordering::Relaxed)]
 }
 
 fn trim_footprints() {
@@ -250,7 +267,11 @@ fn footprint_plan(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<R
     if cache {
         let found = FOOTPRINT_CACHE.lock().unwrap_or_else(|e| e.into_inner())
             .get(identity, key).map(|(_, plan)| plan.clone());
-        if let Some(found) = found { return Some(ReadbackPlan::Shared(found)); }
+        if let Some(found) = found {
+            #[cfg(feature = "diagnostics")]
+            FOOTPRINT_HITS.fetch_add(1, Ordering::Relaxed);
+            return Some(ReadbackPlan::Shared(found));
+        }
     }
     let n = count as usize;
     let mut footprints = Vec::new();
@@ -260,6 +281,9 @@ fn footprint_plan(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<R
     footprints.resize(n, D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default());
     rows.resize(n, 0u32);
     let mut total = 0u64;
+    // A racing duplicate which already made a native query is not a hit.
+    #[cfg(feature = "diagnostics")]
+    FOOTPRINT_QUERIES.fetch_add(1, Ordering::Relaxed);
     // SAFETY: both output arrays hold exactly count elements.
     unsafe { device.GetCopyableFootprints(desc, 0, count, 0,
         Some(footprints.as_mut_ptr()), Some(rows.as_mut_ptr()), None, Some(&mut total)) };

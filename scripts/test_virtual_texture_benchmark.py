@@ -75,6 +75,24 @@ class BenchmarkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             summarize(data.replace("readback_reuse_hits_total=9", "readback_reuse_hits_total=2"), (101, 299))
 
+    def test_readback_footprint_cache_measures_actual_native_query_avoidance(self):
+        data = "\n".join([sample(i, 10_000_000) for i in range(1, 301)] + [
+            window(100) + " readback_footprint_cache_enabled=true readback_footprint_cached_plans=2 logical_readback_footprint_cache_bytes=96 readback_footprint_hits_total=3 readback_footprint_queries_total=5",
+            window(200) + " readback_footprint_cache_enabled=true readback_footprint_cached_plans=3 logical_readback_footprint_cache_bytes=144 readback_footprint_hits_total=13 readback_footprint_queries_total=6",
+            window(300) + " readback_footprint_cache_enabled=true readback_footprint_cached_plans=0 logical_readback_footprint_cache_bytes=0 readback_footprint_hits_total=13 readback_footprint_queries_total=9",
+        ])
+        result = summarize(data, (101, 299))
+        self.assertTrue(result["readback_footprint_cache_enabled"])
+        self.assertEqual(result["readback_footprint_hits"], 10)
+        self.assertEqual(result["readback_footprint_queries"], 1)
+        self.assertEqual(result["readback_footprint_hits_per_second"], 10)
+        self.assertEqual(result["readback_footprint_cached_plans_max"], 3)
+        self.assertEqual(result["logical_readback_footprint_cache_bytes_max"], 144)
+        self.assertNotIn("readback_footprint_hits_MiB_per_second", result)
+        self.assertNotIn("readback_footprint_hits", summarize(data, (1, 100)))
+        with self.assertRaises(ValueError):
+            summarize(data.replace("readback_footprint_hits_total=13", "readback_footprint_hits_total=2"), (101, 299))
+
     def test_sparse_comparison_requires_actual_residency_not_a_switch(self):
         common = dict(virtual_policy=True, sparse_admission_ready=True, sparse_copy_ready=True)
         baseline = dict(common, sparse_requested=False, sparse_active=False,

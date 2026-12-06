@@ -930,3 +930,11 @@ CPU regression checks all descriptor fields, device separation,
 bounded retention, duplicate keys, and live plan ownership across
 eviction and trim. Native cache-hit frequency and measured performance
 remain unverified.
+
+Diagnostic presentation windows distinguish actual cache hits (a
+native query was avoided), actual native footprint query attempts,
+cached plan count and logical retained array payload capacity. Racing
+duplicate queries are not hits. No counters are added to the release
+build. The parser requires a preceding counter observation and reports
+hits/queries as counts per second rather than byte traffic; cached
+array capacity is not an independent OS commitment measurement.
