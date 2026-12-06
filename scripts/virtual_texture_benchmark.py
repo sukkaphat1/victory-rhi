@@ -215,7 +215,7 @@ def summarize(text, bounds):
         if any(w[flag] != result[flag] for w in rows):
             raise ValueError("admission state changed: " + flag)
     for flag in ("sparse_active", "sparse_copy_ready", "readback_reuse_enabled",
-                 "readback_footprint_cache_enabled"):
+                 "readback_footprint_cache_enabled", "readback_dense_enabled"):
         if all(flag in w for w in rows):
             result[flag] = rows[0][flag]
             if any(w[flag] != result[flag] for w in rows):
@@ -274,6 +274,7 @@ def summarize(text, bounds):
         "readback_reuse_hits_total", "readback_native_allocations_total",
         "readback_idle_trimmed_charge_bytes_total",
         "readback_footprint_hits_total", "readback_footprint_queries_total",
+        "readback_dense_landed_total", "readback_dense_omitted_read_bytes_total",
     ):
         deltas, elapsed_ns = [], 0
         for i, w in selected:
@@ -287,7 +288,8 @@ def summarize(text, bounds):
         if elapsed_ns:
             result[field.replace("_total", "")] = sum(deltas)
             if field in ("readback_reuse_hits_total", "readback_native_allocations_total",
-                         "readback_footprint_hits_total", "readback_footprint_queries_total"):
+                         "readback_footprint_hits_total", "readback_footprint_queries_total",
+                         "readback_dense_landed_total"):
                 result[field.replace("_total", "_per_second")] = sum(deltas) / (elapsed_ns / 1e9)
             elif field != "unmeasured_copy_boxes_total":
                 result[field.replace("_total", "_MiB_per_second")] = sum(deltas) / (1 << 20) / (elapsed_ns / 1e9)

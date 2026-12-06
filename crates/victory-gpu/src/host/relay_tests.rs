@@ -472,6 +472,9 @@
         assert!(recording.texture_subresource_written(51, 0));
         assert!(!recording.texture_subresource_written(51, 1));
         assert!(recording.texture_write_regions(51, 0).is_empty());
+        // A title write invalidates the upload-planning cache, not
+        // native GPU commands already recorded in this same list.
+        assert!(recording.native_texture_writes.contains(&51));
         recording.note_texture_written(51, super::TextureWrite::Whole);
         assert!(recording.texture_written(51));
         assert!(recording.texture_subresource_written(51, 1));
@@ -485,6 +488,9 @@
         assert!(recording.texture_subresource_written(52, 0));
         assert!(!recording.texture_subresource_written(52, 1));
         assert!(recording.texture_write_regions(52, 0).is_empty());
+        assert!(recording.native_texture_writes.contains(&51));
+        assert!(recording.native_texture_writes.contains(&52));
+        assert!(super::Deferred::default().native_texture_writes.is_empty());
     }
 
     /// Two flights and what follows each: nothing of the second lands

@@ -1233,6 +1233,8 @@ pub(crate) struct RecordedHostWrite {
 }
 
 impl RecordedHostWrite {
+    pub(crate) fn native_copy(&self) -> &crate::resource::HostTexture { &self.copy }
+
     fn new(first: PendingHostWrite) -> Self {
         Self {
             info: first.info,

@@ -973,3 +973,13 @@ The replacement allocation must stay untouched. Native GPU execution
 and the frequency/cost of the private destination checks remain
 unmeasured. This narrow path does not claim coverage of mapped or
 materializable destinations, mip tails, or general CPU store races.
+
+B173 adds diagnostic counters for successful dense native landings
+and the logical destination-read bytes omitted by those landings.
+Refused or failed dense attempts followed by the ordinary path do
+not count as successful dense landings. The benchmark parser reports
+window deltas only with a previous counter sample; counts per second
+and omitted logical MiB per second are separate. Neither measures
+physical RAM reclaimed, GPU traffic, or CPU time saved. Native
+comparisons must observe nonzero path activity before claiming a
+benefit from the switch.

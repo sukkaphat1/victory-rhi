@@ -93,6 +93,23 @@ class BenchmarkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             summarize(data.replace("readback_footprint_hits_total=13", "readback_footprint_hits_total=2"), (101, 299))
 
+    def test_dense_readback_counts_only_completed_landings_and_omitted_reads(self):
+        data = "\n".join([sample(i, 10_000_000) for i in range(1, 301)] + [
+            window(100) + " readback_dense_enabled=true readback_dense_landed_total=3 readback_dense_omitted_read_bytes_total=1048576",
+            window(200) + " readback_dense_enabled=true readback_dense_landed_total=8 readback_dense_omitted_read_bytes_total=3145728",
+            window(300) + " readback_dense_enabled=true readback_dense_landed_total=8 readback_dense_omitted_read_bytes_total=3145728",
+        ])
+        result = summarize(data, (101, 299))
+        self.assertTrue(result["readback_dense_enabled"])
+        self.assertEqual(result["readback_dense_landed"], 5)
+        self.assertEqual(result["readback_dense_landed_per_second"], 5)
+        self.assertEqual(result["readback_dense_omitted_read_bytes"], 2097152)
+        self.assertEqual(result["readback_dense_omitted_read_bytes_MiB_per_second"], 2)
+        self.assertNotIn("readback_dense_landed_MiB_per_second", result)
+        self.assertNotIn("readback_dense_landed", summarize(data, (1, 100)))
+        with self.assertRaises(ValueError):
+            summarize(data.replace("readback_dense_landed_total=8", "readback_dense_landed_total=2"), (101, 299))
+
     def test_sparse_comparison_requires_actual_residency_not_a_switch(self):
         common = dict(virtual_policy=True, sparse_admission_ready=True, sparse_copy_ready=True)
         baseline = dict(common, sparse_requested=False, sparse_active=False,

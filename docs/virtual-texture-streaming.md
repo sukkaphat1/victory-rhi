@@ -583,3 +583,18 @@ Mixed reserved mapping callbacks require a separate proof. CPU
 tests exercise exact epoch and generation matching, a real mapping
 writer excluded until lease release, and stale epoch refusal.
 No hard gate is opened; native driver behavior is unvalidated.
+
+B173 extends occurrence-wide mutation exclusion. The texture-write
+region cache is intentionally cleared by a subsequent title-memory
+write, but this does not remove the native GPU commands already recorded.
+Retain a separate recording-lifetime native serial set while private
+view admission is enabled. The final check also includes immutable
+host-write recipes, the actual chosen prelude upload and reserved-write
+destinations, both sides of planned twin synchronization, and initial
+and final native states, even when no in-list transition was recorded.
+Compare actual native resource identities for retained copies and
+serials for the recording ledger. Prelude receipts are per occurrence;
+they do not accumulate on a reusable closed list. Recording reset
+retires the serial set. Earlier local fallback checks also consult it.
+This is conservative exclusion, not a rewrite of a closed command list
+or proof of arbitrary raw descriptor/CPU-store coverage.

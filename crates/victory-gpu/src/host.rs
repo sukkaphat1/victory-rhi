@@ -2743,6 +2743,9 @@ struct Deferred {
     /// Native serials written by this recording. Exact boxes and subresources
     /// let a later upload preserve those writes while refreshing the rest.
     texture_written: std::collections::HashMap<u64, TextureWrites>,
+    /// Unlike texture_written (an upload-planning cache), this set
+    /// survives title-memory writes and all executions of the recording.
+    native_texture_writes: std::collections::HashSet<u64>,
     /// Native writes invalidate a strict title snapshot after the list's
     /// prelude, even if subsequent title-memory steps clear texture_written.
     snapshot_writes: std::collections::HashMap<u64, Arc<crate::resource::HostTexture>>,
@@ -2978,6 +2981,9 @@ impl Deferred {
     }
 
     fn note_texture_written(&mut self, serial: u64, write: TextureWrite) {
+        if cfg!(test) || crate::descriptor::host::reserved_view_admission() {
+            self.native_texture_writes.insert(serial);
+        }
         self.texture_written.entry(serial).or_default().note(write);
     }
 
@@ -6907,6 +6913,9 @@ impl Host {
         stage.next("submit: the lists' steps");
         let mut snapshots = crate::texture::SnapshotPlan::default();
         let mut reserved_write_plan = crate::texture::ReservedWritePlan::default();
+        // This is occurrence-owned, not a cache on the reusable main list:
+        // preludes can write a texture never named by its state entries.
+        let mut prelude_mutations = Vec::new();
         for (run, list) in runs.iter().enumerate() {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
@@ -6939,7 +6948,8 @@ impl Host {
                 fail(format_args!("uncertain cold sparse texture retirement"));
             }
             let writes = list.prepare_reserved_writes(self, &mut reserved_write_plan);
-            if let Some(prelude) = list.prelude(&mut uploads, &writes, &mut aliasing_planned) {
+            if let Some(prelude) = list.prelude(&mut uploads, &writes, &mut aliasing_planned,
+                &mut prelude_mutations) {
                 lists.push(Some(prelude));
             }
             let mut traffic = list.deferred().direct_texture_upload;
@@ -7045,13 +7055,8 @@ impl Host {
                 // in this exact occurrence can write the ordinary partner
                 // before its sparse reader is executed. Include every
                 // recorded writer/state change, not just the reader's list.
-                if runs.iter().any(|run| {
-                    let deferred = run.deferred();
-                    deferred.snapshot_writes.values().any(|copy| reads.conflicts(copy))
-                        || deferred.texture_written.keys().any(|&serial| reads.conflicts_serial(serial))
-                        || deferred.reserved_writes.values().any(|write| reads.conflicts(&write.copy))
-                        || deferred.texture_state_changes.iter().any(|&key| reads.conflicts_state(key))
-                }) {
+                if prelude_mutations.iter().any(|copy| reads.conflicts(copy))
+                    || runs.iter().any(|run| run.private_read_conflict(&reads)) {
                     fail(format_args!("private static reader conflicts with recorded native texture mutation"));
                 }
                 private_reads = Some(reads);
@@ -8812,7 +8817,8 @@ impl HostList {
     /// 5d6bd84).
     fn prelude(&self, uploads: &mut [(crate::texture::PreludeUpload, bool)],
         writes: &[crate::texture::PreparedReservedWrite],
-        planned: &mut std::collections::HashSet<u64>) -> Option<ID3D12CommandList> {
+        planned: &mut std::collections::HashSet<u64>,
+        mutations: &mut Vec<Arc<crate::resource::HostTexture>>) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -8836,6 +8842,22 @@ impl HostList {
             u.twin.behind.store(left, Ordering::Relaxed);
         }
         drop(twins);
+        if crate::descriptor::host::reserved_view_admission() {
+            // Include actual chosen uploads, not just the recorded intents.
+            // A twin synchronization can write either allocation; retain
+            // both identities conservatively. All owners survive issue.
+            let count = uploads.len().saturating_add(writes.len())
+                .saturating_add(syncs.len().saturating_mul(2));
+            if mutations.try_reserve(count).is_err() {
+                fail(format_args!("private read prelude mutation receipt allocation failed"));
+            }
+            mutations.extend(uploads.iter().map(|(upload, _)| upload.copy.clone()));
+            mutations.extend(writes.iter().map(|write| write.copy.clone()));
+            for (depth, twin, _) in &syncs {
+                mutations.push(depth.clone());
+                mutations.push(twin.colour.clone());
+            }
+        }
         // Decide before recording any of this prelude. An admitted
         // handoff leaves COMMON before this list's state transitions.
         // Preflight refusal retains the ordinary DIRECT copy here.
@@ -9625,6 +9647,7 @@ impl HostList {
                     && sparse_fallback_binding_compatible(state,
                         deferred.texture_state_changes.contains(&key),
                         deferred.snapshot_writes.contains_key(&pin.serial())
+                            || deferred.native_texture_writes.contains(&pin.serial())
                             || deferred.texture_written.contains_key(&pin.serial())
                             || deferred.reserved_writes.contains_key(&pin.serial()))
             };
@@ -9650,6 +9673,7 @@ impl HostList {
             if !sparse_fallback_binding_compatible(state,
                 deferred.texture_state_changes.contains(&key),
                 deferred.snapshot_writes.contains_key(&copy.serial)
+                    || deferred.native_texture_writes.contains(&copy.serial)
                     || deferred.texture_written.contains_key(&copy.serial))
                 || deferred.sparse_fallback_states.get(&pin.serial()).is_some_and(|prior|
                     prior.resource != resource as usize || !Arc::ptr_eq(&prior.copy, &copy))
@@ -9709,6 +9733,7 @@ impl HostList {
         let deferred = self.deferred();
         late_read_state(state, deferred.texture_state_changes.contains(&key),
             deferred.snapshot_writes.contains_key(&pair.copy.serial)
+                || deferred.native_texture_writes.contains(&pair.copy.serial)
                 || deferred.texture_written.contains_key(&pair.copy.serial)
                 || deferred.reserved_writes.contains_key(&pair.copy.serial))
     }
@@ -9737,6 +9762,7 @@ impl HostList {
         // change the destination of a closed copy command.
         if deferred.reserved_writes.contains_key(&serial)
             || deferred.snapshot_writes.contains_key(&serial)
+            || deferred.native_texture_writes.contains(&serial)
             || deferred.texture_written.contains_key(&serial) {
             return false;
         }
@@ -9747,6 +9773,29 @@ impl HostList {
                 && states.get(&key).is_some_and(|(first, last, copy)|
                     *first == SHADER_RESOURCE && *last == SHADER_RESOURCE && copy.serial == serial)
         })
+    }
+
+    /// Final occurrence-wide exclusion. Do not hold the deferred and
+    /// state locks together: recording and prelude assembly can acquire
+    /// them in a different order. The submitted recording is closed.
+    fn private_read_conflict(&self, reads: &crate::descriptor::host::PrivateSubmissionReads) -> bool {
+        {
+            let deferred = self.deferred();
+            if deferred.snapshot_writes.values().any(|copy| reads.conflicts(copy))
+                || deferred.native_texture_writes.iter().any(|&serial| reads.conflicts_serial(serial))
+                || deferred.texture_written.keys().any(|&serial| reads.conflicts_serial(serial))
+                || deferred.recorded_host_writes.iter().any(|write| reads.conflicts(write.native_copy()))
+                || deferred.reserved_writes.values().any(|write| reads.conflicts(&write.copy))
+                || deferred.texture_state_changes.iter().any(|&key| reads.conflicts_state(key)) {
+                return true;
+            }
+        }
+        // A first-use prelude transition has no in-list state-change
+        // entry. Check both endpoints against the exact native identity
+        // (not just the Arc key), including the ordinary fallback owner.
+        self.states.lock().unwrap_or_else(|e| e.into_inner()).values()
+            .any(|(first, last, copy)| reads.conflicts(copy)
+                && !sparse_fallback_binding_compatible(Some((*first, *last)), false, false))
     }
 
     pub(crate) fn keep_private_span(
@@ -9831,8 +9880,12 @@ impl HostList {
         if let Some(tiled) = &copy.tiled {
             tiled.note_gpu_written();
         }
-        if crate::texture::ahead::snapshot_owned(copy.ahead.load(Ordering::Acquire)) {
-            self.deferred().snapshot_writes.insert(copy.serial, copy.clone());
+        let snapshot = crate::texture::ahead::snapshot_owned(copy.ahead.load(Ordering::Acquire));
+        let private = crate::descriptor::host::reserved_view_admission();
+        if snapshot || private {
+            let mut deferred = self.deferred();
+            if private { deferred.native_texture_writes.insert(copy.serial); }
+            if snapshot { deferred.snapshot_writes.insert(copy.serial, copy.clone()); }
         }
     }
 
@@ -10319,6 +10372,7 @@ impl HostList {
                 let pair = deferred.sparse_fallback_states.get(&serial).cloned();
                 let ordinary_conflict = pair.as_ref().is_some_and(|pair|
                     deferred.snapshot_writes.contains_key(&pair.copy.serial)
+                        || deferred.native_texture_writes.contains(&pair.copy.serial)
                         || deferred.texture_written.contains_key(&pair.copy.serial)
                         || deferred.texture_state_changes.contains(&(Arc::as_ptr(&pair.copy) as usize)));
                 (serial, pins, pair, ordinary_conflict)
@@ -12236,6 +12290,8 @@ impl Meter {
             let [readback_footprint_cached_plans, logical_readback_footprint_cache_bytes,
                 readback_footprint_hits_total, readback_footprint_queries_total] =
                 crate::texback::footprint_stats();
+            let [readback_dense_landed_total, readback_dense_omitted_read_bytes_total] =
+                crate::texback::dense_stats();
             let [texture_pool_mib, staging_pool_mib] = crate::pool::memory();
             let tile_pool = crate::tiles::pool_memory_snapshot();
             let [tile_pool_capacity_bytes, tile_pool_live_bytes, tile_pool_pending_bytes, tile_pool_free_bytes] =
@@ -12281,6 +12337,8 @@ impl Meter {
                 readback_footprint_cache_enabled = crate::texback::cache_footprints(),
                 readback_footprint_cached_plans, logical_readback_footprint_cache_bytes,
                 readback_footprint_hits_total, readback_footprint_queries_total,
+                readback_dense_enabled = crate::texback::dense_readback_enabled(),
+                readback_dense_landed_total, readback_dense_omitted_read_bytes_total,
                 logical_mirrorless_bytes, mirrorless_entries, mirrorless_prepared_bytes_total,
                 texture_pool_block_bytes = texture_pool_mib << 20,
                 staging_pool_block_bytes = staging_pool_mib << 20,

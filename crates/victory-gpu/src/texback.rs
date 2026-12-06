@@ -494,6 +494,8 @@ pub(crate) fn land(back: &Back) {
     if !crate::texture::with_readback_scratch(size, |tiled| {
         if dense_readback_enabled() && dense_plan(&back.layout, &back.plan, size)
             && land_dense(back, tiled) {
+            DENSE_LANDED.fetch_add(1, Ordering::Relaxed);
+            DENSE_READ_OMITTED.fetch_add(size as u64, Ordering::Relaxed);
             true
         } else {
             land_into(back, tiled)
@@ -507,7 +509,15 @@ pub(crate) fn land(back: &Back) {
     }
 }
 
-fn dense_readback_enabled() -> bool {
+static DENSE_LANDED: AtomicU64 = AtomicU64::new(0);
+static DENSE_READ_OMITTED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn dense_stats() -> [u64; 2] {
+    [DENSE_LANDED.load(Ordering::Relaxed), DENSE_READ_OMITTED.load(Ordering::Relaxed)]
+}
+
+pub(crate) fn dense_readback_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HYDRA_DENSE_READBACK").is_some_and(|v| v == "1"))
 }
