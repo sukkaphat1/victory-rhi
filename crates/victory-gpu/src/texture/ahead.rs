@@ -3091,6 +3091,27 @@ pub(crate) struct ReservedTransfer {
     _upload: super::PreludeUpload,
 }
 
+/// Fence-only proof retained by the physical tile owner. In particular,
+/// this must not retain the transfer, upload, or native destination:
+/// those already own the tile owner through the native resource.
+pub(crate) struct ReservedCopyCompletion {
+    mapped: ID3D12Fence,
+    copied: ID3D12Fence,
+    ordinary_after: u64,
+}
+
+// SAFETY: private D3D12 fence interfaces are free-threaded.
+unsafe impl Send for ReservedCopyCompletion {}
+unsafe impl Sync for ReservedCopyCompletion {}
+
+impl ReservedCopyCompletion {
+    pub(crate) fn observation(&self) -> (u64, u64) {
+        (self.ordinary_after, initial_copy_completion(
+            unsafe { self.mapped.GetCompletedValue() },
+            unsafe { self.copied.GetCompletedValue() }))
+    }
+}
+
 static LIVE_RESERVED_COPIES: Mutex<LiveRestoreSources<ReservedTransfer>> =
     Mutex::new(LiveRestoreSources::new());
 
@@ -3200,6 +3221,20 @@ impl ReservedTransfer {
 
     pub(crate) fn submitted(&self) -> bool {
         self.phase.signalled()
+    }
+
+    pub(super) fn publication(&self, upload: &super::PreludeUpload,
+        fence: &ID3D12Fence, after: u64) -> Option<ReservedCopyCompletion> {
+        if !self.submitted() || !self.matches_upload(upload)
+            || after == 0 || after == u64::MAX
+            || !crate::host::host_made().is_some_and(|host|
+                host.owns_submission_fence(fence) && host.queue().as_raw() == self.direct.as_raw())
+            || fence.as_raw() == self.mapping_fence.as_raw()
+            || fence.as_raw() == self.copy_fence.as_raw() {
+            return None;
+        }
+        Some(ReservedCopyCompletion { mapped: self.mapping_fence.clone(),
+            copied: self.copy_fence.clone(), ordinary_after: after })
     }
 
     pub(super) fn register_source(self: &Arc<Self>) {

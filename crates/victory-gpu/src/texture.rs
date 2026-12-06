@@ -2430,26 +2430,40 @@ impl PreludeUpload {
     /// Called once for each successfully signalled submission occurrence,
     /// while its exact private upload is still retained by the flight.
     pub(crate) fn note_reserved_submitted(&self, fence: &ID3D12Fence, after: u64) {
-        if let Some(transfer) = &self.reserved_transfer {
-            if !transfer.submitted() || !transfer.matches_upload(self) {
-                crate::host::fail(format_args!("reserved texture transfer was not ordered before its consumer"));
-            }
+        if !self.is_reserved() { return; }
+        let (Some(recording), Some(mapped), Some(coverage), Some(permit), Some(_)) =
+            (&self.reserved, &self.reserved_mapped, self.reserved_coverage,
+                &self.reserved_refresh, &self.reserved_source) else {
+            crate::host::fail(format_args!("reserved upload lost its frozen publication owner"));
+        };
+        let Some(tiled) = self.copy.tiled.as_ref() else {
+            crate::host::fail(format_args!("reserved upload lost its publication tile owner"));
+        };
+        // Zero is unissued, MAX is consumed. A second callback cannot
+        // turn the same transfer into a different ordinary fence receipt.
+        let mask = mapped.swap(u32::MAX, std::sync::atomic::Ordering::AcqRel);
+        if !recording.on_demand.tiled().is_some_and(|owner| std::ptr::eq(owner, tiled.as_ref()))
+            || mask == 0 || mask & !tiled.every_level() != 0
+            || coverage.mapping(self.copy.serial, tiled.every_level()) != Some(coverage.held)
+            || !permit.matches(tiled, coverage.held)
+            || !host().is_some_and(|host| host.owns_submission_fence(fence)) {
+            crate::host::fail(format_args!("reserved upload publication identity changed"));
+        }
+        let copy_completion = self.reserved_transfer.as_ref().map(|transfer| {
+            let completion = transfer.publication(self, fence, after).unwrap_or_else(||
+                crate::host::fail(format_args!("reserved texture transfer was not ordered before its consumer")));
             transfer.poll_source();
+            completion
+        });
+        if !tiled.note_initialized(&self.copy.texture, permit, mask, coverage.held,
+            coverage.digest, fence, after, copy_completion) {
+            crate::host::fail(format_args!("reserved upload cannot publish its exact initialized coverage"));
         }
-        if self.reserved.is_some() && self.reserved_coverage.is_some() && self.reserved_source.is_some() {
-            RESERVED_SUBMITTED_UPLOAD_BYTES.fetch_add(self.staging.bytes, std::sync::atomic::Ordering::Relaxed);
-            self.staging.full_upload_traffic().publish(&RESERVED_LOGICAL_UPLOAD);
-            if let (Some(recording), Some(mapped)) = (&self.reserved, &self.reserved_mapped)
-                && let Some(tiled) = recording.on_demand.tiled()
-                && let Some(coverage) = self.reserved_coverage
-                && tiled.note_initialized(mapped.load(std::sync::atomic::Ordering::Acquire),
-                    coverage.held, coverage.digest, fence, after)
-            {
-                // Remake views only after the upload's real submission has
-                // completed. Its exact native fence is checked again there.
-                crate::descriptor::host::levels_changed_after(self.staging.memory as u64);
-            }
-        }
+        RESERVED_SUBMITTED_UPLOAD_BYTES.fetch_add(self.staging.bytes, std::sync::atomic::Ordering::Relaxed);
+        self.staging.full_upload_traffic().publish(&RESERVED_LOGICAL_UPLOAD);
+        // Remake views only after the upload's real submission has
+        // completed. Its exact native fence is checked again there.
+        crate::descriptor::host::levels_changed_after(self.staging.memory as u64);
     }
 
     pub(crate) fn ordinary_traffic(&self) -> UploadTraffic {
@@ -2522,7 +2536,10 @@ impl PreludeUpload {
             _ => crate::host::fail(format_args!("reserved texture mapping ownership is uncertain")),
         };
         tiled.invalidate_snapshot();
-        published.store(mapped, std::sync::atomic::Ordering::Release);
+        if published.compare_exchange(0, mapped, std::sync::atomic::Ordering::Release,
+            std::sync::atomic::Ordering::Relaxed).is_err() {
+            crate::host::fail(format_args!("reserved upload mapping receipt was reused"));
+        }
         if let Some(transfer) = &self.reserved_transfer {
             transfer.send(queue, self, mapped, tiled.every_level());
         }

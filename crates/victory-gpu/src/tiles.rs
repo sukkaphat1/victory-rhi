@@ -2269,6 +2269,9 @@ struct Given {
     // Only this completed private initialization may hand ownership to a
     // different ordinary fence. All subsequent fence identities are exact.
     initial_after: Option<u64>,
+    // A reserved COPY occurrence has a transitive ordinary queue
+    // fence, but retains its exact two private predecessor fences too.
+    copy_completion: Option<crate::texture::ahead::ReservedCopyCompletion>,
     snapshot: Option<ResidentSnapshot>,
     // Per-source-mip proof from the exact private full capture. Only
     // the immutable sparse path can establish this extra evidence.
@@ -2869,6 +2872,7 @@ impl RestorePermit {
         let Some((digest, digest_coherent, levels)) = self.completed_lineage(proof) else { return false; };
         given.upload_fence = Some(fence.clone());
         given.initial_after = Some(after);
+        given.copy_completion = None;
         given.initialized.note(self.coverage, after);
         given.snapshot = Some(ResidentSnapshot { held: self.coverage, source_held: all,
             mapped: self.coverage, digest, digest_coherent, after, reusable: self.coverage == all });
@@ -3172,6 +3176,11 @@ impl MipInitialization {
         }
     }
 
+    fn replace(&mut self, mask: u32, after: u64) {
+        self.clear(mask);
+        self.note(mask, after);
+    }
+
     fn adopt_completed(&mut self, finished: u64) -> bool {
         if finished == u64::MAX || self.completed(finished) != self.ordered() { return false; }
         self.completed_prior = self.completed(finished);
@@ -3215,6 +3224,12 @@ pub(crate) struct Tiled {
 }
 
 impl Given {
+    fn upload_seen(&self) -> Option<u64> {
+        let seen = unsafe { self.upload_fence.as_ref()?.GetCompletedValue() };
+        qualify_upload_seen(self.initial_after, seen,
+            self.copy_completion.as_ref().map(|copy| copy.observation()))
+    }
+
     fn acquire_private_reader(&mut self, mapped: u32) -> bool {
         let Some(readers) = self.private_readers.checked_add(1) else { return false; };
         if !self.pins.acquire(mapped, mapped) { return false; }
@@ -3229,16 +3244,19 @@ impl Given {
 
     fn adopt_upload_fence(&mut self, fence: &ID3D12Fence) -> bool {
         if let Some(old) = &self.upload_fence {
-            if old.as_raw() == fence.as_raw() { return true; }
+            if old.as_raw() == fence.as_raw() {
+                return self.initial_after.is_none() && self.upload_seen().is_some();
+            }
             let Some(after) = self.initial_after else { return false; };
             // SAFETY: this exact private fence is retained by the owner.
-            let finished = unsafe { old.GetCompletedValue() };
+            let Some(finished) = self.upload_seen() else { return false; };
             if !mapping_landed(finished, after) || !self.initialized.adopt_completed(finished) {
                 return false;
             }
         }
         self.upload_fence = Some(fence.clone());
         self.initial_after = None;
+        self.copy_completion = None;
         true
     }
 
@@ -3246,6 +3264,55 @@ impl Given {
     fn physical_runs(&self) -> Vec<(usize, u32, u32)> {
         self.leases.iter().flat_map(|(_, lease)| lease.runs.iter().map(|&(start, count)| (lease.index, start, count))).collect()
     }
+}
+
+// A private fence is single-use, not a monotonic ordinary timeline.
+// A pending COPY is an ordered predecessor on its ordinary queue, but
+// ordinary physical completion without both exact private signals is
+// contradictory evidence and may not certify even previously held mips.
+fn qualify_upload_seen(private_after: Option<u64>, seen: u64,
+    copy: Option<(u64, u64)>) -> Option<u64> {
+    if seen == u64::MAX { return None; }
+    if let Some(after) = private_after {
+        return (after == 1 && seen == 1 && copy.is_none()).then_some(seen);
+    }
+    if let Some((after, landed)) = copy {
+        if after == 0 || after == u64::MAX || landed > 1
+            || (seen >= after && landed != 1) { return None; }
+    }
+    Some(seen)
+}
+
+#[test]
+fn cpu_b181_upload_completion_requires_exact_private_and_transitive_copy_receipts() {
+    for seen in [0, 1, 2, u64::MAX] {
+        assert_eq!(qualify_upload_seen(Some(1), seen, None), (seen == 1).then_some(1));
+    }
+    assert_eq!(qualify_upload_seen(Some(2), 2, None), None);
+    assert_eq!(qualify_upload_seen(Some(1), 1, Some((1, 1))), None);
+    for seen in [0, 8, 9, 10, u64::MAX] {
+        for copied in [0, 1, 2, u64::MAX] {
+            let admitted = seen != u64::MAX && copied <= 1 && (seen < 9 || copied == 1);
+            assert_eq!(qualify_upload_seen(None, seen, Some((9, copied))), admitted.then_some(seen));
+        }
+    }
+    assert_eq!(qualify_upload_seen(None, 10, None), Some(10));
+    assert_eq!(qualify_upload_seen(None, u64::MAX, None), None);
+    assert_eq!(qualify_upload_seen(None, 10, Some((0, 1))), None);
+}
+
+#[test]
+fn cpu_b181_frozen_overwrite_does_not_reuse_old_initialized_fence() {
+    let mut initialized = MipInitialization::default();
+    initialized.note(0b111, 1);
+    assert!(initialized.adopt_completed(1));
+    initialized.replace(0b110, 9);
+    let pending = qualify_upload_seen(None, 8, Some((9, 0))).unwrap();
+    assert_eq!(initialized.completed(pending), 0b001);
+    assert_eq!(initialized.ordered(), 0b111);
+    assert!(qualify_upload_seen(None, 9, Some((9, 0))).is_none());
+    let completed = qualify_upload_seen(None, 9, Some((9, 1))).unwrap();
+    assert_eq!(initialized.completed(completed), 0b111);
 }
 
 // Validate one slice's 2D tile layout.
@@ -3419,6 +3486,7 @@ impl Tiled {
                 initialized: MipInitialization::default(),
                 upload_fence: None,
                 initial_after: None,
+                copy_completion: None,
                 snapshot: None,
                 private_levels: None,
                 gpu_written: false,
@@ -3961,11 +4029,11 @@ impl Tiled {
         let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         if given.failed || unsafe { fence.GetCompletedValue() } == u64::MAX { return 0; }
         let Some(old) = &given.upload_fence else { return 0; };
+        let Some(finished) = given.upload_seen() else { return 0; };
         let initialized = if old.as_raw() == fence.as_raw() {
             given.initialized.ordered()
         } else {
             let Some(after) = given.initial_after else { return 0; };
-            let finished = unsafe { old.GetCompletedValue() };
             if !mapping_landed(finished, after) { return 0; }
             // A private initialization has already completed physically;
             // it is not merely a predecessor on an unrelated queue.
@@ -3999,6 +4067,7 @@ impl Tiled {
         }
         given.upload_fence = Some(fence.clone());
         given.initial_after = Some(after);
+        given.copy_completion = None;
         given.initialized.note(held, after);
         given.snapshot = Some(ResidentSnapshot { held, source_held: all, mapped: held, digest,
             digest_coherent: true, after, reusable: held == all });
@@ -4036,7 +4105,10 @@ impl Tiled {
     /// Called after the same ordinary queue has received the full copy
     /// and signalled this fence value. Other queue values cannot establish
     /// coverage, even if their numeric value happens to be higher.
-    pub(crate) fn note_initialized(&self, mask: u32, held: u32, digest: crate::texture::Digest, fence: &ID3D12Fence, after: u64) -> bool {
+    pub(crate) fn note_initialized(self: &Arc<Self>, native: &ID3D12Resource,
+        permit: &RefreshPermit, mask: u32, held: u32, digest: crate::texture::Digest,
+        fence: &ID3D12Fence, after: u64,
+        copy_completion: Option<crate::texture::ahead::ReservedCopyCompletion>) -> bool {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         if given.private_readers != 0 {
             // A foreign completion cannot replace the private proof
@@ -4045,14 +4117,28 @@ impl Tiled {
             given.private_levels = None;
             return false;
         }
-        if given.failed || given.restoring || mask == 0 || mask & !self.every_level() != 0
+        if !self.matches_native(native) || !permit.matches(self, held) || given.refreshing == 0
+            || given.failed || given.restoring || mask == 0 || mask & !self.every_level() != 0
+            || held & !mask != 0
             || self.without_locked(&given, mask) != 0 || after == 0 || after == u64::MAX
         {
             return false;
         }
+        let seen = unsafe { fence.GetCompletedValue() };
+        if seen == u64::MAX || copy_completion.as_ref().is_some_and(|copy| {
+            let observation = copy.observation();
+            observation.0 != after || mask != self.every_level() || held != mask
+                || qualify_upload_seen(None, seen, Some(observation)).is_none()
+        }) { return false; }
         if !given.adopt_upload_fence(fence) { return false; }
-        let changed = given.initialized.note(mask, after);
+        // This frozen copy overwrites every mapped mip in its receipt.
+        // The earlier initialization is not a completion proof for the
+        // new content. Same-queue ordered readers may still use it.
+        given.initialized.replace(mask, after);
         let current = self.every_level() & !self.without_locked(&given, self.every_level());
+        if mask == current {
+            given.copy_completion = copy_completion;
+        }
         given.snapshot = (!given.gpu_written && held != 0 && held & !mask == 0
             && mask == current).then_some(ResidentSnapshot { held, source_held: held, mapped: mask, digest,
                 digest_coherent: true, after, reusable: true });
@@ -4060,7 +4146,7 @@ impl Tiled {
         // A newly read source level may already have initialized zero
         // storage in a packed group. Its new coverage still requires a
         // completion-qualified descriptor remake.
-        changed || given.snapshot.is_some()
+        true
     }
 
     /// A digest alone is not residency evidence. Check exact native
@@ -4068,9 +4154,9 @@ impl Tiled {
     pub(crate) fn unchanged(&self, held: u32, digest: crate::texture::Digest) -> bool {
         let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         if given.failed || given.gpu_written { return false; }
-        let (Some(proof), Some(fence)) = (given.snapshot, &given.upload_fence) else { return false; };
+        let Some(proof) = given.snapshot else { return false; };
         // SAFETY: this native owner retains the exact ordinary fence.
-        let finished = unsafe { fence.GetCompletedValue() };
+        let Some(finished) = given.upload_seen() else { return false; };
         let mapped = self.every_level() & !self.without_locked(&given, self.every_level());
         proof.reusable(held, mapped, digest, given.initialized.completed(finished), finished, given.gpu_written)
     }
@@ -4087,8 +4173,8 @@ impl Tiled {
             || self.card.load(Ordering::Relaxed) != 0
             || self.claimed.load(Ordering::Relaxed) != 0
         { return None; }
-        let (Some(proof), Some(fence)) = (given.snapshot, &given.upload_fence) else { return None; };
-        let finished = unsafe { fence.GetCompletedValue() };
+        let proof = given.snapshot?;
+        let finished = given.upload_seen()?;
         let mapped = self.every_level() & !self.without_locked(&given, self.every_level());
         let initialized = given.initialized.completed(finished);
         proof.replacement_digest(mapped, initialized, finished, self.every_level())
@@ -4127,8 +4213,7 @@ impl Tiled {
         if given.failed || given.refreshing != 0 || given.reservation.active.is_some() {
             return 0;
         }
-        let (Some(proof), Some(fence)) = (given.snapshot, &given.upload_fence) else { return 0; };
-        let finished = unsafe { fence.GetCompletedValue() };
+        let (Some(proof), Some(finished)) = (given.snapshot, given.upload_seen()) else { return 0; };
         let all = self.every_level();
         let mapped = all & !self.without_locked(&given, all);
         proof.source_sampleable(all, digest, mapped, given.initialized.completed(finished),
@@ -4177,9 +4262,8 @@ impl Tiled {
 
     fn sampleable_locked(&self, given: &Given) -> u32 {
         if given.failed { return 0; }
-        let (Some(proof), Some(fence)) = (given.snapshot, &given.upload_fence) else { return 0; };
+        let (Some(proof), Some(finished)) = (given.snapshot, given.upload_seen()) else { return 0; };
         // SAFETY: the fence is retained by this native texture owner.
-        let finished = unsafe { fence.GetCompletedValue() };
         let mapped = self.every_level() & !self.without_locked(&given, self.every_level());
         proof.sampleable(mapped, given.initialized.completed(finished), finished, given.gpu_written)
     }
@@ -4521,11 +4605,10 @@ impl Tiled {
         }
         if !self.matches_native(texture) || given.gpu_written || given.refreshing != 0
             || given.reservation.active.is_some() { return ActiveEviction::Refused; }
-        let (Some(snapshot), Some(fence)) = (given.snapshot, &given.upload_fence) else {
+        let (Some(snapshot), Some(finished)) = (given.snapshot, given.upload_seen()) else {
             return ActiveEviction::Refused;
         };
         if snapshot.source_held != self.every_level() { return ActiveEviction::Refused; }
-        let finished = unsafe { fence.GetCompletedValue() };
         if !mapping_landed(finished, snapshot.after) { return ActiveEviction::Refused; }
         let initialized = given.initialized.completed(finished);
         let mapped = self.every_level() & !self.without_locked(&given, self.every_level());
@@ -5810,7 +5893,7 @@ void look() {
             native: 0, native_attached: AtomicBool::new(false),
             standard: vec![1], standard_widths: vec![1], packed: 0, levels: 1, layers: 1, full: TILE,
             given: Mutex::new(Given { levels: vec![false], packed: false, leases: Vec::new(), failed: false,
-                initialized: MipInitialization::default(), upload_fence: None, initial_after: None, snapshot: None, private_levels: None, gpu_written: false,
+                initialized: MipInitialization::default(), upload_fence: None, initial_after: None, copy_completion: None, snapshot: None, private_levels: None, gpu_written: false,
                 pins: MipPins::default(), pending_pins: MipPins::default(), private_readers: 0, refreshing: 0, restoring: false,
                 restore_quarantined: false, background_restore: None, initial_receipt: None, reservation: MappingSlot::default() }),
             shown: AtomicU32::new(u32::MAX), held: AtomicU32::new(0),
@@ -7149,6 +7232,7 @@ void look() {
                 initialized: MipInitialization::default(),
                 upload_fence: None,
                 initial_after: None,
+                copy_completion: None,
                 snapshot: None,
                 private_levels: None,
                 gpu_written: false,

@@ -12207,6 +12207,10 @@ impl Host {
         &self.queue
     }
 
+    pub(crate) fn owns_submission_fence(&self, fence: &ID3D12Fence) -> bool {
+        self.fence.as_raw() == fence.as_raw()
+    }
+
     /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
