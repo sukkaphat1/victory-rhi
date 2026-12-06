@@ -735,3 +735,33 @@ unrelated address churn without accepting unproved physical aliases.
 CPU regressions cover disjoint/overlapping temporary allocations,
 unknown extents, exact history capacity, native generation changes,
 wrong owners and combined distinct receipts. No gate is opened.
+
+B178 extends physical section identity through the actual HLE section
+registration, view registration, alias page lists, native region lookup,
+and retained canonical backing ledger. Allocation generations are
+monotonic and checked; an overlapping registration or exhausted
+generation counter cannot certify a new allocation. View records carry
+their generation directly, and page aliases are keyed by that same
+identity, not just the recycled handle number. An old view cannot
+inherit a new section's capacity, beside mapping, native heap, or
+command-position producer proof. The physical conflict scan treats
+unknown generations conservatively. New canonical allocations with a
+positively distinct generation can coexist with retired native mappings
+without waiting for the old mapping to unmap. Opening a secondary
+native mapping rechecks the exact registration and extent under the
+section registry read guard, retaining the correct commitment owner.
+The existing nonordered region lookup also checks the generation before
+reusing a heap. This does not authorize ordinary mapped texture sources
+for sparse admission.
+
+Reviewed the pinned GPL-3.0-or-later Hydra implementation at
+`60d36c72792e60643b6905947444af4ea98c0c58`: its actual
+`inplace::Views`, section registration and `native_stretch` use
+generation-aware native import evidence. The replacement adapts that
+principle to its existing retained mapping/commitment contracts and
+watcher aliases, with checked nonwrapping generations rather than
+wrapping reuse, inline view identity rather than a second per-view map,
+and exact registration locking at MapViewOfFile. No authoritative
+texture bytes are removed. CPU regressions exercise synthetic handle
+reuse, duplicate registration refusal, watcher alias separation,
+retained canonical lifetime admission and a real Windows section map.
