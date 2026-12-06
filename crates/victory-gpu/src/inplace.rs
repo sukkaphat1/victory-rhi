@@ -462,6 +462,18 @@ fn capture_section_spans(v: &Views, at: usize, len: usize) -> Option<Vec<Section
     Some(spans)
 }
 
+/// A real mapped run must be entirely accounted for by current
+/// generation-qualified physical view metadata. Unknown native views
+/// cannot be assumed disjoint from the retained import ledger.
+pub(crate) fn capture_native_backing(at: usize, len: usize, mapped: bool) -> bool {
+    let Ok(v) = VIEWS.try_read() else { return false; };
+    if !mapped { return no_shown_views_in(&v.views, at, len); }
+    capture_section_spans(&v, at, len).is_some_and(|spans| {
+        spans.iter().try_fold(0u64, |bytes, span| bytes.checked_add(span.len()))
+            == Some(len as u64) && len != 0
+    })
+}
+
 #[path = "inplace_writers.rs"]
 mod writers;
 pub use writers::{begin_physical_section_write, PhysicalSectionWrite};

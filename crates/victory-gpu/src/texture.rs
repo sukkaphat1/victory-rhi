@@ -675,6 +675,7 @@ fn cpu_b167_readback_scratch_reuses_idle_capture_without_overwriting_live_source
 
 /// Sparse arrays may require a large capture. Unlike an infallible
 /// resize, this can refuse the refresh before disturbing any live copy.
+#[cfg(test)]
 fn reserve_read(read: &mut Vec<u8>, size: usize) -> Option<&mut [u8]> {
     reserve_read_with(read, size, |bytes| crate::residency::begin_upload_growth(
         bytes as u64, crate::residency::UploadGrowth::ExistingRequired))
@@ -2820,19 +2821,24 @@ impl Staging {
         if !ordinary {
             return self.capture_initial(all, |read, hash| accept(read, hash, None));
         }
-        let mut raw = Vec::new();
-        let raw = reserve_read(&mut raw, self.read)?;
-        with_reserved_read(self.read, |canonical| {
-            let (canonical_digest, raw_digest) = {
-                let _mapped = crate::watch::title_memory_reading();
+        let judgement = self.judgement();
+        with_reserved_read(self.read, |source| {
+            let (canonical_digest, raw_digest, epoch) = {
+                // The full ordinary snapshot may use soft views. A
+                // nonblocking mapping lease avoids waiting behind a
+                // remapper while the caller owns the made lock.
+                let _mapped = crate::watch::title_memory_reading_now()?;
+                let epoch = crate::watch::changes();
                 let physical = crate::inplace::physical_source_read_receipt(self.memory as usize, self.read)?;
-                if !committed(self.memory, self.read)
-                    || !crate::host::read_into(self.memory, raw) { return None; }
-                let captured = full_replacement_source(&self.layout, self.judgement(), all, raw, canonical)?;
+                if !crate::watch::read_existing_capture(&_mapped, self.memory as usize, source) {
+                    return None;
+                }
+                let (canonical, raw) = canonicalize_full_replacement(&self.layout, judgement, all, source)?;
                 if !physical.current() { return None; }
-                captured
+                (canonical, raw, epoch)
             };
-            accept(canonical, canonical_digest, Some(raw_digest))
+            if self.judgement() != judgement || crate::watch::changes() != epoch { return None; }
+            accept(source, canonical_digest, Some(raw_digest))
         })
     }
 
@@ -4976,6 +4982,7 @@ fn full_snapshot_geometry(layout: &victory_formats::texture::Layout,
 
 /// Hash both the complete raw ordinary source and its canonical sparse
 /// representation from the same owned bytes, including every slice.
+#[cfg(test)]
 fn full_replacement_source(layout: &victory_formats::texture::Layout, judgement: [u64; 2],
     all: u32, raw: &[u8], canonical: &mut [u8]) -> Option<(Digest, Digest)> {
     if mip_mask(layout.mips.len()) != Some(all) || layout.size != raw.len() as u64 {
@@ -4987,6 +4994,46 @@ fn full_replacement_source(layout: &victory_formats::texture::Layout, judgement:
         Some(true)
     })?;
     (held == all).then(|| (digest(canonical), digest(raw)))
+}
+
+/// The standard mip blocks are contiguous in reverse mip order; the
+/// console packed tail is a separate prefix. Full coverage therefore
+/// leaves at most one uncovered interval per slice. Prove the exact
+/// same geometry and judgement as reserved_source_levels before
+/// changing anything, hash the raw bytes, then zero only those gaps.
+/// No second full-size snapshot or allocation is necessary.
+fn canonicalize_full_replacement(layout: &victory_formats::texture::Layout, judgement: [u64; 2],
+    all: u32, source: &mut [u8]) -> Option<(Digest, Digest)> {
+    if mip_mask(layout.mips.len()) != Some(all) || layout.size != source.len() as u64
+        || judgement[0] != 0 { return None; }
+    reserved_subresource_count(layout)?;
+    let tail = layout.first_tail_mip as usize;
+    let mut standard = layout.slice_size;
+    for mip in &layout.mips[..tail] {
+        if mip.offset >= standard { return None; }
+        standard = mip.offset;
+    }
+    let tail_end = if tail < layout.mips.len() {
+        layout.alignment.min(layout.slice_size)
+    } else { 0 };
+    if (tail < layout.mips.len() && tail_end == 0) || tail_end > standard { return None; }
+    let covered_end = if tail != 0 { layout.slice_size } else { tail_end };
+    let last_end = u64::from(layout.slices - 1).checked_mul(layout.slice_size)?
+        .checked_add(covered_end)?;
+    if last_end > judgement[1] { return None; }
+    let stride = usize::try_from(layout.slice_size).ok()?;
+    let gap_start = usize::try_from(tail_end).ok()?;
+    let gap_end = usize::try_from(standard).ok()?;
+    let raw = digest(source);
+    if gap_start != gap_end {
+        for slice in source.chunks_exact_mut(stride) {
+            slice[gap_start..gap_end].fill(0);
+        }
+        Some((digest(source), raw))
+    } else {
+        // Identical raw and canonical bytes: also avoid a second hash.
+        Some((raw, raw))
+    }
 }
 
 /// Read individual console mip ranges rather than interpreting an aggregate
@@ -5427,6 +5474,42 @@ mod ahead_staging_reuse_tests {
             assert!(super::PrivateMipUpload::new(10, 4, mask, &footprints[..39], &rows[..39], &row_bytes[..39]).is_none());
             assert!(super::PrivateMipUpload::new(10, 4, 1 << 10, &footprints, &rows, &row_bytes).is_none());
             assert!(plan.detile(&layout, &source[..source.len() - 1], &mut compact).is_none());
+        }
+    }
+
+    #[test]
+    fn cpu_b182_full_replacement_canonicalizes_one_snapshot_exactly() {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        use super::{canonicalize_full_replacement, full_replacement_source, mip_mask};
+        for swizzle in [Swizzle::LINEAR, Swizzle::SW_256B_S, Swizzle::SW_4KB_S, Swizzle::SW_64KB_S] {
+            for (width, height, mips, slices, element, block) in [
+                (32, 16, 1, 1, 4, 1), (32, 16, 5, 2, 4, 1),
+                (257, 129, 8, 3, 4, 1), (512, 256, 9, 4, 8, 4),
+                (1024, 512, 10, 4, 16, 4),
+            ] {
+                let Ok(layout) = Layout::new(&Desc { dimension: Dimension::Tex2d,
+                    width, height, depth: slices, mips, element_bytes: element,
+                    block, samples: 1, swizzle }) else { continue; };
+                let all = mip_mask(layout.mips.len()).unwrap();
+                let raw: Vec<u8> = (0..layout.size as usize).map(|i| (i ^ (i >> 11)) as u8).collect();
+                let mut canonical = vec![0x91; raw.len()];
+                for judgement in [[0,u64::MAX], [0,layout.slice_size], [0,layout.size-1], [1,u64::MAX]] {
+                    let expected = full_replacement_source(&layout, judgement, all, &raw, &mut canonical);
+                    let mut actual = raw.clone();
+                    let ptr = actual.as_ptr();
+                    assert_eq!(canonicalize_full_replacement(&layout, judgement, all, &mut actual), expected);
+                    assert_eq!(actual.as_ptr(), ptr);
+                    if expected.is_some() { assert_eq!(actual, canonical); }
+                    else { assert_eq!(actual, raw); }
+                }
+                let mut invalid = layout.clone();
+                if invalid.first_tail_mip > 0 {
+                    invalid.mips[0].offset = invalid.slice_size;
+                    let mut actual = raw.clone();
+                    assert!(canonicalize_full_replacement(&invalid, [0,u64::MAX], all, &mut actual).is_none());
+                    assert_eq!(actual, raw);
+                }
+            }
         }
     }
 

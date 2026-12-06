@@ -879,3 +879,25 @@ have returned. The general view registry is not held across the driver
 calls, and no writer lock survives the GPU wait. This still does not
 prove arbitrary raw CPU stores; shared physical sources cannot enter
 the sparse private path.
+
+B182 ordinary committed replacement captures raw bytes into the existing
+accounted per-thread buffer, hashes them, then canonicalizes that same
+buffer. The exact standard mip ranges form a contiguous suffix per
+slice, and the packed tail is a prefix. Only their proven gap is zeroed;
+the raw and canonical digests are identical when there is no gap.
+Full coverage, all slices, exact descending mip geometry and the same
+descriptor judgement are required before mutation. The former second
+full-size allocation and copy are unnecessary.
+
+The speculative replacement reader now uses a nonblocking mapping
+lease and a complete native kernel read. Registered MEM_MAPPED ranges
+must have current physical generation provenance; independent private
+ranges cannot intersect a logical section view. The HLE soft-view
+callback reads only an existing committed section window with a
+nonblocking LAZY lookup and a retained slice owner. It cannot allocate
+a window, commit pages, materialize a view, or wait for PHYSICAL. This
+adapts the existing Hydra-style logical view/section ownership model
+without making soft pages real merely to speculate. If backing or
+producer proof is unavailable, the replacement is refused and the
+existing live ordinary copy remains. These are snapshot optimizations,
+not permission to expose shared physical sources as sparse SRVs.

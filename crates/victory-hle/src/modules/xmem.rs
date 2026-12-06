@@ -2742,6 +2742,7 @@ fn use_soft_views() {
         materialize: |at, len| materialize_for(at, len, Touch::Asked),
         fault: |at, code| materialize_for(at, 1, Touch::Fault(code)),
         read: soft_read,
+        read_existing: soft_read_existing,
         runs: soft_runs,
     });
 }
@@ -2985,6 +2986,42 @@ fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
     count(Soft::Reads, 1);
     count(Soft::ReadBytes, n as u64);
     (true, n)
+}
+
+/// Read a soft-owned view without materializing or committing anything.
+/// Called under the GPU title mapping lease, so never wait for LAZY or
+/// PHYSICAL. The cloned Slice keeps its actual section/window alive.
+fn soft_read_existing(at: usize, out: &mut [u8]) -> Option<(bool, usize)> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let len = out.len();
+    if len == 0 || at.checked_add(len).is_none() { return None; }
+    let found = {
+        let lazy = LAZY.try_read().ok()?;
+        match lazy.range(..=at).next_back().filter(|(base, view)| at < base.saturating_add(view.0)) {
+            Some((&base, (size, slice))) => Ok((base, *size, slice.clone())),
+            None => Err(lazy.range(at..).next().map_or(len, |(&next, _)| (next - at).min(len))),
+        }
+    };
+    let (base, size, slice) = match found {
+        Ok(view) => view,
+        Err(n) => return Some((false, n)),
+    };
+    let n = (base.checked_add(size)? - at).min(len);
+    let (first, within) = ((at - base) / PAGE, (at - base) % PAGE);
+    let index = slice.index.checked_add(first)?;
+    let pages = within.checked_add(n)?.div_ceil(PAGE);
+    if n == 0 || index.checked_add(pages)? > slice.section.pages
+        || !slice.section.committed(index, pages) { return None; }
+    let window = *slice.section.window.get()?;
+    if window == 0 { return None; }
+    let src = window.checked_add(index.checked_mul(PAGE)?)?.checked_add(within)?;
+    let mut done = 0;
+    if unsafe { ReadProcessMemory(GetCurrentProcess(), src as *const _, out.as_mut_ptr().cast(), n, &mut done) } == 0
+        || done != n { return None; }
+    count(Soft::Reads, 1);
+    count(Soft::ReadBytes, n as u64);
+    Some((true, n))
 }
 
 /// For the GPU side (`victory_gpu::SoftViews::runs`): the parts of
@@ -4641,6 +4678,38 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(a.len(), a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(b.len(), b.as_ptr()), 1);
         assert_eq!(ranges(&target)[2], (handle_a, (3 * PAGE) as u64, 26));
+    }
+
+    #[test]
+    fn cpu_b182_existing_soft_capture_never_creates_or_commits_backing() {
+        let pages = allocate(2);
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE,
+            MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!at.is_null());
+        let base = at as usize;
+        let slice = page_table().pages.get(&pages[0]).cloned().unwrap();
+        let section = slice.section.clone();
+        // Deliberately incomplete test metadata: map_lazy normally
+        // establishes the whole section window before publishing it.
+        assert!(LAZY.write().unwrap().insert(base, (2 * PAGE, slice)).is_none());
+        assert!(section.window.get().is_none());
+        let mut out = [0x91; 32];
+        assert!(soft_read_existing(base + 16, &mut out).is_none());
+        assert!(section.window.get().is_none());
+        assert_eq!(out, [0x91; 32]);
+        assert!(LAZY.write().unwrap().remove(&base).is_some());
+        assert_eq!(map_pages(at, 2, pages.as_ptr(), true), at);
+        assert!(write_physical(&pages[..1], 0, &vec![0x47; PAGE]));
+        assert!(section.window.get().is_some_and(|&window| window != 0));
+        assert_eq!(soft_read_existing(base+16, &mut out), Some((true,32)));
+        assert_eq!(out, [0x47; 32]);
+        assert!(LAZY.read().unwrap().contains_key(&base));
+        let held = LAZY.write().unwrap();
+        assert!(soft_read_existing(base, &mut out).is_none());
+        drop(held);
+        assert_eq!(map_pages(at, 2, std::ptr::null(), true), at);
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+        assert_ne!(title_virtual_free(at, 0, MEM_RELEASE), 0);
     }
 
     #[test]

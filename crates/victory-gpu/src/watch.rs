@@ -2814,6 +2814,59 @@ pub(crate) fn committed_private(at: usize, len: usize) -> bool {
     true
 }
 
+/// Native part of an ordinary speculative replacement capture. Unlike
+/// the compatibility path, no materialization or user fault is allowed
+/// under the mapping lease. Every MEM_MAPPED byte must have registered
+/// physical provenance; private bytes must not be logical section views.
+fn committed_capture(at: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_PRIVATE, MEM_MAPPED, MEMORY_BASIC_INFORMATION,
+        PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
+    };
+    let Some(end) = at.checked_add(len).filter(|&end| end > at) else { return false; };
+    let mut cursor = at;
+    while cursor < end {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(cursor as *const _, &mut info, size_of_val(&info)) }
+            != size_of_val(&info) || info.State != MEM_COMMIT
+            || !matches!(info.Type, MEM_PRIVATE | MEM_MAPPED)
+            || !matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE)
+            || info.BaseAddress as usize > cursor { return false; }
+        let Some(next) = (info.BaseAddress as usize).checked_add(info.RegionSize)
+            .filter(|&next| next > cursor) else { return false; };
+        let stop = next.min(end);
+        if !crate::inplace::capture_native_backing(cursor, stop - cursor, info.Type == MEM_MAPPED) {
+            return false;
+        }
+        cursor = stop;
+    }
+    true
+}
+
+/// Read existing native or soft-owned source bytes into one immutable
+/// scratch. Never open a section window, commit missing pages, or call
+/// the legacy materializer from this lease. A refusal abandons only the
+/// speculative ordinary replacement; the live ordinary copy remains.
+pub(crate) fn read_existing_capture(reading: &Reading, at: usize, dst: &mut [u8]) -> bool {
+    if at == 0 || dst.is_empty() || at.checked_add(dst.len()).is_none() { return false; }
+    let mut done = 0;
+    while done < dst.len() {
+        let start = at + done;
+        let remaining = &mut dst[done..];
+        let (copied, n) = if let Some(soft) = soft() {
+            let Some(result) = (soft.read_existing)(start, remaining) else { return false; };
+            result
+        } else { (false, remaining.len()) };
+        if n == 0 || n > remaining.len() { return false; }
+        if !copied && (!committed_capture(start, n)
+            || !crate::host::read_private_landing(reading, start, &mut remaining[..n])) {
+            return false;
+        }
+        done += n;
+    }
+    true
+}
+
 /// A sparse CPU capture of native private memory only. Unlike
 /// texture::committed and host::read_into, none of these methods can
 /// materialize a view, take a guest fault, or invoke a mapping callback.
@@ -2861,6 +2914,49 @@ impl PrivateSourceRead {
 /// are safe independent backing.
 pub(crate) fn private_source_committed(at: usize, len: usize) -> bool {
     PrivateSourceRead::new(at, len).is_some_and(|source| source.committed(at, len) && source.current())
+}
+
+#[test]
+fn cpu_b182_existing_capture_requires_registered_native_backing() {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_RESERVE, MEM_RELEASE,
+        MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile, VirtualAlloc, VirtualFree,
+    };
+    const P: usize = 65536;
+    let raw = unsafe { VirtualAlloc(std::ptr::null(), P, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!raw.is_null());
+    unsafe { raw.cast::<u8>().write_bytes(0x38, P); }
+    let handle = unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(),
+        PAGE_READWRITE, 0, P as u32, std::ptr::null()) };
+    assert!(!handle.is_null());
+    let view = unsafe { MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, P) };
+    assert!(!view.Value.is_null());
+    unsafe { view.Value.cast::<u8>().write_bytes(0x71, P); }
+    let at = view.Value as usize;
+    let mut out = [0u8; 64];
+    {
+        let reading = title_memory_reading_now().unwrap();
+        assert!(read_existing_capture(&reading, raw as usize, &mut out));
+        assert_eq!(out, [0x38; 64]);
+        assert!(!read_existing_capture(&reading, at, &mut out));
+    }
+    crate::inplace::title_memory_section(handle as usize, P as u64, true);
+    crate::inplace::title_memory_view(at, P, handle as usize, 0);
+    {
+        let reading = title_memory_reading_now().unwrap();
+        let receipt = crate::inplace::physical_source_read_receipt(at, 64).unwrap();
+        assert!(read_existing_capture(&reading, at, &mut out));
+        assert_eq!(out, [0x71; 64]);
+        assert!(receipt.current());
+        assert!(!read_existing_capture(&reading, at+P-32, &mut out));
+    }
+    assert!(PrivateSourceRead::new(at, 64).is_none());
+    crate::inplace::views_gone(at, P);
+    crate::inplace::title_memory_section_gone(handle as usize);
+    assert_ne!(unsafe { UnmapViewOfFile(view) }, 0);
+    assert_ne!(unsafe { CloseHandle(handle) }, 0);
+    assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
 }
 
 #[test]
@@ -3440,6 +3536,10 @@ pub struct SoftViews {
     /// `(true, bytes copied)`; else `(false, n)`: the next `n` bytes (up to
     /// `bytes`) are in no such view, and are read as other memory is.
     pub read: fn(usize, *mut u8, usize) -> (bool, usize),
+    /// Strict speculative capture: only existing committed backing.
+    /// Nonblocking, no materialization, window creation or commitment.
+    /// None is refusal; otherwise the same run convention as read.
+    pub read_existing: fn(usize, &mut [u8]) -> Option<(bool, usize)>,
     /// `(address, bytes)`: the parts of the range such views show, in
     /// order, those that touch as one: `(address, bytes)`.
     pub runs: fn(usize, usize) -> Vec<(usize, usize)>,
@@ -3675,6 +3775,18 @@ pub(crate) mod test_books {
                 }
                 let next = views.iter().filter(|view| view.2 != 0).map(|view| view.0).filter(|&base| base > at).min();
                 (false, next.map_or(len, |next| (next - at).min(len)))
+            },
+            read_existing: |at, out| {
+                let views = IN_BOOKS.try_lock().ok()?;
+                if let Some(&(base, bytes, pages)) = views.iter().find(|v|
+                    v.0 <= at && at < v.0.saturating_add(v.1)) {
+                    if pages == 0 { return None; }
+                    let n = (base.checked_add(bytes)? - at).min(out.len());
+                    unsafe { std::ptr::copy_nonoverlapping((pages + (at - base)) as *const u8, out.as_mut_ptr(), n) };
+                    return Some((true, n));
+                }
+                let next = views.iter().map(|v| v.0).filter(|&base| base > at).min();
+                Some((false, next.map_or(out.len(), |next| (next - at).min(out.len()))))
             },
             runs: |at, len| {
                 let views = IN_BOOKS.lock().unwrap_or_else(|e| e.into_inner());
