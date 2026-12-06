@@ -840,6 +840,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn b183_free_pool_native_tail_receipt_transfers_current_epoch_without_reset() {
+        use std::sync::atomic::{AtomicU64,Ordering::*};
+        let owner=Arc::new(Owner::default());
+        let address=0xb18301;
+        let list=0xb18311;
+        register(address,&owner);
+        let prior=owner.begin();
+        let epoch=prior.epoch_for(&owner).unwrap();
+        drop(prior);
+        let head=AtomicU64::new(0x100000000);
+        let AllocatorPoolClaim::Reserved(producer)=reserve_pool(address,||
+            head.compare_exchange(0x100000000,0x200000001,AcqRel,Acquire).is_ok())
+            else { panic!("ordinary free slot must reserve"); };
+        assert!(!epoch.retired()); // native pool retirement already reset it
+        assert!(!owner.reset());
+        let recording=owner.begin_checked(true).unwrap();
+        assert!(recording.producer_reset_receipt().unwrap().complete(list));
+        let actual=producer.finish_native_tail(list).unwrap();
+        assert!(actual.same_epoch(&epoch));
+        assert!(!actual.ready_to_retire(address));
+        assert_eq!(head.load(Acquire),0x200000001);
+        drop(recording);
+        assert!(actual.ready_to_retire(address));
+        forget(address);
+    }
+
+    #[test]
     fn b181_exact_closed_epoch_completes_into_one_new_native_producer() {
         use std::sync::atomic::{AtomicU64,Ordering::*};
         let owner=Arc::new(Owner::default());

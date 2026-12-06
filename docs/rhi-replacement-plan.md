@@ -2288,3 +2288,64 @@ one-use ResetX receipt, refusal of wrong/unbound list identity, native
 tag and serial wrap without intermediate free publication, and exact
 current-block bump geometry. They do not prove live scheduler
 reachability or complete all-busy progress.
+
+### B183: checked ordinary graphics and compute free-head acquisition
+
+The B181 direct resolver retirement handles one particular released
+allocator epoch. Ordinary lazy allocation is a different dependency:
+the old assistance scan only observed available space, then entered
+the native unchecked tagged pop. If another publisher claimed the
+last slot in between, the native loop could read the count sentinel
+as a real array index. Both checked graphics and compute lazy entries
+now have a separate ordinary free-slot continuation. It does not
+require a drained graphics range or advance an allocator epoch again.
+
+Before ownership mutation, prove the actual context-owned current
+bump block, complete destination chain, exact relative downward
+allocation and independently admissible sideband reservation.
+Audit the native cache fallback as well: the global cache's pop
+checks its count, but a miss enters the per-context circular cache,
+whose credit acquire can otherwise invoke scheduler work or park.
+The two original acquire branches are fingerprinted. Require the
+embedded cache's actual signed positive credit, valid count/index
+and non-null next entry. The native context's sole recording owner
+is the credit consumer; asynchronous retirement can add credit.
+This excludes the fallback's scheduler-wait branch for the admitted
+call even if a competing publisher wins the global cache's last entry.
+
+Take the actual tagged free-head CAS under the registered synthetic
+allocator's owner-admission lock and exact live pool generation
+lease. Validate the index before reading a slot, revalidate serial,
+COM and next link immediately before the CAS, and advance only the
+native high tag. A free slot has already undergone allocator Reset;
+retain its current serial and host epoch, do not retire it again.
+If the CAS loses to a last-slot competitor, the checked retry sees
+the count sentinel without reading it. Drop all probe-owned locks,
+perform at most one existing bounded actual retirement/landing
+assistance pass for the same class, and attempt the real CAS again.
+No assistance result is interpreted as ownership. Ordinary contention
+has a bounded retry count. Contradictory results after a committed
+CAS are terminal, never a refusal that replays the original pop.
+
+After a real reservation, use the existing native nonzero-allocator
+continuation to perform cache ResetX, sideband and finish exactly
+once, sharing the B181 post-claim tail and actual ResetX receipt
+without repeating its direct retirement transaction. Publish the
+current serial in the exact new node-chain record. Both existing
+pool-progress opt-ins are required; there is no new user-facing
+switch, and the strict all-busy gate remains false. If no slot can
+be reserved or the preflight cannot prove the current block/cache
+state, preserve the original before any context or slot ownership
+transfer. Do not repeat the assistance pass on that fallback.
+
+The CPU tests exercise a competing last-slot pop and actual retry
+after a publication, empty and contradictory post-CAS results,
+signed embedded-cache credit and actual entry selection, distinct
+graphics/compute head transitions with unchanged native serials,
+and the real synthetic owner producer/ResetX receipt preserving
+the already-reset epoch. These establish the admitted checked path,
+not every original callsite's sentinel safety. Unsupported fallback
+still uses the original unchecked loop; arbitrary open/held/foreign
+work, block rotation, an exhausted embedded cache and unproved
+current-block geometry remain outside the path. No title/GPU runtime
+or backing relocation has been validated.

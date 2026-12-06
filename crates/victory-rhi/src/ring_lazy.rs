@@ -51,6 +51,20 @@ pub(super) fn pressure_checked(base: usize, size: usize) -> bool {
         })==hash)
 }
 
+/// The ordinary free-head path can enter either native cache fallback.
+/// Check both positive-credit fast paths (and the complete wait bodies)
+/// before relying on the exclusively owned embedded cache's credit.
+pub(super) fn ready_checked(base: usize, size: usize) -> bool {
+    pressure_checked(base,size) && [
+        (0x2474ca0,0x12,0x0c1fce2168263c3c),
+        (0x2474cf0,0x130,0xb3e4e1b17c8f0d8b),
+        (0x2474e20,0x12a,0xc9cb66e710beafb3),
+    ].into_iter().all(|(at,n,hash)| at+n<=size
+        && crate::ring_outer::fingerprint(unsafe {
+            std::slice::from_raw_parts((base+at) as *const u8,n)
+        })==hash)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PressureBump {
     node: Node,
@@ -72,16 +86,18 @@ fn pressure_bump_geometry(backing: usize, node: Node, cursor: usize, room: u32) 
     Some((record,room-debit as u32))
 }
 
-unsafe fn prepare_pressure_bump(base: usize, l: usize) -> Option<PressureBump> {
+unsafe fn prepare_current_bump(base: usize, l: usize, class: PoolClass) -> Option<PressureBump> {
     use crate::tracker_close::{read,writable};
-    let ctx=l.checked_sub(CTX_OFFSET[0])?;
-    // Only the original resolver context's actual caller-owned list,
-    // retaining a block after the previous close detached its allocator.
-    if ctx==0 || read::<usize>(base+0x75defe8)?!=ctx
+    let i=class.index();
+    let ctx=l.checked_sub(CTX_OFFSET[i])?;
+    l.checked_add(0x9c)?;
+    // This is the actual native lazy entry's caller-owned embedded list.
+    // A new ring block would require a different pressure contract.
+    if ctx==0
         || read::<u8>(ctx+0xc)?!=1
         || read::<usize>(l+8)?!=0 || read::<usize>(l+0x10)?!=0
         || read::<usize>(l+0x18)?!=0 || read::<usize>(l+0x48)?!=0
-        || read::<usize>(base+CACHE[0])?==0
+        || read::<usize>(base+CACHE[i])?==0
         || !writable(l+8,0x18) || !writable(l+0x90,12) { return None; }
     let at=read::<usize>(l+0x88)?;
     let node=unsafe { node_at(base,at) }?;
@@ -95,8 +111,47 @@ unsafe fn prepare_pressure_bump(base: usize, l: usize) -> Option<PressureBump> {
         || !writable(record,RECORD) { return None; }
     // The original cache/sideband tail must have an independently
     // admitted current packet reservation, not a blocking arena wrap.
-    crate::ring_context_release::packet_reservation(l,true)?;
+    crate::ring_context_release::packet_reservation(l,class==PoolClass::Graphics)?;
     Some(PressureBump {node,previous,record,remaining})
+}
+
+unsafe fn prepare_pressure_bump(base: usize, l: usize) -> Option<PressureBump> {
+    let ctx=l.checked_sub(CTX_OFFSET[0])?;
+    if crate::tracker_close::read::<usize>(base+0x75defe8)?!=ctx { return None; }
+    unsafe { prepare_current_bump(base,l,PoolClass::Graphics) }
+}
+
+/// The native embedded-cache fallback uses the signed upper dword of
+/// its existing semaphore. Only the context's exclusive recording
+/// owner can consume this cache; submit retirement can return credit.
+/// A positive credit means both native scheduler-wait branches are
+/// unreachable, even if a different producer wins the shared cache pop.
+fn cache_credit_ready(credit: u64, count: u32, index: u32) -> bool {
+    let available=(credit>>32) as u32 as i32;
+    count!=0 && count<=MAX_NODES as u32 && index<count
+        && available>0 && (available as u32)<=count
+}
+
+fn embedded_cache_ready(l: usize) -> bool {
+    use crate::tracker_close::read;
+    let Some(credit_at)=l.checked_add(0x38).filter(|p| p&7==0) else { return false; };
+    let Some(entries)=read::<usize>(l+0x28).filter(|&p| p!=0 && p&7==0) else { return false; };
+    let Some(count)=read::<u32>(l+0x30) else { return false; };
+    let Some(index)=read::<u32>(l+0x40) else { return false; };
+    if read::<u64>(credit_at).is_none() { return false; }
+    let credit=unsafe { (&*(credit_at as *const AtomicU64)).load(Acquire) };
+    if !cache_credit_ready(credit,count,index) { return false; }
+    entries.checked_add((index as usize)*8)
+        .and_then(read::<usize>).is_some_and(|list| list!=0)
+}
+
+/// Reserve the exact destination ledger's capacity before claiming a
+/// native slot. A later observation cannot invent a missing chain.
+fn reserve_bump_ledger(bump: PressureBump) -> bool {
+    let Ok(mut held)=ledger().try_lock() else { return false; };
+    let Some(chain)=held.0.get_mut(&bump.node.at) else { return false; };
+    chain.node==bump.node && exact_chain(bump.node,bump.previous,chain)
+        && chain.links.len()<MAX_RECORDS && chain.links.try_reserve(1).is_ok()
 }
 
 /// Linearize the native push+pop pair without exposing a reusable
@@ -149,17 +204,30 @@ pub(super) unsafe fn try_pressure_create(l: usize, original: Original, target: &
         } else { std::thread::yield_now(); }
     }
     let (lease,producer)=reserved?;
-    let allocator=target.stamp.link.allocator;
-    let serial=target.stamp.link.serial.wrapping_add(1);
-    let ctx=l-CTX_OFFSET[0];
+    let res=Reservation { at:target.stamp.link.allocator,com:target.stamp.com,
+        serial:target.stamp.link.serial.wrapping_add(1) };
+    Some(unsafe { finish_current_bump(base,l,original,bump,target.stamp.pool,res,lease,producer) })
+}
+
+/// The same native post-pop continuation for direct retirement and for
+/// an ordinary checked free-head acquisition. No allocator reset or
+/// second pop is replayed, and no context bytes were written until
+/// the caller's actual native slot transaction committed.
+unsafe fn finish_current_bump(base: usize,l: usize,original: Original,bump: PressureBump,
+    pool: PoolIdentity,res: Reservation,lease: RwLockReadGuard<'static,PoolLifetime>,
+    producer: victory_gpu::list::AllocatorProducer) -> usize {
+    let allocator=res.at;
+    let serial=res.serial;
+    let i=pool.class.index();
+    let ctx=l-CTX_OFFSET[i];
     unsafe {
         // Consume the already-proved native bump reservation. This
         // context's owner is the current resolver thread throughout.
         write(l+0x90,bump.record);
         ((l+0x98) as *mut u32).write_unaligned(bump.remaining);
         let tag:unsafe extern "win64" fn(usize,usize,usize)=
-            std::mem::transmute(get(get(target.stamp.com)+0x48));
-        tag(target.stamp.com,base+OWNER_TAG[0],ctx);
+            std::mem::transmute(get(get(res.com)+0x48));
+        tag(res.com,base+OWNER_TAG[i],ctx);
         write(bump.record,bump.previous);
         write(bump.record+8,allocator);
         ((bump.record+0x10) as *mut u32).write_unaligned(serial);
@@ -171,7 +239,7 @@ pub(super) unsafe fn try_pressure_create(l: usize, original: Original, target: &
         let result=original(l);
         let list=get(l+0x48);
         if get(l+8)!=allocator || get(l+0x10)!=bump.node.at
-            || get(allocator)!=target.stamp.com || get32(allocator+8)!=serial
+            || get(allocator)!=res.com || get32(allocator+8)!=serial
             || node_at(base,bump.node.at)!=Some(bump.node)
             || get(bump.node.at+0x48)!=bump.record
             || read_link(bump.node,bump.record)!=Some(Link { at:bump.record,next:bump.previous,allocator,serial }) {
@@ -180,7 +248,7 @@ pub(super) unsafe fn try_pressure_create(l: usize, original: Original, target: &
         let epoch=producer.finish_native_tail(list)
             .unwrap_or_else(||fault("direct pressure native tail lost exact ResetX producer"));
         let stamp=Stamp { link:Link { at:bump.record,next:bump.previous,allocator,serial },
-            com:target.stamp.com,epoch,pool:target.stamp.pool };
+            com:res.com,epoch,pool };
         // The original caller still owns this active node. A contended
         // ledger means missing provenance, not a fabricated stamp or a
         // replay of the already consumed producer; the actual chain
@@ -190,7 +258,7 @@ pub(super) unsafe fn try_pressure_create(l: usize, original: Original, target: &
             CAPTURED.fetch_add(1,Relaxed);
         } else { MISSING.fetch_add(1,Relaxed); }
         drop(lease);
-        Some(result)
+        result
     }
 }
 
@@ -200,6 +268,9 @@ enum Pop<T> {
     Empty,
     Refused,
     Contended,
+    // A successful native CAS or a contradictory reported reservation
+    // cannot be treated as an ordinary refusal followed by native replay.
+    LostPublication,
 }
 
 enum Claim<T> {
@@ -255,10 +326,10 @@ fn tagged_pop_with<T, U>(
         });
         match result {
             Claim::Reserved(value) if committed => return Pop::Reserved(value),
-            Claim::Reserved(_) => return Pop::Refused,
+            Claim::Reserved(_) => return Pop::LostPublication,
             // A successful CAS is irrevocable; never retry or return
             // an apparent ordinary contention after an ownership transfer.
-            _ if committed => return Pop::Refused,
+            _ if committed => return Pop::LostPublication,
             Claim::Refused if head.load(Acquire) == old => return Pop::Refused,
             Claim::Refused | Claim::Contended => continue,
         }
@@ -334,6 +405,73 @@ unsafe fn pop_slot_with<T>(
     })
 }
 
+fn reserve_live_slot(pool: PoolIdentity, head_at: usize) -> Pop<(Reservation, victory_gpu::list::AllocatorProducer)> {
+    unsafe {
+        pop_slot_with(pool,head_at,|reservation,commit| {
+            match victory_gpu::list::reserve_allocator_pool(reservation.com,commit) {
+                victory_gpu::list::AllocatorPoolClaim::Reserved(producer) => Claim::Reserved((reservation,producer)),
+                victory_gpu::list::AllocatorPoolClaim::Contended => Claim::Contended,
+                victory_gpu::list::AllocatorPoolClaim::Refused => Claim::Refused,
+            }
+        })
+    }
+}
+
+/// Reclaim only after a real checked pop observes the count sentinel.
+/// Even a successful assistance scan is not a claim. Drop all
+/// probe-owned locks before assistance and retry the actual tagged CAS.
+/// On unsupported or exhausted cases no allocator ownership moved.
+fn guarded_pop_with_recovery<T>(
+    mut probe: impl FnMut() -> Pop<T>,
+    mut recover: impl FnMut(),
+    assisted: &mut bool,
+) -> Pop<T> {
+    let mut contention=0;
+    loop {
+        match probe() {
+            Pop::Empty if !*assisted => {
+                *assisted=true;
+                recover();
+            }
+            Pop::Contended if contention<3 => {
+                contention+=1;
+                std::thread::yield_now();
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Ordinary graphics and compute lazy recording: use the actual pool
+/// free-head CAS, including after independent pressure replenishment.
+/// This is NOT the resolver's direct retirement path. The native
+/// allocator's current serial/epoch already belongs to a free slot.
+/// Preflight the bump, ledger and embedded-cache credit before claiming
+/// anything. No native ring lock or scheduler wait is held by a probe.
+pub(super) unsafe fn try_ready_create(l: usize, class: PoolClass, original: Original,
+    assisted: &mut bool) -> Option<usize> {
+    let base=BASE.load(Relaxed);
+    let pop=guarded_pop_with_recovery(|| {
+        let Ok(lease)=pool_lifetime().try_read() else { return Pop::Contended; };
+        let Some(pool)=(unsafe { live_pool(base,&lease,class) }) else { return Pop::Refused; };
+        let Some(bump)=(unsafe { prepare_current_bump(base,l,class) }) else { return Pop::Refused; };
+        if !embedded_cache_ready(l) || !reserve_bump_ledger(bump) { return Pop::Refused; }
+        match reserve_live_slot(pool,base+class.head()) {
+            Pop::Reserved((res,producer)) => Pop::Reserved((bump,pool,res,lease,producer)),
+            Pop::Empty => Pop::Empty,
+            Pop::Refused => Pop::Refused,
+            Pop::Contended => Pop::Contended,
+            Pop::LostPublication => Pop::LostPublication,
+        }
+    },|| crate::ring_handout::recover_for_original_lazy(class),assisted);
+    match pop {
+        Pop::Reserved((bump,pool,res,lease,producer)) =>
+            Some(unsafe { finish_current_bump(base,l,original,bump,pool,res,lease,producer) }),
+        Pop::LostPublication => fault("ordinary checked pop lost committed ownership"),
+        Pop::Empty | Pop::Refused | Pop::Contended => None,
+    }
+}
+
 /// Retain the exact allocation through the original cache and sideband
 /// calls. Never hold this read lease while taking the ring lock to
 /// replenish: that lock already takes a nonblocking pool read lease.
@@ -345,18 +483,9 @@ fn acquire(
     loop {
         let lease = pool_lifetime().try_read().ok()?;
         let pool = unsafe { live_pool(base, &lease, class) }?;
-        match unsafe {
-            pop_slot_with(
-                pool,
-                base + class.head(),
-                |reservation, commit| match victory_gpu::list::reserve_allocator_pool(reservation.com, commit) {
-                    victory_gpu::list::AllocatorPoolClaim::Reserved(producer) => Claim::Reserved((reservation, producer)),
-                    victory_gpu::list::AllocatorPoolClaim::Contended => Claim::Contended,
-                    victory_gpu::list::AllocatorPoolClaim::Refused => Claim::Refused,
-                },
-            )
-        } {
+        match reserve_live_slot(pool,base+class.head()) {
             Pop::Reserved((res, producer)) => return Some((lease, res, producer)),
+            Pop::LostPublication => fault("strict checked pop lost committed ownership"),
             Pop::Refused => return None,
             Pop::Contended => {
                 drop(lease);
@@ -523,6 +652,120 @@ mod tests {
     use std::sync::Barrier;
 
     #[test]
+    fn b183_checked_pop_reclaims_after_competing_last_slot_without_reading_sentinel() {
+        let head=AtomicU64::new(0);
+        let probes=std::cell::Cell::new(0);
+        let recovered=std::cell::Cell::new(0);
+        let mut assisted=false;
+        let result=guarded_pop_with_recovery(|| {
+            tagged_pop_with(&head,2,|index| {
+                probes.set(probes.get()+1);
+                assert!(index<2,"never dereference count sentinel");
+                Some((2,index))
+            },|index,commit| {
+                if index==0 {
+                    // A concurrent ordinary native publisher wins the
+                    // last slot just before this transaction's CAS.
+                    assert!(head.compare_exchange(0,0x100000002,AcqRel,Acquire).is_ok());
+                    assert!(!commit());
+                    Claim::Contended
+                } else if commit() { Claim::Reserved(index) } else { Claim::Contended }
+            })
+        },|| {
+            // Native retirement really published a different slot,
+            // preserving the tag. Only the subsequent pop claims it.
+            assert_eq!(head.load(Acquire),0x100000002);
+            recovered.set(recovered.get()+1);
+            head.store(0x100000001,Release);
+        },&mut assisted);
+        assert_eq!(result,Pop::Reserved(1));
+        assert!(assisted);
+        assert_eq!(probes.get(),2);
+        assert_eq!(recovered.get(),1);
+        assert_eq!(head.load(Acquire),0x200000002);
+    }
+
+    #[test]
+    fn b183_empty_or_contradictory_pop_never_fabricates_an_acquisition() {
+        let head=AtomicU64::new(3);
+        let mut assisted=false;
+        let mut recoveries=0;
+        let mut attempts=0;
+        let result=guarded_pop_with_recovery(|| {
+            attempts+=1;
+            tagged_pop::<()>(&head,3,|_|panic!("empty sentinel"))
+        },|| recoveries+=1,&mut assisted);
+        assert_eq!(result,Pop::Empty);
+        assert_eq!((attempts,recoveries),(2,1));
+        assert_eq!(head.load(Acquire),3);
+        let mut assisted=false;
+        head.store(0,Release);
+        let result=guarded_pop_with_recovery(|| {
+            tagged_pop_with(&head,3,|_|Some((3,())),|_,commit| {
+                assert!(commit());
+                Claim::<()>::Contended
+            })
+        },||panic!("cannot recover or replay after a successful pop"),&mut assisted);
+        assert_eq!(result,Pop::LostPublication);
+        assert!(!assisted);
+        assert_eq!(head.load(Acquire),0x100000003);
+    }
+
+    #[test]
+    fn b183_embedded_cache_admits_only_real_positive_signed_credit_and_next_entry() {
+        assert!(cache_credit_ready(0x10000007f,2,1));
+        for (credit,count,index) in [(0x7f,2,1),(0xffffffff0000007f,2,1),
+            (0x30000007f,2,1),(0x10000007f,0,0),(0x10000007f,2,2)] {
+            assert!(!cache_credit_ready(credit,count,index));
+        }
+        let mut entries=[0x1234usize,0];
+        let mut list=[0u64;10];
+        let l=list.as_mut_ptr() as usize;
+        unsafe {
+            write(l+0x28,entries.as_mut_ptr() as usize);
+            ((l+0x30) as *mut u32).write(2);
+            ((l+0x40) as *mut u32).write(0);
+            (&*((l+0x38) as *const AtomicU64)).store(0x10000007f,Release);
+        }
+        assert!(embedded_cache_ready(l));
+        unsafe { ((l+0x40) as *mut u32).write(1); }
+        assert!(!embedded_cache_ready(l));
+        unsafe { entries.as_mut_ptr().add(1).write(0x5678); }
+        assert!(embedded_cache_ready(l));
+        unsafe { (&*((l+0x38) as *const AtomicU64)).store(0xffffffff0000007f,Release); }
+        assert!(!embedded_cache_ready(l));
+    }
+
+    #[test]
+    fn b183_ordinary_compute_and_graphics_pop_keep_native_serials_and_distinct_heads() {
+        let mut graphics=[[0u64;6];1];
+        let mut compute=[[0u64;6];1];
+        for (slots,kind) in [(&mut graphics,0u64),(&mut compute,2)] {
+            slots[0][0]=0x1234+kind;
+            slots[0][1]=(9u64<<32)|10;
+            slots[0][5]=(1u64<<32)|kind;
+        }
+        let gh=AtomicU64::new(0x500000000);
+        let ch=AtomicU64::new(0x900000001);
+        let mut assisted=false;
+        let cp=PoolIdentity { class:PoolClass::Compute,start:compute.as_mut_ptr() as usize,count:1,generation:1 };
+        let result=guarded_pop_with_recovery(||unsafe { pop_slot(cp,&ch as *const _ as usize,|_|true) },
+            ||ch.store(0x900000000,Release),&mut assisted);
+        assert_eq!(result,Pop::Reserved(Reservation {at:cp.start,com:0x1236,serial:10}));
+        assert_eq!(ch.load(Acquire),0xa00000001);
+        assert_eq!(gh.load(Acquire),0x500000000);
+        assert_eq!(compute[0][1],(9u64<<32)|10);
+        let gp=PoolIdentity {class:PoolClass::Graphics,start:graphics.as_mut_ptr() as usize,count:1,generation:1};
+        let mut assisted=false;
+        let result=guarded_pop_with_recovery(||unsafe {pop_slot(gp,&gh as *const _ as usize,|_|true)},
+            ||panic!("ready graphics must not run pressure"),&mut assisted);
+        assert_eq!(result,Pop::Reserved(Reservation {at:gp.start,com:0x1234,serial:10}));
+        assert_eq!(gh.load(Acquire),0x600000001);
+        assert_eq!(ch.load(Acquire),0xa00000001);
+        assert_eq!(graphics[0][1],(9u64<<32)|10);
+    }
+
+    #[test]
     fn b181_direct_slot_transfer_keeps_empty_head_and_passes_only_old_serial() {
         let mut bytes=[0u64;6];
         bytes[0]=0x1234;
@@ -565,7 +808,7 @@ mod tests {
         let head = AtomicU64::new(0x100000000);
         assert_eq!(tagged_pop_with(&head, 1, |_| Some((1, 42)), |_, _| Claim::<usize>::Refused), Pop::Refused);
         assert_eq!(head.load(Acquire), 0x100000000);
-        assert_eq!(tagged_pop_with(&head, 1, |_| Some((1, 42)), |_, _| Claim::Reserved(42)), Pop::Refused);
+        assert_eq!(tagged_pop_with(&head, 1, |_| Some((1, 42)), |_, _| Claim::Reserved(42)), Pop::LostPublication);
         assert_eq!(head.load(Acquire), 0x100000000);
         // The original head changed before the owner transaction's CAS.
         assert_eq!(tagged_pop_with(&head, 1, |_| Some((1, 42)), |_, commit| {
@@ -593,7 +836,7 @@ mod tests {
             claims += 1;
             assert!(commit());
             Claim::<usize>::Contended
-        }), Pop::Refused);
+        }), Pop::LostPublication);
         assert_eq!(claims, 2);
         assert_eq!(head.load(Acquire), 0x300000002);
     }

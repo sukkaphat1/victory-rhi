@@ -121,6 +121,7 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 // publisher. This is separate from strict ownership admission.
 static POOL_PROGRESS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PRESSURE_LAZY_CHECKED: AtomicBool = AtomicBool::new(false);
+static READY_LAZY_CHECKED: AtomicBool = AtomicBool::new(false);
 // Separate from speculative pressure recovery: this executes only at
 // an original selected node's serial-wait call position.
 static SELECTED_RETIRE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -865,9 +866,15 @@ unsafe fn lazy(site: &Shadow, l: usize) -> usize {
             }
         }
     }
+    let mut assisted=false;
+    if new_record && READY_LAZY_CHECKED.load(Acquire) && bounded_landing_progress_enabled() {
+        if let Some(value)=unsafe { ring_lazy::try_ready_create(l,class,original,&mut assisted) } {
+            return value;
+        }
+    }
     let result = original_with_pool_progress(
         new_record,
-        pressure_progress_enabled(),
+        !assisted && pressure_progress_enabled(),
         || pool_head(class),
         || {
             // No pool lifetime or provenance ledger guard is held.
@@ -1028,6 +1035,7 @@ pub(super) fn install(base: usize, size: usize) {
     let progress = progress_requested && retirement_checked();
     POOL_PROGRESS_ACTIVE.store(progress, Release);
     PRESSURE_LAZY_CHECKED.store(progress && ring_lazy::pressure_checked(base, size), Release);
+    READY_LAZY_CHECKED.store(progress && ring_lazy::ready_checked(base,size),Release);
     if progress_requested && !progress {
         eprintln!("VIctory: original allocator pool progress refused (missing checked retirement dependencies)");
     }
