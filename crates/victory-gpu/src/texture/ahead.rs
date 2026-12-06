@@ -3086,6 +3086,9 @@ pub(crate) struct ReservedTransfer {
     alias: ClosedTransferList,
     transfer: ClosedTransferList,
     phase: RestoreIssuePhase,
+    // Preallocated native-owner predecessor ledger slot. It is consumed
+    // exactly once when the ordinary submission publishes this transfer.
+    completion_claim: crate::tiles::ReservedCopyClaim,
     // Hold the exact occurrence, destination and guest identity. Only
     // the one-shot source slot may be cleared before ordinary completion.
     _upload: super::PreludeUpload,
@@ -3208,6 +3211,7 @@ impl ReservedTransfer {
              host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?)
         };
         if mapping_fence.as_raw() == copy_fence.as_raw() { return None; }
+        let completion_claim = upload.copy.tiled.as_ref()?.reserve_copy_completion()?;
         // The submitting PreludeUpload owns the RefreshPermit until the
         // ordinary signal; the fenced snapshot prevents new publication
         // before that signal completes. The list's long-lived retention
@@ -3216,7 +3220,7 @@ impl ReservedTransfer {
         retained.reserved_refresh = None;
         retained.reserved_mapping = None;
         Some(Self { direct, copy, mapping_fence, copy_fence,
-            alias, transfer, phase: RestoreIssuePhase::new(), _upload: retained })
+            alias, transfer, phase: RestoreIssuePhase::new(), completion_claim, _upload: retained })
     }
 
     pub(crate) fn submitted(&self) -> bool {
@@ -3224,8 +3228,9 @@ impl ReservedTransfer {
     }
 
     pub(super) fn publication(&self, upload: &super::PreludeUpload,
-        fence: &ID3D12Fence, after: u64) -> Option<ReservedCopyCompletion> {
+        fence: &ID3D12Fence, after: u64) -> Option<(&crate::tiles::ReservedCopyClaim, ReservedCopyCompletion)> {
         if !self.submitted() || !self.matches_upload(upload)
+            || !upload.copy.tiled.as_ref().is_some_and(|tiled| self.completion_claim.matches(tiled))
             || after == 0 || after == u64::MAX
             || !crate::host::host_made().is_some_and(|host|
                 host.owns_submission_fence(fence) && host.queue().as_raw() == self.direct.as_raw())
@@ -3233,8 +3238,8 @@ impl ReservedTransfer {
             || fence.as_raw() == self.copy_fence.as_raw() {
             return None;
         }
-        Some(ReservedCopyCompletion { mapped: self.mapping_fence.clone(),
-            copied: self.copy_fence.clone(), ordinary_after: after })
+        Some((&self.completion_claim, ReservedCopyCompletion { mapped: self.mapping_fence.clone(),
+            copied: self.copy_fence.clone(), ordinary_after: after }))
     }
 
     pub(super) fn register_source(self: &Arc<Self>) {
@@ -3266,6 +3271,7 @@ impl ReservedTransfer {
 
     pub(super) fn begin_mapping(&self, actual: &ID3D12CommandQueue, upload: &super::PreludeUpload) -> bool {
         self.direct.as_raw() == actual.as_raw() && self.matches_upload(upload)
+            && upload.copy.tiled.as_ref().is_some_and(|tiled| self.completion_claim.matches(tiled))
             && upload.reserved_mapped.as_ref().is_some_and(|mapped| mapped.load(Acquire) == 0)
             && upload.reserved_source.as_ref().is_some_and(|source|
                 source.try_lock().is_ok_and(|slot| slot.is_some()))

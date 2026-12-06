@@ -2500,7 +2500,7 @@ impl PreludeUpload {
         let Some(held) = coverage.mapping(self.copy.serial, tiled.every_level()) else {
             crate::host::fail(format_args!("reserved upload coverage is invalid"));
         };
-        if !permit.matches(tiled, held) || !self.reserved_current(recording) {
+        if !permit.matches(tiled, held) || !permit.predecessors_valid() || !self.reserved_current(recording) {
             crate::host::fail(format_args!("reserved upload identity or refresh permit changed during submission"));
         }
         if self.reserved_transfer.as_ref().is_some_and(|transfer| !transfer.begin_mapping(queue, self)) {
