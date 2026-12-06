@@ -3619,6 +3619,24 @@ fn card_merge_parts(gpu: &[u8], old: &mut [u8], retired: &[(usize, usize)],
     written
 }
 
+/// Take only the bytes the GPU changed, preserving title writes elsewhere.
+/// The historical CPU baseline stays intact until destination admission and
+/// the write attempt are resolved.
+fn merge_card_title(gpu: &[u8], old: &[u8], title: &mut [u8]) -> bool {
+    let mut changed = false;
+    for ((t, g), o) in title.iter_mut().zip(gpu).zip(old) {
+        if g != o {
+            changed |= *t != *g;
+            *t = *g;
+        }
+    }
+    changed
+}
+
+// Kernel calls are substantially more expensive than the ordinary vector
+// copy. Admit the bounded direct case; scattered pieces keep the old path.
+const PRIVATE_CARD_RUNS: usize = 32;
+
 #[test]
 fn cpu_b170_card_merge_retired_bytes_do_not_touch_reused_title() {
     let gpu = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -3637,6 +3655,50 @@ fn cpu_b170_card_merge_retired_bytes_do_not_touch_reused_title() {
     assert_eq!(old, gpu);
     assert_eq!(card_merge_parts(&gpu, &mut old, &[(0, 8)], |_, _, _| panic!("retired title access")), 0);
     assert_eq!(card_merge_parts(&gpu, &mut old, &[], |_, gpu, _| gpu.len()), 8);
+}
+
+#[test]
+fn cpu_b171_card_private_rechecks_after_publication_and_preserves_live_bytes() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    const PAGE: usize = 4096;
+    let raw = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!raw.is_null());
+    let at = raw as usize;
+    unsafe { raw.cast::<u8>().write_bytes(9, 2 * PAGE) };
+    let epoch = crate::watch::changes();
+    let mut gpu = vec![0; 2 * PAGE];
+    gpu[0] = 7;
+    gpu[PAGE] = 8;
+    let mut old = vec![0; gpu.len()];
+    let mut title = Vec::new();
+    let written = Shadow::card_merge_private(at, &gpu, &mut old, &mut title, epoch, 2,
+        |address, len| {
+            crate::watch::landing(address, len);
+            // Retire and recommit the second page between the first read
+            // and the actual write. The adjacent page remains live.
+            let tail = raw.wrapping_byte_add(PAGE);
+            let mut free = crate::watch::title_memory_preparing_free(at + PAGE, PAGE, MEM_DECOMMIT);
+            assert_ne!(unsafe { VirtualFree(tail, PAGE, MEM_DECOMMIT) }, 0);
+            free.certify_private_free();
+            drop(free);
+            assert_eq!(unsafe { VirtualAlloc(tail, PAGE, MEM_COMMIT, PAGE_READWRITE) }, tail);
+            unsafe {
+                tail.cast::<u8>().write_bytes(77, PAGE);
+                raw.cast::<u8>().add(1).write(99);
+            }
+        });
+    assert_eq!(written, Some(4));
+    let actual = unsafe { std::slice::from_raw_parts(raw.cast::<u8>(), 2 * PAGE) };
+    assert_eq!(&actual[..4], &[7, 99, 9, 9]);
+    assert!(actual[PAGE..].iter().all(|&b| b == 77));
+    assert_eq!(&old[..4], &[7, 99, 9, 9]);
+    assert_eq!(&old[PAGE..], &gpu[PAGE..]);
+    let free = crate::watch::title_memory_preparing_free(at, 0, MEM_RELEASE);
+    assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
+    drop(free);
 }
 
 /// For `crate::land`'s measurement: a piece as [`Shadow::card_merge_relay`]
@@ -6043,14 +6105,31 @@ impl Shadow {
         let retired = write_epoch.map_or_else(Vec::new, |epoch|
             crate::watch::private_retired_parts_since(epoch, start + at, n));
         let written = card_merge_parts(gpu, old, &retired, |offset, gpu, old|
-            Self::card_merge_live(start + at + offset, gpu, old, title));
+            Self::card_merge_live(start + at + offset, gpu, old, title, write_epoch, 2));
         // The card's side and its "before" take the result, including
         // retired portions, with the same dirty ordering as absent pages.
         self.card_changed(at, at + n);
         written
     }
 
-    fn card_merge_live(address: usize, gpu: &[u8], old: &mut [u8], title: &mut Vec<u8>) -> usize {
+    /// The ordinary path remains for unknown history, materializable
+    /// views, contention and kernel failures. Recheck positive retirement
+    /// before using it, including after any direct attempt.
+    fn card_merge_live(address: usize, gpu: &[u8], old: &mut [u8], title: &mut Vec<u8>,
+        epoch: Option<u64>, retries: u8) -> usize {
+        if let Some(epoch) = epoch {
+            if retries != 0 && exact_back() && crate::host::direct_writes()
+                && let Some(written) = Self::card_merge_private(address, gpu, old, title, epoch,
+                    retries, crate::watch::landing)
+            {
+                return written;
+            }
+            let retired = crate::watch::private_retired_parts_since(epoch, address, gpu.len());
+            if !retired.is_empty() {
+                return card_merge_parts(gpu, old, &retired, |offset, gpu, old|
+                    Self::card_merge_live(address + offset, gpu, old, title, Some(epoch), retries));
+            }
+        }
         title.clear();
         title.resize(gpu.len(), 0);
         let mut written = 0;
@@ -6059,16 +6138,17 @@ impl Shadow {
             // title's, and may have been written again since.
             // As in `copy_back`: the card's byte where it is not what it
             // was before the submission, else the title's.
-            let mut differs = 0u8;
             let was = title.clone();
-            for ((t, g), o) in title.iter_mut().zip(gpu).zip(old.iter_mut()) {
-                let wrote = if *g != *o { 0xffu8 } else { 0 };
-                let merged = (*t & !wrote) | (*g & wrote);
-                differs |= merged ^ *t;
-                *t = merged;
-                *o = merged;
+            if let Some(epoch) = epoch {
+                let retired = crate::watch::private_retired_parts_since(epoch, address, gpu.len());
+                if !retired.is_empty() {
+                    return card_merge_parts(gpu, old, &retired, |offset, gpu, old|
+                        Self::card_merge_live(address + offset, gpu, old, title, Some(epoch), retries));
+                }
             }
-            if differs != 0 {
+            let differs = merge_card_title(gpu, old, title);
+            old.copy_from_slice(title);
+            if differs {
                 written = put_changed(address, &was, title);
             }
         } else {
@@ -6077,6 +6157,75 @@ impl Shadow {
             old.copy_from_slice(gpu);
         }
         written
+    }
+
+    /// The exact synchronous private destination. Guard opening and the
+    /// descriptor notification happen outside both leases. After that
+    /// potentially blocking work, classify again and read fresh title
+    /// bytes under the same lease as the actual kernel writes.
+    fn card_merge_private(address: usize, gpu: &[u8], old: &mut [u8], title: &mut Vec<u8>,
+        epoch: u64, retries: u8, publish: impl FnOnce(usize, usize)) -> Option<usize> {
+        use crate::watch::CardDestination;
+        let reading = match crate::watch::card_destination(epoch, address, gpu.len()) {
+            CardDestination::Retired(retired) => return Some(card_merge_parts(gpu, old, &retired,
+                |offset, gpu, old| Self::card_merge_live(address + offset, gpu, old, title, Some(epoch), retries))),
+            CardDestination::Private(reading) => reading,
+            CardDestination::Unknown => return None,
+        };
+        title.resize(gpu.len(), 0);
+        if !crate::host::read_private_landing(&reading, address, title) { return None; }
+        let was = title.clone();
+        if !merge_card_title(gpu, old, title) {
+            old.copy_from_slice(title);
+            return Some(0);
+        }
+        let runs = word_runs(address, &was, title);
+        if runs.len() > PRIVATE_CARD_RUNS { return None; }
+        drop(reading);
+        publish(address, gpu.len());
+
+        let reading = match crate::watch::card_destination(epoch, address, gpu.len()) {
+            CardDestination::Retired(retired) => return Some(card_merge_parts(gpu, old, &retired,
+                |offset, gpu, old| Self::card_merge_live(address + offset, gpu, old, title, Some(epoch), retries))),
+            CardDestination::Private(reading) => reading,
+            CardDestination::Unknown => return None,
+        };
+        if !crate::host::read_private_landing(&reading, address, title) { return None; }
+        let was = title.clone();
+        if !merge_card_title(gpu, old, title) {
+            old.copy_from_slice(title);
+            return Some(0);
+        }
+        let runs = word_runs(address, &was, title);
+        if runs.len() > PRIVATE_CARD_RUNS { return None; }
+        let mut failed = Vec::new();
+        let mut written = 0;
+        for &(offset, n) in &runs {
+            if crate::host::write_private_landing(&reading, address + offset, &title[offset..offset + n]) {
+                written += n;
+            } else {
+                failed.push((offset, offset + n));
+            }
+        }
+        // Do not retry already successful runs, or take a failed run's
+        // new baseline before retrying it against its historical bytes.
+        let mut cursor = 0;
+        for &(lo, hi) in &failed {
+            old[cursor..lo].copy_from_slice(&title[cursor..lo]);
+            cursor = hi;
+        }
+        old[cursor..].copy_from_slice(&title[cursor..]);
+        drop(reading);
+        PUT[0].fetch_add(1, Ordering::Relaxed);
+        PUT[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
+        PUT[2].fetch_add(written as u64, Ordering::Relaxed);
+        for (lo, hi) in failed {
+            // One bounded retry can reopen a guard that a refresh installed
+            // since publication. Never retry a successful neighboring run.
+            let (gpu, old) = (&gpu[lo..hi], &mut old[lo..hi]);
+            written += Self::card_merge_live(address + lo, gpu, old, title, Some(epoch), retries.saturating_sub(1));
+        }
+        Some(written)
     }
 
     /// [`relay`], for a copy in the card's memory: `gpu` is what the

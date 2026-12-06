@@ -11746,6 +11746,16 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     read(src, dst.as_mut_ptr(), dst.len())
 }
 
+/// No user-mode fault, soft-view lookup or materialization callback while
+/// the caller holds a mapping lease on an admitted private destination.
+pub(crate) fn read_private_landing(_reading: &crate::watch::Reading, at: usize, dst: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut done = 0;
+    unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, dst.as_mut_ptr().cast(),
+        dst.len(), &mut done) != 0 && done == dst.len() }
+}
+
 /// Reads what is there of the `dst.len()` bytes of title memory at `src`,
 /// zeros for the rest; returns how many bytes were there. Safe while the
 /// runtime remaps title memory (the kernel, or a copy that takes the fault,
@@ -11853,9 +11863,19 @@ unsafe extern "system" {
 /// title's big pools, see [`copy_mapped`]): putting back what shaders wrote
 /// cost 1.2-1.9 s a frame for 430-800 pieces, 2 ms each whatever their size
 /// (run 24). On by default; `VICTORY_DIRECT_WRITES=0` writes as before.
-fn direct_writes() -> bool {
+pub(crate) fn direct_writes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_DIRECT_WRITES").is_none_or(|v| v != "0"))
+}
+
+/// A kernel-only attempt, with no materialization, guard retry or user
+/// exception handler under the mapping lease. A failed run remains for
+/// the caller to retry outside this lease, with fresh destination proof.
+pub(crate) fn write_private_landing(_reading: &crate::watch::Reading, at: usize, src: &[u8]) -> bool {
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut done = 0;
+    unsafe { NtWriteVirtualMemory(GetCurrentProcess(), at as *mut _, src.as_ptr().cast(),
+        src.len(), &mut done) >= 0 && done == src.len() }
 }
 
 /// Copies host memory into title memory after a submission (what shaders

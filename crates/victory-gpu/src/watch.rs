@@ -2782,6 +2782,53 @@ pub(crate) fn private_retired_parts_since(before: u64, at: usize, len: usize) ->
     if changes() == after { parts } else { Vec::new() }
 }
 
+/// Direct card landing admits only a physically committed private range
+/// and a complete disjoint history. Unknown history is never retirement.
+pub(crate) enum CardDestination {
+    Retired(Vec<(usize, usize)>),
+    Private(Reading),
+    Unknown,
+}
+
+fn committed_private(at: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
+    };
+    let Some(end) = at.checked_add(len).filter(|&end| end > at) else { return false; };
+    let mut cursor = at;
+    while cursor < end {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(cursor as *const _, &mut info, size_of_val(&info)) }
+            != size_of_val(&info) || info.State != MEM_COMMIT || info.Type != MEM_PRIVATE
+            || !matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE)
+            || info.BaseAddress as usize > cursor
+        {
+            return false;
+        }
+        let Some(next) = (info.BaseAddress as usize).checked_add(info.RegionSize)
+            .filter(|&next| next > cursor) else { return false; };
+        cursor = next;
+    }
+    true
+}
+
+/// Acquire before classifying, and retain the lease until the raw kernel
+/// access completes. Never block on a writer that may need the submission
+/// or shadow locks. Positive retired parts need no live mapping access.
+/// The lease must not enclose guard publication or materialization.
+pub(crate) fn card_destination(before: u64, at: usize, len: usize) -> CardDestination {
+    let reading = title_memory_reading_now();
+    let retired = private_retired_parts_since(before, at, len);
+    if !retired.is_empty() { return CardDestination::Retired(retired); }
+    if let Some(reading) = reading
+        && private_changes_disjoint(before, at, len)
+        && committed_private(at, len)
+    {
+        return CardDestination::Private(reading);
+    }
+    CardDestination::Unknown
+}
+
 /// `f` failed to read or write title memory, at some time since [`changes`]
 /// said `since`. If the runtime changed a mapping in that time, the pages
 /// may have been away for that moment only ([`MAPPING`]): again, when the
@@ -4018,6 +4065,33 @@ mod tests {
         assert!(history.retired_parts(0, 8, usize::MAX, 2).is_empty());
         history.record(2 + 2 * PRIVATE_HISTORY_CAPACITY as u64, 0x7000, 0x1000);
         assert!(history.retired_parts(0, 2 + 2 * PRIVATE_HISTORY_CAPACITY as u64, 0x1000, 0x1000).is_empty());
+    }
+
+    #[test]
+    fn cpu_b171_card_destination_lease_excludes_writer_and_refuses_unknown() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let raw = unsafe { VirtualAlloc(std::ptr::null(), 2 * KERNEL_PAGE,
+            MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!raw.is_null());
+        assert_eq!(unsafe { VirtualAlloc(raw, KERNEL_PAGE, MEM_COMMIT, PAGE_READWRITE) }, raw);
+        let at = raw as usize;
+        let epoch = changes();
+        assert!(matches!(card_destination(epoch, at, 2 * KERNEL_PAGE), CardDestination::Unknown));
+        let CardDestination::Private(reading) = card_destination(epoch, at, KERNEL_PAGE) else {
+            panic!("committed private page must acquire lease");
+        };
+        std::thread::scope(|scope| {
+            assert!(scope.spawn(|| MAPPING.try_write().is_err()).join().unwrap());
+        });
+        drop(reading);
+        {
+            let _changing = title_memory_remapping();
+            assert!(matches!(card_destination(epoch, at, KERNEL_PAGE), CardDestination::Unknown));
+        }
+        assert!(matches!(card_destination(epoch, at, KERNEL_PAGE), CardDestination::Unknown));
+        assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
     }
 
     #[test]
