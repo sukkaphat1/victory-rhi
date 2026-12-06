@@ -11,6 +11,8 @@ const RESERVE: usize = ROOT_BYTES + 4;
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static PARK_ENABLED: AtomicBool = AtomicBool::new(false);
 static PARK_WAITS: AtomicU64 = AtomicU64::new(0);
+static SLOW_WAIT_CHECKED: AtomicBool = AtomicBool::new(false);
+static SLOW_WAIT_BASE: AtomicUsize = AtomicUsize::new(0);
 static ROOT_G: Shadow = Shadow::new("RING_ARENA_ROOT_G", ShadowSite {
     site: Site { name: "RING_ARENA_ROOT_G", rva: 0x4e8a560,
         expected: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28] },
@@ -77,6 +79,11 @@ fn idle_reset(arena: usize, request: u32,
     // No metadata is changed on a lost CAS. All fallback arguments
     // remain intact, and the native allocator owns any subsequent wait.
     if cas(cell, state, reset) != state { return None; }
+    finish_idle_reset(arena, base, fresh, request);
+    Some(fresh)
+}
+
+fn finish_idle_reset(arena: usize, base: usize, fresh: usize, request: usize) {
     // Native reset publishes start=0, cursor=4, zero sentinel, seq=0
     // and finally the full slow reservation cursor. The caller, not
     // this generic leaf, consumes the reservation or writes its packet.
@@ -85,7 +92,6 @@ fn idle_reset(arena: usize, request: u32,
     unsafe { (&*(base as *const AtomicU32)).store(0, Release); }
     dword(arena + 0x14, 0);
     dword(arena + 0x10, (fresh - base + request) as u32);
-    Some(fresh)
 }
 
 fn reset_or_original(arena: usize, request: u32, before_cas: impl FnOnce(usize),
@@ -96,16 +102,203 @@ fn reset_or_original(arena: usize, request: u32, before_cas: impl FnOnce(usize),
     }
 }
 
-extern "win64" fn reset_live(arena: usize, request: u32) -> usize {
+#[derive(Clone, Copy)]
+struct SlowWriter {
+    arena: usize,
+    base: usize,
+    cap: usize,
+    start: usize,
+    cursor: usize,
+    sequence: u32,
+    handle: usize,
+    request: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SlowStep { Reserve(usize), Reset(usize), Park }
+
+impl SlowWriter {
+    fn read(arena: usize, request: u32) -> Option<Self> {
+        if !std::is_x86_feature_detected!("cmpxchg16b") || arena & 15 != 0
+            || request == 0 || request & 3 != 0 || !writable(arena, 0x38) { return None; }
+        let base = read::<usize>(arena)?;
+        let [cap, start, cursor, sequence] = read::<[u32; 4]>(arena + 8)?;
+        let (cap, start, cursor) = (cap as usize, start as usize, cursor as usize);
+        let handle = read::<usize>(arena + 0x30)?;
+        if base == 0 || cap >= 0x80000000 || (base | cap | start | cursor) & 3 != 0
+            || start.checked_add(4)? > cap || cursor.checked_add(4)? > cap
+            || handle == 0 || handle == usize::MAX || !writable(base, cap) { return None; }
+        base.checked_add(cap)?;
+        if read::<u32>(base + start)? != 0 { return None; }
+        let w = Self { arena, base, cap, start, cursor, sequence, handle, request: request as usize };
+        if w.distance(cursor) < 4 { return None; }
+        // A blocked reservation must be possible once *all* older
+        // sections retire. This is geometry, not synthetic credit.
+        // Refuse a populated section that could only fit by discarding
+        // its own bytes in the original idle reset.
+        match w.step(Tagged { head: w.token(), tag: 0 })? {
+            SlowStep::Reserve(_) | SlowStep::Reset(_) => Some(w),
+            SlowStep::Park => None,
+        }
+    }
+    fn cell(self) -> usize { self.arena + 0x20 }
+    fn token(self) -> u64 { (u64::from(self.sequence) << 32) | self.start as u64 }
+    fn distance(self, offset: usize) -> usize {
+        if offset >= self.start { offset - self.start }
+        else { self.cap - self.start + offset }
+    }
+    fn still_owned(self) -> bool {
+        read::<usize>(self.arena) == Some(self.base)
+            && read::<[u32; 4]>(self.arena + 8) == Some([
+                self.cap as u32, self.start as u32, self.cursor as u32, self.sequence])
+            && read::<usize>(self.arena + 0x30) == Some(self.handle)
+            && read::<u32>(self.base + self.start) == Some(0)
+    }
+    fn step(self, state: Tagged) -> Option<SlowStep> {
+        let frontier = state.head as u32 as usize;
+        let age = state.relative(self.token());
+        if frontier & 3 != 0 || frontier.checked_add(4)? > self.cap || age < 0
+            || ((age == 0) != (frontier == self.start))
+            || (frontier != self.start && self.distance(frontier) <= self.distance(self.cursor)) {
+            return None;
+        }
+        let preceding = if self.start >= frontier { self.start - frontier }
+            else { self.cap - frontier + self.start };
+        if (age as usize).checked_mul(4)? > preceding { return None; }
+        let direct = align8(self.base.checked_add(self.cursor)?)?;
+        let end = direct.checked_sub(self.base)?.checked_add(self.request)?;
+        // The native two blocked branches differ only in the idle
+        // reset possibility. Preserve strict equality at the frontier.
+        if self.cursor < frontier {
+            return Some(if end < frontier { SlowStep::Reserve(direct) } else { SlowStep::Park });
+        }
+        if end <= self.cap { return Some(SlowStep::Reserve(direct)); }
+        let prefix = align8(self.base)?;
+        if prefix.checked_sub(self.base)?.checked_add(self.request)? < frontier {
+            return Some(SlowStep::Reserve(prefix));
+        }
+        if state.head != self.token() { return Some(SlowStep::Park); }
+        if self.start.checked_add(4)? != self.cursor { return None; }
+        let fresh = align8(self.base.checked_add(4)?)?;
+        if fresh.checked_sub(self.base)?.checked_add(self.request)? > self.cap { return None; }
+        Some(SlowStep::Reset(fresh))
+    }
+}
+
+/// Shared slow-entry continuation, including native callers other than
+/// root/packet constructors. No writer lock is taken; all wait progress
+/// is supplied by actual native retirement, never by this reservation.
+fn slow_reservation(arena: usize, request: u32,
+    mut before_cas: impl FnMut(usize), mut wait: impl FnMut(usize)) -> Option<usize> {
+    let w = SlowWriter::read(arena, request)?;
+    let mut state = snapshot(w.cell());
+    let mut registered = false;
+    loop {
+        if !registered && state.tag & WAITER != 0 { return None; }
+        let Some(step) = w.step(state) else {
+            if registered { std::process::abort(); }
+            return None;
+        };
+        match step {
+            SlowStep::Reserve(at) => {
+                if state.tag & WAITER != 0 {
+                    if registered { std::process::abort(); }
+                    return None;
+                }
+                // Older retirement cannot move into this unsealed
+                // interval. No callbacks or additional reservation.
+                dword(w.arena + 0x10, (at - w.base + w.request) as u32);
+                return Some(at);
+            }
+            SlowStep::Reset(at) => {
+                if state.tag & WAITER != 0 {
+                    if registered { std::process::abort(); }
+                    return None;
+                }
+                before_cas(w.cell());
+                let observed = cas(w.cell(), state, Tagged { head: 0, tag: 0 });
+                if observed != state {
+                    if !registered { return None; }
+                    state = observed;
+                    continue;
+                }
+                finish_idle_reset(w.arena, w.base, at, w.request);
+                return Some(at);
+            }
+            SlowStep::Park => {
+                before_cas(w.cell());
+                let observed = cas(w.cell(), state, state.parked());
+                if observed != state {
+                    state = observed;
+                    continue;
+                }
+                registered = true;
+                // The original wrapper waits once after every winning
+                // park CAS, even if a wake was queued before entry or
+                // the wait returns without advancing the frontier.
+                wait(w.handle);
+                if !w.still_owned() { std::process::abort(); }
+                state = snapshot(w.cell());
+            }
+        }
+    }
+}
+
+fn slow_or_original(arena: usize, request: u64, enabled: bool,
+    before_cas: impl FnMut(usize), wait: impl FnMut(usize),
+    original: impl FnOnce(usize, u64) -> usize) -> (usize, bool) {
+    // Native callers also use a 64-bit size register. Never truncate an
+    // unadmitted request when transferring back to the original ABI.
+    let Ok(n) = u32::try_from(request) else { return (original(arena, request), false); };
+    if enabled {
+        if let Some(at) = slow_reservation(arena, n, before_cas, wait) { return (at, true); }
+        return (original(arena, request), false);
+    }
+    reset_or_original(arena, n, |_| {}, |a, _| original(a, request))
+}
+
+extern "win64" fn reset_live(arena: usize, request: u64) -> usize {
     RESET.stats.calls.fetch_add(1, Relaxed);
-    let (at, replaced) = reset_or_original(arena, request, |_| {}, |a, n| {
-        let original: extern "win64" fn(usize, u32) -> usize =
+    let wait_base = SLOW_WAIT_BASE.load(Relaxed);
+    let (at, replaced) = slow_or_original(arena, request, wait_base != 0, |_| {}, |handle| {
+        let wait: extern "win64" fn(usize, u32) =
+            unsafe { std::mem::transmute(wait_base + 0x2a1be0) };
+        wait(handle, 1);
+    }, |a, n| {
+        let original: extern "win64" fn(usize, u64) -> usize =
             unsafe { std::mem::transmute(RESET.original()) };
         original(a, n)
     });
     if replaced { RESET.stats.matches.fetch_add(1, Relaxed); }
     else { RESET.stats.skip(); }
     at
+}
+
+// All seven direct callers and the native wait/release wrappers are
+// checked before any of the optional producer hooks patch them.
+pub(super) fn configure_slow_wait(base: usize, size: usize) {
+    if Mode::of("RING_ARENA_SLOW_WAIT") != Mode::On
+        || base == 0 || base.checked_add(size).is_none() { return; }
+    let checked = [
+        (0xa370, 0x261, 0xd735d27e8d4bf99d),
+        (0x4dbd700, 0x168, 0xc4bbfc43b08e720e),
+        (0x4dbe4b0, 0x12e, 0x25c77884f487db8b),
+        (0x4f3db60, 0x94, 0x6063de169343be1b),
+        (0x4e89e00, 0xc7, 0x4010c4138c71d543),
+        (0x4e8a560, 0xd3, 0x6ae4b2f068cc1007),
+        (0x4f20320, 0x11e, 0x88e6b610bef77983),
+        (0x5223500, 0x10b, 0x3e4437c4b4c5cd3c),
+        (0x2a1be0, 5, 0x8a933feb2e0df9eb),
+        (0x569f0, 0x29, 0xc356eee1595cfdb7),
+        (0x4daa220, 5, 0xa13d9ced7e7a8d98),
+        (0x7330, 0xa, 0xc39c99f52998791a),
+    ].into_iter().all(|(rva, n, hash): (usize, usize, u64)| {
+        rva.checked_add(n).is_some_and(|end| end <= size)
+            && crate::ring_outer::fingerprint(unsafe {
+                std::slice::from_raw_parts((base + rva) as *const u8, n)
+            }) == hash
+    });
+    SLOW_WAIT_CHECKED.store(checked, Relaxed);
 }
 
 // Install after the B171 shared release hook and all existing consumers
@@ -119,7 +312,10 @@ pub(super) fn install_reset(base: usize, size: usize) {
         || RESET.site.site.rva + 0x261 > size { return; }
     let bytes = unsafe { std::slice::from_raw_parts((base + 0xa370) as *const u8, 0x261) };
     if crate::ring_outer::fingerprint(bytes) != 0xd735d27e8d4bf99d { return; }
-    let _ = shadow::install_replacement(base, size, &RESET, reset_live as *const () as usize);
+    if shadow::install_replacement(base, size, &RESET, reset_live as *const () as usize).is_ok()
+        && SLOW_WAIT_CHECKED.load(Relaxed) {
+        SLOW_WAIT_BASE.store(base, Relaxed);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -360,9 +556,9 @@ fn root_live(list: usize, path: Path, hook: &'static Shadow) -> usize {
     hook.stats.calls.fetch_add(1, Relaxed);
     let base = BASE.load(Relaxed);
     let slow = |arena, size| {
-        let slow: extern "win64" fn(usize, u32) -> usize =
+        let slow: extern "win64" fn(usize, u64) -> usize =
             unsafe { std::mem::transmute(base + 0xa370) };
-        slow(arena, size)
+        slow(arena, u64::from(size))
     };
     let root = construct_root(list, path, slow).or_else(|| {
         if !PARK_ENABLED.load(Relaxed) { return None; }
@@ -452,9 +648,15 @@ pub(super) fn summary() -> Option<String> {
         .map(|hook| format!("{}: replaced={} original={}", hook.name,
             hook.stats.matches.load(Relaxed), hook.stats.skipped.load(Relaxed)))
         .reduce(|a, b| a + "; " + &b);
-    summary.map(|s| if PARK_ENABLED.load(Relaxed) {
-        format!("{s}; arena parked root waits={}", PARK_WAITS.load(Relaxed))
-    } else { s })
+    summary.map(|mut s| {
+        if PARK_ENABLED.load(Relaxed) {
+            s = format!("{s}; arena parked root waits={}", PARK_WAITS.load(Relaxed));
+        }
+        if SLOW_WAIT_BASE.load(Relaxed) != 0 {
+            s += "; checked generic slow wait enabled";
+        }
+        s
+    })
 }
 
 #[cfg(test)]
@@ -949,5 +1151,174 @@ mod tests {
             0x4567
         }), (0x4567, false));
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn b174_generic_wait_rechecks_strict_direct_room_through_two_real_releases() {
+        for path in [Path::Graphics, Path::Compute] {
+            let f = Fixture::new(path, 0x1000, 0x100, 5, 0x1f8, 3);
+            let (_, first) = f.old_root(0x1f8, 3, 0x80);
+            let (_, second) = f.old_root(0x278, 4, 0xe88);
+            let a = f.arena();
+            let b = f.base();
+            dword(a + 0x10, 0x178);
+            let active = b + 0x108;
+            put(active, a);
+            put(active + 8, 0);
+            put(a + 0x40, active);
+            dword(b + 0x170, 0xdeadbeef);
+            let mut waits = 0;
+            let mut wakes = 0;
+            let mut attempts = 0;
+            let (at, done) = slow_or_original(a, 0x100, true, |_| attempts += 1, |handle| {
+                waits += 1;
+                assert_eq!(handle, 0x1234);
+                let token = if waits == 1 { first } else { second };
+                assert_eq!(snapshot(f.cell()).head, token);
+                assert_ne!(snapshot(f.cell()).tag & WAITER, 0);
+                assert_eq!(read::<u32>(a + 0x10), Some(0x178));
+                assert!(crate::tracker_dispatch::serialized_retire_for_test(a, token, |h| {
+                    assert_eq!(h, handle);
+                    wakes += 1;
+                }));
+            }, |_, _| panic!("native fallback"));
+            assert_eq!((at, done), (b + 0x178, true));
+            assert_eq!((attempts, waits, wakes), (2, 2, 2));
+            assert_eq!(snapshot(f.cell()), Tagged { head: (5u64 << 32) | 0x100, tag: 0x125 });
+            assert_eq!(read::<[u32; 3]>(a + 0xc), Some([0x100, 0x278, 5]));
+            assert_eq!(read::<u32>(b + 0x170), Some(0xdeadbeef));
+            assert_eq!(read::<usize>(a + 0x40), Some(active));
+        }
+    }
+
+    #[test]
+    fn b174_generic_wrap_lost_park_cas_and_no_progress_wait_keep_native_protocol() {
+        let f = Fixture::new(Path::Graphics, 0x1000, 0xd00, 10, 0x7c, 8);
+        let (_, first) = f.old_root(0x7c, 8, 0x184);
+        let (_, second) = f.old_root(0x200, 9, 0xb00);
+        let a = f.arena();
+        let b = f.base();
+        dword(a + 0x10, 0xfe0);
+        dword(b + 0xfdc, 0x12345678);
+        let mut attempts = 0;
+        let mut waits = 0;
+        let mut wakes = 0;
+        assert_eq!(slow_or_original(a, 0x7c, true, |cell| {
+            attempts += 1;
+            if attempts == 1 {
+                assert_eq!(snapshot(cell), Tagged { head: first, tag: 0x123 });
+                assert!(crate::tracker_dispatch::serialized_retire_for_test(a, second,
+                    |_| panic!("nonhead wake")));
+            }
+        }, |handle| {
+            waits += 1;
+            assert_eq!(handle, 0x1234);
+            assert_eq!(snapshot(f.cell()), Tagged { head: first, tag: WAITER | 0x124 });
+            if waits == 2 {
+                assert!(crate::tracker_dispatch::serialized_retire_for_test(a, first, |h| {
+                    assert_eq!(h, handle);
+                    wakes += 1;
+                }));
+            }
+        }, |_, _| panic!("native fallback")), (b, true));
+        assert_eq!((attempts, waits, wakes), (3, 2, 1));
+        assert_eq!(snapshot(f.cell()), Tagged { head: (10u64 << 32) | 0xd00, tag: 0x125 });
+        assert_eq!(read::<[u32; 3]>(a + 0xc), Some([0xd00, 0x7c, 10]));
+        assert_eq!(read::<u32>(b + 0xfdc), Some(0x12345678));
+    }
+
+    #[test]
+    fn b174_generic_wait_reaches_real_reset_then_seals_and_retires_new_epoch() {
+        for path in [Path::Graphics, Path::Compute] {
+            let f = Fixture::new(path, 0xe0, 0x70, 7, 0x90, 6);
+            let (_, old) = f.old_root(0x90, 6, 0xc0);
+            let a = f.arena();
+            let b = f.base();
+            let mut attempts = 0;
+            let mut waits = 0;
+            let mut wakes = 0;
+            let (root, replaced) = slow_or_original(a, 0x74, true, |_| attempts += 1, |handle| {
+                waits += 1;
+                assert_eq!(snapshot(f.cell()), Tagged { head: old, tag: WAITER | 0x123 });
+                assert!(crate::tracker_dispatch::serialized_retire_for_test(a, old, |h| {
+                    assert_eq!(h, handle);
+                    wakes += 1;
+                }));
+            }, |_, _| panic!("native fallback after park"));
+            assert_eq!((root, replaced), (b + 8, true));
+            assert_eq!((attempts, waits, wakes), (2, 1, 1));
+            assert_eq!(snapshot(f.cell()), Tagged { head: 0, tag: 0 });
+            assert_eq!(read::<[u32; 3]>(a + 0xc), Some([0, 0x7c, 0]));
+            // Caller consumes the reservation suffix and initializes
+            // the root, not the generic allocator.
+            dword(a + 0x10, 0x78);
+            unsafe { std::ptr::write_bytes(root as *mut u8, 0, ROOT_BYTES); }
+            put(root, a);
+            put(a + 0x40, root);
+            let token = seal(a).unwrap();
+            assert_eq!(token, 0);
+            put(root + 8, token as usize);
+            assert!(crate::tracker_dispatch::serialized_retire_for_test(a, token,
+                |_| panic!("no new waiter")));
+            assert_eq!(snapshot(f.cell()), Tagged { head: (1u64 << 32) | 0x78, tag: 1 });
+        }
+    }
+
+    #[test]
+    fn b174_generic_lost_park_cas_observes_head_progress_without_wait() {
+        let f = Fixture::new(Path::Graphics, 0x1000, 0x100, 5, 0x18c, 4);
+        let (_, old) = f.old_root(0x18c, 4, 0xf74);
+        let a = f.arena();
+        dword(a + 0x10, 0x178);
+        let mut attempts = 0;
+        assert_eq!(slow_or_original(a, 0x14, true, |cell| {
+            attempts += 1;
+            assert_eq!(snapshot(cell).head, old);
+            assert!(crate::tracker_dispatch::serialized_retire_for_test(a, old,
+                |_| panic!("no registered waiter")));
+        }, |_| panic!("lost CAS must not wait"), |_, _| panic!("fallback")), (f.base() + 0x178, true));
+        assert_eq!(attempts, 1);
+        assert_eq!(read::<u32>(a + 0x10), Some(0x18c));
+        assert_eq!(snapshot(f.cell()), Tagged { head: (5u64 << 32) | 0x100, tag: 0x124 });
+    }
+
+    #[test]
+    fn b174_generic_refuses_self_exhaustion_and_preserves_original_argument_width() {
+        for case in 0..8 {
+            let f = Fixture::new(Path::Compute, 0xe0, 0x70, 7, 0x90, 6);
+            let a = f.arena();
+            put(a + 0x30, 0x1234);
+            let mut size = 0x74u64;
+            match case {
+                0 => dword(a + 0x10, 0x78), // populated self-exhaustion
+                1 => put(a + 0x28, WAITER as usize | 0x123),
+                2 => put(a + 0x20, (8usize << 32) | 0x90),
+                3 => dword(f.base() + 0x70, 0x78),
+                4 => put(a + 0x30, 0),
+                5 => size = 0x1_0000_0074,
+                6 => size = 0xe0,
+                7 => size = 0x75,
+                _ => unreachable!(),
+            }
+            let before = f.snap();
+            let mut calls = 0;
+            assert_eq!(slow_or_original(a, size, true, |_| panic!("CAS"), |_| panic!("wait"), |aa, nn| {
+                calls += 1;
+                assert_eq!((aa, nn), (a, size));
+                assert_eq!(f.snap(), before);
+                0x4567
+            }), (0x4567, false));
+            assert_eq!(calls, 1);
+            assert_eq!(f.snap(), before);
+        }
+        // Exact capacity equality is a native direct reservation,
+        // with no reset or semaphore notification.
+        let f = Fixture::new(Path::Graphics, 0x1000, 0xf00, 3, 0xf00, 3);
+        let a = f.arena();
+        put(a + 0x30, 0x1234);
+        assert_eq!(slow_or_original(a, 0xf8, true, |_| panic!("CAS"), |_| panic!("wait"),
+            |_, _| panic!("fallback")), (f.base() + 0xf08, true));
+        assert_eq!(read::<u32>(a + 0x10), Some(0x1000));
+        assert_eq!(snapshot(f.cell()), Tagged { head: (3u64 << 32) | 0xf00, tag: 0x123 });
     }
 }

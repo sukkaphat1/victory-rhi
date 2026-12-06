@@ -16,6 +16,9 @@ use crate::ring_arena_tagged::{Tagged, WAITER, cas, snapshot};
 
 #[path = "ring_arena_lifecycle.rs"]
 mod arena_lifecycle;
+pub(super) fn configure_arena_slow_wait(base: usize, size: usize) {
+    arena_lifecycle::configure_slow_wait(base, size);
+}
 
 // All consumers of the original fingerprints install first.
 pub(super) fn install_arena_lifecycle(base: usize, size: usize) {

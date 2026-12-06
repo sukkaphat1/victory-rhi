@@ -1897,3 +1897,63 @@ byte-preserving fallback including a lost tagged CAS. Native title
 execution, arena destruction lifetime, arbitrary caller outer locks
 and all-busy scheduling remain unproved. Strict pressure admission
 and all other hard gates remain disabled.
+
+### B174: generic slow reservation and waiter continuation
+
+Read-only static inspection confirms seven direct call sites of
+the generic slow allocator, including the two variable-size
+texture record builders and the small linked-record builder
+that were not covered by the root/packet constructor candidates.
+Those callers consume the reservation's four-byte suffix after
+the call. The generic entry must reserve the full requested size,
+not construct a root or modify a caller's packet links.
+
+The independent default-off `RING_ARENA_SLOW_WAIT` option extends
+the B173 slow-entry replacement, requiring the B173 hook and its
+B171 shared release prerequisite. Before any optional producer
+patch, check all seven caller bodies, the original slow body,
+and the four native wait/release wrapper fingerprints. Unsupported
+fingerprints leave the B173-only path available. The native
+fallback retains the entire original 64-bit size argument, and
+the checked root caller explicitly zero-extends its request.
+
+The generic writer proof validates the aligned live backing,
+zero active header, circular occupied extent, sequence ordering,
+frontier outside the occupied extent and valid native handle.
+Before registering, prove that the reservation will fit when the
+frontier reaches the current unsealed header. This is a capacity
+proof only, not a credit grant or a claim that older work will
+necessarily complete. Populated sections that would require
+discarding their own bytes and other unsupported cases go to the
+original before changing anything.
+
+The replacement uses coherent tagged snapshots to implement both
+original blocked branches, direct and prefix placement, and the
+exact idle reset from B173. Direct capacity equality is permitted,
+but room before an outstanding header is strict. A successful
+park CAS preserves all other bits and invokes the original wait
+wrapper once. A lost CAS reclassifies the observed frontier
+without waiting; a no-progress return retains the original
+same-bit registration semantics. After waking, recheck the
+writer backing, start, cursor, sequence, active header and
+semaphore. An admitted reservation consumes exactly the original
+requested extent, leaving initialization to its caller. Once a
+park registration succeeds, no original allocator replay is
+permitted. Reset can now be reached inside this replacement's
+wait loop, rather than leaving that transition exclusively to
+the original slow trampoline.
+
+CPU tests exercise the actual B171 serialized release implementation
+against the same backing and tagged cell: two head wakes before
+strict direct room, a competing nonhead CAS and a no-progress
+wait before wrapping, generic wait through actual reset and new
+root seal/retirement, and a lost park CAS that needs no wait.
+Unadmitted geometry, waiter/sequence/header/handle state and full
+argument-width fallback are checked without mutation.
+
+No consumer stripe, writer lock or outer scheduler lock is taken
+by this replacement, and no forced close or extra wake is issued.
+Original native waiting can still hold caller-owned locks; this
+does not establish arbitrary all-busy progress or outer-lock
+ownership, independent arena destruction lifetime, or physical
+runtime parity. All strict hard gates remain unchanged.

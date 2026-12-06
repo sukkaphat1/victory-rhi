@@ -200,6 +200,7 @@ pub fn install_hooks(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
     #[cfg(feature = "diagnostics")]
     victory_gpu::summary::register(log_summary);
     // Check the original callback bodies before their optional replacements.
+    ring_context_release::configure_arena_slow_wait(base, size);
     ring_context_release::install(base, size);
     layer_descriptors::install(base, size, tls);
     layer_tracker::install(base, size);
