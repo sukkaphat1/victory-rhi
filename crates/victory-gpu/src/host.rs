@@ -3476,6 +3476,8 @@ struct Sent {
     own: Option<card_steps::Taken>,
     /// Title-memory ranges written when its shader textures are copied back.
     texture_back_ranges: Vec<(usize, usize)>,
+    /// CPU landing effects cannot be sourced from an earlier GPU mirror.
+    cpu_landing_ranges: Vec<(usize, usize)>,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
     private_reads: Option<crate::descriptor::host::PrivateSubmissionReads>,
@@ -3504,6 +3506,7 @@ struct Flight {
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
     texture_back_ranges: Vec<(usize, usize)>,
+    cpu_landing_ranges: Vec<(usize, usize)>,
     private_reads: Option<crate::descriptor::host::PrivateSubmissionReads>,
 }
 
@@ -3759,6 +3762,7 @@ fn cpu_b176_late_writeback_selects_actual_flight_not_landing_item_count() {
     let flight = |number, fence, write_epochs| Late::Run(Flight {
         number, fence, write_epochs, lists: Vec::new(), order: Vec::new(),
         card: None, back: Vec::new(), own: None, texture_back_ranges: Vec::new(),
+        cpu_landing_ranges: Vec::new(),
         private_reads: None,
     });
     let completion = || Late::Complete(std::sync::Arc::new(LandingReceipt::new(21)));
@@ -3780,6 +3784,9 @@ struct Line {
     /// The title memory the flights' shaders and texture readbacks may write
     /// (address, end), in order and joined.
     written: Vec<(usize, usize)>,
+    /// Retain CPU landing destinations even while the relay has taken the
+    /// corresponding flight out of line. Only landing clears these.
+    cpu_landing: Vec<(usize, usize)>,
     /// Host lists in the flights.
     lists: usize,
     /// The value signalled on the host's fence behind the last flight.
@@ -3808,6 +3815,7 @@ unsafe impl Send for Line {}
 static LINE: Mutex<Line> = Mutex::new(Line {
     line: Vec::new(),
     written: Vec::new(),
+    cpu_landing: Vec::new(),
     lists: 0,
     target: 0,
     settling: false,
@@ -3889,7 +3897,8 @@ pub(crate) fn read_wait_observed(src: *const u8, dst: &mut [u8]) -> bool {
         .chain(state.line.iter().filter_map(|item|match item {
             Late::Write(at,_,n)=>Some((*at,*n)),_=>None
         }));
-    if wait_write_pending(from,to,&state.written,writes){return false;}
+    if touches(&state.cpu_landing, from, to)
+        || wait_write_pending(from,to,&state.written,writes){return false;}
     read_into(src,dst)
 }
 
@@ -3905,6 +3914,139 @@ fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = 
         }
     }
     *ranges = out;
+}
+
+/// A conservative checked envelope of all rows actually copied by
+/// read_backs. Padding may cause an extra wait, never a missed dependency.
+fn cpu_readback_range(at: usize, [row, rows, pitch]: [usize; 3]) -> Option<(usize, usize)> {
+    if row == 0 || rows == 0 { return Some((at, at)); }
+    let len = (rows - 1).checked_mul(pitch)?.checked_add(row)?;
+    Some((at, at.checked_add(len)?))
+}
+
+impl Deferred {
+    fn has_cpu_landing(&self) -> bool {
+        !self.backs.is_empty() || !self.writes.is_empty()
+    }
+
+    fn cpu_landing_ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.backs.iter().map(|&(_, at, shape)| cpu_readback_range(at, shape)
+            .unwrap_or_else(|| fail(format_args!("invalid deferred buffer readback extent"))))
+            .chain(self.writes.iter().map(|&(at, _, bytes)| (at, at.checked_add(bytes)
+                .unwrap_or_else(|| fail(format_args!("invalid deferred CPU write extent"))))))
+    }
+
+    /// Unlike shader-write ranges, these bytes become visible only after
+    /// the CPU callback. Neither the title-fill heuristic nor a GPU copy
+    /// from an earlier shadow can establish the callback's result.
+    fn cpu_landing_conflicts(&self, pending: &[(usize, usize)]) -> bool {
+        if pending.is_empty() { return false; }
+        let overlaps = |at: usize, len: usize| len != 0
+            && at.checked_add(len).is_none_or(|end| touches(pending, at, end));
+        if !self.before_submit.is_empty() || !self.prelude_uploads.is_empty() {
+            return true;
+        }
+        self.copies.iter().any(|step| match step {
+            Step::Copy(dst, src, len) => overlaps(*src, *len) || overlaps(*dst, *len),
+            Step::Fill(_, src, len, _) | Step::Plane((src, len), _) => overlaps(*src, *len),
+            Step::Refresh(_, at, len) | Step::GpuWrite(_, at, len) => overlaps(*at, *len),
+            Step::Texture(staging) => { let (at, len) = staging.memory(); overlaps(at, len) }
+            Step::Placed(p) => overlaps(p.src, p.len) || overlaps(p.dst, p.len),
+            // Some host-only callbacks have dynamic title reads; an empty
+            // annotation is not a proof that they read no title memory.
+            Step::Host(_, (from, to)) => from >= to || touches(pending, *from, *to),
+            Step::Run(_) => true,
+        })
+    }
+}
+
+fn pending_cpu_landing_ranges(items: &[Late]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    join_ranges(&mut ranges, items.iter().flat_map(|item| match item {
+        Late::Run(flight) => flight.cpu_landing_ranges.iter().copied(),
+        _ => [].iter().copied(),
+    }));
+    ranges
+}
+
+fn cpu_landing_blocked(runs: &[&HostList]) -> bool {
+    // Never hold the line lock while taking a recording's deferred lock.
+    let pending = line().cpu_landing.clone();
+    !pending.is_empty() && (pending.iter().any(|&(from, to)| crate::descriptor::in_shader_heap(from, to - from))
+        || runs.iter().any(|run| run.deferred().cpu_landing_conflicts(&pending)))
+}
+
+/// A group containing explicit landing effects must not prepare its next
+/// recording before the preceding occurrence's callbacks have completed.
+fn serial_cpu_landing(runs: impl ExactSizeIterator<Item = bool>) -> bool {
+    runs.len() > 1 && runs.into_iter().any(|has_landing| has_landing)
+}
+
+#[test]
+fn cpu_b183_landing_dependencies_cover_callbacks_and_relay_suffix() {
+    use crate::queue::Written;
+    let mut producer = Deferred::default();
+    let mut memory = [0u8; 128];
+    let base = memory.as_mut_ptr() as usize;
+    producer.writes.push((base + 8, Written::Value(7), 8));
+    producer.writes.push((base + 16, Written::Value(9), 4));
+    assert!(producer.has_cpu_landing());
+    let mut pending = Vec::new();
+    join_ranges(&mut pending, producer.cpu_landing_ranges());
+    assert_eq!(pending, [(base + 8, base + 20)]);
+    let mut consumer = Deferred::default();
+    consumer.copies.push(Step::Fill(base + 64, base + 19, 1, None));
+    assert!(consumer.cpu_landing_conflicts(&pending));
+    consumer.copies.clear();
+    consumer.copies.push(Step::Fill(base + 64, base + 20, 4, None));
+    assert!(!consumer.cpu_landing_conflicts(&pending));
+    consumer.copies.push(Step::Copy(base + 9, base + 64, 4));
+    assert!(consumer.cpu_landing_conflicts(&pending));
+    consumer.copies.clear();
+    consumer.copies.push(Step::Host(Box::new(|| {}), (base + 4, base + 8)));
+    assert!(!consumer.cpu_landing_conflicts(&pending));
+    consumer.copies.push(Step::Host(Box::new(|| {}), (0, 0)));
+    assert!(consumer.cpu_landing_conflicts(&pending));
+    assert!(!consumer.cpu_landing_conflicts(&[]));
+    assert!(!serial_cpu_landing([true].into_iter()));
+    assert!(!serial_cpu_landing([false, false].into_iter()));
+    assert!(serial_cpu_landing([false, true].into_iter()));
+    // The flight's actual callback destinations survive detachment. A
+    // later appended flight remains pending when the drained prefix lands.
+    let flight = |number, cpu_landing_ranges| Late::Run(Flight {
+        number, fence: number, lists: Vec::new(), order: Vec::new(),
+        card: None, back: Vec::new(), write_epochs: FlightWriteEpochs::default(),
+        own: None, texture_back_ranges: Vec::new(), cpu_landing_ranges,
+        private_reads: None,
+    });
+    let readback = cpu_readback_range(base + 40, [4, 3, 8]).unwrap();
+    assert_eq!(readback, (base + 40, base + 60));
+    assert_eq!(cpu_readback_range(base, [4, 0, 8]), Some((base, base)));
+    assert_eq!(cpu_readback_range(usize::MAX - 3, [4, 1, 8]), None);
+    assert_eq!(cpu_readback_range(base, [4, usize::MAX, 8]), None);
+    let mut items = vec![flight(1, pending.clone()),
+        Late::Write(base + 8, Written::Value(7), 8),
+        Late::Complete(Arc::new(LandingReceipt::new(1))),
+        flight(2, vec![readback])];
+    assert_eq!(pending_cpu_landing_ranges(&items), [pending[0], readback]);
+    let drained: Vec<_> = items.drain(..3).collect();
+    assert_eq!(pending_cpu_landing_ranges(&drained), pending);
+    // Same pending range check used by CPU preparation during in-hand
+    // landing; publication is deferred until the callbacks return.
+    consumer.copies.clear();
+    consumer.copies.push(Step::Fill(base + 64, base + 8, 8, None));
+    assert!(consumer.cpu_landing_conflicts(&pending));
+    for item in drained {
+        if let Late::Write(at, what, bytes) = item {
+            what.write(at as *mut u8, bytes);
+        }
+    }
+    assert_eq!(u64::from_le_bytes(memory[8..16].try_into().unwrap()), 7);
+    let remaining = pending_cpu_landing_ranges(&items);
+    assert_eq!(remaining, [readback]);
+    assert!(!consumer.cpu_landing_conflicts(&remaining));
+    consumer.copies.push(Step::Fill(base + 64, base + 56, 4, None));
+    assert!(consumer.cpu_landing_conflicts(&remaining));
 }
 
 /// Whether anything is in the air.
@@ -4361,10 +4503,11 @@ pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
     let (address, bytes) = wait.place();
     {
         let line = line();
-        if line.line.is_empty() && line.in_hand.is_empty() {
+        if line.line.is_empty() && line.in_hand.is_empty() && line.cpu_landing.is_empty() {
             return Some(false);
         }
-        let mut unsure = touches(&line.written, address, address + bytes);
+        let mut unsure = touches(&line.written, address, address + bytes)
+            || touches(&line.cpu_landing, address, address + bytes);
         // (With the relay: first the writes of flights being landed.)
         let writes = line.in_hand.iter().map(|(at, what, n)| (at, what, n)).chain(line.line.iter().filter_map(|item| match item {
             Late::Write(at, what, n) => Some((at, what, n)),
@@ -6257,6 +6400,7 @@ impl Host {
             let Line {
                 line: items,
                 written,
+                cpu_landing,
                 lists,
                 settling,
                 poke,
@@ -6280,6 +6424,9 @@ impl Host {
                 }
             }
             join_ranges(written, ranges);
+            // The drained prefix's CPU callbacks have all returned. Any
+            // flight appended while it was landing retains its own ranges.
+            *cpu_landing = pending_cpu_landing_ranges(items);
             *settling = false;
             // The landed lists are reset, and what queues hold looked at,
             // by the helper thread (they take locks a waiter may hold).
@@ -6431,7 +6578,8 @@ impl Host {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
         if serial_recording_execution(crate::resource::native_title_used(),
-            runs.iter().map(|run| run.needs_serial_execution())) {
+            runs.iter().map(|run| run.needs_serial_execution()))
+            || serial_cpu_landing(runs.iter().map(|run| run.deferred().has_cpu_landing())) {
             // Each recording's CPU preparation must follow the preceding
             // recording's confirmed GPU completion. In particular, repeated
             // list identities cannot share mutable upload snapshots.
@@ -6480,7 +6628,8 @@ impl Host {
             return None;
         }
         if serial_recording_execution(crate::resource::native_title_used(),
-            order.iter().map(|&i| lists[i].host().needs_serial_execution())) {
+            order.iter().map(|&i| lists[i].host().needs_serial_execution()))
+            || serial_cpu_landing(order.iter().map(|&i| lists[i].host().deferred().has_cpu_landing())) {
             // Do not detach/recycle between repeated uses of one recording.
             // Synchronous submission settles older flights and confirms this
             // list's fence before preparing the next list's CPU reads.
@@ -6534,7 +6683,8 @@ impl Host {
         let receipt=crate::queue::strict_wait_evidence().then(||std::sync::Arc::new(LandingReceipt::new(sent.number)));
         let most = {
             let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
+            let Line { line: items, written, cpu_landing, lists: flying, target, .. } = &mut *line;
+            join_ranges(cpu_landing, sent.cpu_landing_ranges.iter().copied());
             join_ranges(
                 written,
                 sent.back
@@ -6563,6 +6713,7 @@ impl Host {
                 write_epochs: sent.write_epochs,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                cpu_landing_ranges: sent.cpu_landing_ranges,
                 private_reads: sent.private_reads,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
@@ -6596,9 +6747,9 @@ impl Host {
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
-        if list.deferred().section_access() {
-            // A section-backed access needs a confirmed completion even
-            // when it is in the present's own list.
+        if { let deferred = list.deferred(); deferred.section_access() || deferred.has_cpu_landing() } {
+            // Section accesses and CPU callbacks need confirmed completion.
+            // Owned host flights have no detached lists for read_backs.
             self.execute_sync_internal(list);
             return 0;
         }
@@ -6609,7 +6760,8 @@ impl Host {
         let number = sent.number;
         {
             let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
+            let Line { line: items, written, cpu_landing, lists: flying, target, .. } = &mut *line;
+            join_ranges(cpu_landing, sent.cpu_landing_ranges.iter().copied());
             join_ranges(
                 written,
                 sent.back
@@ -6629,6 +6781,7 @@ impl Host {
                 write_epochs: sent.write_epochs,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                cpu_landing_ranges: sent.cpu_landing_ranges,
                 private_reads: sent.private_reads,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
@@ -6675,6 +6828,7 @@ impl Host {
                 if line.line.is_empty() {
                     line.settling = false;
                     line.written.clear();
+                    line.cpu_landing.clear();
                     line.in_hand.clear();
                     break;
                 }
@@ -6913,12 +7067,17 @@ impl Host {
         }
         let was_working = working(true);
         submitting(1, runs.len());
+        // A CPU landing callback is not a GPU producer that card_steps
+        // can substitute. Wait before descriptor reads or CPU preparation,
+        // even with the experimental title-fill heuristic enabled.
+        let waited_for_cpu_landing = late && cpu_landing_blocked(runs);
+        if waited_for_cpu_landing { self.settle(&mut submitted, WHY_READ); }
         // The round of the heaps' records asked for when the title submitted
         // these lists, if that is known (`crate::heap_marks`, 0: not).
-        let heaps_mark = if late { crate::heap_marks::needed() } else { 0 };
+        let heaps_mark = if late && !waited_for_cpu_landing { crate::heap_marks::needed() } else { 0 };
         // Else with [`heap_sync_first`]: the heaps' records begun now, beside
         // the planning of steps done on the card and the look at flights.
-        let first_heaps = (late && heaps_mark == 0 && heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
+        let first_heaps = (late && !waited_for_cpu_landing && heaps_mark == 0 && heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
         let ahead = Split::begin();
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
         stage.next("submit: steps given to the card");
@@ -6929,10 +7088,10 @@ impl Host {
         let own = if late && !private_spans { self.card_steps(runs) } else { None };
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
-        let mut waited_for_flights = false;
+        let mut waited_for_flights = waited_for_cpu_landing;
         if !late || private_spans {
             self.settle(&mut submitted, WHY_SYNC);
-            waited_for_flights = private_spans;
+            waited_for_flights |= private_spans;
         } else if own.is_none()
             && let Some(why) = late_blocked(runs)
         {
@@ -7325,8 +7484,11 @@ impl Host {
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
+            let mut cpu_landing_ranges = Vec::new();
             for list in runs {
-                texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
+                let deferred = list.deferred();
+                texture_back_ranges.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
+                join_ranges(&mut cpu_landing_ranges, deferred.cpu_landing_ranges());
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
@@ -7340,6 +7502,7 @@ impl Host {
                 write_epochs,
                 own,
                 texture_back_ranges,
+                cpu_landing_ranges,
                 writes,
                 private_reads,
             };
@@ -9420,15 +9583,18 @@ impl HostList {
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
+        let (from, to) = cpu_readback_range(dst as usize, [row, rows, pitch])
+            .unwrap_or_else(|| fail(format_args!("invalid deferred buffer readback extent")));
         let mut deferred = self.deferred();
-        if let Some(len) = rows.checked_sub(1).and_then(|n| n.checked_mul(pitch)).and_then(|n| n.checked_add(row)) {
-            deferred.hold_native_range(dst as usize, len);
-        }
+        if from != to { deferred.hold_native_range(from, to - from); }
         deferred.backs.push((buffer, dst as usize, [row, rows, pitch]));
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
+        if !matches!(bytes, 4 | 8) || (dst as usize).checked_add(bytes).is_none() {
+            fail(format_args!("invalid deferred CPU write extent"));
+        }
         let mut deferred = self.deferred();
         deferred.hold_native_range(dst as usize, bytes);
         deferred.writes.push((dst as usize, what, bytes));
