@@ -2862,6 +2862,54 @@ struct CardPlan {
     sends: Option<send::Memory>,
 }
 
+/// Mapping observation shared only by the declarations of one synchronous
+/// card occurrence. Any intervening mutation, including one during a
+/// declaration, rejects the observation instead of guessing which allocation
+/// the GPU commands referred to.
+#[derive(Default)]
+enum CardWriteEpoch {
+    #[default]
+    Unobserved,
+    Stable(u64),
+    Rejected,
+}
+
+impl CardWriteEpoch {
+    fn declare(&mut self, before: u64, after: u64) {
+        *self = match self {
+            Self::Unobserved if before == after && before.is_multiple_of(2) => Self::Stable(before),
+            Self::Stable(epoch) if *epoch == before && before == after => Self::Stable(before),
+            _ => Self::Rejected,
+        };
+    }
+
+    fn issued(&self, before: u64, after: u64) -> Option<u64> {
+        match self {
+            Self::Stable(epoch) if *epoch == before && before == after => Some(*epoch),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn cpu_b170_card_copyback_epoch_requires_stable_declarations_and_issue() {
+    let mut epoch = CardWriteEpoch::default();
+    assert_eq!(epoch.issued(2, 2), None);
+    epoch.declare(2, 2);
+    epoch.declare(2, 2);
+    assert_eq!(epoch.issued(2, 2), Some(2));
+    assert_eq!(epoch.issued(2, 4), None);
+    assert_eq!(epoch.issued(4, 4), None);
+    epoch.declare(4, 4);
+    epoch.declare(4, 4);
+    assert_eq!(epoch.issued(4, 4), None);
+    for (before, after) in [(1, 1), (2, 4), (2, 3)] {
+        let mut epoch = CardWriteEpoch::default();
+        epoch.declare(before, after);
+        assert_eq!(epoch.issued(after, after), None);
+    }
+}
+
 /// One piece of submission-time work, in recorded order.
 enum Step {
     /// A copy into title memory (destination, source, bytes): the title's
@@ -6372,6 +6420,7 @@ impl Host {
         plan: &CardPlan,
         submitted: &mut u64,
         seen: &mut std::collections::HashSet<(usize, usize, usize)>,
+        write_epoch: Option<u64>,
     ) {
         if plan.ranges.is_empty() {
             return;
@@ -6463,7 +6512,7 @@ impl Host {
                                 // the copy into it has run, and the caller
                                 // waits for this job.
                                 let gpu = unsafe { std::slice::from_raw_parts((fetched + at as usize) as *const u8, hi - lo) };
-                                let merged = shadow.card_merge(lo, gpu, &mut title);
+                                let merged = shadow.card_merge(lo, gpu, &mut title, write_epoch);
                                 shadow.walls_merged(gpu.len(), merged);
                                 counts[i].fetch_add(merged, Ordering::Relaxed);
                             }
@@ -6480,7 +6529,7 @@ impl Host {
                     // SAFETY: the mapping of the fetched bytes, `total` of
                     // them; the copy into it has run.
                     let gpu = unsafe { std::slice::from_raw_parts((*data + at as usize) as *const u8, hi - lo) };
-                    let merged = plan.ranges[i].shadow.card_merge(lo, gpu, &mut title);
+                    let merged = plan.ranges[i].shadow.card_merge(lo, gpu, &mut title, write_epoch);
                     plan.ranges[i].shadow.walls_merged(gpu.len(), merged);
                     written[i] += merged;
                 }
@@ -6810,7 +6859,9 @@ impl Host {
                         continue;
                     };
                     if let Some(card) = &flight.card {
-                        self.card_back(card, submitted, &mut seen);
+                        // A combined fetch may include newer writes to the
+                        // same range; an earlier flight's epoch is not its identity.
+                        self.card_back(card, submitted, &mut seen, None);
                     }
                     for (shadow, ranges) in &flight.back {
                         match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
@@ -7089,6 +7140,11 @@ impl Host {
         let mut ordinary_uploads = Vec::with_capacity(runs.len());
         let mut aliasing_planned = std::collections::HashSet::new();
         let mut batch = Batch::reused();
+        // This receipt is scoped to a single synchronous list on the
+        // single host queue, never a fetch of several flights.
+        if !late && runs.len() == 1 && !two_queues::on() {
+            batch.card_write_epoch = Some(CardWriteEpoch::default());
+        }
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
         // wait for the card and the copy-back have their own places on the
@@ -7392,6 +7448,7 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [0..lists.len()];
         submitting(2, runs.len());
+        let mut card_write_epoch = None;
         for (i, group) in groups.iter().enumerate() {
             // Section-backed occurrences run synchronously as one group.
             // With no reserved map callbacks, close the final check-to-send
@@ -7414,6 +7471,7 @@ impl Host {
             } else { None };
             *submitted += 1;
             let started = std::time::Instant::now();
+            let issue_epoch = crate::watch::changes();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 send_mapping_segments(group.start, group.end,
@@ -7426,6 +7484,15 @@ impl Host {
                 self.card_sent();
                 if let Err(e) = self.queue.Signal(&self.fence, *submitted) {
                     fail(format_args!("host submission could not be followed by a signal ({e})"));
+                }
+                // No mapping lock across native calls or fence waits.
+                // A change during issue, untracked picked writes or mapping
+                // callbacks makes this occurrence ineligible.
+                if groups.len() == 1 && picked.written.is_empty()
+                    && reserved_maps.is_empty() && section_epoch.is_none()
+                    && let Some(epoch) = batch.card_write_epoch.as_ref()
+                {
+                    card_write_epoch = epoch.issued(issue_epoch, crate::watch::changes());
                 }
                 drop(issue_mapping);
                 if let Some(reads) = private_reads.as_mut()
@@ -7539,7 +7606,7 @@ impl Host {
         // For copies in the card's memory the compare has run there: the
         // pieces that differ are fetched and merged.
         if let Some(card) = &card {
-            self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
+            self.card_back(card, &mut submitted, &mut std::collections::HashSet::new(), card_write_epoch);
         }
         let back = crate::picked::with(declared, &picked.written);
         hand_back(&back);
@@ -10831,7 +10898,14 @@ impl HostList {
                     batch.flush_one(shadow);
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
+                    let declaration_epoch = (shadow.carded() && batch.card_write_epoch.is_some())
+                        .then(crate::watch::changes);
                     shadow.writing(*address, *len);
+                    if let Some(before) = declaration_epoch
+                        && let Some(epoch) = batch.card_write_epoch.as_mut()
+                    {
+                        epoch.declare(before, crate::watch::changes());
+                    }
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::GpuWrites, 1);
@@ -11134,6 +11208,7 @@ mod wide_refresh_tests {
 /// once, it is checked again only after a step that writes title memory.
 #[derive(Default)]
 struct Batch {
+    card_write_epoch: Option<CardWriteEpoch>,
     refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     /// Where each copy (by address) is in `refreshes`: the list that makes
     /// the heap's buffers ready adds some 4,100 copies, and searching them
@@ -11401,6 +11476,7 @@ impl Batch {
 
     /// Emptied (the room kept) for the thread's next submission.
     fn give_back(mut self) {
+        self.card_write_epoch = None;
         self.refreshes.clear();
         self.index.clear();
         self.textures.clear();

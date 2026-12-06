@@ -3599,6 +3599,46 @@ fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
     written
 }
 
+/// Merge live portions in their original order. Retired portions still
+/// take the card's result in the private baseline, just like absent title
+/// pages, but never read or write their old title address.
+fn card_merge_parts(gpu: &[u8], old: &mut [u8], retired: &[(usize, usize)],
+    mut live: impl FnMut(usize, &[u8], &mut [u8]) -> usize) -> usize {
+    let mut cursor = 0;
+    let mut written = 0;
+    for &(lo, hi) in retired {
+        if cursor < lo {
+            written += live(cursor, &gpu[cursor..lo], &mut old[cursor..lo]);
+        }
+        old[lo..hi].copy_from_slice(&gpu[lo..hi]);
+        cursor = hi;
+    }
+    if cursor < gpu.len() {
+        written += live(cursor, &gpu[cursor..], &mut old[cursor..]);
+    }
+    written
+}
+
+#[test]
+fn cpu_b170_card_merge_retired_bytes_do_not_touch_reused_title() {
+    let gpu = [1, 2, 3, 4, 5, 6, 7, 8];
+    let mut old = [0; 8];
+    let mut title = [90; 8];
+    let mut visited = Vec::new();
+    let written = card_merge_parts(&gpu, &mut old, &[(2, 4), (6, 8)], |lo, gpu, old| {
+        visited.push((lo, lo + gpu.len()));
+        title[lo..lo + gpu.len()].copy_from_slice(gpu);
+        old.copy_from_slice(gpu);
+        gpu.len()
+    });
+    assert_eq!(visited, [(0, 2), (4, 6)]);
+    assert_eq!(written, 4);
+    assert_eq!(title, [1, 2, 90, 90, 5, 6, 90, 90]);
+    assert_eq!(old, gpu);
+    assert_eq!(card_merge_parts(&gpu, &mut old, &[(0, 8)], |_, _, _| panic!("retired title access")), 0);
+    assert_eq!(card_merge_parts(&gpu, &mut old, &[], |_, gpu, _| gpu.len()), 8);
+}
+
 /// For `crate::land`'s measurement: a piece as [`Shadow::card_merge_relay`]
 /// lands it without `VICTORY_LAND`: `n` bytes at `now`, `held` what the CPU's
 /// side held, both the caller's alone.
@@ -5985,7 +6025,7 @@ impl Shadow {
     /// [`Shadow::copy_back`] puts them; the CPU's side takes the result and
     /// sends it up before the next submission. `title` is scratch memory.
     /// Returns the bytes written to title memory.
-    pub(crate) fn card_merge(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
+    pub(crate) fn card_merge(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>, write_epoch: Option<u64>) -> usize {
         let start = self.start as usize;
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
@@ -6000,10 +6040,21 @@ impl Shadow {
         let last = last_difference(gpu, old).unwrap_or(first);
         let (at, n) = (at + first, last + 1 - first);
         let (gpu, old) = (&gpu[first..=last], &mut old[first..=last]);
+        let retired = write_epoch.map_or_else(Vec::new, |epoch|
+            crate::watch::private_retired_parts_since(epoch, start + at, n));
+        let written = card_merge_parts(gpu, old, &retired, |offset, gpu, old|
+            Self::card_merge_live(start + at + offset, gpu, old, title));
+        // The card's side and its "before" take the result, including
+        // retired portions, with the same dirty ordering as absent pages.
+        self.card_changed(at, at + n);
+        written
+    }
+
+    fn card_merge_live(address: usize, gpu: &[u8], old: &mut [u8], title: &mut Vec<u8>) -> usize {
         title.clear();
-        title.resize(n, 0);
+        title.resize(gpu.len(), 0);
         let mut written = 0;
-        if crate::host::read_into((start + at) as *const u8, title) {
+        if crate::host::read_into(address as *const u8, title) {
             // The stretch as read: what the card did not change is the
             // title's, and may have been written again since.
             // As in `copy_back`: the card's byte where it is not what it
@@ -6018,15 +6069,13 @@ impl Shadow {
                 *o = merged;
             }
             if differs != 0 {
-                written = put_changed(start + at, &was, title);
+                written = put_changed(address, &was, title);
             }
         } else {
             // Title memory is not mapped there: the copy keeps what the
             // card wrote, as before.
             old.copy_from_slice(gpu);
         }
-        // The card's side and its "before" take the result.
-        self.card_changed(at, at + n);
         written
     }
 

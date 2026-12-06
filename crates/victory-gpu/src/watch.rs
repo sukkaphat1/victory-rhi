@@ -2687,6 +2687,29 @@ impl PrivateChangeHistory {
         self.entries.iter().any(|&(epoch, lo, hi)| epoch > before
             && epoch <= completed && lo <= at && end <= hi)
     }
+
+    /// Positive intersections only, relative to the requested range.
+    /// Multiple frees may retire different parts of a single card piece.
+    fn retired_parts(&self, before: u64, after: u64, at: usize, len: usize) -> Vec<(usize, usize)> {
+        let Some(end) = at.checked_add(len).filter(|&end| end > at) else { return Vec::new(); };
+        let completed = after & !1;
+        if !before.is_multiple_of(2) || completed <= before { return Vec::new(); }
+        let mut spans = Vec::new();
+        for &(epoch, lo, hi) in &self.entries {
+            if epoch > before && epoch <= completed && lo < end && at < hi {
+                spans.push((lo.max(at) - at, hi.min(end) - at));
+            }
+        }
+        spans.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (lo, hi) in spans {
+            match merged.last_mut() {
+                Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+                _ => merged.push((lo, hi)),
+            }
+        }
+        merged
+    }
 }
 
 static PRIVATE_HISTORY: Mutex<PrivateChangeHistory> = Mutex::new(PrivateChangeHistory::new());
@@ -2745,6 +2768,18 @@ pub(crate) fn private_free_covers_since(before: u64, at: usize, len: usize) -> b
     if after <= before { return false; }
     let Ok(history) = PRIVATE_HISTORY.try_lock() else { return false; };
     history.covers_after(before, after, at, len) && changes() == after
+}
+
+/// Exact retired parts of a synchronous card declaration. A known
+/// successful free stays positive evidence after address reuse; gaps,
+/// contention and overwritten receipts do not certify any missing part.
+/// No mapping or history lock is held while callers read or write memory.
+pub(crate) fn private_retired_parts_since(before: u64, at: usize, len: usize) -> Vec<(usize, usize)> {
+    let after = changes();
+    if after <= before { return Vec::new(); }
+    let Ok(history) = PRIVATE_HISTORY.try_lock() else { return Vec::new(); };
+    let parts = history.retired_parts(before, after, at, len);
+    if changes() == after { parts } else { Vec::new() }
 }
 
 /// `f` failed to read or write title memory, at some time since [`changes`]
@@ -3966,6 +4001,23 @@ mod tests {
         assert!(!history.covers_after(6, 2, 0x1000, 4));
         history.record(2 + 2 * PRIVATE_HISTORY_CAPACITY as u64, 0x5000, 0x1000);
         assert!(!history.covers_after(0, 2 + 2 * PRIVATE_HISTORY_CAPACITY as u64, 0x1000, 1));
+    }
+
+    #[test]
+    fn cpu_b170_card_retirement_keeps_only_positive_intersections() {
+        let mut history = PrivateChangeHistory::new();
+        history.record(2, 0x1000, 0x1000);
+        history.record(6, 0x3000, 0x1000);
+        history.record(8, 0x4000, 0x1000);
+        assert_eq!(history.retired_parts(0, 8, 0x1800, 0x3000),
+            vec![(0, 0x800), (0x1800, 0x3000)]);
+        assert_eq!(history.retired_parts(2, 9, 0x1800, 0x3000),
+            vec![(0x1800, 0x3000)]);
+        assert!(history.retired_parts(3, 8, 0x3000, 0x1000).is_empty());
+        assert!(history.retired_parts(0, 8, 0x2000, 0x1000).is_empty());
+        assert!(history.retired_parts(0, 8, usize::MAX, 2).is_empty());
+        history.record(2 + 2 * PRIVATE_HISTORY_CAPACITY as u64, 0x7000, 0x1000);
+        assert!(history.retired_parts(0, 2 + 2 * PRIVATE_HISTORY_CAPACITY as u64, 0x1000, 0x1000).is_empty());
     }
 
     #[test]
