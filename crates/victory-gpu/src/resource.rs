@@ -4663,6 +4663,31 @@ fn note_sparse_use(this: This, copy: &std::sync::Arc<HostTexture>) {
 /// The caller uses this at submission time; a pin alone proves mapping
 /// lifetime, not that title memory stayed unchanged after recording.
 #[cfg(windows)]
+pub(crate) fn private_read_identity_current(this: This,
+    expected: &std::sync::Arc<HostTexture>,
+    paired: Option<&std::sync::Arc<HostTexture>>) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    // The caller owns a live guest identity and the exact native copy.
+    // Do not construct or recover anything at the final issue boundary.
+    if this.is_null() || expected.host_written.load(Acquire)
+        || expected.ahead.load(Acquire) != crate::texture::ahead::DONE
+        || expected.base != 0 || expected.flags() & 0x7 != 0 || expected.pooled
+        || expected.tiled.is_none() {
+        return false;
+    }
+    match paired {
+        None => single_native_refresh_owner(this, expected),
+        Some(ordinary) => !expected.single_native_private
+            && expected.sparse_fallback_serial == Some(ordinary.serial)
+            && ordinary_fallback_ready(ordinary)
+            && is_current_copy(this, expected)
+            && is_current_copy(this, ordinary)
+            && !has_alias_target(this),
+    }
+}
+
+/// Validate source bytes separately from the retained native identities.
+#[cfg(windows)]
 pub(crate) fn sparse_source_current(this: This, expected: &std::sync::Arc<HostTexture>, requested: u32) -> bool {
     if this.is_null() || requested == 0 || expected.tiled.is_none()
         || expected.ahead.load(std::sync::atomic::Ordering::Acquire) != crate::texture::ahead::DONE

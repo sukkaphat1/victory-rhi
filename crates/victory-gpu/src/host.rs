@@ -7323,12 +7323,24 @@ impl Host {
                 let reads = crate::descriptor::host::PrivateSubmissionReads::new(
                     &self.device, &self.queue, &self.fence, groups).unwrap_or_else(||
                     fail(format_args!("private static readers have no exact native queue/fence owner")));
-                // Never send a mapping callback for an allocation which
-                // this occurrence has admitted as a static read.
-                if reserved_maps.iter().any(|(_, maps, writes)|
-                    maps.iter().any(|upload| reads.conflicts(&upload.copy))
-                        || writes.iter().any(|write| reads.conflicts(&write.copy))) {
-                    fail(format_args!("private static reader conflicts with reserved mapping callback"));
+                // A private read now owns a short title mapping lease
+                // through native issue. Reserved mapping callbacks have a
+                // separate ownership/lock contract; do not mix them.
+                if !reserved_maps.is_empty() {
+                    fail(format_args!("private static reader requires callback-free native issue"));
+                }
+                // Per-list source validation is not enough: another list
+                // in this exact occurrence can write the ordinary partner
+                // before its sparse reader is executed. Include every
+                // recorded writer/state change, not just the reader's list.
+                if runs.iter().any(|run| {
+                    let deferred = run.deferred();
+                    deferred.snapshot_writes.values().any(|copy| reads.conflicts(copy))
+                        || deferred.texture_written.keys().any(|&serial| reads.conflicts_serial(serial))
+                        || deferred.reserved_writes.values().any(|write| reads.conflicts(&write.copy))
+                        || deferred.texture_state_changes.iter().any(|&key| reads.conflicts_state(key))
+                }) {
+                    fail(format_args!("private static reader conflicts with recorded native texture mutation"));
                 }
                 private_reads = Some(reads);
             }
@@ -7367,10 +7379,9 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
-            if let Some(reads) = private_reads.as_mut()
-                && !reads.begin(&self.queue, &self.fence, *submitted) {
-                fail(format_args!("private static reader native issue refused"));
-            }
+            let private_mapping = private_reads.as_mut().map(|reads|
+                reads.begin(&self.queue, &self.fence, *submitted, section_epoch)
+                    .unwrap_or_else(|| fail(format_args!("private static reader native issue refused"))));
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
@@ -7386,6 +7397,7 @@ impl Host {
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
+            drop(private_mapping);
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
@@ -7456,12 +7468,16 @@ impl Host {
             // preparation and diagnostics work; drop before arbitrary
             // completion callbacks and the GPU wait. This does NOT claim
             // ownership of an arbitrary remap after commands are queued.
-            if let Some(reads) = private_reads.as_mut()
-                && !reads.begin(&self.queue, &self.fence, (*submitted).checked_add(1)
-                    .unwrap_or_else(|| fail(format_args!("private static reader fence exhausted")))) {
-                fail(format_args!("private static reader native issue refused"));
-            }
-            let issue_mapping = if let Some(epoch) = section_epoch && reserved_maps.is_empty() {
+            let issue_mapping = if let Some(reads) = private_reads.as_mut() {
+                let reading = reads.begin(&self.queue, &self.fence, (*submitted).checked_add(1)
+                    .unwrap_or_else(|| fail(format_args!("private static reader fence exhausted"))), section_epoch)
+                    .unwrap_or_else(|| fail(format_args!("private static reader native issue refused")));
+                if section_epoch.is_some()
+                    && runs.iter().any(|run| !run.deferred().section_mappings_current()) {
+                    fail(format_args!("section backing changed before private native issue"));
+                }
+                Some(reading)
+            } else if let Some(epoch) = section_epoch && reserved_maps.is_empty() {
                 let reading = crate::watch::title_memory_reading_at_epoch(epoch)
                     .unwrap_or_else(|| fail(format_args!("section mapping changed before native issue")));
                 if runs.iter().any(|run| !run.deferred().section_mappings_current()) {
@@ -10557,7 +10573,8 @@ impl HostList {
                     && self.ordinary_fallback_read_state(pair).is_some())
             };
             if !paired || !self.can_release_sparse_descriptor_pins(serial) { return None; }
-            readers.push(crate::descriptor::host::TextureDescriptorPin::acquire_read_group(pins)?);
+            readers.push(crate::descriptor::host::TextureDescriptorPin::acquire_read_group(
+                pins, pair.map(|pair| pair.copy.clone()))?);
         }
         Some(readers)
     }

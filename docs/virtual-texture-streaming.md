@@ -554,3 +554,32 @@ This is a bounded occurrence count, not a bound on total retained texture
 bytes. Exhausted admission fails closed before issuing the new occurrence.
 The original terminal send/wait failures remain terminal. This does not
 establish general native COPY admission or physical runtime parity.
+
+B171 ties the final private static reader source check to the actual
+native submission. A group records the completed title mapping epoch
+and the write-invalidation generation of its exact sparse copy and
+retained paired ordinary copy before source capture. After capture it
+rechecks those observations, the live guest/native generation, paired
+ordinary readiness and the mapped-union proof. All groups in an
+occurrence must have the same completed mapping epoch. The actual
+queue issue repeats identity/state validation before taking a
+nonblocking read lease for that epoch, and checks the atomic generation
+observations under the lease. Section-backed issue shares the lease
+when its epoch agrees; it does not acquire a recursive mapping lock.
+The lease is dropped after native issue/Signal and before callbacks
+and GPU waits. The entire native mapped union and descriptor pins
+remain retained independently through exact fence completion.
+
+At this stage private static submission is limited to callback-free
+native issue. The final occurrence scans every recorded list for
+native writes and state changes to either the sparse or paired
+ordinary identity, rather than relying on each reader's own list
+alone. A conflicting occurrence or changed mapping observation
+refuses before the new native issue, not after replay. Unrelated
+registered remaps can conservatively cause refusal too. The lease
+does not prevent ordinary unsynchronized CPU stores, prove alias
+registry mutation exclusion, or certify raw descriptor consumers.
+Mixed reserved mapping callbacks require a separate proof. CPU
+tests exercise exact epoch and generation matching, a real mapping
+writer excluded until lease release, and stale epoch refusal.
+No hard gate is opened; native driver behavior is unvalidated.

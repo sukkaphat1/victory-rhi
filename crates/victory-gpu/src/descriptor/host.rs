@@ -232,10 +232,16 @@ impl TextureDescriptorPin {
     /// Final static-reader validation returns its actual physical owner.
     /// Keep every exact descriptor and the entire mapped union, rather
     /// than dropping the union at the CPU validation boundary.
-    pub(crate) fn acquire_read_group(pins: Vec<std::sync::Arc<Self>>) -> Option<PrivateReadGroup> {
+    pub(crate) fn acquire_read_group(pins: Vec<std::sync::Arc<Self>>,
+        paired: Option<std::sync::Arc<crate::resource::HostTexture>>) -> Option<PrivateReadGroup> {
         if pins.iter().any(|pin| pin.pending()) { return None; }
+        let first = pins.first()?;
+        if first.single_native != paired.is_none() { return None; }
+        let stamp = ReadSourceStamp::observe(&first.copy, paired.as_deref());
+        if !stamp.epoch.is_multiple_of(2) { return None; }
         let union = Self::source_group_union(&pins)?;
-        Some(PrivateReadGroup { pins, union })
+        let group = PrivateReadGroup { pins, union, paired, stamp };
+        group.current().then_some(group)
     }
 
     fn pending_owner_current(&self) -> bool {
@@ -283,12 +289,51 @@ impl TextureDescriptorPin {
 pub(crate) struct PrivateReadGroup {
     pins: Vec<std::sync::Arc<TextureDescriptorPin>>,
     union: crate::tiles::PrivateReadUnion,
+    paired: Option<std::sync::Arc<crate::resource::HostTexture>>,
+    stamp: ReadSourceStamp,
+}
+
+/// This receipt excludes registered remaps, not unsynchronized CPU stores.
+/// Keep the exact paired identity and both write-invalidation generations
+/// instead of trusting a still-mapped sparse allocation alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadSourceStamp {
+    epoch: u64,
+    sparse_generation: u64,
+    paired_generation: Option<u64>,
+}
+
+impl ReadSourceStamp {
+    fn observe(sparse: &crate::resource::HostTexture, paired: Option<&crate::resource::HostTexture>) -> Self {
+        Self { epoch: crate::watch::changes(),
+            sparse_generation: sparse.host_written_generation.load(Ordering::Acquire),
+            paired_generation: paired.map(|copy| copy.host_written_generation.load(Ordering::Acquire)) }
+    }
+
+    fn matches(self, actual: Self) -> bool {
+        self.epoch.is_multiple_of(2) && self == actual
+    }
+
+    fn lease(self, section_epoch: Option<u64>) -> Option<crate::watch::Reading> {
+        if section_epoch.is_some_and(|epoch| epoch != self.epoch) { return None; }
+        crate::watch::title_memory_reading_at_epoch(self.epoch)
+    }
 }
 
 impl PrivateReadGroup {
+    fn unchanged(&self) -> bool {
+        let first = &self.pins[0];
+        first.native_read_ready()
+            && self.paired.as_ref().is_none_or(|copy| !copy.host_written.load(Ordering::Acquire))
+            && self.stamp.matches(ReadSourceStamp::observe(&first.copy, self.paired.as_deref()))
+    }
+
     fn current(&self) -> bool {
         let first = &self.pins[0];
-        first.native_read_ready() && self.union.current(&first.copy.texture)
+        self.unchanged()
+            && crate::resource::private_read_identity_current(first.resource(), &first.copy, self.paired.as_ref())
+            && self.union.current(&first.copy.texture)
+            && self.unchanged()
     }
 }
 
@@ -413,7 +458,10 @@ impl PrivateSubmissionReads {
             || unsafe { fence.GetDevice(&mut parent) }.is_err()
             || !parent.is_some_and(|parent| parent.as_raw() == device.as_raw())
             || groups.iter().any(|group| !crate::texture::ahead::resource_on_device(
-                &group.pins[0].copy.texture, device)) {
+                &group.pins[0].copy.texture, device)
+                || group.paired.as_ref().is_some_and(|paired|
+                    !crate::texture::ahead::resource_on_device(&paired.texture, device))
+                || group.stamp.epoch != groups[0].stamp.epoch) {
             return None;
         }
         let issue = ReadIssueState { queue: queue.as_raw() as usize, fence: fence.as_raw() as usize,
@@ -431,16 +479,38 @@ impl PrivateSubmissionReads {
     pub(crate) fn conflicts(&self, copy: &crate::resource::HostTexture) -> bool {
         use windows::core::Interface;
         self.owner.as_ref().is_some_and(|owner| owner.groups.iter().any(|group|
-            group.pins[0].copy.texture.as_raw() == copy.texture.as_raw()))
+            group.pins[0].copy.texture.as_raw() == copy.texture.as_raw()
+                || group.paired.as_ref().is_some_and(|pair| pair.texture.as_raw() == copy.texture.as_raw())))
     }
 
-    pub(crate) fn begin(&mut self, queue: &ID3D12CommandQueue, fence: &ID3D12Fence, target: u64) -> bool {
+    pub(crate) fn conflicts_serial(&self, serial: u64) -> bool {
+        self.owner.as_ref().is_some_and(|owner| owner.groups.iter().any(|group|
+            group.pins[0].copy.serial == serial
+                || group.paired.as_ref().is_some_and(|pair| pair.serial == serial)))
+    }
+
+    pub(crate) fn conflicts_state(&self, key: usize) -> bool {
+        self.owner.as_ref().is_some_and(|owner| owner.groups.iter().any(|group|
+            std::sync::Arc::as_ptr(&group.pins[0].copy) as usize == key
+                || group.paired.as_ref().is_some_and(|pair| std::sync::Arc::as_ptr(pair) as usize == key)))
+    }
+
+    /// Check identities before taking the nonblocking mapping read lease.
+    /// The caller holds that lease only through native issue and Signal,
+    /// never through callbacks or a GPU wait. A section uses this same
+    /// lease, not a second recursive acquisition.
+    pub(crate) fn begin(&mut self, queue: &ID3D12CommandQueue, fence: &ID3D12Fence, target: u64,
+        section_epoch: Option<u64>) -> Option<crate::watch::Reading> {
         use windows::core::Interface;
-        let Some(owner) = &self.owner else { return false; };
+        let owner = self.owner.as_ref()?;
         if owner.queue.as_raw() != queue.as_raw() || owner.fence.as_raw() != fence.as_raw()
-            || owner.groups.iter().any(|group| !group.current()) { return false; }
+            || owner.groups.iter().any(|group| !group.current()) { return None; }
+        let reading = owner.groups.first()?.stamp.lease(section_epoch)?;
+        // Only atomics here: no resource registry/tile locks beneath the
+        // mapping lease. The retained union excludes native remapping.
+        if owner.groups.iter().any(|group| !group.unchanged()) { return None; }
         self.issue.begin(queue.as_raw() as usize, fence.as_raw() as usize, target,
-            unsafe { owner.fence.GetCompletedValue() })
+            unsafe { owner.fence.GetCompletedValue() }).then_some(reading)
     }
 
     /// Called only after the actual queue's Signal returned success.
@@ -473,6 +543,39 @@ impl Drop for PrivateSubmissionReads {
             }
         }
     }
+}
+
+#[test]
+fn cpu_b171_sparse_source_receipt_requires_exact_completed_mapping_epoch() {
+    use std::sync::mpsc;
+    let stamp = ReadSourceStamp { epoch: crate::watch::changes(),
+        sparse_generation: 7, paired_generation: Some(11) };
+    assert!(stamp.matches(stamp));
+    assert!(!stamp.matches(ReadSourceStamp { sparse_generation: 8, ..stamp }));
+    assert!(!stamp.matches(ReadSourceStamp { paired_generation: Some(12), ..stamp }));
+    assert!(!stamp.matches(ReadSourceStamp { paired_generation: None, ..stamp }));
+    let odd = ReadSourceStamp { epoch: stamp.epoch | 1, ..stamp };
+    assert!(!odd.matches(odd));
+    assert!(stamp.lease(Some(stamp.epoch.wrapping_add(2))).is_none());
+    let lease = stamp.lease(Some(stamp.epoch)).expect("one shared mapping lease");
+    // A real mapping writer must not acquire the lease until issue ends.
+    let (start, started) = mpsc::channel();
+    let (done, completed) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            start.send(()).unwrap();
+            let _write = crate::watch::title_memory_remapping();
+            done.send(()).unwrap();
+        });
+        started.recv().unwrap();
+        assert!(completed.try_recv().is_err());
+        assert_eq!(crate::watch::changes(), stamp.epoch);
+        drop(lease);
+        completed.recv().unwrap();
+    });
+    assert!(stamp.lease(None).is_none());
+    let next = ReadSourceStamp { epoch: crate::watch::changes(), ..stamp };
+    assert!(next.lease(None).is_some());
 }
 
 #[test]
