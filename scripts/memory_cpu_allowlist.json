@@ -88,6 +88,7 @@
                       "host::place::tests::b151_ordered_copy_plans_mixed_backings_and_refuses_aliases",
                       "host::place::tests::cpu_b179_mixed_copy_chain_tracks_exact_producer_and_destination_access",
                       "host::place::tests::cpu_b181_mixed_texture_source_requires_exact_producer_and_read_owner",
+                      "host::place::tests::cpu_b182_raw_copy_pins_both_exact_owners_and_releases_on_refusal",
                       "host::place::tests::cpu_b179_mixed_chain_uses_gpu_order_and_retains_small_constant_source",
                       "host::place::tests::b150_section_copy_plans_exact_alias_identity_and_bounds",
                       "host::place::tests::b150_section_copy_chunks_preserve_overlapping_bytes",
