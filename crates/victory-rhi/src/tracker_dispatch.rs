@@ -56,6 +56,29 @@ static ALTERNATE: Shadow = Shadow::new("TRACK_DISPATCH_CLASS", ShadowSite {
     jump: Jump::Near5,
 });
 
+thread_local! {
+    static PRESSURE_DRAIN_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct PressureDrainScope(bool);
+impl PressureDrainScope {
+    fn enter(drained: bool) -> Self {
+        Self(PRESSURE_DRAIN_SCOPE.with(|scope| {
+            let prior = scope.get();
+            scope.set(prior || drained);
+            prior
+        }))
+    }
+}
+impl Drop for PressureDrainScope {
+    fn drop(&mut self) {
+        PRESSURE_DRAIN_SCOPE.with(|scope| scope.set(self.0));
+    }
+}
+pub(super) fn pressure_drain_in_scope(class: super::ring_provenance::PoolClass) -> bool {
+    class == super::ring_provenance::PoolClass::Graphics && PRESSURE_DRAIN_SCOPE.with(|scope| scope.get())
+}
+
 trait Host {
     fn base(&self) -> usize;
     fn byte(&self, at: usize) -> u8;
@@ -71,6 +94,9 @@ trait Host {
     fn pause(&mut self) { std::hint::spin_loop(); }
     fn flush(&mut self);
     fn resolve(&mut self, head: usize);
+    fn resolve_with_pressure(&mut self, head: usize, _eligible: bool) {
+        self.resolve(head);
+    }
     fn publish(&mut self, head: usize);
     fn stamp(&mut self, owner: usize) -> u32;
     fn attach(&mut self, owner: usize, retirement: usize, serial: u64);
@@ -149,7 +175,8 @@ fn dispatch(host: &mut impl Host, root: usize) {
         if depth == 0 {
             // May recursively dispatch a fix-up list; it must appear before
             // the packet that needs it. Re-read ring state after this call.
-            host.resolve(host.word(packet + 0x50) as usize);
+            let head = host.word(packet + 0x50) as usize;
+            host.resolve_with_pressure(head, head != 0 && kind == 0 && (prior_flags | flags) & 1 == 0);
         }
         acquire(host);
         let owner = host.word(packet + 0x60) as usize;
@@ -265,6 +292,14 @@ impl Host for Live {
     fn resolve(&mut self, head: usize) {
         let f: extern "win64" fn(usize) = unsafe { std::mem::transmute(self.0 + 0x2474f80) };
         f(head);
+    }
+    fn resolve_with_pressure(&mut self, head: usize, eligible: bool) {
+        use super::ring_provenance::{self as provenance, PoolClass, PoolHead};
+        let drained = eligible && provenance::bounded_landing_progress_enabled()
+            && provenance::pool_head(PoolClass::Graphics) == PoolHead::Empty
+            && super::tracker_submit::try_pressure_drain(self.0, self.1);
+        let _scope = PressureDrainScope::enter(drained);
+        self.resolve(head);
     }
     fn publish(&mut self, head: usize) {
         let f: extern "win64" fn(usize) = unsafe { std::mem::transmute(self.0 + 0x4da9930) };
@@ -438,7 +473,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     #[derive(Default)]
-    struct Fake { data: BTreeMap<usize,u8>, credits: u64, trace: Vec<(&'static str,u64)>, fail_cas: bool }
+    struct Fake { data: BTreeMap<usize,u8>, credits: u64, trace: Vec<(&'static str,u64)>, fail_cas: bool, pressure_probe: bool }
     impl Host for Fake {
         fn base(&self) -> usize { 0 }
         fn byte(&self, at: usize) -> u8 { *self.data.get(&at).unwrap_or(&0) }
@@ -462,11 +497,37 @@ mod tests {
         fn wait_credit(&mut self, _: &mut u64) -> bool { self.trace.push(("wait",1)); true }
         fn flush(&mut self) { self.trace.push(("flush",0)); }
         fn resolve(&mut self, n: usize) { self.trace.push(("resolve",n as u64)); }
+        fn resolve_with_pressure(&mut self, n: usize, eligible: bool) {
+            if eligible && self.pressure_probe { self.trace.push(("pressure_probe",n as u64)); }
+            self.resolve(n);
+        }
         fn publish(&mut self, n: usize) { self.trace.push(("publish",n as u64)); assert_eq!(self.byte(PENDING),1); }
         fn stamp(&mut self, n: usize) -> u32 { self.trace.push(("stamp",n as u64)); 0x1234 }
         fn attach(&mut self, _: usize, n: usize, serial: u64) { self.trace.push(("attach",n as u64)); self.put_word(0x900,serial); }
         fn invoke(&mut self, n: usize, _: usize) { self.trace.push(("invoke",n as u64)); }
         fn release(&mut self, root: usize) { self.trace.push(("release",self.word(root))); }
+    }
+    #[test]
+    fn b178_pressure_probe_only_precedes_outer_unflagged_resolver() {
+        for (depth,kind,flags,head,expected) in [(0,0,0,7,true),(1,0,0,7,false),
+            (0,1,0,7,false),(0,0,1,7,false),(0,0,0,0,false)] {
+            let mut f=Fake{credits:ONE_CREDIT,pressure_probe:true,..Fake::default()};
+            f.put_byte(DEPTH,depth);f.put_word(0x1000+0x58,0x2000);
+            f.put_byte(0x2000,kind);f.put_byte(0x2001,flags);f.put_word(0x2050,head);
+            dispatch(&mut f,0x1000);
+            assert_eq!(f.trace.iter().any(|x|x.0=="pressure_probe"),expected);
+            if expected { assert_eq!(&f.trace[..3],&[("pressure_probe",7),("resolve",7),("credit",1)]); }
+        }
+        use super::super::ring_provenance::PoolClass;
+        assert!(!pressure_drain_in_scope(PoolClass::Graphics));
+        {
+            let _scope=PressureDrainScope::enter(true);
+            assert!(pressure_drain_in_scope(PoolClass::Graphics));
+            assert!(!pressure_drain_in_scope(PoolClass::Compute));
+            let _nested=PressureDrainScope::enter(false);
+            assert!(pressure_drain_in_scope(PoolClass::Graphics));
+        }
+        assert!(!pressure_drain_in_scope(PoolClass::Graphics));
     }
     #[test]
     fn dispatcher_resolves_before_credit_and_publishes_after_enqueue() {

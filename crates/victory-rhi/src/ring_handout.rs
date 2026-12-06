@@ -417,14 +417,26 @@ pub(super) fn recover_for_original_lazy(class: super::ring_provenance::PoolClass
         return;
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2);
+    let retry_queued = super::tracker_dispatch::pressure_drain_in_scope(class);
     // At most two exact receipt waits, e.g. allocator then fence.
     // Both are re-snapshotted under the original lock. Waiting occurs
     // only after the guard and all pool/ledger guards have been dropped.
-    for _ in 0..2 {
+    let mut waits = 0;
+    for _ in 0..if retry_queued { 8 } else { 2 } {
         if std::time::Instant::now() >= deadline || provenance::pool_head(class) != PoolHead::Empty {
             break;
         }
-        let Some(wait) = find_pool_landing(class, true) else { break; };
+        let Some(wait) = find_pool_landing(class, true) else {
+            // A successful early drain transferred an actual range, but
+            // the consumer may not yet have published a landing receipt.
+            // A bounded resnapshot is not proof of a reusable slot.
+            if !retry_queued { break; }
+            std::thread::yield_now();
+            if replenish_for_lazy(class) { return; }
+            continue;
+        };
+        if waits == 2 { break; }
+        waits += 1;
         if !wait.wait_until(deadline) {
             break;
         }

@@ -2072,3 +2072,51 @@ Neither an independent landing receipt nor the original node
 reserve or phase credits proves that this work can be closed or
 that an allocator is available. No forced close, unbounded added
 wait, or strict admission change is justified by this batch.
+
+### B178: bounded recursive graphics submission pressure
+
+The checked graphics dispatcher resolves the next packet before acquiring
+its packet credit. A recursive fixup can therefore request an allocator
+while an older, already-published close-ring range still awaits submission.
+B178 adds an optional early handoff at that exact outer resolver boundary
+when both existing pool-progress switches are active and the graphics pool
+is known empty. It requires the checked drain, enqueue and consumer hooks,
+the single submit-thread startup and complete submit-mutex slow acquisition
+fingerprints, and the exact live primary close ring. It does not call the
+original blocking drain or recursively close a list.
+
+Only an unflagged ordinary command-list range with a pending fence, exact
+current serials and no deferred producer callbacks is admitted. The next
+packet must be an unflagged ordinary packet with a real resolver head.
+The native submit mutex is acquired by a single zero-to-one CAS of its
+actual counter; contention refuses without joining the wait queue. Under
+that mutex an existing positive ready credit guarantees the single
+consumer cannot make the ready semaphore negative before needing the
+same mutex. Another producer can still race the observed free credit:
+only an actual CAS debit admits the new record. The transaction writes
+one native submission record, advances the original close-ring serial
+and submitted index, signals one actual ready credit and uses the checked
+native unlock to service any arriving mutex waiter. No packet-range
+credit, allocator, GPU receipt, or completion is fabricated.
+
+Only during the successfully admitted resolver call may the original
+graphics lazy recovery resnapshot a not-yet-landing queued range: at
+most eight scans and two exact receipt waits within the existing
+two-millisecond waiting budget. Every return still requires the existing
+host epoch, pool generation, original fence and real free-head
+transaction; the original lazy publisher still owns its pop. No wait
+for a queue slot or mutex is added. An unavailable ready credit, held
+mutex, full queue, foreign or special packet, callback, or lost CAS
+preserves the original path. The scope is thread-local and restored
+after resolution, and compute and nested dispatcher paths do not gain
+another early handoff.
+
+CPU fixtures cover wraparound, exact record/serial publication, one
+concurrent ready debit, refusal before mutation, and dispatch/scope
+ordering. Actual title/GPU execution remains untested. This is a
+restricted continuation for already-published graphics work, not a
+proof that genuinely open/held/foreign lists can be closed under an
+unknown outer lock set, or that a drained range owns the exact needed
+allocator. A sleeping submit thread with no ready credit and a
+competing unchecked original pop still lack a proved continuation.
+Strict all-busy admission remains disabled.

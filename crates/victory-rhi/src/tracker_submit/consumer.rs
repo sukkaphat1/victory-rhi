@@ -47,7 +47,7 @@ pub(super) static CONSUMER: Shadow = Shadow::new("TRACK_SUBMIT_CONSUMER", Shadow
 });
 
 impl Submission {
-    fn packet(self, ordinal: u32) -> Option<usize> {
+    pub(super) fn packet(self, ordinal: u32) -> Option<usize> {
         if ordinal >= self.count || self.first >= self.capacity || self.count > self.capacity {
             return None;
         }

@@ -5,7 +5,7 @@ use super::{
     tracker_close::{read, writable}, tracker_dispatch::wait_fingerprint,
     tramp::{Jump, ShadowSite},
 };
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Relaxed, SeqCst}};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Relaxed, SeqCst}};
 mod consumer;
 
 const CLOSE: usize = 0x75e0e98;
@@ -65,6 +65,7 @@ const MASK: u64 = (1 << 56) - 1;
 const SLOTS: u32 = 96;
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static FULL: AtomicU64 = AtomicU64::new(0);
+static PRESSURE_DRAIN_CHECKED: AtomicBool = AtomicBool::new(false);
 static DRAIN: Shadow = Shadow::new("TRACK_DRAIN", ShadowSite {
     site: Site { name: "TRACK_DRAIN", rva: 0x50bb280,
         expected: &[0x41,0x57,0x41,0x56,0x56,0x57,0x55,0x53,0x48,0x83,0xec,0x58] },
@@ -199,6 +200,100 @@ fn enqueue(host: &mut impl Queue, base: usize, args: Submission) -> bool {
     true
 }
 
+// The native submit mutex is the counter at +8, not the recursive
+// scheduler/ring mutex. Claim only its uncontended zero state. The
+// original unlock services any waiter that arrives after this CAS.
+trait PressureQueue: Memory {
+    fn try_lock(&mut self) -> bool;
+    fn unlock(&mut self);
+    fn free(&self) -> u64;
+    fn ready(&self) -> u64;
+    fn try_take_free(&mut self, observed: u64) -> bool;
+    fn write_slot(&mut self, index: u32, submission: Submission);
+    fn signal_ready(&mut self);
+}
+
+// The caller already owns the close-ring writer. Only an actual
+// previously published graphics packet range with no deferred callback
+// may leave before the recursive resolver. No close, flush helper,
+// packet credit acquisition or native queue callback is executed here.
+fn pressure_drain(host: &mut impl PressureQueue, base: usize, ring: CloseRing) -> bool {
+    let first = host.dword(ring.at + 0x5038);
+    let next = host.dword(ring.at + 0x503c);
+    let serial = host.word(ring.at + 0x30);
+    if ring.kind != 0 || ring.at != base + CLOSE || first >= 256 || next >= 256
+        || first == next || serial > MASK || host.byte(ring.at + 0x5048) != 1
+        || host.dword(ring.at + 0x504c) != 0 {
+        return false;
+    }
+    let args = Submission::new(ring.queue, 0, ring.at + 0x38, 256, first,
+        occupancy(first, next), ring.at + 0x5040, ring.fence, ring.at + 0x28, serial);
+    if !args.supported(ring) || ring.queue == 0 || ring.fence == 0 {
+        return false;
+    }
+    // Restrict the early handoff to ordinary closed command-list
+    // packets. Special operations and failed-Close conversion keep
+    // their exact original drain boundaries.
+    for i in 0..args.count {
+        let Some(at) = args.packet(i) else { return false; };
+        if host.byte(at) != 0 || host.byte(at + 1) & 1 != 0 || host.word(at + 8) == 0 || host.word(at + 0x10) == 0
+            || host.word(at + 0x18) == 0 || host.word(at + 0x20) != serial {
+            return false;
+        }
+    }
+    if !host.try_lock() { return false; }
+    let submitted = pressure_drain_locked(host, base, ring, args, next);
+    host.unlock();
+    submitted
+}
+
+fn pressure_drain_locked(host: &mut impl PressureQueue, base: usize,
+    ring: CloseRing, args: Submission, next: u32) -> bool {
+    let count = host.dword(base + COUNT);
+    let tail = host.dword(base + TAIL);
+    let ready = host.ready();
+    let free = host.free();
+    // The single native consumer can claim at most one ready credit
+    // before it needs this very mutex. Starting with >= 1 guarantees
+    // that ready cannot become negative while we own the mutex. Other
+    // producers only add credits. Never enter the slow signal helper.
+    if count == 0 || count >= SLOTS || tail >= SLOTS
+        || (ready as i64) < CREDIT as i64 || (ready >> 32) > u64::from(count)
+        || (free as i64) < CREDIT as i64 || (free >> 32) > u64::from(SLOTS - count) {
+        return false;
+    }
+    // A competing producer can take the observed free credit without
+    // the mutex. The one-shot CAS is the admission boundary; on a loss
+    // no packet/serial or queue metadata has changed.
+    if !host.try_take_free(free) { return false; }
+    let tail = (tail + 1) % SLOTS;
+    host.put_dword(base + TAIL, tail);
+    host.write_slot(tail, args);
+    host.put_dword(base + COUNT, count + 1);
+    // Match the original drain's producer-side serial transition.
+    // Publish it before READY; the consumer cannot read this record
+    // or return packet credits until the mutex is released.
+    host.put_byte(ring.at + 0x5048, 0);
+    host.put_word(ring.at + 0x20, args.serial);
+    host.put_word(ring.at + 0x30, args.serial.wrapping_add(1) & MASK);
+    host.put_dword(ring.at + 0x5038, next);
+    host.signal_ready();
+    true
+}
+
+fn take_pressure_credit(word: &AtomicU64, observed: u64) -> bool {
+    observed as i64 >= CREDIT as i64
+        && word.compare_exchange(observed, observed - CREDIT, SeqCst, SeqCst).is_ok()
+}
+
+fn signal_pressure_ready(word: &AtomicU64) -> bool {
+    // An atomic update is sufficient even if a producer that released
+    // the mutex earlier concurrently publishes its own ready credit.
+    word.fetch_update(SeqCst, SeqCst, |old| {
+        (old as i64 >= 0 && old >> 32 < u64::from(SLOTS)).then(|| old + CREDIT)
+    }).is_ok()
+}
+
 struct Live(usize);
 impl Live {
     fn get<T: Copy>(&self, at: usize) -> T { unsafe { (at as *const T).read_unaligned() } }
@@ -283,6 +378,41 @@ impl Queue for Live {
     fn signal(&mut self) {
         self.return_credits(self.0+READY,1);
     }
+}
+
+impl PressureQueue for Live {
+    fn try_lock(&mut self) -> bool {
+        let count = unsafe { &*((self.0 + LOCK + 8) as *const AtomicU32) };
+        count.compare_exchange(0, 1, SeqCst, SeqCst).is_ok()
+    }
+    fn unlock(&mut self) { Queue::unlock(self); }
+    fn free(&self) -> u64 { self.semaphore(FREE).load(SeqCst) }
+    fn ready(&self) -> u64 { self.semaphore(READY).load(SeqCst) }
+    fn try_take_free(&mut self, observed: u64) -> bool {
+        take_pressure_credit(self.semaphore(FREE), observed)
+    }
+    fn write_slot(&mut self, index: u32, submission: Submission) {
+        Queue::write_slot(self, index, submission);
+    }
+    fn signal_ready(&mut self) {
+        if !signal_pressure_ready(self.semaphore(READY)) {
+            // A real queue record and credit have already transferred.
+            // Never silently replay or strand it on an invalid invariant.
+            eprintln!("VIctory: pressure drain lost native ready semaphore invariant");
+            std::process::abort();
+        }
+    }
+}
+
+pub(super) fn try_pressure_drain(base: usize, at: usize) -> bool {
+    if !PRESSURE_DRAIN_CHECKED.load(Relaxed) || BASE.load(Relaxed) != base
+        || !DRAIN.stats.installed.load(Relaxed) || !ENQUEUE.stats.installed.load(Relaxed)
+        || !consumer::CONSUMER.stats.installed.load(Relaxed)
+        || !writable(base + SUBMIT, 0x1b40) {
+        return false;
+    }
+    let Some(ring) = live_close_ring(base, 0).filter(|r| r.at == at) else { return false; };
+    pressure_drain(&mut Live(base), base, ring)
 }
 
 extern "win64" fn drain_entry(ring:usize,out:usize) {
@@ -372,6 +502,13 @@ pub(super) fn install(base:usize,size:usize,tls:Option<StaticTlsInfo>) {
         } else { eprintln!("VIctory: TRACK_SUBMIT_ENQUEUE helper mismatch; original retained"); }
     }
     consumer::install(base,size,tls,checked);
+    // The startup body establishes the original single submit thread.
+    // The complete native unlock/slow acquisition bodies and relocated
+    // semaphore helpers are separately checked by the installed entries.
+    PRESSURE_DRAIN_CHECKED.store(checked
+        && matches(base,size,0x5caba60,0xa0,0xeab4ce55a70f2258)
+        && matches(base,size,0x5c390,0x65,0x250248e7c5d3b806),
+        Relaxed);
 }
 #[cfg(feature="diagnostics")]
 pub(super) fn summary()->Option<String> {
@@ -386,7 +523,8 @@ mod tests {
     use std::collections::BTreeMap;
     #[derive(Default)]
     struct Fake { bytes:BTreeMap<usize,u8>, trace:Vec<&'static str>, sends:Vec<Submission>,
-        slots:Vec<(u32,Submission)>, callback:Vec<(usize,usize)>, locked:bool }
+        slots:Vec<(u32,Submission)>, callback:Vec<(usize,usize)>, locked:bool,
+        pressure_free:AtomicU64, pressure_ready:AtomicU64, race_free:bool, consume_ready:bool }
     impl Memory for Fake {
         fn byte(&self,a:usize)->u8{*self.bytes.get(&a).unwrap_or(&0)}
         fn dword(&self,a:usize)->u32{u32::from_le_bytes(std::array::from_fn(|i|self.byte(a+i)))}
@@ -405,6 +543,93 @@ mod tests {
         fn unlock(&mut self){assert!(self.locked);self.locked=false;self.trace.push("unlock");}
         fn write_slot(&mut self,i:u32,s:Submission){assert!(self.locked);self.slots.push((i,s));self.trace.push("write");}
         fn signal(&mut self){assert!(!self.locked);self.trace.push("signal");}
+    }
+    impl PressureQueue for Fake {
+        fn try_lock(&mut self)->bool {
+            if self.locked { return false; }
+            Queue::lock(self); true
+        }
+        fn unlock(&mut self){Queue::unlock(self);}
+        fn free(&self)->u64{self.pressure_free.load(SeqCst)}
+        fn ready(&self)->u64{self.pressure_ready.load(SeqCst)}
+        fn try_take_free(&mut self,observed:u64)->bool {
+            assert!(self.locked);
+            if self.race_free { self.pressure_free.fetch_sub(CREDIT,SeqCst); }
+            if !take_pressure_credit(&self.pressure_free,observed) { return false; }
+            self.trace.push("pressure_claim");
+            if self.consume_ready { self.pressure_ready.fetch_sub(CREDIT,SeqCst); }
+            true
+        }
+        fn write_slot(&mut self,i:u32,s:Submission){Queue::write_slot(self,i,s);}
+        fn signal_ready(&mut self){
+            assert!(self.locked && signal_pressure_ready(&self.pressure_ready));
+            self.trace.push("pressure_signal");
+        }
+    }
+    fn pressure_fixture()->(Fake,CloseRing) {
+        let mut f=Fake::default();
+        let ring=CloseRing{at:CLOSE,kind:0,queue:9,fence:15};
+        f.put_word(CLOSE+0x30,MASK);
+        f.put_byte(CLOSE+0x5048,1);
+        f.put_dword(CLOSE+0x5038,254);
+        f.put_dword(CLOSE+0x503c,1);
+        f.put_dword(TAIL,95);f.put_dword(COUNT,1);
+        f.pressure_free.store(95*CREDIT+0x43,SeqCst);
+        f.pressure_ready.store(CREDIT+0x12,SeqCst);
+        for slot in [254,255,0] {
+            let at=CLOSE+0x38+slot*0x50;
+            f.put_word(at+8,1);f.put_word(at+0x10,2);
+            f.put_word(at+0x18,3);f.put_word(at+0x20,MASK);
+        }
+        (f,ring)
+    }
+    #[test]
+    fn b178_pressure_drain_transfers_wrapped_range_once_with_consumer_race() {
+        let (mut f,ring)=pressure_fixture();
+        f.consume_ready=true;
+        let mut expected=f.bytes.clone();
+        assert!(pressure_drain(&mut f,0,ring));
+        assert_eq!(f.trace,["lock","pressure_claim","write","pressure_signal","unlock"]);
+        assert_eq!(f.slots,[(0,Submission::new(9,0,CLOSE+0x38,256,254,3,CLOSE+0x5040,15,CLOSE+0x28,MASK))]);
+        assert_eq!(f.free(),94*CREDIT+0x43);
+        assert_eq!(f.ready(),CREDIT+0x12);
+        assert_eq!(f.dword(COUNT),2);assert_eq!(f.dword(TAIL),0);
+        assert_eq!(f.dword(CLOSE+0x5038),1);assert_eq!(f.dword(CLOSE+0x503c),1);
+        assert_eq!(f.word(CLOSE+0x20),MASK);assert_eq!(f.word(CLOSE+0x30),0);
+        assert_eq!(f.byte(CLOSE+0x5048),0);
+        for (addr,len) in [(COUNT,4),(TAIL,4),(CLOSE+0x5038,4),(CLOSE+0x20,8),(CLOSE+0x30,8),(CLOSE+0x5048,1)] {
+            for i in addr..addr+len { expected.remove(&i); }
+        }
+        let mut actual=f.bytes.clone();
+        actual.retain(|k,_|expected.contains_key(k));
+        assert_eq!(actual,expected);
+        assert!(!pressure_drain(&mut f,0,ring));
+        assert_eq!(f.slots.len(),1);
+    }
+    #[test]
+    fn b178_pressure_drain_refuses_held_credit_callback_and_packet_hazards() {
+        for hazard in 0..10 {
+            let (mut f,ring)=pressure_fixture();
+            match hazard {
+                0=>f.locked=true,
+                1=>f.pressure_ready.store(0,SeqCst),
+                2=>f.pressure_ready.store(u64::MAX,SeqCst),
+                3=>f.pressure_free.store(0,SeqCst),
+                4=>f.put_dword(COUNT,SLOTS),
+                5=>f.race_free=true,
+                6=>f.put_dword(CLOSE+0x504c,1),
+                7=>f.put_byte(CLOSE+0x38,1),
+                8=>f.put_byte(CLOSE+0x38+1,1),
+                _=>f.put_word(CLOSE+0x38+0x20,0),
+            }
+            let before=f.bytes.clone();
+            let ready=f.ready();let free=f.free();
+            assert!(!pressure_drain(&mut f,0,ring),"hazard {hazard}");
+            assert_eq!(f.bytes,before);assert!(f.slots.is_empty());
+            assert_eq!(f.ready(),ready);
+            assert_eq!(f.free(),if hazard==5 {free-CREDIT} else {free});
+            assert_eq!(f.locked,hazard==0);
+        }
     }
     #[test]
     fn drain_wrapped_range_fence_and_callbacks() {
