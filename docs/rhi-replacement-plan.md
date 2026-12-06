@@ -1957,3 +1957,55 @@ Original native waiting can still hold caller-owned locks; this
 does not establish arbitrary all-busy progress or outer-lock
 ownership, independent arena destruction lifetime, or physical
 runtime parity. All strict hard gates remain unchanged.
+
+### B175: synchronize the actual idle arena destructor
+
+The original context destructor at 0x2475140 runs its context
+cleanup, returns the context index (0x24751c0 writes the inactive
+identity marker), and calls the embedded arena destructor at
+0x24751f0. The arena leaf frees the backing only if its ownership
+byte is one and the base is nonzero, then closes the original
+semaphore through the verified CloseHandle import. The original
+constructor and backing initializer establish those same fields.
+Read-only static call/branch inspection found one direct caller of
+the destructor leaf and no absolute relocation reference to its
+body. This is not a proof of every possible indirect caller.
+
+B171's serialized release can publish the final head advance before
+the semaphore wake has returned. The writer may observe idle and
+enter destruction during that tail. The independent default-off
+`RING_ARENA_DESTROY_SERIAL` option hooks the actual destructor
+entry only after B171's shared leaf successfully installs and seven
+original caller/initializer/free/close fingerprints match.
+
+Admission requires the actual inactive context marker, aligned
+arena/backing, exact empty writer section, zero active header,
+coherent frontier offset and generation equal to that section,
+clear waiter bit, valid handle and known ownership byte. Only then
+does teardown join the same consumer stripe, synchronizing with
+the tail of the release leaf, including its native fallback. The
+complete identity is rechecked under the stripe. The stripe is
+released BEFORE the original destructor runs: native free and
+CloseHandle are not invoked under a replacement lock, and their
+ordering and return value remain original. The wrapper never
+changes backing ownership, frees a second time, drains work,
+waits for a registered writer or creates a completion/credit.
+
+This is an idle teardown completion barrier, not a full arena
+lifetime registry. Non-idle, unbacked or unknown destruction
+uses the original path without joining the stripe. A changed
+identity at recheck is not claimed as synchronized. The proof
+inherits native context destruction ownership and the known
+shared release entries; arbitrary concurrent destruction or new
+producer activity on the same context is not admitted. Stripe
+collisions may delay teardown briefly, and physical execution
+and outer-lock/all-busy progress remain unproved.
+
+Four CPU regressions exercise a threaded actual B171 final release
+paused inside the wake callback, a native release fallback fixture
+holding the same stripe, refusal of non-idle/invalid destruction
+while the stripe is occupied, and changed-identity recheck.
+The native destructor callback fixtures verify exact arguments,
+return value, one invocation, and no held stripe at free/close.
+No actual title handle or backing was destroyed by these tests.
+No strict hard gate was changed.

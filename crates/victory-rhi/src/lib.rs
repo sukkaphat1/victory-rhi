@@ -229,6 +229,7 @@ pub fn install_hooks(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
     ring_context_release::install_arena_lifecycle(base, size);
     tracker_dispatch::install_arena_retire_leaf(base, size);
     ring_context_release::install_arena_reset(base, size);
+    tracker_dispatch::install_arena_destroy(base, size);
 }
 
 /// The summary line of the hooks that are installed (one INFO line; nothing when none is). Registered with

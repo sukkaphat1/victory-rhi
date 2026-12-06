@@ -6,9 +6,7 @@
 //! owns parking and reset.
 use super::{Mode, matches, read, writable};
 use crate::{Site, shadow::{self, Shadow}, tramp::{Jump, ShadowSite}};
-use crate::ring_arena_tagged::{WAITER, cas, snapshot};
-#[cfg(test)]
-use crate::ring_arena_tagged::Tagged;
+use crate::ring_arena_tagged::{Tagged, WAITER, cas, snapshot};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, SeqCst}};
 use std::sync::Mutex;
 
@@ -24,13 +22,106 @@ static LEAF: Shadow = Shadow::new("RING_ARENA_RETIRE_SERIAL", ShadowSite {
         expected: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54] },
     insns: &[&[0x41, 0x57], &[0x41, 0x56], &[0x41, 0x54]], jump: Jump::Near5,
 });
-// No allocation or per-arena identity cache. Only release leaves take
-// a stripe, never producers or waiters. Collisions serialize unrelated
-// releases but cannot add a dependency on another native writer.
+static DESTROY: Shadow = Shadow::new("RING_ARENA_DESTROY_SERIAL", ShadowSite {
+    site: Site { name: "RING_ARENA_DESTROY_SERIAL", rva: 0x24751f0,
+        expected: &[0x56, 0x48, 0x83, 0xec, 0x20] },
+    insns: &[&[0x56], &[0x48, 0x83, 0xec, 0x20]], jump: Jump::Near5,
+});
+// No allocation or per-arena identity cache. Release leaves and the
+// optional idle destructor barrier take a stripe, never producers or
+// waiters. The destructor drops it before native free/CloseHandle.
 static RELEASE_LOCKS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
 
 fn release_lock(arena: usize) -> &'static Mutex<()> {
     &RELEASE_LOCKS[(arena >> 4 ^ arena >> 12) & (RELEASE_LOCKS.len() - 1)]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IdleDestroy {
+    base: usize,
+    fields: [u32; 4],
+    handle: usize,
+    owned: u8,
+    tagged: Tagged,
+}
+
+/// The original context destructor owns the retiring recording context.
+/// Require an empty writer and no outstanding sealed sections BEFORE
+/// joining a consumer stripe. A final release may have published this
+/// frontier but still be inside its native semaphore wake. Do not wait
+/// for an outstanding token, producer, or registered writer here.
+fn idle_destroy(arena: usize) -> Option<IdleDestroy> {
+    if !std::is_x86_feature_detected!("cmpxchg16b") || arena & 15 != 0
+        || !writable(arena, 0x39) { return None; }
+    // The only statically identified direct caller has returned the
+    // context index and set this exact inactive identity marker.
+    if read::<u32>(arena.checked_sub(0x20)?)? != 0x80808080 { return None; }
+    let base = read::<usize>(arena)?;
+    let fields @ [cap, start, cursor, seq] = read::<[u32; 4]>(arena + 8)?;
+    let handle = read::<usize>(arena + 0x30)?;
+    let owned = read::<u8>(arena + 0x38)?;
+    if base == 0 || cap >= MARK || (base | cap as usize | start as usize) & 3 != 0
+        || start.checked_add(4)? != cursor || cursor > cap
+        || handle == 0 || handle == usize::MAX || owned > 1 { return None; }
+    base.checked_add(cap as usize)?;
+    let header = base.checked_add(start as usize)?;
+    if !writable(header, 4) { return None; }
+    let tagged = snapshot(arena + 0x20);
+    if tagged.head != ((u64::from(seq) << 32) | u64::from(start))
+        || tagged.tag & WAITER != 0
+        || unsafe { (&*(header as *const AtomicU32)).load(Acquire) } != 0 {
+        return None;
+    }
+    Some(IdleDestroy { base, fields, handle, owned, tagged })
+}
+
+/// Once the final sealed section is retired, native context ownership
+/// excludes a new writer/consumer for this incarnation. Synchronize the
+/// tail of the actual shared release leaf, including native fallback,
+/// then let the original destructor perform its exact free/close order.
+/// No native free, close or allocator callback runs under the stripe.
+fn destroy_or_original(arena: usize, before_barrier: impl FnOnce(),
+    original: impl FnOnce(usize) -> u32) -> (u32, bool) {
+    let synchronized = if let Some(identity) = idle_destroy(arena) {
+        before_barrier();
+        let guard = release_lock(arena).lock().unwrap_or_else(|_| std::process::abort());
+        let unchanged = idle_destroy(arena) == Some(identity);
+        drop(guard);
+        unchanged
+    } else { false };
+    (original(arena), synchronized)
+}
+
+extern "win64" fn destroy_live(arena: usize) -> u32 {
+    DESTROY.stats.calls.fetch_add(1, Relaxed);
+    let (result, synchronized) = destroy_or_original(arena, || {}, |a| {
+        // The original tail calls CloseHandle (BOOL). Preserve its
+        // return and the conditional owned-backing free.
+        let original: extern "win64" fn(usize) -> u32 =
+            unsafe { std::mem::transmute(DESTROY.original()) };
+        original(a)
+    });
+    if synchronized { DESTROY.stats.matches.fetch_add(1, Relaxed); }
+    else { DESTROY.stats.skip(); }
+    result
+}
+
+pub(super) fn install_destroy(base: usize, size: usize) {
+    if Mode::of(DESTROY.name) != Mode::On || !shared_leaf_installed()
+        || !std::is_x86_feature_detected!("cmpxchg16b")
+        || base == 0 || base.checked_add(size).is_none()
+        || ![
+            // Actual enclosing destructor returns the context index
+            // before calling this arena leaf; verify that call site.
+            (0x2475140, 0x71, 0x3ccd81abfc0c99f2),
+            (0x24751c0, 0x23, 0x8cd648e04206b116),
+            (0x24751f0, 0x2f, 0x027a79b2ec628273),
+            (0x4d9c130, 5, 0xa42a571fba5332f),
+            (0x1534710, 7, 0x04bc6ff5a5cafeb6),
+            (0x5861c40, 0x3a, 0x3e492409cc6e5434),
+            (0x58365b0, 0x2d, 0x924ae31a12900277),
+        ].into_iter().all(|(a,n,h)| matches(base,size,a,n,h)) { return; }
+    let _ = shadow::install_replacement(base, size, &DESTROY, destroy_live as *const () as usize);
 }
 
 fn expected_root(base: usize, cap: usize, start: usize) -> Option<usize> {
@@ -275,10 +366,11 @@ pub(super) fn try_live(base: usize, root: usize, arena: usize, token: u64) -> bo
 
 #[cfg(feature = "diagnostics")]
 pub(super) fn summary() -> Option<String> {
-    ENABLED.load(Relaxed).then(|| format!("arena section retirement replaced={} original={} wakes={}; shared leaf installed={} replaced={} original={}",
+    ENABLED.load(Relaxed).then(|| format!("arena section retirement replaced={} original={} wakes={}; shared leaf installed={} replaced={} original={}; idle destruction barrier installed={} synchronized={} original={}",
         RETIRED.load(Relaxed), FALLBACK.load(Relaxed), WAKES.load(Relaxed),
         LEAF.stats.installed.load(Relaxed), LEAF.stats.matches.load(Relaxed),
-        LEAF.stats.skipped.load(Relaxed)))
+        LEAF.stats.skipped.load(Relaxed), DESTROY.stats.installed.load(Relaxed),
+        DESTROY.stats.matches.load(Relaxed), DESTROY.stats.skipped.load(Relaxed)))
 }
 
 #[cfg(test)]
@@ -290,7 +382,7 @@ mod tests {
     struct Aligned([u64; 2]);
 
     struct Fixture {
-        arena: Box<[Aligned; 4]>,
+        arena: Box<[Aligned; 6]>,
         storage: Vec<Aligned>,
         root: usize,
         token: u64,
@@ -319,7 +411,7 @@ mod tests {
             f.header(start).store(length, SeqCst);
             f
         }
-        fn arena(&self) -> usize { self.arena.as_ptr() as usize }
+        fn arena(&self) -> usize { self.arena.as_ptr() as usize + 0x20 }
         fn base(&self) -> usize { self.storage.as_ptr() as usize }
         fn cell(&self) -> usize { self.arena() + 0x20 }
         fn set_head(&self, offset: usize, seq: u32, tag: u64) {
@@ -332,8 +424,18 @@ mod tests {
         fn retire(&self, before: impl FnMut(usize), wake: impl FnOnce(usize)) -> bool {
             retire(self.root, self.arena(), self.token, before, wake)
         }
-        fn snap(&self) -> (Box<[Aligned; 4]>, Vec<Aligned>) {
+        fn snap(&self) -> (Box<[Aligned; 6]>, Vec<Aligned>) {
             (self.arena.clone(), self.storage.clone())
+        }
+        fn destroy_fields(&self, start: u32, seq: u32, owned: u8) {
+            let a = self.arena();
+            unsafe {
+                ((a - 0x20) as *mut u32).write(0x80808080);
+                ((a + 0xc) as *mut u32).write(start);
+                ((a + 0x10) as *mut u32).write(start + 4);
+                ((a + 0x14) as *mut u32).write(seq);
+                ((a + 0x38) as *mut u8).write(owned);
+            }
         }
     }
 
@@ -619,5 +721,150 @@ mod tests {
         assert_eq!((attempts, wakes), (2, 1));
         assert_eq!(f.header(0xfe0).load(Acquire), MARK | 0x90);
         for insn in LEAF.site.insns { assert!(crate::tramp::parse(insn).is_ok()); }
+    }
+
+    #[test]
+    fn b175_idle_destructor_joins_actual_final_release_wake_before_native_close() {
+        use std::sync::{TryLockError, mpsc};
+        let f = Fixture::new(0x100, 0x78, 3, WAITER | 0x123);
+        let a = f.arena();
+        f.destroy_fields(0x178, 4, 1);
+        let (published_tx, published_rx) = mpsc::channel();
+        let (barrier_tx, barrier_rx) = mpsc::channel();
+        let wake_done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let f = &f;
+            let wake_done = &wake_done;
+            scope.spawn(move || {
+                assert!(serialized_release(a, f.token, |_| {}, |h| {
+                    assert_eq!(h, 0x1234);
+                    assert_eq!(snapshot(f.cell()), Tagged { head: (4u64 << 32) | 0x178, tag: 0x124 });
+                    // This is still inside the real release leaf,
+                    // after publication and before its wake returns.
+                    published_tx.send(()).unwrap();
+                    barrier_rx.recv().unwrap();
+                    wake_done.store(true, SeqCst);
+                }, |_, _| panic!("release fallback")));
+            });
+            published_rx.recv().unwrap();
+            let before = idle_destroy(a).unwrap();
+            let mut calls = 0;
+            assert_eq!(destroy_or_original(a, || {
+                assert!(!wake_done.load(SeqCst));
+                assert!(matches!(release_lock(a).try_lock(), Err(TryLockError::WouldBlock)));
+                barrier_tx.send(()).unwrap();
+            }, |arena| {
+                calls += 1;
+                assert_eq!(arena, a);
+                assert!(wake_done.load(SeqCst));
+                assert_eq!(idle_destroy(a), Some(before));
+                // Native free/close callbacks never own the stripe.
+                drop(release_lock(a).try_lock().unwrap());
+                1
+            }), (1, true));
+            assert_eq!(calls, 1);
+        });
+        for insn in DESTROY.site.insns { assert!(crate::tramp::parse(insn).is_ok()); }
+    }
+
+    #[test]
+    fn b175_idle_destructor_also_joins_native_release_fallback_tail() {
+        use std::sync::{TryLockError, mpsc};
+        let f = Fixture::new(0x100, 0x78, 3, WAITER | 0x123);
+        let a = f.arena();
+        f.destroy_fields(0x178, 4, 0); // borrowed backing: native closes only
+        // Refuse checked release before its first mutation, forcing
+        // the original callback under the exact same B171 stripe.
+        unsafe { ((f.root + 8) as *mut u64).write(f.token + 8); }
+        let (published_tx, published_rx) = mpsc::channel();
+        let (barrier_tx, barrier_rx) = mpsc::channel();
+        let finished = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let f = &f;
+            let finished = &finished;
+            scope.spawn(move || {
+                assert!(!serialized_release(a, f.token, |_| panic!("checked CAS"),
+                    |_| panic!("checked wake"), |arena, token| {
+                        assert_eq!((arena, token), (a, f.token));
+                        // CPU native fallback fixture: exact mark and
+                        // final head publication before its tail wake.
+                        f.header(0x100).store(MARK | 0x78, SeqCst);
+                        let old = snapshot(f.cell());
+                        assert_eq!(cas(f.cell(), old, old.advanced(0x178, 4)), old);
+                        published_tx.send(()).unwrap();
+                        barrier_rx.recv().unwrap();
+                        finished.store(true, SeqCst);
+                    }));
+            });
+            published_rx.recv().unwrap();
+            assert_eq!(destroy_or_original(a, || {
+                assert!(matches!(release_lock(a).try_lock(), Err(TryLockError::WouldBlock)));
+                assert!(!finished.load(SeqCst));
+                barrier_tx.send(()).unwrap();
+            }, |arena| {
+                assert_eq!(arena, a);
+                assert!(finished.load(SeqCst));
+                assert_eq!(idle_destroy(a).unwrap().owned, 0);
+                drop(release_lock(a).try_lock().unwrap());
+                0 // preserve native close failure
+            }), (0, true));
+        });
+    }
+
+    #[test]
+    fn b175_nonidle_or_unknown_destructor_never_waits_and_replays_original_once() {
+        for case in 0..9 {
+            let f = Fixture::new(0x100, 0x78, 3, 0x123);
+            let a = f.arena();
+            f.destroy_fields(0x178, 4, 1);
+            f.set_head(0x178, 4, 0x124);
+            match case {
+                0 => f.set_head(0x100, 3, 0x123), // outstanding section
+                1 => f.set_head(0x178, 4, WAITER | 0x124),
+                2 => f.set_head(0x178, 5, 0x124), // wrong epoch
+                3 => unsafe { ((a + 0x10) as *mut u32).write(0x180); },
+                4 => f.header(0x178).store(0x78, SeqCst),
+                5 => unsafe { ((a + 0x30) as *mut usize).write(0); },
+                6 => unsafe { ((a + 0x38) as *mut u8).write(2); },
+                7 => unsafe { ((a - 0x20) as *mut u32).write(0); },
+                8 => unsafe { (a as *mut usize).write(0); },
+                _ => unreachable!(),
+            }
+            let before = f.snap();
+            // If the wrapper joined the stripe on unsupported work,
+            // this held guard would deadlock the test.
+            let guard = release_lock(a).lock().unwrap();
+            let mut calls = 0;
+            assert_eq!(destroy_or_original(a, || panic!("must not join stripe"), |arena| {
+                calls += 1;
+                assert_eq!(arena, a);
+                assert_eq!(f.snap(), before);
+                17
+            }), (17, false));
+            assert_eq!(calls, 1);
+            assert_eq!(f.snap(), before);
+            drop(guard);
+        }
+    }
+
+    #[test]
+    fn b175_destructor_rechecks_exact_identity_after_barrier_and_preserves_new_fields() {
+        let f = Fixture::new(0x100, 0x78, 3, 0x123);
+        let a = f.arena();
+        f.destroy_fields(0x178, 4, 1);
+        f.set_head(0x178, 4, 0x124);
+        let mut calls = 0;
+        assert_eq!(destroy_or_original(a, || {
+            // Model a violated lifetime assumption before acquisition:
+            // the replacement must not claim this identity or edit it.
+            unsafe { ((a + 0x30) as *mut usize).write(0x5678); }
+        }, |arena| {
+            calls += 1;
+            assert_eq!(arena, a);
+            assert_eq!(read::<usize>(a + 0x30), Some(0x5678));
+            drop(release_lock(a).try_lock().unwrap());
+            1
+        }), (1, false));
+        assert_eq!(calls, 1);
     }
 }

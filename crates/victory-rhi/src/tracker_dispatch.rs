@@ -13,6 +13,9 @@ mod arena_retire;
 pub(super) fn install_arena_retire_leaf(base: usize, size: usize) {
     arena_retire::install_leaf(base, size);
 }
+pub(super) fn install_arena_destroy(base: usize, size: usize) {
+    arena_retire::install_destroy(base, size);
+}
 pub(super) fn shared_arena_retire_installed() -> bool {
     arena_retire::shared_leaf_installed()
 }
