@@ -142,9 +142,10 @@ pub fn frames_begun() -> u64 {
     frame::current()
 }
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_owned, title_memory_section_gone, title_memory_view};
+pub use inplace::{capture_section_matches, title_memory_freeing, title_memory_section, title_memory_section_owned, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
-pub use inplace::{begin_physical_section_write, PhysicalSectionWrite};
+pub use inplace::{begin_physical_section_write, begin_source_protection_change,
+    begin_unknown_source_protection_change, source_protection_tracking, PhysicalSectionWrite};
 #[cfg(windows)]
 pub use port::retire_section_view;
 #[cfg(windows)]

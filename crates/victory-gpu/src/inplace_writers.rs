@@ -142,6 +142,10 @@ fn enabled() -> bool {
     cfg!(test) || crate::tiles::sparse_policy_enabled()
 }
 
+/// The HLE protection import participates only in the same policy as
+/// source receipts. This is not admission for sparse resources.
+pub fn source_protection_tracking() -> bool { enabled() }
+
 /// Owns an HLE physical producer registration. The caller must retain it
 /// across all writes, including partial writes and their notifications.
 /// It owns metadata only; no locks or native mappings remain held.
@@ -229,6 +233,28 @@ pub(crate) fn begin_virtual_write(at: usize, len: usize) -> PhysicalSectionWrite
     spans.extend(physical.into_iter().map(WriteSpan::Physical));
     if crate::watch::changes() != mapping { return register(None); }
     register(Some(&spans))
+}
+
+/// Protection changes cover every touched native page, including the
+/// bytes before/after an unaligned requested range. Register before
+/// forwarding the protection call, not after its writable state exists.
+pub fn begin_source_protection_change(at: usize, len: usize) -> PhysicalSectionWrite {
+    if !enabled() || len == 0 { return PhysicalSectionWrite(None); }
+    // All supported native hosts are x86-64 Windows/Wine with 4 KiB
+    // protection granularity, including within the console's 64 KiB pages.
+    const PAGE: usize = 4096;
+    let start = at & !(PAGE - 1);
+    let Some(end) = at.checked_add(len).and_then(|end| end.checked_next_multiple_of(PAGE)) else {
+        return register(None);
+    };
+    if start == 0 || end <= start { return register(None); }
+    begin_virtual_write(start, end - start)
+}
+
+/// Native in/out argument slots may be concurrently changed by their
+/// caller. Do not assume a probed address is the actual kernel range.
+pub fn begin_unknown_source_protection_change() -> PhysicalSectionWrite {
+    begin_unknown_write()
 }
 
 /// A retained hidden view without a stable mapping lease cannot be

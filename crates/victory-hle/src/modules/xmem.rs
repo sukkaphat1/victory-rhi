@@ -3015,7 +3015,11 @@ fn soft_read_existing(at: usize, out: &mut [u8]) -> Option<(bool, usize)> {
         || !slice.section.committed(index, pages) { return None; }
     let window = *slice.section.window.get()?;
     if window == 0 { return None; }
-    let src = window.checked_add(index.checked_mul(PAGE)?)?.checked_add(within)?;
+    let offset = index.checked_mul(PAGE)?.checked_add(within)?;
+    if !victory_gpu::capture_section_matches(at, n, slice.section.handle as usize, offset as u64) {
+        return None;
+    }
+    let src = window.checked_add(offset)?;
     let mut done = 0;
     if unsafe { ReadProcessMemory(GetCurrentProcess(), src as *const _, out.as_mut_ptr().cast(), n, &mut done) } == 0
         || done != n { return None; }
@@ -3392,25 +3396,50 @@ extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_
 extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
     use windows_sys::Win32::System::Memory::VirtualProtect;
     materialize_for(address as usize, size, Touch::TitleCall);
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    let input_error = unsafe { GetLastError() };
+    let permission = victory_gpu::begin_source_protection_change(address as usize, size);
+    unsafe { SetLastError(input_error) };
     // SAFETY: the title's own arguments.
-    unsafe { VirtualProtect(address, size, protect, old) }
+    let result = unsafe { VirtualProtect(address, size, protect, old) };
+    let output_error = unsafe { GetLastError() };
+    drop(permission);
+    unsafe { SetLastError(output_error) };
+    result
+}
+
+extern "system" fn title_virtual_protect_ex(process: HANDLE, address: *const c_void,
+    size: usize, protect: u32, old: *mut u32) -> BOOL {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    use windows_sys::Win32::System::Memory::VirtualProtectEx;
+    let input_error = unsafe { GetLastError() };
+    // The handle is the title's. Conservatively register the range even
+    // for an unclassified/remote process rather than guessing ownership.
+    let permission = victory_gpu::begin_source_protection_change(address as usize, size);
+    unsafe { SetLastError(input_error) };
+    let result = unsafe { VirtualProtectEx(process, address, size, protect, old) };
+    let output_error = unsafe { GetLastError() };
+    drop(permission);
+    unsafe { SetLastError(output_error) };
+    result
 }
 
 pub(crate) fn module() -> HleModule {
     // (Asked of the environment here, not of [`soft_views`], which says what
     // it does to a log that is not open yet.)
     let soft = std::env::var_os("VICTORY_SOFT_VIEWS").is_some_and(|v| v != "0");
-    let asks = [
-        crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize },
-        crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize },
-    ];
+    let query = soft.then_some(crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize });
+    let protect = (soft || victory_gpu::source_protection_tracking()).then_some(
+        crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize });
+    let protect_ex = victory_gpu::source_protection_tracking().then_some(
+        crate::HleExport { name: "VirtualProtectEx", address: title_virtual_protect_ex as *const () as usize });
     let track_native = title_memory::enabled().then_some(crate::HleExport {
         name: "VirtualAlloc", address: title_virtual_alloc as *const () as usize,
     });
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*", "api-ms-win-core-heap-*"],
-        exports: soft.then_some(asks).into_iter().flatten().chain(track_native)
+        exports: query.into_iter().chain(protect).chain(protect_ex).chain(track_native)
             .chain(title_memory::enabled().then(title_memory::native_exports).into_iter().flatten())
             .chain((title_memory::enabled() && !on_wine()).then(native_heap::win32_exports).into_iter().flatten())
             .chain(title_memory::enabled().then(native_heap::exports).into_iter().flatten()).chain([
@@ -3435,11 +3464,19 @@ pub(crate) fn module() -> HleModule {
 
 pub(crate) fn rtl_heap_module() -> Option<HleModule> {
     // Native Windows 8+ LOGICAL ABI; keep Wine and the default path intact.
-    (title_memory::enabled() && !on_wine()).then(|| HleModule {
+    let heap = title_memory::enabled() && !on_wine();
+    let protection = victory_gpu::source_protection_tracking();
+    if !heap && !protection { return None; }
+    let mut exports = Vec::new();
+    if heap {
+        exports.extend(native_heap::rtl_exports());
+        exports.extend(title_memory::nt_exports().into_iter().flatten());
+    }
+    if protection { exports.extend(title_memory::nt_protection_export()); }
+    Some(HleModule {
         name: "native_heap",
         dlls: &["ntdll.dll"],
-        exports: native_heap::rtl_exports().into_iter()
-            .chain(title_memory::nt_exports().into_iter().flatten()).collect(),
+        exports,
     })
 }
 

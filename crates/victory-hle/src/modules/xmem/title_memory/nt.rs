@@ -7,11 +7,13 @@ use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, PAGE_GUARD, PAGE_NOACCESS
 type Allocate = unsafe extern "system" fn(HANDLE, *mut *mut c_void, usize, *mut usize, u32, u32) -> i32;
 type AllocateEx = unsafe extern "system" fn(HANDLE, *mut *mut c_void, *mut usize, u32, u32, *mut MEM_EXTENDED_PARAMETER, u32) -> i32;
 type Free = unsafe extern "system" fn(HANDLE, *mut *mut c_void, *mut usize, u32) -> i32;
+type Protect = unsafe extern "system" fn(HANDLE, *mut *mut c_void, *mut usize, u32, *mut u32) -> i32;
 
 struct Api {
     allocate: Allocate,
     allocate_ex: Option<AllocateEx>,
     free: Free,
+    protect: Option<Protect>,
     get_status: unsafe extern "system" fn() -> i32,
     set_status: unsafe extern "system" fn(i32),
 }
@@ -29,6 +31,8 @@ fn api() -> Option<&'static Api> {
             allocate_ex: crate::host::function("ntdll.dll", "NtAllocateVirtualMemoryEx")
                 .map(|address| unsafe { std::mem::transmute::<usize, AllocateEx>(address) }),
             free: host!("NtFreeVirtualMemory"),
+            protect: crate::host::function("ntdll.dll", "NtProtectVirtualMemory")
+                .map(|address| unsafe { std::mem::transmute::<usize, Protect>(address) }),
             get_status: host!("RtlGetLastNtStatus"),
             set_status: host!("RtlSetLastWin32ErrorAndNtStatusFromNtStatus"),
         })
@@ -246,6 +250,60 @@ pub(in super::super) fn exports() -> Option<Vec<crate::HleExport>> {
         exports.push(crate::HleExport { name: "NtAllocateVirtualMemoryEx", address: allocate_ex as *const () as usize });
     }
     Some(exports)
+}
+
+extern "system" fn protect(process: HANDLE, base: *mut *mut c_void, size: *mut usize,
+    flags: u32, old: *mut u32) -> i32 {
+    let api = api().expect("registered native VM provider");
+    let native = api.protect.expect("registered native protection provider");
+    let input = ThreadErrors::capture(api);
+    // The caller owns the in/out pointers and can change them after a
+    // probe. Retain an unknown producer, not an invented precise extent.
+    let permission = victory_gpu::begin_unknown_source_protection_change();
+    input.restore(api);
+    let status = unsafe { native(process, base, size, flags, old) };
+    let output = ThreadErrors::capture(api);
+    drop(permission);
+    output.restore(api);
+    status
+}
+
+pub(in super::super) fn protection_export() -> Option<crate::HleExport> {
+    api()?.protect?;
+    Some(crate::HleExport { name: "NtProtectVirtualMemory", address: protect as *const () as usize })
+}
+
+#[test]
+fn cpu_b183_native_protect_forwarding_preserves_rounding_and_errors() {
+    use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, PAGE_READONLY, PAGE_READWRITE};
+    let api = api().unwrap();
+    let native = api.protect.unwrap();
+    assert_eq!(protection_export().unwrap().address, protect as *const () as usize);
+    let at = unsafe { VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!at.is_null());
+    let process = unsafe { GetCurrentProcess() };
+    let errors = ThreadErrors { win32: 1234, nt: 0xc000000du32 as i32 };
+    let mut base = at.wrapping_byte_add(17);
+    let mut size = 1;
+    let mut previous = 0;
+    errors.restore(api);
+    let status = unsafe { native(process, &raw mut base, &raw mut size, PAGE_READONLY, &raw mut previous) };
+    let expected = ThreadErrors::capture(api);
+    assert!(status >= 0);
+    assert_eq!(previous, PAGE_READWRITE);
+    assert_eq!(query(at as usize).unwrap().Protect, PAGE_READONLY);
+    let rounded = (base, size);
+    assert!(unsafe { native(process, &raw mut base, &raw mut size, PAGE_READWRITE, &raw mut previous) } >= 0);
+    base = at.wrapping_byte_add(17);
+    size = 1;
+    errors.restore(api);
+    assert_eq!(protect(process, &raw mut base, &raw mut size, PAGE_READONLY, &raw mut previous), status);
+    assert_eq!(ThreadErrors::capture(api), expected);
+    assert_eq!((base, size), rounded);
+    assert_eq!(previous, PAGE_READWRITE);
+    assert_eq!(query(at as usize).unwrap().Protect, PAGE_READONLY);
+    assert_eq!(query(at as usize+4096).unwrap().Protect, PAGE_READWRITE);
+    assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
 }
 
 #[test]

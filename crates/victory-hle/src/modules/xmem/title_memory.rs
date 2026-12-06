@@ -526,6 +526,7 @@ pub(super) fn native_exports() -> [crate::HleExport; 3] {
 
 mod nt;
 pub(super) use nt::exports as nt_exports;
+pub(super) use nt::protection_export as nt_protection_export;
 
 /// A tracked subtotal, not an assertion that all title allocations or
 /// bandwidth classes have been identified. Keep the host process and

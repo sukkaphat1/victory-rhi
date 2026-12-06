@@ -2811,6 +2811,23 @@ impl Staging {
         Some(crate::watch::PrivateSourceRead::new(self.memory as usize, self.read)?.into_producer())
     }
 
+    /// Only the actual requested canonical source blocks must be
+    /// immutable, including the complete packed tail and every slice.
+    /// Do not demand committed backing for omitted nonresident mips.
+    pub(crate) fn readonly_source(&self, requested: u32) -> Option<crate::watch::ReadOnlySource> {
+        let judgement = self.judgement();
+        let mut ranges = Vec::new();
+        ahead::visit_private_blocks(&self.layout, requested, judgement, |_, range| {
+            if range.end > self.read { return None; }
+            ranges.try_reserve(1).ok()?;
+            ranges.push((self.memory as usize).checked_add(range.start)?
+                ..(self.memory as usize).checked_add(range.end)?);
+            Some(())
+        })?;
+        let proof = crate::watch::ReadOnlySource::new(ranges)?;
+        (self.judgement() == judgement).then_some(proof)
+    }
+
     /// A committed replacement uses the ordinary strict snapshot's raw
     /// digest as well as the sparse canonical digest. Both must be made
     /// from the *same* full read, not two independent reads of guest data.

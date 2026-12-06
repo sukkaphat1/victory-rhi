@@ -438,7 +438,7 @@ pub(super) fn private_source_levels(layout: &victory_formats::texture::Layout, r
 /// Shared geometry for full snapshot proof and selected-range
 /// revalidation. A tail read covers the entire source packing block,
 /// even if the native view only needs one mip in it.
-fn visit_private_blocks(layout: &victory_formats::texture::Layout,
+pub(super) fn visit_private_blocks(layout: &victory_formats::texture::Layout,
     requested: u32, [first, limit]: [u64; 2],
     mut visit: impl FnMut(u32, std::ops::Range<usize>) -> Option<()>)
     -> Option<()> {

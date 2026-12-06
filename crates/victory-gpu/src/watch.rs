@@ -1132,6 +1132,7 @@ fn open_unlocked(block: usize) -> bool {
     if OPENING.swap_on(block) {
         return false;
     }
+    let _permission = crate::inplace::begin_source_protection_change(block * BLOCK, BLOCK);
     // (Looked at after the bit above is set: see `ALIASED`.)
     let others: Vec<usize> = if ALIASED.any(block, block + 1) {
         if !open_one_view() {
@@ -2236,6 +2237,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
     if g.rests(block, rest()) {
         return false;
     }
+    let _permission = crate::inplace::begin_source_protection_change(block * BLOCK, BLOCK);
     // Ahead of the protection.
     PROTECTED.set(block);
     let mut old = 0;
@@ -2267,6 +2269,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
 fn protect_here(g: &mut Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let set = |from: usize, to: usize| {
+        let _permission = crate::inplace::begin_source_protection_change(from * BLOCK, (to - from) * BLOCK);
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -2405,6 +2408,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
         PUBLISHED.clear(block);
     }
     for &block in blocks {
+        let _permission = crate::inplace::begin_source_protection_change(block * BLOCK, BLOCK);
         let mut old = 0;
         // SAFETY: a block we made read-only.
         unsafe {
@@ -2793,6 +2797,55 @@ pub(crate) enum CardDestination {
 }
 
 pub(crate) fn committed_private(at: usize, len: usize) -> bool {
+    private_protection(at, len, false)
+}
+
+/// A final source-read proof requires real read-only private pages.
+/// Merely having a watch note or a successful earlier digest is not
+/// sufficient. No protection is changed by this query.
+pub(crate) fn readonly_private(at: usize, len: usize) -> bool {
+    private_protection(at, len, true)
+}
+
+/// The exact selected canonical source ranges, checked before the
+/// digest and again under the mapping/producer lease at native issue.
+/// Protection itself is not changed here; writable or absent sources
+/// must take the existing ordinary fallback.
+pub(crate) struct ReadOnlySource {
+    epoch: u64,
+    ranges: Vec<std::ops::Range<usize>>,
+}
+
+impl ReadOnlySource {
+    pub(crate) fn new(mut ranges: Vec<std::ops::Range<usize>>) -> Option<Self> {
+        if ranges.is_empty() || ranges.len() > 1024 { return None; }
+        ranges.sort_unstable_by_key(|range| range.start);
+        let mut used = 0;
+        for i in 0..ranges.len() {
+            let range = ranges[i].clone();
+            if range.start == 0 || range.start >= range.end { return None; }
+            if used != 0 && range.start <= ranges[used - 1].end {
+                ranges[used - 1].end = ranges[used - 1].end.max(range.end);
+            } else {
+                ranges[used] = range;
+                used += 1;
+            }
+        }
+        ranges.truncate(used);
+        let epoch = changes();
+        let _reading = title_memory_reading_at_epoch(epoch)?;
+        let proof = Self { epoch, ranges };
+        proof.current().then_some(proof)
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        self.epoch == changes() && self.epoch.is_multiple_of(2)
+            && self.ranges.iter().all(|range| readonly_private(range.start, range.len()))
+            && self.epoch == changes()
+    }
+}
+
+fn private_protection(at: usize, len: usize, readonly: bool) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
     };
@@ -2803,6 +2856,7 @@ pub(crate) fn committed_private(at: usize, len: usize) -> bool {
         if unsafe { VirtualQuery(cursor as *const _, &mut info, size_of_val(&info)) }
             != size_of_val(&info) || info.State != MEM_COMMIT || info.Type != MEM_PRIVATE
             || !matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE)
+            || readonly && info.Protect != PAGE_READONLY
             || info.BaseAddress as usize > cursor
         {
             return false;
@@ -2917,6 +2971,94 @@ pub(crate) fn private_source_committed(at: usize, len: usize) -> bool {
 }
 
 #[test]
+fn cpu_b183_actual_guard_opening_invalidates_source_receipt() {
+    use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE};
+    let raw = unsafe { VirtualAlloc(std::ptr::null(), 2*BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!raw.is_null());
+    let at = raw as usize;
+    let block = at / BLOCK;
+    {
+        let mut g = guards();
+        protect_here(&mut g, block, block+2);
+    }
+    assert!(readonly_private(at, 2*BLOCK));
+    let a = crate::inplace::physical_source_read_receipt(at+16, 32).unwrap();
+    let b = crate::inplace::physical_source_read_receipt(at+BLOCK+16, 32).unwrap();
+    assert!(open_unlocked(block));
+    assert!(!a.current());
+    assert!(b.current());
+    assert!(!readonly_private(at, BLOCK));
+    {
+        let mut g = guards();
+        assert_eq!(open(&mut g, at+BLOCK, at+2*BLOCK), 1);
+    }
+    assert!(!b.current());
+    assert!(!readonly_private(at+BLOCK, BLOCK));
+    let free = title_memory_preparing_free(at, 0, MEM_RELEASE);
+    assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
+    drop(free);
+}
+
+#[test]
+fn cpu_b183_readonly_source_and_registered_protection_transition() {
+    use windows_sys::Win32::System::Memory::{
+        VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RESERVE, MEM_RELEASE,
+        PAGE_READONLY, PAGE_READWRITE,
+    };
+    const P: usize = 4096;
+    let raw = unsafe { VirtualAlloc(std::ptr::null(), 3*P, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!raw.is_null());
+    let at = raw as usize;
+    let mut old = 0;
+    for page in [0, 2] {
+        assert_ne!(unsafe { VirtualProtect(raw.wrapping_byte_add(page*P), P, PAGE_READONLY, &mut old) }, 0);
+    }
+    assert!(ReadOnlySource::new(vec![at..at+3*P]).is_none());
+    let selected = || vec![at+2*P..at+2*P+64, at+16..at+32, at+32..at+48];
+    let protected = ReadOnlySource::new(selected()).unwrap();
+    assert_eq!(protected.ranges, [at+16..at+48, at+2*P..at+2*P+64]);
+    let receipt = crate::inplace::physical_source_read_receipt(at+16, 32).unwrap();
+    // An unaligned protection call at a different byte of the same
+    // native page must invalidate the exact source, not just the byte.
+    let permission = crate::inplace::begin_source_protection_change(at+P-1, 1);
+    assert!(!receipt.current());
+    assert!(crate::inplace::physical_source_read_receipt(at+16, 32).is_none());
+    assert_ne!(unsafe { VirtualProtect(raw, P, PAGE_READWRITE, &mut old) }, 0);
+    assert!(!protected.current());
+    drop(permission);
+    {
+        let _permission = crate::inplace::begin_source_protection_change(at, P);
+        assert_ne!(unsafe { VirtualProtect(raw, P, PAGE_READONLY, &mut old) }, 0);
+    }
+    // Protection restored is not evidence that it stayed read-only.
+    assert!(protected.current());
+    assert!(!receipt.current());
+    let fresh = crate::inplace::physical_source_read_receipt(at+16, 32).unwrap();
+    let reading = title_memory_reading_now().unwrap();
+    let issue = crate::inplace::private_producer_issue([&fresh], &reading).unwrap();
+    assert!(protected.current());
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        let _permission = crate::inplace::begin_source_protection_change(at+128, 1);
+        let mut old = 0;
+        assert_ne!(unsafe { VirtualProtect(at as *const _, P, PAGE_READWRITE, &mut old) }, 0);
+        opened_tx.send(()).unwrap();
+    });
+    started_rx.recv().unwrap();
+    assert!(opened_rx.try_recv().is_err());
+    assert!(protected.current());
+    drop(issue);
+    drop(reading);
+    opened_rx.recv().unwrap();
+    worker.join().unwrap();
+    assert!(!fresh.current());
+    assert!(!protected.current());
+    assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
+}
+
+#[test]
 fn cpu_b182_existing_capture_requires_registered_native_backing() {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Memory::{
@@ -2943,6 +3085,10 @@ fn cpu_b182_existing_capture_requires_registered_native_backing() {
     }
     crate::inplace::title_memory_section(handle as usize, P as u64, true);
     crate::inplace::title_memory_view(at, P, handle as usize, 0);
+    assert!(crate::inplace::capture_section_matches(at+16, 64, handle as usize, 16));
+    assert!(!crate::inplace::capture_section_matches(at+16, 64, handle as usize, 0));
+    assert!(!crate::inplace::capture_section_matches(at+P-16, 64, handle as usize, (P-16) as u64));
+    assert!(!crate::inplace::capture_section_matches(at+16, 64, handle as usize+1, 16));
     {
         let reading = title_memory_reading_now().unwrap();
         let receipt = crate::inplace::physical_source_read_receipt(at, 64).unwrap();

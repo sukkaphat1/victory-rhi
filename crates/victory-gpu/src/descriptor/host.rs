@@ -195,19 +195,27 @@ impl TextureDescriptorPin {
     }
 
     fn read_source_union(&self, requested: u32) -> Option<crate::tiles::PrivateReadUnion> {
+        let guard = self.pin_source_union(requested)?;
+        self.source_union_current(&guard).then_some(guard)
+    }
+
+    fn pin_source_union(&self, requested: u32) -> Option<crate::tiles::PrivateReadUnion> {
         let tiled = self.copy.tiled.as_ref()?;
         if !self.native_read_ready() { return None; }
         // Pin the entire mapped physical union across the source check.
         // Only the exact requested groups (expanded for native packed
         // siblings) need fresh source bytes. No new native read is
         // admitted while a mapping/alias/restore occurrence is pending.
-        let guard = tiled.pin_private_read_union(&self.copy.texture, requested)?;
+        tiled.pin_private_read_union(&self.copy.texture, requested)
+    }
+
+    fn source_union_current(&self, guard: &crate::tiles::PrivateReadUnion) -> bool {
         let current = if self.single_native {
             crate::resource::single_native_source_current(self.resource(), &self.copy, guard.source_mask())
         } else {
             crate::resource::sparse_source_current(self.resource(), &self.copy, guard.source_mask())
         };
-        (current && self.native_read_ready() && guard.current(&self.copy.texture)).then_some(guard)
+        current && self.native_read_ready() && guard.current(&self.copy.texture)
     }
 
     /// One validation for the union of exact pinned ranges of a single
@@ -218,6 +226,10 @@ impl TextureDescriptorPin {
     }
 
     fn source_group_union(pins: &[std::sync::Arc<Self>]) -> Option<crate::tiles::PrivateReadUnion> {
+        pins.first()?.read_source_union(Self::source_group_requested(pins)?)
+    }
+
+    fn source_group_requested(pins: &[std::sync::Arc<Self>]) -> Option<u32> {
         let first = pins.first()?;
         let mut requested = 0;
         for pin in pins {
@@ -226,7 +238,7 @@ impl TextureDescriptorPin {
                 || !pin.exact_read_lease() { return None; }
             requested |= pin.requested;
         }
-        first.read_source_union(requested)
+        Some(requested)
     }
 
     /// Final static-reader validation returns its actual physical owner.
@@ -241,8 +253,12 @@ impl TextureDescriptorPin {
         let stamp = ReadSourceStamp::observe(&first.copy, paired.as_deref());
         if !stamp.epoch.is_multiple_of(2) { return None; }
         let producer = first.copy.sparse_source.as_ref()?.producer_receipt()?;
-        let union = Self::source_group_union(&pins)?;
-        let group = PrivateReadGroup { pins, union, paired, stamp, alias_receipt, producer };
+        let union = first.pin_source_union(Self::source_group_requested(&pins)?)?;
+        let protection = first.copy.sparse_source.as_ref()?.readonly_source(union.source_mask())?;
+        // Protection is observed before the digest; the earlier producer
+        // receipt detects even transient known writable transitions.
+        if !first.source_union_current(&union) { return None; }
+        let group = PrivateReadGroup { pins, union, paired, stamp, alias_receipt, producer, protection };
         group.current().then_some(group)
     }
 
@@ -295,9 +311,11 @@ pub(crate) struct PrivateReadGroup {
     stamp: ReadSourceStamp,
     alias_receipt: crate::resource::alias_ownership::SpanReceipt,
     producer: crate::inplace::PhysicalSourceReadReceipt,
+    protection: crate::watch::ReadOnlySource,
 }
 
-/// This receipt excludes registered remaps, not unsynchronized CPU stores.
+/// This receipt excludes registered remaps; the separate producer and
+/// protection receipts qualify the selected source bytes.
 /// Keep the exact paired identity and both write-invalidation generations
 /// instead of trusting a still-mapped sparse allocation alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -336,6 +354,7 @@ impl PrivateReadGroup {
         let first = &self.pins[0];
         self.unchanged()
             && self.producer.current()
+            && self.protection.current()
             && crate::resource::private_read_identity_current(first.resource(), &first.copy, self.paired.as_ref())
             && crate::resource::private_span_current(first.resource(), self.alias_receipt)
             && self.union.current(&first.copy.texture)
@@ -531,6 +550,9 @@ impl PrivateSubmissionReads {
         if !section_current() { return None; }
         let producer = crate::inplace::private_producer_issue(
             owner.groups.iter().map(|group| &group.producer), &reading)?;
+        // Under the producer leaf lease, no registered protection
+        // transition can open these exact private source pages.
+        if owner.groups.iter().any(|group| !group.protection.current()) { return None; }
         let alias = crate::resource::alias_ownership::issue_for_receipts(
             owner.groups.iter().map(|group| group.alias_receipt))?;
         // Only atomics here: no resource registry/tile locks beneath the

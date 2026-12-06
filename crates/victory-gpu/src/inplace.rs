@@ -474,9 +474,21 @@ pub(crate) fn capture_native_backing(at: usize, len: usize, mapped: bool) -> boo
     })
 }
 
+/// The HLE has retained the actual section/window owner. Match its
+/// exact offset against the generation-qualified GPU view registry
+/// before reading through that alternate VA. A bare "copied" flag
+/// cannot prove that the source receipt covered these physical bytes.
+pub fn capture_section_matches(at: usize, len: usize, handle: usize, offset: u64) -> bool {
+    let Ok(v) = VIEWS.try_read() else { return false; };
+    let Some(generation) = registered_generation(&v, handle) else { return false; };
+    let Some(expected) = SectionBytes::with_identity(SectionIdentity { handle, generation }, offset, len as u64) else { return false; };
+    capture_section_spans(&v, at, len).is_some_and(|spans| spans.as_slice() == [expected])
+}
+
 #[path = "inplace_writers.rs"]
 mod writers;
-pub use writers::{begin_physical_section_write, PhysicalSectionWrite};
+pub use writers::{begin_physical_section_write, begin_source_protection_change,
+    begin_unknown_source_protection_change, source_protection_tracking, PhysicalSectionWrite};
 pub(crate) use writers::{begin_virtual_write, begin_unknown_write, physical_source_read_receipt,
     PhysicalSourceReadReceipt, private_producer_issue, PrivateProducerIssue};
 

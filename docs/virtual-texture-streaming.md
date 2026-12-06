@@ -901,3 +901,29 @@ without making soft pages real merely to speculate. If backing or
 producer proof is unavailable, the replacement is refused and the
 existing live ordinary copy remains. These are snapshot optimizations,
 not permission to expose shared physical sources as sparse SRVs.
+
+B183 closes the registered CPU protection-transition gap in the final
+static private-reader proof. The exact selected canonical source ranges
+(all slices and complete console-packed blocks) must be real committed
+MEM_PRIVATE/PAGE_READONLY before the fresh digest and still so under the
+mapping and producer leases at native issue. Omitted mip pages need not
+be committed. Adjacent ranges are coalesced; no protection is imposed
+by capture. Guard opening, re-protection and restoration, title
+VirtualProtect/VirtualProtectEx, and the available NtProtectVirtualMemory
+import register before native protection mutation. Byte ranges expand
+to native pages; NT in/out slots are conservatively unknown rather than
+probed and assumed immutable. Existing producer history catches a
+transient writable transition even if the page is read-only again.
+The actual native protection arguments, results and error state are
+preserved; no general view or guard lock is added to native issue.
+Ordinary soft capture also matches the HLE-retained section handle and
+exact byte offset against current generation-qualified GPU view metadata
+before copying from its alternate window VA.
+
+The pinned Hydra implementation's explicit graphics-read-only flags
+are GPU access hints, not evidence of CPU PAGE_READONLY; its separate
+shader write clipping mechanism is not imported as a CPU immutability
+proof. The remaining untracked native allocation/protection paths,
+direct syscalls, physical aliases and arbitrary writable CPU sources
+are still outside this contract. Known permission transitions alone
+cannot justify opening the sparse admission gates.
