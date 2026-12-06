@@ -1729,3 +1729,59 @@ No idle-reset epoch is introduced: native resets and the alternate
 native release caller remain outside this replacement. Arbitrary
 all-busy outer-lock progress and physical parity remain unproved;
 strict pressure admission stays disabled.
+
+### B170: populated-section parked packet producer
+
+The native graphics and compute packet constructors request 0x7c
+through the same slow allocator as the root constructors, then
+consume 0x78 and append the packet and pending chains. The native
+blocked direct and blocked wrap branches register the original
+waiter bit with a 128-bit CAS and call the original semaphore wait
+wrapper with the arena handle and count one. Their wait return
+does not itself establish that there is space.
+
+The existing checked graphics and compute packet producers can
+optionally replace this blocking reservation under the independent
+default-off `RING_ARENA_PACKET_PARK` switch. The switch requires
+an installed producer and the original producer, root, seal,
+retirement, slow allocator and wait/release-wrapper fingerprints.
+The existing B168 direct and immediate-wrap path is unchanged.
+Before attempting to park, the replacement requires the exact
+recording context and unsealed root, mapped circular backing,
+valid native semaphore, and bounded connected/disjoint main and
+deferred packet chains. The prospective reservation must fit at
+the current zero header's frontier after all older sections retire.
+This excludes cases where the populated section itself has
+exhausted its arena or would require an idle reset.
+
+The replacement registers only the existing waiter bit while
+preserving the head, count and all other tag bits. A failed CAS
+reloads the observed frontier and rechecks strict reservation room
+without waiting. Each successful registration invokes the native
+wait wrapper once. On every return it verifies the same owner,
+arena and writer fields, unpublished root, append and deferred
+chain fields, and pending heads before rechecking the coherent
+tagged frontier. A no-progress return can register the still-set
+waiter again, as in the original allocator. Only real head
+retirement can consume that bit and wake the writer. No extra
+lock, forced close, synthetic wake, scheduler credit or original
+constructor replay after registration is introduced.
+
+When the frontier admits the reservation, the existing packet
+construction consumes exactly 0x78 and leaves the four-byte
+seal suffix intact. Native blocking/reset fallback is retained
+before registration for unsupported inputs or sections that
+cannot fit the reservation without reset. Exact CPU regressions
+exercise both recording layouts, two real head wakes with strict
+direct-room equality after the first, a nonhead tag race and
+no-progress return followed by a wrapped append preserving both
+chains, and a failed park CAS overtaken by actual retirement.
+Invalid owner, existing waiter, overlapping or malformed chains,
+and self-exhausted sections are refused before mutation.
+
+This extends the real producer/consumer reservation dependency
+to admitted populated sections, without changing the original
+idle-reset/reuse epoch. It does not prove progress for arbitrary
+outer-lock or all-busy scheduling, nor solve the delayed nonhead
+release race across native reset. Strict pressure admission and
+hardware validation remain unchanged.

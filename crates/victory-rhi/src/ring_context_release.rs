@@ -12,6 +12,7 @@ use super::{
     tracker_close::{read, writable},
 };
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed}};
+use crate::ring_arena_tagged::{Tagged, WAITER, cas, snapshot};
 
 #[path = "ring_arena_lifecycle.rs"]
 mod arena_lifecycle;
@@ -52,6 +53,7 @@ impl Path {
 /// headers, stopping at the first unreleased header (zero for this
 /// still-recording section). The recording thread exclusively owns
 /// start/cursor/sequence and the unpublished root until the seal.
+#[derive(Clone, Copy)]
 struct Section {
     base: usize,
     cap: usize,
@@ -208,6 +210,11 @@ fn sideband_ready(list: usize, path: Path, open: bool) -> Option<Option<usize>> 
     let root = read::<usize>(list.checked_sub(path.packet())?)?;
     let section = Section::read(arena)?;
     section.sideband()?;
+    audit_packet_chains(list, path, open, &section, root)
+}
+
+fn audit_packet_chains(list: usize, path: Path, open: bool, section: &Section, root: usize) -> Option<Option<usize>> {
+    let arena = list.checked_sub(path.arena())?;
     if !writable(arena, path.arena() + 0x88) { return None; }
     if matches!(path, Path::Graphics) {
         list.checked_add(0x352c8)?;
@@ -261,6 +268,104 @@ fn sideband_ready(list: usize, path: Path, open: bool) -> Option<Option<usize>> 
     extents.sort_unstable();
     if extents.windows(2).any(|w| w[0] + 0x78 > w[1]) { return None; }
     Some(last)
+}
+
+/// The original packet constructors can block on the arena's oldest
+/// sealed section. Unlike the empty-root constructor, the current
+/// unsealed section contains live packets and must never be reset.
+/// Prove it can fit the reservation when all older sections retire,
+/// then perform only the original wait-registration protocol.
+pub(super) fn packet_park_reservation(list: usize, graphics: bool,
+    mut before_cas: impl FnMut(usize), mut wait: impl FnMut(usize))
+    -> Option<(usize, usize, u32)> {
+    let path = if graphics { Path::Graphics } else { Path::Compute };
+    let arena = list.checked_sub(path.arena())?;
+    let ctx = list.checked_sub(path.offset())?;
+    if !std::is_x86_feature_detected!("cmpxchg16b") || arena & 15 != 0
+        || read::<u8>(ctx.checked_add(0xc)?)? != 1
+        || !writable(arena, path.arena() + 0x88) { return None; }
+    let s = Section::read(arena)?;
+    if (s.base | s.start | s.cursor | s.frontier | s.cap) & 3 != 0
+        || !writable(s.base, s.cap) { return None; }
+    let sequence = read::<u32>(arena + 0x14)?;
+    let root = read::<usize>(arena + 0x40)?;
+    let direct = s.base.checked_add(s.start)?.checked_add(4)?.checked_add(7)? & !7;
+    let expected = if direct.checked_sub(s.base)?.checked_add(0x74)? <= s.cap {
+        direct
+    } else { s.base.checked_add(7)? & !7 };
+    if root != expected { return None; }
+    // A parked producer may retain a deferred chain too. Audit both
+    // connected, nonoverlapping chains before publishing the waiter.
+    audit_packet_chains(list, path, true, &s, root)?;
+    let tail = read::<usize>(list + 0x58)?;
+    let handle = read::<usize>(arena + 0x30)?;
+    if handle == 0 || handle == usize::MAX { return None; }
+    // With the frontier at the active zero header, this must still be
+    // a normal direct or wrap reservation. A section that has consumed
+    // too much of its own arena cannot make progress by waiting for
+    // older sections. Never enter native reset with this live root.
+    Section { frontier: s.start, ..s }.sideband()?;
+    let owner = read::<[u32; 4]>(arena + 8)?;
+    if owner != [s.cap as u32, s.start as u32, s.cursor as u32, sequence] { return None; }
+    let links = read::<[usize; 6]>(list + 0x58)?;
+    let extra = if graphics { Some(read::<[usize; 2]>(list + 0x352b8)?) } else { None };
+    let cell = arena + 0x20;
+    let mut state = snapshot(cell);
+    let mut registered = false;
+    loop {
+        if !registered && state.tag & WAITER != 0 { return None; }
+        let classify = |state: Tagged| -> Option<Option<usize>> {
+            let frontier = state.head as u32 as usize;
+            let age = sequence.wrapping_sub((state.head >> 32) as u32) as i32;
+            if frontier & 3 != 0 || frontier.checked_add(4)? > s.cap || age < 0
+                || ((age == 0) != (frontier == s.start))
+                || (frontier != s.start && s.distance(frontier) <= s.distance(s.cursor))
+                || (age as usize).checked_mul(4)? > if s.start >= frontier {
+                    s.start - frontier
+                } else { s.cap - frontier + s.start }
+            { return None; }
+            Some(Section { frontier, ..s }.sideband())
+        };
+        match classify(state) {
+            Some(Some(at)) => {
+                if state.tag & WAITER != 0 {
+                    if registered { std::process::abort(); }
+                    return None;
+                }
+                let cursor = (at - s.base + 0x78) as u32;
+                return Some((at, tail, cursor));
+            }
+            Some(None) => {
+                before_cas(cell);
+                let observed = cas(cell, state, state.parked());
+                if observed != state {
+                    state = observed;
+                    continue;
+                }
+                registered = true;
+                wait(handle);
+                // This is the original recording writer's context.
+                // Waiting does not hand its unpublished chains to
+                // anyone. Confirm that lifetime before any append.
+                if read::<u8>(ctx + 0xc) != Some(1)
+                    || read::<usize>(arena) != Some(s.base)
+                    || read::<[u32; 4]>(arena + 8) != Some(owner)
+                    || read::<usize>(arena + 0x30) != Some(handle)
+                    || read::<usize>(arena + 0x40) != Some(root)
+                    || read::<u32>(s.base + s.start) != Some(0)
+                    || read::<[usize; 2]>(root) != Some([arena, 0])
+                    || read::<[usize; 6]>(list + 0x58) != Some(links)
+                    || read::<usize>(tail) != Some(0)
+                    || extra.is_some_and(|v| read::<[usize; 2]>(list + 0x352b8) != Some(v))
+                { std::process::abort(); }
+                state = snapshot(cell);
+            }
+            None => {
+                if registered { std::process::abort(); }
+                return None;
+            }
+        }
+    }
 }
 
 /// The original Close derives its current packet from the tail minus
