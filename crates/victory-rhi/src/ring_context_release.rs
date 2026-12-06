@@ -21,6 +21,9 @@ mod arena_lifecycle;
 pub(super) fn install_arena_lifecycle(base: usize, size: usize) {
     arena_lifecycle::install(base, size);
 }
+pub(super) fn install_arena_reset(base: usize, size: usize) {
+    arena_lifecycle::install_reset(base, size);
+}
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static GRAPHICS: Shadow = Shadow::new("RING_CONTEXT_RELEASE_G", ShadowSite {

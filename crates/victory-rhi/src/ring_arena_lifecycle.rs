@@ -26,12 +26,101 @@ static SEAL: Shadow = Shadow::new("RING_ARENA_SEAL", ShadowSite {
         expected: &[0x8b, 0x41, 0x0c, 0x8b, 0x51, 0x08] },
     insns: &[&[0x8b, 0x41, 0x0c], &[0x8b, 0x51, 0x08]], jump: Jump::Near5,
 });
+// The original generic slow allocator, not a second root constructor.
+static RESET: Shadow = Shadow::new("RING_ARENA_IDLE_RESET", ShadowSite {
+    site: Site { name: "RING_ARENA_IDLE_RESET", rva: 0xa370,
+        expected: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55] },
+    insns: &[&[0x41, 0x57], &[0x41, 0x56], &[0x41, 0x55]], jump: Jump::Near5,
+});
 
 fn dword(at: usize, value: u32) {
     unsafe { (at as *mut u32).write_unaligned(value) }
 }
 
 fn align8(at: usize) -> Option<usize> { Some(at.checked_add(7)? & !7) }
+
+/// The generic native slow entry owns its writer cursor continuously.
+/// Admit only the original tail-exhausted, prefix-too-small idle reset
+/// branch, with the stronger proof that no active bytes are discarded.
+/// The shared B171 retirement leaf is a required live prerequisite:
+/// after the final head publication, no previous-epoch consumer may
+/// still mark or CAS this arena. The writer never takes a release stripe.
+fn idle_reset(arena: usize, request: u32,
+    before_cas: impl FnOnce(usize)) -> Option<usize> {
+    if !std::is_x86_feature_detected!("cmpxchg16b") || arena & 15 != 0
+        || request == 0 || request & 3 != 0 || !writable(arena, 0x38) { return None; }
+    let base = read::<usize>(arena)?;
+    let [cap, start, cursor, sequence] = read::<[u32; 4]>(arena + 8)?;
+    let (cap, start, cursor, request) = (cap as usize, start as usize, cursor as usize, request as usize);
+    if base == 0 || cap >= 0x80000000 || (base | cap | start) & 3 != 0
+        || start.checked_add(4)? != cursor || cursor > cap
+        || read::<u32>(base.checked_add(start)?)? != 0 { return None; }
+    let handle = read::<usize>(arena + 0x30)?;
+    if handle == 0 || handle == usize::MAX { return None; }
+    let end = base.checked_add(cap)?;
+    let direct = align8(base.checked_add(cursor)?)?;
+    let prefix = align8(base)?;
+    let fresh = align8(base.checked_add(4)?)?;
+    // Exact native branch selection. Equality is insufficient prefix
+    // room; a direct reservation ending at capacity is still allowed.
+    if direct.checked_add(request)? <= end
+        || prefix.checked_sub(base)?.checked_add(request)? < start
+        || fresh.checked_add(request)? > end
+        || !writable(base, 4) || !writable(fresh, request) { return None; }
+    let cell = arena + 0x20;
+    let state = snapshot(cell);
+    if state.head != ((u64::from(sequence) << 32) | start as u64) || state.tag & WAITER != 0 {
+        return None;
+    }
+    let reset = Tagged { head: 0, tag: 0 };
+    before_cas(cell);
+    // No metadata is changed on a lost CAS. All fallback arguments
+    // remain intact, and the native allocator owns any subsequent wait.
+    if cas(cell, state, reset) != state { return None; }
+    // Native reset publishes start=0, cursor=4, zero sentinel, seq=0
+    // and finally the full slow reservation cursor. The caller, not
+    // this generic leaf, consumes the reservation or writes its packet.
+    dword(arena + 0xc, 0);
+    dword(arena + 0x10, 4);
+    unsafe { (&*(base as *const AtomicU32)).store(0, Release); }
+    dword(arena + 0x14, 0);
+    dword(arena + 0x10, (fresh - base + request) as u32);
+    Some(fresh)
+}
+
+fn reset_or_original(arena: usize, request: u32, before_cas: impl FnOnce(usize),
+    original: impl FnOnce(usize, u32) -> usize) -> (usize, bool) {
+    match idle_reset(arena, request, before_cas) {
+        Some(at) => (at, true),
+        None => (original(arena, request), false),
+    }
+}
+
+extern "win64" fn reset_live(arena: usize, request: u32) -> usize {
+    RESET.stats.calls.fetch_add(1, Relaxed);
+    let (at, replaced) = reset_or_original(arena, request, |_| {}, |a, n| {
+        let original: extern "win64" fn(usize, u32) -> usize =
+            unsafe { std::mem::transmute(RESET.original()) };
+        original(a, n)
+    });
+    if replaced { RESET.stats.matches.fetch_add(1, Relaxed); }
+    else { RESET.stats.skip(); }
+    at
+}
+
+// Install after the B171 shared release hook and all existing consumers
+// of the original slow leaf fingerprint. A failed/disabled B171 hook
+// must leave this reset path completely native.
+pub(super) fn install_reset(base: usize, size: usize) {
+    if Mode::of(RESET.name) != Mode::On
+        || !crate::tracker_dispatch::shared_arena_retire_installed()
+        || !std::is_x86_feature_detected!("cmpxchg16b")
+        || base == 0 || base.checked_add(size).is_none()
+        || RESET.site.site.rva + 0x261 > size { return; }
+    let bytes = unsafe { std::slice::from_raw_parts((base + 0xa370) as *const u8, 0x261) };
+    if crate::ring_outer::fingerprint(bytes) != 0xd735d27e8d4bf99d { return; }
+    let _ = shadow::install_replacement(base, size, &RESET, reset_live as *const () as usize);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RootReservation { Direct, NativeWrap, NativeReset }
@@ -358,7 +447,7 @@ pub(super) fn install(base: usize, size: usize) {
 
 #[cfg(feature = "diagnostics")]
 pub(super) fn summary() -> Option<String> {
-    let summary = [&ROOT_G, &ROOT_C, &SEAL].into_iter()
+    let summary = [&ROOT_G, &ROOT_C, &SEAL, &RESET].into_iter()
         .filter(|hook| hook.stats.installed.load(Relaxed))
         .map(|hook| format!("{}: replaced={} original={}", hook.name,
             hook.stats.matches.load(Relaxed), hook.stats.skipped.load(Relaxed)))
@@ -714,5 +803,151 @@ mod tests {
                 |_| panic!("unexpected wait"), |_, _| panic!("unexpected native slow")), None);
             assert_eq!(f.snap(), before, "case {case}");
         }
+    }
+
+    #[test]
+    fn b173_parked_root_reaches_real_idle_reset_and_retires_reused_epoch() {
+        for path in [Path::Graphics, Path::Compute] {
+            let f = Fixture::new(path, 0xe0, 0x70, 7, 0x90, 6);
+            let (_, token) = f.old_root(0x90, 6, 0xc0);
+            let arena = f.arena();
+            let base = f.base();
+            let mut waits = 0;
+            let mut wakes = 0;
+            let mut resets = 0;
+            let root = construct_parked_root(f.list(), path, |_| {}, |handle| {
+                waits += 1;
+                assert_eq!(handle, 0x1234);
+                assert_eq!(snapshot(f.cell()), Tagged { head: token, tag: WAITER | 0x123 });
+                assert!(crate::tracker_dispatch::serialized_retire_for_test(arena, token, |h| {
+                    wakes += 1;
+                    assert_eq!(h, handle);
+                }));
+            }, |a, n| {
+                resets += 1;
+                assert_eq!(snapshot(f.cell()), Tagged { head: (7u64 << 32) | 0x70, tag: 0x124 });
+                let (at, replaced) = reset_or_original(a, n, |_| {}, |_, _| panic!("native reset fallback"));
+                assert!(replaced);
+                assert_eq!(read::<[u32; 3]>(a + 0xc), Some([0, 0x7c, 0]));
+                assert_eq!(snapshot(f.cell()), Tagged { head: 0, tag: 0 });
+                at
+            }).unwrap();
+            assert_eq!((waits, wakes, resets), (1, 1, 1));
+            assert_eq!(root, base + 8);
+            f.check_root(root);
+            put(arena + 0x40, root);
+            let token = seal(arena).unwrap();
+            assert_eq!(token, 0);
+            put(root + 8, token as usize);
+            assert!(crate::tracker_dispatch::serialized_retire_for_test(arena, token,
+                |_| panic!("no new waiter")));
+            assert_eq!(snapshot(f.cell()), Tagged { head: (1u64 << 32) | 0x78, tag: 1 });
+            assert_eq!(read::<u32>(base), Some(0x8000_0078));
+        }
+    }
+
+    #[test]
+    fn b173_generic_idle_reset_during_final_release_wake_preserves_reservation_and_handle() {
+        let f = Fixture::new(Path::Graphics, 0x1000, 0x178, 4, 0x100, 3);
+        let (_, token) = f.old_root(0x100, 3, 0x78);
+        let a = f.arena();
+        let b = f.base();
+        put(a + 0x28, (WAITER | 0x123) as usize);
+        dword(b, 0x98765432);
+        dword(b + 4, 0x11223344);
+        dword(b + 8, 0x55667788);
+        dword(b + 0xf08, 0xaabbccdd);
+        let mut calls = 0;
+        assert!(crate::tracker_dispatch::serialized_retire_for_test(a, token, |h| {
+            // Release is still inside the B171 consumer stripe.
+            // Reset must not acquire that stripe or wait for it.
+            calls += 1;
+            assert_eq!(h, 0x1234);
+            assert_eq!(snapshot(f.cell()), Tagged { head: (4u64 << 32) | 0x178, tag: 0x124 });
+            let (at, replaced) = reset_or_original(a, 0xf00, |_| {}, |_, _| panic!("native fallback"));
+            assert_eq!((at, replaced), (b + 8, true));
+            assert_eq!(read::<[u32; 3]>(a + 0xc), Some([0, 0xf08, 0]));
+            assert_eq!(snapshot(f.cell()), Tagged { head: 0, tag: 0 });
+            assert_eq!(read::<usize>(a + 0x30), Some(h));
+        }));
+        assert_eq!(calls, 1);
+        // Generic allocation leaves all payload and unrelated arena
+        // fields untouched; the original caller initializes its data.
+        assert_eq!(read::<[u32; 3]>(b), Some([0, 0x11223344, 0x55667788]));
+        assert_eq!(read::<u32>(b + 0xf08), Some(0xaabbccdd));
+        assert_eq!(read::<u32>(b + 0x100), Some(0x80000078));
+        assert_eq!(read::<usize>(a + 0x40), Some(0x1234));
+        for insn in RESET.site.insns { assert!(crate::tramp::parse(insn).is_ok()); }
+    }
+
+    #[test]
+    fn b173_idle_reset_obeys_strict_prefix_equality_and_base_alignment() {
+        // Prefix exactly equals the requested extent, so it would
+        // overwrite the active header suffix boundary if admitted.
+        let f = Fixture::new(Path::Compute, 0xe0, 0x74, 7, 0x74, 7);
+        let a = f.arena();
+        let b = f.base();
+        put(a + 0x30, 0x1234);
+        assert_eq!(idle_reset(a, 0x74, |_| {}), Some(b + 8));
+        assert_eq!(read::<u32>(a + 0x10), Some(0x7c));
+
+        // The native alignment is absolute, not arena-relative.
+        let f = Fixture::new(Path::Compute, 0xe4, 0x78, 8, 0x78, 8);
+        let a = f.arena();
+        let b = f.base() + 4;
+        put(a, b);
+        dword(a + 8, 0xe0);
+        put(a + 0x30, 0x1234);
+        assert_eq!(idle_reset(a, 0x74, |_| {}), Some(b + 4));
+        assert_eq!(read::<u32>(a + 0x10), Some(0x78));
+    }
+
+    #[test]
+    fn b173_idle_reset_falls_back_before_mutation_and_on_lost_cas() {
+        for case in 0..10 {
+            let f = Fixture::new(Path::Graphics, 0xe0, 0x70, 7, 0x70, 7);
+            let a = f.arena();
+            put(a + 0x30, 0x1234);
+            let mut request = 0x74;
+            match case {
+                0 => dword(a + 8, 0x1000), // direct branch
+                1 => request = 0x6c, // prefix strictly fits
+                2 => put(a + 0x28, WAITER as usize | 0x123),
+                3 => put(a + 0x20, (6usize << 32) | 0x90),
+                4 => dword(a + 0x10, 0x78), // active payload
+                5 => dword(f.base() + 0x70, 0x78), // sealed header
+                6 => dword(a + 0x14, 8), // wrong generation
+                7 => request = 0xe0, // fresh reservation cannot fit
+                8 => put(a + 0x30, 0),
+                9 => request = 0,
+                _ => unreachable!(),
+            }
+            let before = f.snap();
+            let mut calls = 0;
+            assert_eq!(reset_or_original(a, request, |_| panic!("CAS"), |aa, nn| {
+                calls += 1;
+                assert_eq!((aa, nn), (a, request));
+                assert_eq!(f.snap(), before);
+                0x4567
+            }), (0x4567, false));
+            assert_eq!(calls, 1);
+            assert_eq!(f.snap(), before);
+        }
+        let f = Fixture::new(Path::Graphics, 0xe0, 0x70, 7, 0x70, 7);
+        let a = f.arena();
+        put(a + 0x30, 0x1234);
+        let writer = read::<[u32; 4]>(a + 8);
+        let mut calls = 0;
+        assert_eq!(reset_or_original(a, 0x74, |cell| {
+            let old = snapshot(cell);
+            assert_eq!(cas(cell, old, old.parked()), old);
+        }, |aa, nn| {
+            calls += 1;
+            assert_eq!((aa, nn), (a, 0x74));
+            assert_eq!(snapshot(f.cell()), Tagged { head: (7u64 << 32) | 0x70, tag: WAITER | 0x123 });
+            assert_eq!(read::<[u32; 4]>(a + 8), writer);
+            0x4567
+        }), (0x4567, false));
+        assert_eq!(calls, 1);
     }
 }

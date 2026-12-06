@@ -1847,3 +1847,53 @@ delayed release/reset race for the covered shared entry only;
 unverified interior/alternate entry paths, arena destruction
 lifetime, arbitrary outer-lock/all-busy scheduler progress and
 hardware parity are not established. No strict gate is enabled.
+
+### B173: checked generic arena idle-reset reservation
+
+The original generic slow arena allocator has two blocked branches.
+The tail-exhausted branch first checks whether an immediate prefix
+reservation ends strictly before the oldest header. If not, it can
+reset the arena when that header is the recording-side start and is
+zero. The native reset separately clears both tagged frontier words,
+sets the writer start/cursor to zero/four, clears the initial header,
+sets the sequence to zero, and restarts the aligned reservation.
+
+The independent default-off `RING_ARENA_IDLE_RESET` switch installs a
+guarded replacement at that actual generic slow entry, after all
+fingerprint consumers and only if the B171 shared consumer release
+leaf was successfully installed. The complete original allocator
+fingerprint and movable entry are checked. This is not a new root-only
+allocator: existing native callers and checked root constructors
+invoke the same generic ABI.
+
+Before mutation it proves the native idle-reset branch, requiring
+the writer's exact empty section (cursor equals start plus four),
+zero active header, coherent exact frontier/sequence, no registered
+waiter, valid semaphore, aligned bounded arena and fresh reservation.
+The original tail and prefix cases take precedence, including strict
+prefix equality, and absolute base alignment is preserved. It
+atomically clears both tagged words with the shared native 128-bit
+CAS, then publishes the original reset metadata and consumes exactly
+the requested reservation. A failed CAS or unsupported entry calls
+the original trampoline once with unchanged arguments and no partial
+reset. No packet payload, extra suffix, root field, semaphore, or
+credit is changed by the generic reservation.
+
+Under the B171 shared release contract, the last head publication
+excludes delayed previous-epoch mark/CAS operations. The recording
+writer neither acquires a consumer stripe nor waits for it: a final
+retirement can still be completing its original semaphore signal.
+The original slow trampoline retains all direct, wrap, blocking,
+and unadmitted cases, including a reset reached internally after an
+original wait. No speculative close, added scheduler wait or
+allocator credit is used.
+
+CPU regressions exercise actual B167 parked-root registration and
+B171 serialized retirement reaching this reset implementation, then
+constructing, sealing, and retiring a reused root in the new epoch;
+a generic large reservation while final release still holds its
+consumer stripe; strict prefix equality and absolute alignment; and
+byte-preserving fallback including a lost tagged CAS. Native title
+execution, arena destruction lifetime, arbitrary caller outer locks
+and all-busy scheduling remain unproved. Strict pressure admission
+and all other hard gates remain disabled.

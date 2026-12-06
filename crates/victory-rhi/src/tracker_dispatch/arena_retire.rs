@@ -216,6 +216,16 @@ pub(crate) fn retire_for_test(root: usize, arena: usize, token: u64,
     retire(root, arena, token, |_| {}, wake)
 }
 
+#[cfg(test)]
+pub(crate) fn serialized_retire_for_test(arena: usize, token: u64,
+    wake: impl FnOnce(usize)) -> bool {
+    serialized_release(arena, token, |_| {}, wake, |_, _| panic!("unexpected release fallback"))
+}
+
+pub(super) fn shared_leaf_installed() -> bool {
+    LEAF.stats.installed.load(Relaxed)
+}
+
 pub(super) fn configure(base: usize, size: usize) {
     if Mode::of("RING_ARENA_RETIRE") != Mode::On { return; }
     // Called after the normal dispatcher gate, before its entries

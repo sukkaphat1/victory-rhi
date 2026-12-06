@@ -13,8 +13,11 @@ mod arena_retire;
 pub(super) fn install_arena_retire_leaf(base: usize, size: usize) {
     arena_retire::install_leaf(base, size);
 }
+pub(super) fn shared_arena_retire_installed() -> bool {
+    arena_retire::shared_leaf_installed()
+}
 #[cfg(test)]
-pub(crate) use arena_retire::retire_for_test;
+pub(crate) use arena_retire::{retire_for_test, serialized_retire_for_test};
 
 const ENTRY: usize = 0x2a42d0;
 const RING: usize = 0x75e0e98;
