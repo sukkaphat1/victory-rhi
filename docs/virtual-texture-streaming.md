@@ -765,3 +765,26 @@ and exact registration locking at MapViewOfFile. No authoritative
 texture bytes are removed. CPU regressions exercise synthetic handle
 reuse, duplicate registration refusal, watcher alias separation,
 retained canonical lifetime admission and a real Windows section map.
+
+The B178 live restore source owner extends B176's positive COPY
+retirement into pending flights. A bounded weak registry and per-flight
+poll can release the exact exclusive staging allocation and split
+upload charge after successful predecessor/COPY completion even while
+the final DIRECT transition remains pending. The pool returns only that
+proven slice immediately, preserving the block reuse history; ordinary
+submission watermarks and age requirements remain unchanged. Source
+collection does not retain retired flights or release the destination,
+mapping permit, final receipt or command ownership. Saturation falls
+back to the flight's own polling; direct-only transfers still require
+full-fence retirement.
+
+Hydra's `alias_rt.rs` was also inspected at the same pinned revision:
+`OwnerTable` and heap chunk lookup are keyed by numeric section handle,
+`section_gone` removes the table/chunks, and `try_create` maps reserved
+textures onto Tier-2 heaps from title physical pages. A handle-only
+owner table and logical section closure cannot replace our retained
+native-generation, exact COPY/DIRECT receipt and memory-budget
+contracts. Keep this technique unmerged until physical aliases,
+per-resource usage/barriers and lifetime-accounted heap retirement
+are jointly proven. Its source is GPL-3.0-or-later; no measured savings
+or compatible render-target admission are inferred from source review.
