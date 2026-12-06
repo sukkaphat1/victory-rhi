@@ -1057,12 +1057,63 @@ fn prepare_stream_runs() -> usize {
     if *ON { STREAM_PREPARE_RUNS } else { 1 }
 }
 
+/// Exact byte extents of already-resolved section runs, including the
+/// partial first and last pages. Invalid geometry must conservatively
+/// report an unknown write, not leave an untracked suffix.
+fn physical_write_ranges(runs: &[(Slice, usize)], within: usize, len: usize) -> impl Iterator<Item = (usize, u64, u64)> + '_ {
+    let mut runs = runs.iter();
+    let (mut within, mut left) = (within, len);
+    let mut finished = len == 0;
+    std::iter::from_fn(move || {
+        if finished {
+            return None;
+        }
+        let next = runs.next();
+        if left == 0 && next.is_none() {
+            finished = true;
+            return None;
+        }
+        let extent = (|| {
+            let (slice, n) = next?;
+            let handle = slice.section.handle as usize;
+            if handle == 0 || slice.section.handle == INVALID_HANDLE_VALUE
+                || left == 0 || within >= PAGE || *n == 0
+                || slice.index.checked_add(*n)? > slice.section.pages
+            {
+                return None;
+            }
+            let capacity = n.checked_mul(PAGE)?.checked_sub(within)?;
+            let bytes = left.min(capacity);
+            if within.checked_add(bytes)?.div_ceil(PAGE) != *n {
+                return None;
+            }
+            let offset = u64::try_from(slice.index.checked_mul(PAGE)?.checked_add(within)?).ok()?;
+            let length = u64::try_from(bytes).ok()?;
+            offset.checked_add(length)?;
+            left -= bytes;
+            within = 0;
+            Some((handle, offset, length))
+        })();
+        match extent {
+            Some(range) => Some(range),
+            None => {
+                finished = true;
+                Some((0, 0, 0))
+            }
+        }
+    })
+}
+
 /// The section references and indices resolved before the physical write.
 /// Page numbers are names, not lifetime owners: freeing them does not
 /// unmap existing aliases. The sections stay alive through the write and
 /// its notification, with no lock held over decoding or GPU notifications.
 #[derive(Clone)]
 pub(crate) struct WriteTarget {
+    // The original capacity stays registered through clones, shorter
+    // decoded prefixes, partial failures, retries, windows and notices.
+    // Drop our registration before releasing our section references.
+    physical_write: Option<Arc<victory_gpu::PhysicalSectionWrite>>,
     runs: Vec<(Slice, usize)>,
     within: usize,
     len: usize,
@@ -1070,7 +1121,11 @@ pub(crate) struct WriteTarget {
 
 impl WriteTarget {
     pub(crate) fn new(pages: &[usize], offset: usize, len: usize) -> Option<Self> {
-        Some(Self { runs: runs(pages, offset, len)?, within: offset % PAGE, len })
+        let runs = runs(pages, offset, len)?;
+        let within = offset % PAGE;
+        let guard = victory_gpu::begin_physical_section_write(physical_write_ranges(&runs, within, len));
+        let physical_write = guard.active().then(|| Arc::new(guard));
+        Some(Self { physical_write, runs, within, len })
     }
 
     /// Decode may produce fewer bytes than the destination's capacity.
@@ -1090,7 +1145,7 @@ impl WriteTarget {
             runs.push((slice.clone(), take));
             left -= take;
         }
-        (left == 0).then_some(Self { runs, within: self.within, len })
+        (left == 0).then_some(Self { physical_write: self.physical_write.clone(), runs, within: self.within, len })
     }
 
     pub(crate) fn write_bytes(&self, data: &[u8]) -> Option<()> {
@@ -4552,6 +4607,74 @@ mod tests {
     #[test]
     fn streaming_write_identity_survives_free_scattered() {
         check_write_identity(true);
+    }
+
+    #[test]
+    fn cpu_b180_physical_write_ranges_cover_exact_captured_runs() {
+        let a = allocate(4);
+        let b = allocate(2);
+        let order = [a[0], a[1], a[2], b[1], a[3]];
+        let target = WriteTarget::new(&order, PAGE + 9, 3 * PAGE + 17).unwrap();
+        let handle_a = target.runs[0].0.section.handle as usize;
+        let handle_b = target.runs[1].0.section.handle as usize;
+        assert_ne!(handle_a, handle_b);
+        let ranges = |t: &WriteTarget| physical_write_ranges(&t.runs, t.within, t.len).collect::<Vec<_>>();
+        assert_eq!(ranges(&target), [
+            (handle_a, (PAGE + 9) as u64, (2 * PAGE - 9) as u64),
+            (handle_b, PAGE as u64, PAGE as u64),
+            (handle_a, (3 * PAGE) as u64, 26),
+        ]);
+        assert_eq!(ranges(&target.prefix(1).unwrap()), [(handle_a, (PAGE + 9) as u64, 1)]);
+        assert_eq!(ranges(&target.prefix(0).unwrap()), []);
+        assert!(target.prefix(target.len + 1).is_none());
+        // Missing, overlong or invalid runs must not silently omit a write.
+        assert_eq!(physical_write_ranges(&[], 0, 1).collect::<Vec<_>>(), [(0, 0, 0)]);
+        assert_eq!(physical_write_ranges(&target.runs, PAGE, 1).collect::<Vec<_>>(), [(0, 0, 0)]);
+        assert_eq!(physical_write_ranges(&target.runs[..1], 9, target.len).collect::<Vec<_>>(), [
+            (handle_a, (PAGE + 9) as u64, (2 * PAGE - 9) as u64),
+            (0, 0, 0),
+        ]);
+        assert_eq!(physical_write_ranges(&target.runs, 9, 1).collect::<Vec<_>>(), [(0, 0, 0)]);
+        let invalid = [(target.runs[0].0.clone(), usize::MAX)];
+        assert_eq!(physical_write_ranges(&invalid, 0, 1).collect::<Vec<_>>(), [(0, 0, 0)]);
+        // Geometry is independent of page IDs after resolution.
+        assert_eq!(XMemFreePhysicalPages(a.len(), a.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(b.len(), b.as_ptr()), 1);
+        assert_eq!(ranges(&target)[2], (handle_a, (3 * PAGE) as u64, 26));
+    }
+
+    #[test]
+    fn cpu_b180_physical_write_guard_shared_by_prefix_clone_and_window() {
+        let pages = allocate(2);
+        let target = WriteTarget::new(&pages, PAGE - 7, 11).unwrap();
+        let prefix = target.prefix(3).unwrap();
+        let cloned = target.clone();
+        let mut window = target.window().unwrap();
+        let weak = target.physical_write.as_ref().map(|guard| {
+            assert!(guard.active());
+            assert!(Arc::ptr_eq(guard, prefix.physical_write.as_ref().unwrap()));
+            assert!(Arc::ptr_eq(guard, cloned.physical_write.as_ref().unwrap()));
+            assert!(Arc::ptr_eq(guard, window.target.physical_write.as_ref().unwrap()));
+            Arc::downgrade(guard)
+        });
+        if weak.is_none() {
+            assert!(prefix.physical_write.is_none());
+            assert!(cloned.physical_write.is_none());
+            assert!(window.target.physical_write.is_none());
+        }
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+        drop(target);
+        drop(prefix);
+        drop(cloned);
+        window.bytes().fill(0x5a);
+        window.notify();
+        if let Some(weak) = &weak {
+            assert!(weak.upgrade().is_some());
+        }
+        drop(window);
+        if let Some(weak) = weak {
+            assert!(weak.upgrade().is_none(), "last window releases registration");
+        }
     }
 
     #[test]
