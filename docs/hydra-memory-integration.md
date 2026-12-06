@@ -938,3 +938,38 @@ duplicate queries are not hits. No counters are added to the release
 build. The parser requires a preceding counter observation and reports
 hits/queries as counts per second rather than byte traffic; cached
 array capacity is not an independent OS commitment measurement.
+
+### B172: complete-overwrite texture readback
+
+Reviewed the pinned Hydra Stage 18 `texback.rs` split-lock tiling,
+`with_tiled_scratch` and changed-range publication at
+`60d36c72792e60643b6905947444af4ea98c0c58`, GPL-3.0-or-later.
+Do not copy its split read/modify/write of title padding. Instead,
+`VICTORY_HYDRA_DENSE_READBACK=1` (default off) admits only an exact
+single-mip, single-sample, uncompressed 2D layout whose complete
+destination is overwritten. Both padded geometry and the actual
+swizzle address-bit permutation are checked, as are all array slices,
+native footprint extents and ticket byte counts. No stale title
+padding can enter the output. The existing accounted readback scratch
+and fence-owned native buffer remain authoritative.
+
+The dense path tiles outside title mapping and ticket locks, avoiding
+the full destination-memory read. Only plain committed private
+destinations in direct-write mode with no soft views are admitted.
+After tiling, the exact ticket and destination are checked again
+before guard publication. The existing kernel-write guard opens the
+range and excludes refresh protection; its callbacks and destruction
+are outside the mapping/ticket lease. The final callback-free native
+write requires both locks, the same valid ticket and committed private
+range. A refusal keeps the original read/modify/write fallback, which
+independently checks the ticket. No partial tiling is published.
+No extra persistent allocation or authoritative source discard.
+
+CPU fixtures verify every byte of fully covered linear and thin
+swizzled array layouts, reject padding, unsupported geometry and
+overlapping/truncated native footprint plans, and use actual Windows
+private pages to exercise decommit/recommit during guard publication.
+The replacement allocation must stay untouched. Native GPU execution
+and the frequency/cost of the private destination checks remain
+unmeasured. This narrow path does not claim coverage of mapped or
+materializable destinations, mip tails, or general CPU store races.

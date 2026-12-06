@@ -491,13 +491,101 @@ pub(crate) fn land(back: &Back) {
     // split-lock full-buffer writeback, keep the original read/modify/
     // write transaction: uncovered padding is still read from title
     // memory and must not be published from a stale allocation.
-    if !crate::texture::with_readback_scratch(size, |tiled| land_into(back, tiled)) {
+    if !crate::texture::with_readback_scratch(size, |tiled| {
+        if dense_readback_enabled() && dense_plan(&back.layout, &back.plan, size)
+            && land_dense(back, tiled) {
+            true
+        } else {
+            land_into(back, tiled)
+        }
+    }) {
         return;
     }
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
         tracing::info!(copied, bytes = size, "texture readback landed");
     }
+}
+
+fn dense_readback_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HYDRA_DENSE_READBACK").is_some_and(|v| v == "1"))
+}
+
+fn dense_plan(layout: &victory_formats::texture::Layout, plan: &FootprintPlan, size: usize) -> bool {
+    if !layout.dense_2d_overwrite() || layout.size != size as u64
+        || plan.mips != 1 || plan.footprints.len() != layout.slices as usize
+        || plan.rows.len() != plan.footprints.len() {
+        return false;
+    }
+    let m = &layout.mips[0];
+    let Some(row_bytes) = m.width.checked_mul(layout.desc.element_bytes) else { return false; };
+    let Ok(capacity) = usize::try_from(plan.width) else { return false; };
+    let mut last = 0;
+    for (footprint, &rows) in plan.footprints.iter().zip(&plan.rows) {
+        let f = footprint.Footprint;
+        if f.Width != m.width || f.Height != m.height || f.Depth != 1
+            || rows != m.height || f.RowPitch < row_bytes {
+            return false;
+        }
+        let Some((range, _)) = footprint_bytes(footprint.Offset, f.RowPitch as usize,
+            rows as usize, 1, capacity) else { return false; };
+        if range.start < last { return false; }
+        last = range.end;
+    }
+    true
+}
+
+/// Only the fully overwritten layout can be tiled without taking a
+/// snapshot of the destination's old padding. The readback source is
+/// fence-owned by the caller; no title mapping or ticket lock is needed
+/// while transforming it. Revalidate the ticket and plain destination
+/// after guard publication, then write under both ownership locks.
+fn land_dense(back: &Back, tiled: &mut [u8]) -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::copystat::mode() != 0 { return false; }
+    if !crate::host::direct_writes() || crate::watch::soft().is_some() {
+        return false;
+    }
+    let (at, end) = back.range();
+    {
+        let Some(_mapping) = crate::watch::title_memory_reading_now() else { return false; };
+        let Ok(_tickets) = TICKETS.try_lock() else { return false; };
+        if !back.ticket.valid.load(Ordering::Acquire)
+            || !crate::watch::committed_private(at, end - at) {
+            return false;
+        }
+    }
+    if !tile_readback(back, tiled) { return false; }
+    publish_dense(&back.ticket, tiled, crate::watch::kernel_writing)
+}
+
+fn publish_dense<G>(ticket: &Ticket, tiled: &[u8], prepare: impl FnOnce(usize, usize) -> G) -> bool {
+    let (at, end) = (ticket.at, ticket.end);
+    if end.checked_sub(at) != Some(tiled.len()) || tiled.is_empty() { return false; }
+    // Check again after the potentially long CPU transform, before any
+    // publication callback. No title bytes are touched before the final
+    // identity check below, even if the callback races a new allocation.
+    {
+        let Some(_mapping) = crate::watch::title_memory_reading_now() else { return false; };
+        let Ok(_tickets) = TICKETS.try_lock() else { return false; };
+        if !ticket.valid.load(Ordering::Acquire)
+            || !crate::watch::committed_private(at, tiled.len()) {
+            return false;
+        }
+    }
+    // This guard may invoke materialization or acquire the guard lock.
+    // It must be created and destroyed outside the mapping/ticket lease.
+    let write = prepare(at, tiled.len());
+    let landed = {
+        let Some(mapping) = crate::watch::title_memory_reading_now() else { return false; };
+        let Ok(_tickets) = TICKETS.try_lock() else { return false; };
+        ticket.valid.load(Ordering::Acquire)
+            && crate::watch::committed_private(at, end - at)
+            && crate::host::write_private_landing(&mapping, at, tiled)
+    };
+    drop(write);
+    landed
 }
 
 fn footprint_bytes(offset: u64, pitch: usize, rows: usize, depth: usize, capacity: usize)
@@ -534,6 +622,13 @@ fn land_into(back: &Back, tiled: &mut [u8]) -> bool {
     if !crate::host::read_into(at as *const u8, tiled) {
         return false;
     }
+    if !tile_readback(back, tiled) { return false; }
+    crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), tiled.len(), true);
+    true
+}
+
+fn tile_readback(back: &Back, tiled: &mut [u8]) -> bool {
+    if back.plan.mips == 0 || back.plan.footprints.len() != back.plan.rows.len() { return false; }
     let Ok(capacity) = usize::try_from(unsafe { back.buffer.GetDesc() }.Width) else { return false; };
     // Validate all mapped extents before exposing any linear pointer.
     if back.plan.footprints.iter().zip(&back.plan.rows).any(|(footprint, &rows)| {
@@ -567,7 +662,6 @@ fn land_into(back: &Back, tiled: &mut [u8]) -> bool {
         }
     }
     drop(mapped);
-    crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), tiled.len(), true);
     true
 }
 
@@ -575,6 +669,83 @@ fn land_into(back: &Back, tiled: &mut [u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_b172_dense_readback_proves_all_bytes_and_native_extents() {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT;
+        for swizzle in [Swizzle::LINEAR, Swizzle::SW_256B_S, Swizzle::SW_256B_D,
+            Swizzle::SW_4KB_S, Swizzle::SW_4KB_D, Swizzle::SW_64KB_S, Swizzle::SW_64KB_D] {
+            let desc = Desc { dimension: Dimension::Tex2d, width: 256, height: 256,
+                depth: 2, mips: 1, element_bytes: 4, block: 1, samples: 1, swizzle };
+            let layout = Layout::new(&desc).unwrap();
+            let size = layout.size as usize;
+            let pitch = 1280usize; // native row padding is not title data
+            let bytes = pitch * 256;
+            let plan = FootprintPlan { footprints: (0..2).map(|i| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: (i * bytes) as u64, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R32_FLOAT, Width: 256, Height: 256, Depth: 1, RowPitch: pitch as u32 },
+            }).collect(), rows: vec![256, 256], mips: 1, width: (2 * bytes) as u64 };
+            assert!(dense_plan(&layout, &plan, size), "{swizzle:?}");
+            assert!(!dense_plan(&layout, &plan, size + 1));
+            let mut tiled = vec![0x11; size];
+            let mut linear = vec![0x99; bytes];
+            for slice in 0..2 {
+                for y in 0..256 { linear[y*pitch..y*pitch+1024].fill(0x42 + slice as u8); }
+                layout.tile(&mut tiled, 0, slice, &linear, pitch, bytes).unwrap();
+            }
+            assert!(tiled[..size/2].iter().all(|&b| b == 0x42));
+            assert!(tiled[size/2..].iter().all(|&b| b == 0x43));
+            for changed in [
+                Desc { width: 255, ..desc },
+                Desc { mips: 2, ..desc },
+                Desc { dimension: Dimension::Tex3d, depth: 2, ..desc },
+            ] {
+                assert!(!Layout::new(&changed).is_ok_and(|layout| layout.dense_2d_overwrite()));
+            }
+            let mut plan = plan;
+            plan.footprints[1].Offset = 0;
+            assert!(!dense_plan(&layout, &plan, size));
+            plan.footprints[1].Offset = bytes as u64;
+            plan.rows[1] = 255;
+            assert!(!dense_plan(&layout, &plan, size));
+            plan.rows[1] = 256;
+            plan.width -= 1;
+            assert!(!dense_plan(&layout, &plan, size));
+        }
+    }
+
+    #[test]
+    fn cpu_b172_dense_publish_rechecks_ticket_after_guard_publication() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let len = 4096;
+        let raw = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!raw.is_null());
+        let at = raw as usize;
+        let first = track(172, at, at + len);
+        let bytes = vec![0x73; len];
+        assert!(publish_dense(&first, &bytes, crate::watch::kernel_writing));
+        assert!(unsafe { std::slice::from_raw_parts(raw.cast::<u8>(), len) }.iter().all(|&b| b == 0x73));
+        assert!(!publish_dense(&first, &bytes, |at, len| {
+            let guard = crate::watch::kernel_writing(at, len);
+            let mut free = crate::watch::title_memory_preparing_free(at, len, MEM_DECOMMIT);
+            assert_ne!(unsafe { VirtualFree(raw, len, MEM_DECOMMIT) }, 0);
+            free.certify_private_free();
+            drop(free);
+            assert_eq!(unsafe { VirtualAlloc(raw, len, MEM_COMMIT, PAGE_READWRITE) }, raw);
+            unsafe { raw.cast::<u8>().write_bytes(0x91, len) };
+            guard
+        }));
+        assert!(!first.valid.load(Ordering::Acquire));
+        assert!(unsafe { std::slice::from_raw_parts(raw.cast::<u8>(), len) }.iter().all(|&b| b == 0x91));
+        let next = track(173, at, at + len);
+        assert!(publish_dense(&next, &bytes, crate::watch::kernel_writing));
+        let free = crate::watch::title_memory_preparing_free(at, 0, MEM_RELEASE);
+        assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
+        drop(free);
+    }
 
     #[test]
     fn cpu_b170_readback_footprint_cache_exact_keys_and_live_plan_retention() {

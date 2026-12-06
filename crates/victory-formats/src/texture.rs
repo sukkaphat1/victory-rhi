@@ -701,6 +701,61 @@ impl Layout {
         self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch, None)
     }
 
+    /// Prove that a full single-mip 2D writeback replaces every byte of
+    /// this layout. Padded rows, partial blocks, tails, planes and 3D
+    /// layouts must retain the existing read/modify/write transaction.
+    pub fn dense_2d_overwrite(&self) -> bool {
+        let d = &self.desc;
+        let [m] = self.mips.as_slice() else { return false; };
+        let [bw, bh, bz] = self.block;
+        if d.dimension != Dimension::Tex2d || d.mips != 1 || d.samples != 1
+            || d.block != 1 || !matches!(d.element_bytes, 1 | 2 | 4 | 8 | 16)
+            || d.width == 0 || d.height == 0 || d.depth == 0
+            || self.thick || self.slices != d.depth || self.first_tail_mip != 1
+            || m.width != d.width || m.height != d.height || m.depth != 1
+            || m.pitch != m.width || m.rows != m.height || m.depth_pitch != 1
+            || m.offset != 0 || m.tail.is_some()
+            || bw == 0 || bh == 0 || bz != 1
+            || !m.width.is_multiple_of(bw) || !m.height.is_multiple_of(bh) {
+            return false;
+        }
+        let Some(bytes) = u64::from(m.width).checked_mul(u64::from(m.height))
+            .and_then(|n| n.checked_mul(u64::from(d.element_bytes))) else { return false; };
+        if bytes != self.slice_size || bytes.checked_mul(u64::from(self.slices)) != Some(self.size) {
+            return false;
+        }
+        if d.swizzle == Swizzle::LINEAR {
+            return self.alignment == 256 && bw == 256 / d.element_bytes && bh == 1;
+        }
+        // The actual tables must be a permutation of all byte-address
+        // bits above the element's low bits. Check the table, not just
+        // the number of texels; an aliased coordinate would leave holes.
+        if d.swizzle.xor() || !bw.is_power_of_two() || !bh.is_power_of_two()
+            || d.swizzle.block_log2().and_then(|n| 1u64.checked_shl(n)) != Some(self.alignment)
+            || u64::from(bw).checked_mul(u64::from(bh))
+                .and_then(|n| n.checked_mul(u64::from(d.element_bytes))) != Some(self.alignment)
+            || self.pattern[0].len() != bw as usize || self.pattern[1].len() != bh as usize
+            || self.pattern[2].as_slice() != [0] {
+            return false;
+        }
+        let mut used = d.element_bytes - 1;
+        for axis in &self.pattern[..2] {
+            if axis.first() != Some(&0) { return false; }
+            for (i, &value) in axis.iter().enumerate().skip(1) {
+                if i.is_power_of_two() {
+                    if !value.is_power_of_two() || u64::from(value) >= self.alignment || value & used != 0 {
+                        return false;
+                    }
+                    used |= value;
+                } else {
+                    let low = 1usize << i.trailing_zeros();
+                    if value != (axis[i ^ low] | axis[low]) { return false; }
+                }
+            }
+        }
+        u64::from(used) == self.alignment - 1
+    }
+
     /// Copies contiguous runs in one direction between the two layouts.
     #[allow(clippy::too_many_arguments)]
     fn walk<const DETILE: bool>(

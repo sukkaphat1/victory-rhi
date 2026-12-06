@@ -2790,7 +2790,7 @@ pub(crate) enum CardDestination {
     Unknown,
 }
 
-fn committed_private(at: usize, len: usize) -> bool {
+pub(crate) fn committed_private(at: usize, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
     };
