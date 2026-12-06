@@ -2009,3 +2009,66 @@ The native destructor callback fixtures verify exact arguments,
 return value, one invocation, and no held stripe at free/close.
 No actual title handle or backing was destroyed by these tests.
 No strict hard gate was changed.
+
+### B176: independent serial recovery from incompletely observed chains
+
+Read-only inspection of both original lazy publishers confirms the
+same unchecked count-sentinel pop after the new record is linked.
+The original selected graphics/compute block consumers instead
+visit each old chain record and call 0x4e9b530 separately with its
+allocator and wanted serial. That native routine checks the signed
+completed-serial difference before and after its own slot lock; only
+an actual reset advances the serial and publishes the slot. The
+selector, both block consumers, both lazy bodies, serial wait and
+unlock fingerprints still match. A direct-call scan found 50 distinct
+function bodies calling the lazy entries, none directly acquiring
+the shared ring lock. This does not establish the transitive caller
+lock set or exclude indirect callers.
+
+The existing B144/B145 pressure assist and B158 selected retirement
+previously required complete captured provenance for every chain
+record, even when an unrelated record had no observed host epoch.
+B176 separates independent slot return from whole-node recycling.
+Under the already validated original ring lock and the existing
+nonblocking pool/ledger guards, a linked owner-free zero-reference
+node may admit a uniquely captured record from an incomplete chain.
+The actual chain is walked to its end with a 4096-record and physical
+extent bound, using fallible scratch allocation. All captured records
+must appear in exact publication order with identical link bytes,
+the node generation must match, and overlapping, repeated, malformed,
+missing or changed records refuse the audit. Even unknown siblings
+must name real live pool slots and non-future serials. A candidate
+allocator is excluded if *any* unknown record aliases its slot;
+conflicting captured host identities for the same allocator/serial
+also refuse. The audit never marks the incomplete chain complete.
+
+The same proven subset supplies existing bounded landing receipts,
+ready-slot retirement after the original node-fence predicate, and
+the existing selected-node per-record retirement at the genuine
+post-selection serial-wait boundary. The latter still requires the
+actual generation increment, ownership transfer, unlinked node and
+completed cached fence. Unknown records continue through their own
+original waits. No new hook or flag is introduced. The original slot
+transaction additionally requires the exact current serial to equal
+completed plus one (including wraparound) before resetting, rather
+than merely observing a positive signed difference. Host epoch
+ownership, COM identity, actual pool generation, slot lock, and
+tagged free-head publication remain mandatory. No node bytes, ring
+links, scheduler credits or native close operations are changed.
+
+The strict whole-node selection/reuse path still requires a complete
+chain and every exact retirement; the strict all-busy gate remains
+closed. Three CPU regressions exercise the shared structural audit
+and real serial/free-head transaction for both classes: missing
+unrelated provenance with a different busy known slot, alias and
+malformed-chain refusal, and skipped-serial refusal with wraparound.
+They use synthetic host-reset callbacks, not a title/GPU execution.
+The unresolved dependency is a legal continuation when the last
+slots remain genuinely open, retained, held or unsubmitted, or
+when another publisher wins the original unchecked pop. Such work
+can require the current caller's unknown outer scheduler/default
+context locks and a recursive lazy allocation during closure.
+Neither an independent landing receipt nor the original node
+reserve or phase credits proves that this work can be closed or
+that an allocator is available. No forced close, unbounded added
+wait, or strict admission change is justified by this batch.

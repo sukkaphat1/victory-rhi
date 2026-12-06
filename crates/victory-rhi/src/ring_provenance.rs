@@ -225,8 +225,8 @@ fn pool_head_in(base: usize, pool: PoolIdentity) -> PoolHead {
 /// Independent slot pressure: a completed allocator may return to the
 /// pool even if another serial in the same original chain is still busy.
 /// This never implies that the node or its bytes may be reused.
-fn replenish_ready<T>(
-    stamps: &[T],
+fn replenish_ready<'a, T: 'a>(
+    stamps: impl IntoIterator<Item = &'a T>,
     mut head: impl FnMut() -> PoolHead,
     mut ready: impl FnMut(&T) -> bool,
     mut retire: impl FnMut(&T) -> bool,
@@ -459,6 +459,58 @@ struct Link {
     next: usize,
     allocator: usize,
     serial: u32,
+}
+
+/// A free node's native serial consumer waits on each record
+/// independently. Missing provenance for a sibling is not evidence
+/// against a different exact slot. Audit the ENTIRE actual chain before
+/// allowing any individual record to enter the existing retirement
+/// transaction. Every captured record must occur in publication order
+/// with its exact original bytes. Unknown records may not alias a
+/// candidate allocator, even if their serial appears old.
+fn partial_pool_records<T>(
+    node: Node,
+    mut head: usize,
+    known: &[T],
+    stamp_link: impl Fn(&T) -> Link,
+    mut read: impl FnMut(usize) -> Option<Link>,
+) -> Option<Vec<&T>> {
+    let limit = (node.size / RECORD).min(MAX_RECORDS);
+    if known.is_empty() || known.len() > limit { return None; }
+    let mut actual: Vec<(Link, bool)> = Vec::new();
+    let mut matched = 0;
+    while head != 0 {
+        if actual.len() >= limit || !node.record(head) { return None; }
+        let link = read(head)?;
+        if link.at != head || link.allocator == 0 || link.next == head
+            || (link.next != 0 && !node.record(link.next)) { return None; }
+        let exact = known.get(matched).is_some_and(|s| stamp_link(s).at == head);
+        if exact {
+            if stamp_link(&known[matched]) != link { return None; }
+            matched += 1;
+        }
+        actual.try_reserve(1).ok()?;
+        actual.push((link, exact));
+        head = link.next;
+    }
+    if matched != known.len() { return None; }
+    // This rejects cycles, repeated addresses and overlapping records
+    // without quadratic walking or an infallible allocation.
+    actual.sort_unstable_by_key(|(link, _)| link.at);
+    if actual.windows(2).any(|w| w[0].0.at + RECORD > w[1].0.at) { return None; }
+    actual.sort_unstable_by_key(|(link, exact)| (link.allocator, *exact));
+    let mut admitted = Vec::new();
+    admitted.try_reserve_exact(known.len()).ok()?;
+    for stamp in known {
+        let allocator = stamp_link(stamp).allocator;
+        let first = actual.partition_point(|(link, _)| link.allocator < allocator);
+        // Unknown occurrences sort first; refuse this allocator if any
+        // of its actual records lack exact provenance.
+        if actual.get(first).is_some_and(|(link, exact)| link.allocator == allocator && *exact) {
+            admitted.push(stamp);
+        }
+    }
+    Some(admitted)
 }
 
 unsafe fn read_link(node: Node, at: usize) -> Option<Link> {
@@ -1108,6 +1160,7 @@ unsafe fn ready(base: usize, lifetime: &PoolLifetime, stamp: &Stamp) -> bool {
     }
     (unsafe { get(slot.at) }) == stamp.com
         && (unsafe { slot.current() }) == stamp.link.serial
+        && (unsafe { slot.completed() }).wrapping_add(1) == stamp.link.serial
         && stamp.epoch.ready_to_retire(stamp.com)
 }
 unsafe fn retire(base: usize, lifetime: &PoolLifetime, stamp: &Stamp) -> bool {
@@ -1170,7 +1223,9 @@ unsafe fn retire_slot_transaction(
         return already();
     }
     let head = unsafe { (&*(slot.head as *const AtomicU64)).load(Acquire) };
-    if unsafe { slot.current() } != serial || !slot.valid_head(head) {
+    if unsafe { slot.current() } != serial
+        || unsafe { slot.completed() }.wrapping_add(1) != serial
+        || !slot.valid_head(head) {
         return false;
     }
     let mut attempted = false;
@@ -1554,15 +1609,110 @@ mod tests {
         assert_eq!(unsafe { slot.completed() }, 9);
         assert_eq!(g, [[0; 6]; 2]);
     }
+
+    #[test]
+    fn b176_partial_chain_recovers_exact_slot_despite_unknown_sibling() {
+        // Both classes use the real serial/free-head transaction.
+        // A missing observation never makes the node reusable.
+        for class in PoolClass::ALL {
+            let mut slots = [[0u64; 6]; 3];
+            slots[0][1] = (9u64 << 32) | 10;
+            slots[1][1] = (3u64 << 32) | 4;
+            slots[2][1] = (6u64 << 32) | 7;
+            for slot in &mut slots { slot[5] = u64::from(class.kind()); }
+            let pool = slots.as_mut_ptr() as usize;
+            let head = AtomicU64::new(0x1234567800000003);
+            let node = Node { at: 0x1000, start: 0x2000, size: 0x100, generation: 4 };
+            let a = Link { at: 0x2060, next: 0x2040, allocator: pool, serial: 10 };
+            let b = Link { at: 0x2040, next: 0x2000, allocator: pool + SLOT_STRIDE, serial: 4 };
+            let c = Link { at: 0x2000, next: 0, allocator: pool + SLOT_STRIDE * 2, serial: 7 };
+            let actual = [a, b, c];
+            let known = [a, c]; // capture of middle sibling was refused
+            let admitted = partial_pool_records(node, a.at, &known, |s| *s,
+                |at| actual.iter().copied().find(|l| l.at == at)).unwrap();
+            assert_eq!(admitted, [&a, &c]);
+            let mut resets = 0;
+            let before = slots;
+            assert!(replenish_ready(admitted,
+                || classify_head(head.load(Acquire), 3),
+                |link| link.serial == 7, // known a remains busy
+                |link| {
+                    let slot = unsafe { Slot::of(pool, 3, &head as *const _ as usize,
+                        link.allocator, class) }.unwrap();
+                    unsafe { retire_slot(slot, link.serial, unlock, || false, || {
+                        resets += 1;
+                        true
+                    }) }
+                }));
+            assert_eq!(resets, 1);
+            assert_eq!(head.load(Acquire), 0x1234567800000002);
+            assert_eq!(slots[0], before[0]);
+            assert_eq!(slots[1], before[1]);
+            assert_eq!(slots[2][1], (7u64 << 32) | 8);
+            assert_eq!(slots[2][5] >> 32, 3);
+            let slot = unsafe { Slot::of(pool, 3, &head as *const _ as usize,
+                c.allocator, class) }.unwrap();
+            // Old serial consumer sees the real completed serial.
+            assert!(unsafe { retire_slot(slot, 7, unlock, || true, || panic!("duplicate reset")) });
+            assert_eq!(actual, [a, b, c]);
+        }
+    }
+
+    #[test]
+    fn b176_partial_chain_refuses_aliases_stale_records_and_malformed_topology() {
+        let node = Node { at: 0x1000, start: 0x2000, size: 0x100, generation: 4 };
+        let a = Link { at: 0x2060, next: 0x2040, allocator: 0x4000, serial: 10 };
+        let b = Link { at: 0x2040, next: 0x2000, allocator: 0x4000, serial: 9 };
+        let c = Link { at: 0x2000, next: 0, allocator: 0x5000, serial: 7 };
+        let known = [a, c];
+        let actual = [a, b, c];
+        let audit = |head, known: &[Link], records: &[Link]| {
+            partial_pool_records(node, head, known, |s| *s,
+                |at| records.iter().copied().find(|l| l.at == at))
+                .map(|admitted| admitted.into_iter().copied().collect::<Vec<_>>())
+        };
+        // Unknown sibling aliases a, so only unrelated c is admitted.
+        assert_eq!(audit(a.at, &known, &actual), Some(vec![c]));
+        assert_eq!(audit(a.at, &[a], &actual), Some(vec![]));
+        assert_eq!(audit(a.at, &[a, b, c], &actual), Some(vec![a, b, c]));
+        assert_eq!(audit(a.at, &[c, a], &actual), None); // order
+        assert_eq!(audit(a.at, &[a, a], &actual), None); // duplicate
+        assert_eq!(audit(a.at, &[Link { serial: 11, ..a }, c], &actual), None);
+        assert_eq!(audit(a.at, &known, &[a, b]), None); // missing tail
+        assert_eq!(audit(a.at, &known, &[a, Link { next: a.at, ..b }, c]), None);
+        assert_eq!(audit(a.at, &known, &[a, Link { next: 0x3000, ..b }, c]), None);
+        let overlap = Link { at: 0x2010, next: 0x2000, allocator: b.allocator, serial: 9 };
+        let first = Link { next: overlap.at, ..a };
+        assert_eq!(audit(first.at, &[first, c], &[first, overlap, c]), None);
+        assert_eq!(audit(a.at, &[], &actual), None);
+    }
+
+    #[test]
+    fn b176_slot_retirement_refuses_a_skipped_current_serial_before_reset() {
+        let mut slots = [[0u64; 6]; 2];
+        let pool = slots.as_mut_ptr() as usize;
+        let head = AtomicU64::new(0x1200000002);
+        slots[1][1] = (2u64 << 32) | 4;
+        let slot = unsafe { Slot::of(pool, 2, &head as *const _ as usize,
+            pool + SLOT_STRIDE, PoolClass::Graphics) }.unwrap();
+        let before = slots;
+        assert!(!unsafe { retire_slot(slot, 4, unlock, || false, || panic!("unproved serial reset")) });
+        assert_eq!(slots, before);
+        assert_eq!(head.load(Acquire), 0x1200000002);
+        // Wraparound is still exactly one serial ahead.
+        slots[1][1] = (u64::from(u32::MAX) << 32) | 0;
+        assert!(unsafe { retire_slot(slot, 0, unlock, || false, || true) });
+        assert_eq!(slots[1][1], 1);
+    }
 }
 
 /// The original ring lock protects the free-list node until unlink.
-/// Every observed record must match the exact current generation and
-/// complete chain. No unknown record can authorize recycling. Fresh
-/// empty generation-zero nodes are initialized by checked 0x247AC20.
-unsafe fn with_chain(
+/// Shared lifetime/topology preflight for both node recycling and
+/// independent pool-slot pressure. No scheduler wait or close while
+/// the provenance and pool guards are held.
+unsafe fn with_linked_chain(
     at: usize,
-    check: impl FnOnce(usize, &PoolLifetime, &[Stamp]) -> bool,
+    check: impl FnOnce(usize, &PoolLifetime, Node, usize, Option<&Chain>) -> bool,
 ) -> bool {
     let base = BASE.load(Relaxed);
     let Ok(lifetime) = pool_lifetime().try_read() else {
@@ -1586,20 +1736,86 @@ unsafe fn with_chain(
     let Ok(held) = ledger().try_lock() else {
         return false;
     };
-    let mut head = unsafe { get(at + 0x48) };
-    let Some(chain) = held.0.get(&at) else {
-        return node.generation == 0 && head == 0 && unsafe { get(at + 0x18) } == usize::MAX;
-    };
-    if chain.node != node || !chain.complete {
-        return false;
-    }
+    let head = unsafe { get(at + 0x48) };
+    let chain = held.0.get(&at);
+    if chain.is_some_and(|chain| chain.node != node) { return false; }
+    check(base, &lifetime, node, head, chain) && !POOL_QUARANTINED.load(Acquire)
+}
+
+fn exact_chain(node: Node, mut head: usize, chain: &Chain) -> bool {
+    if !chain.complete { return false; }
     for stamp in &chain.links {
         if head != stamp.link.at || unsafe { read_link(node, head) } != Some(stamp.link) {
             return false;
         }
         head = stamp.link.next;
     }
-    head == 0 && check(base, &lifetime, &chain.links) && !POOL_QUARANTINED.load(Acquire)
+    head == 0
+}
+
+// Different recorded epochs for the same slot/serial are ambiguous
+// even when their record bytes are individually valid. The incomplete
+// chain path must not pick whichever host identity happens to be idle.
+fn consistent_pool_stamps(stamps: &mut Vec<&Stamp>) -> bool {
+    stamps.sort_unstable_by_key(|s| (s.link.allocator, s.link.serial));
+    let valid = stamps.windows(2).all(|pair| {
+        let (a, b) = (pair[0], pair[1]);
+        a.link.allocator != b.link.allocator || a.link.serial != b.link.serial
+            || (a.pool == b.pool && a.com == b.com && a.epoch.same_epoch(&b.epoch))
+    });
+    // Individual pressure retirement is independent of record order;
+    // the original complete path still uses head-first order.
+    valid
+}
+
+unsafe fn partial_chain_stamps<'a>(base: usize, lifetime: &PoolLifetime, node: Node,
+    head: usize, chain: &'a Chain) -> Option<Vec<&'a Stamp>> {
+    let mut admitted = partial_pool_records(node, head, &chain.links,
+        |stamp| stamp.link, |at| unsafe {
+            let link = read_link(node, at)?;
+            // Even unknown siblings must name an actual live slot
+            // and a non-future original serial. No dereference of
+            // an arbitrary allocator pointer is admitted.
+            let pool = live_pool_for(base, lifetime, link.allocator)?;
+            let slot = Slot::of(pool.start, pool.count, base + pool.class.head(),
+                link.allocator, pool.class)?;
+            serial_passed(slot.current(), link.serial).then_some(link)
+        })?;
+    consistent_pool_stamps(&mut admitted).then_some(admitted)
+}
+
+/// Node selection/reuse ALWAYS requires the complete chain. Fresh
+/// empty generation-zero nodes are initialized by checked 0x247AC20.
+unsafe fn with_chain(
+    at: usize,
+    check: impl FnOnce(usize, &PoolLifetime, &[Stamp]) -> bool,
+) -> bool {
+    unsafe { with_linked_chain(at, |base, lifetime, node, head, chain| {
+        let Some(chain) = chain else {
+            return node.generation == 0 && head == 0 && get(at + 0x18) == usize::MAX;
+        };
+        exact_chain(node, head, chain) && check(base, lifetime, &chain.links)
+    }) }
+}
+
+/// Independent pressure can return a known slot from a structurally
+/// sound but incompletely observed free chain. It cannot authorize
+/// recycling that chain or touch unknown siblings. Both landing
+/// receipt capture and actual retirement use the same proof.
+unsafe fn with_pool_records(
+    at: usize,
+    check: impl FnOnce(usize, &PoolLifetime, &mut dyn Iterator<Item = &Stamp>) -> bool,
+) -> bool {
+    unsafe { with_linked_chain(at, |base, lifetime, node, head, chain| {
+        let Some(chain) = chain else { return false; };
+        if chain.complete {
+            if !exact_chain(node, head, chain) { return false; }
+            return check(base, lifetime, &mut chain.links.iter());
+        }
+        let Some(admitted) = partial_chain_stamps(base, lifetime, node, head, chain)
+            else { return false; };
+        check(base, lifetime, &mut admitted.into_iter())
+    }) }
 }
 pub(super) unsafe fn eligible(at: usize) -> bool {
     unsafe {
@@ -1625,12 +1841,12 @@ pub(super) unsafe fn retire_before_unlink(at: usize) -> bool {
 }
 
 /// Return exact completed slots from a still-linked node. The same
-/// provenance, live pool, owner, generation and original lock checks
-/// apply as in retirement before unlink; unlike node reuse, a busy
-/// sibling record does not prevent returning a different allocator.
+/// live pool, owner, generation and original lock checks apply as in
+/// retirement before unlink; unlike node reuse, a busy or unobserved
+/// unrelated sibling does not prevent returning a proven allocator.
 pub(super) unsafe fn retire_for_pool(at: usize, class: PoolClass) -> bool {
     unsafe {
-        with_chain(at, |base, lifetime, stamps| {
+        with_pool_records(at, |base, lifetime, stamps| {
             let Some(pool) = live_pool(base, lifetime, class) else {
                 return false;
             };
@@ -1707,17 +1923,32 @@ pub(super) unsafe fn retire_selected(ctx: usize, at: usize, record: usize,
     let Some(current) = (unsafe { node_at(base, at) }) else { return false; };
     let Some(chain) = ledger.0.get(&at) else { return false; };
     let token = unsafe { get(at + 0x18) as u64 };
-    if !chain.complete || !selected_identity(chain.node, current,
+    if !selected_identity(chain.node, current,
         unsafe { get(at + 0x40) }, ctx, unsafe { get32(at + 0x20) },
         [unsafe { get(at) }, unsafe { get(at + 8) }],
         token) || !selected_fence_complete(base, token) {
         return false;
     }
-    let Some(index) = selected_chain_index(unsafe { get(at + 0x48) },
-        chain.links.iter().map(|s| s.link), record, allocator, serial,
-        |head| unsafe { read_link(current, head) }) else { return false; };
+    let head = unsafe { get(at + 0x48) };
+    let stamp = if chain.complete {
+        let Some(index) = selected_chain_index(head,
+            chain.links.iter().map(|s| s.link), record, allocator, serial,
+            |head| unsafe { read_link(current, head) }) else { return false; };
+        &chain.links[index]
+    } else {
+        // The selected node is already unlinked and exclusively
+        // owned by the original caller. Its previous generation was
+        // checked above. Only the exact native wait's own record can
+        // use this partial proof; every other wait remains original.
+        let Some(admitted) = (unsafe { partial_chain_stamps(base, &lifetime, current, head, chain) })
+            else { return false; };
+        let Some(stamp) = admitted.into_iter().find(|s| s.link.at == record
+            && s.link.allocator == allocator && s.link.serial == serial)
+            else { return false; };
+        stamp
+    };
     if POOL_QUARANTINED.load(Acquire) { return false; }
-    match unsafe { retire_outcome(base, &lifetime, &chain.links[index]) } {
+    match unsafe { retire_outcome(base, &lifetime, stamp) } {
         Retirement::Done => {
             SELECTED_RETIREMENTS.fetch_add(1, Relaxed);
             true
@@ -1742,10 +1973,11 @@ pub(super) unsafe fn landing_for_pool(
 ) -> Option<victory_gpu::list::AllocatorLandingWait> {
     let mut wait = None;
     let valid = unsafe {
-        with_chain(at, |base, lifetime, stamps| {
-            wait = stamps.iter().filter(|s| s.pool.class == class).find_map(|s| {
+        with_pool_records(at, |base, lifetime, stamps| {
+            wait = stamps.filter(|s| s.pool.class == class).find_map(|s| {
                 let slot = slot_for(base, lifetime, s)?;
                 if get(slot.at) != s.com || slot.current() != s.link.serial
+                    || slot.completed().wrapping_add(1) != s.link.serial
                     || serial_passed(slot.completed(), s.link.serial)
                 {
                     return None;
@@ -1770,18 +2002,18 @@ pub(super) unsafe fn fence_landing_for_pool(
 ) -> Option<victory_gpu::FenceLandingWait> {
     let mut wait = None;
     let valid = unsafe {
-        with_chain(at, |base, lifetime, stamps| {
+        with_pool_records(at, |base, lifetime, stamps| {
             let queue = (token >> 56) as usize;
             // The public map establishes queues 0..4. Other queue-table
             // extents and the exceptional 5..10 path are not proved.
             if queue > 4 || token >= u64::MAX - 1
-                || !stamps.iter().any(|s| {
+                || stamps.filter(|s| {
                     s.pool.class == class
                         && slot_for(base, lifetime, s).is_some_and(|slot| {
                             !serial_passed(slot.completed(), s.link.serial)
                                 && ready(base, lifetime, s)
                         })
-                })
+                }).next().is_none()
             {
                 return false;
             }
