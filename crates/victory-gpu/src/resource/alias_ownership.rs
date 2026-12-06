@@ -3,15 +3,33 @@
 //! No driver calls, resource locks, callbacks, or owner destruction while
 //! the index is held. The final native issue takes it nonblocking.
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::ffi::c_void;
+use windows::core::{GUID, HRESULT, IUnknown, Interface};
+use windows::Win32::Graphics::Direct3D12::ID3D12Object;
 
 const MAX_SPANS: usize = 65_536;
+const MAX_NATIVE_GENERATIONS: usize = 64;
 type Span = (u64, u64);
 
 struct Record {
     span: Option<Span>,
     escaped: bool,
-    native: usize,
+    owner_live: bool,
+    // The driver may retain an IUnknown after the Rust native wrapper
+    // dies. Weak tokens retire only after the actual last native reference.
+    native: Vec<Weak<()>>,
+}
+
+impl Record {
+    fn native_count(&self) -> usize {
+        self.native.iter().filter(|life| life.strong_count() != 0).count()
+    }
+
+    fn live(&self) -> bool {
+        self.owner_live || self.escaped || self.native_count() != 0
+    }
 }
 
 #[derive(Default)]
@@ -36,12 +54,16 @@ impl Index {
 
     fn insert(&mut self, span: Option<Span>) -> Option<u64> {
         if self.records.len() >= MAX_SPANS {
+            // Expired COM-only records cannot create a new conflict.
+            self.records.retain(|_, record| record.live());
+        }
+        if self.records.len() >= MAX_SPANS {
             // Never omit an owner and subsequently report a clean span.
             self.sealed = true;
             return None;
         }
         let id = self.advance()?;
-        self.records.insert(id, Record { span, escaped: false, native: 0 });
+        self.records.insert(id, Record { span, escaped: false, owner_live: true, native: Vec::new() });
         Some(id)
     }
 
@@ -59,30 +81,32 @@ impl Index {
         // A raw native borrow has no tracked retirement proof. Keep only
         // metadata, not the allocation or COM object. No address reuse
         // or remap alone certifies that the original borrower is gone.
-        if self.records.get(&id).is_some_and(|r| !r.escaped) {
-            self.records.remove(&id);
-            let _ = self.advance();
-        }
+        let Some(record) = self.records.get_mut(&id) else { return; };
+        record.owner_live = false;
+        if !record.live() { self.records.remove(&id); }
+        let _ = self.advance();
     }
 
-    fn native_changed(&mut self, id: u64, add: bool) {
-        let changed = self.records.get_mut(&id).and_then(|record| {
-            let next = if add { record.native.checked_add(1) } else { record.native.checked_sub(1) }?;
-            record.native = next;
-            Some(())
-        });
-        if changed.is_some() { let _ = self.advance(); }
-        else { self.sealed = true; }
+    fn add_native(&mut self, id: u64, life: Weak<()>) {
+        let Some(record) = self.records.get_mut(&id) else { self.sealed = true; return; };
+        record.native.retain(|life| life.strong_count() != 0);
+        if life.strong_count() == 0 || record.native.len() >= MAX_NATIVE_GENERATIONS
+            || record.native.try_reserve(1).is_err() {
+            self.sealed = true;
+            return;
+        }
+        record.native.push(life);
+        let _ = self.advance();
     }
 
     fn clear_epoch(&self, id: u64, native: Option<usize>) -> Option<u64> {
         if self.sealed { return None; }
         let own = self.records.get(&id)?;
         let (start, end) = own.span?;
-        if own.escaped || native.is_some_and(|n| n != own.native) { return None; }
+        if !own.owner_live || own.escaped || native.is_some_and(|n| n != own.native_count()) { return None; }
         // No fixed lookback: an earlier allocation can contain the whole
         // source. Unknown extents cannot prove disjointness.
-        if self.records.iter().any(|(&other, record)| other != id
+        if self.records.iter().any(|(&other, record)| other != id && record.live()
             && record.span.is_none_or(|(lo, hi)| lo < end && start < hi)) {
             return None;
         }
@@ -107,15 +131,20 @@ impl SpanOwner {
     }
 
     pub(super) fn native(owner: Arc<Self>) -> NativeSpan {
-        INDEX.lock().unwrap_or_else(|e| e.into_inner()).native_changed(owner.id, true);
-        NativeSpan { owner }
+        let life = Arc::new(());
+        INDEX.lock().unwrap_or_else(|e| e.into_inner()).add_native(owner.id, Arc::downgrade(&life));
+        NativeSpan { life, owner }
     }
 }
 
 /// Each distinct native texture contributes one occurrence, independent
 /// of its Arc reference count. Unretired replaced generations therefore
 /// cannot masquerade as the only sparse/ordinary pair.
-pub(super) struct NativeSpan { owner: Arc<SpanOwner> }
+pub(super) struct NativeSpan {
+    // Drop the local native token before the guest owner.
+    life: Arc<()>,
+    owner: Arc<SpanOwner>,
+}
 
 impl NativeSpan {
     pub(super) fn belongs_to(&self, owner: &Arc<SpanOwner>) -> bool {
@@ -125,12 +154,56 @@ impl NativeSpan {
     pub(super) fn escaped(&self) {
         INDEX.lock().unwrap_or_else(|e| e.into_inner()).escape(self.owner.id);
     }
+
+    pub(super) fn attach(&self, object: &ID3D12Object) -> bool {
+        const KEY: GUID = GUID::from_u128(0x74142d94_4260_4ff2_95af_6039caeccb18);
+        retain_notice(self.life.clone(), |notice|
+            unsafe { object.SetPrivateDataInterface(&KEY, notice) }.is_ok())
+    }
 }
 
-impl Drop for NativeSpan {
-    fn drop(&mut self) {
-        INDEX.lock().unwrap_or_else(|e| e.into_inner()).native_changed(self.owner.id, false);
+// Unlike a SpanOwner, the notice owns only a unit Arc. A driver callback
+// can drop it while native issue holds INDEX; no callback takes the lock.
+// Expiration can only remove a conflict. All additions still take INDEX
+// and advance the epoch before the native object is published.
+#[repr(C)]
+struct NativeNotice {
+    methods: &'static [*const (); 3],
+    refs: AtomicU32,
+    _life: Arc<()>,
+}
+struct Methods([*const (); 3]);
+unsafe impl Sync for Methods {}
+static METHODS: Methods = Methods([query as *const (), add_ref as *const (), release as *const ()]);
+
+unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    unsafe {
+        if out.is_null() { return HRESULT(0x8000_4003u32 as i32); }
+        *out = std::ptr::null_mut();
+        if iid.as_ref().is_some_and(|iid| *iid == IUnknown::IID) {
+            add_ref(this);
+            *out = this;
+            return HRESULT(0);
+        }
+        HRESULT(0x8000_4002u32 as i32)
     }
+}
+unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+    unsafe { (*this.cast::<NativeNotice>()).refs.fetch_add(1, Ordering::Relaxed) + 1 }
+}
+unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+    unsafe {
+        let left = (*this.cast::<NativeNotice>()).refs.fetch_sub(1, Ordering::AcqRel) - 1;
+        if left == 0 { drop(Box::from_raw(this.cast::<NativeNotice>())); }
+        left
+    }
+}
+fn retain_notice(life: Arc<()>, attach: impl FnOnce(&IUnknown) -> bool) -> bool {
+    let raw = Box::into_raw(Box::new(NativeNotice { methods: &METHODS.0,
+        refs: AtomicU32::new(1), _life: life }));
+    // SAFETY: one owned reference to our actual IUnknown implementation.
+    let notice = unsafe { IUnknown::from_raw(raw.cast()) };
+    attach(&notice)
 }
 
 impl Drop for SpanOwner {
@@ -150,6 +223,31 @@ pub(crate) fn track(start: u64, len: Option<u64>) -> Option<Arc<SpanOwner>> {
         .filter(|&end| start != 0 && end > start).map(|end| (start, end));
     let id = INDEX.lock().unwrap_or_else(|e| e.into_inner()).insert(span)?;
     Some(Arc::new(SpanOwner { id }))
+}
+
+/// Direct private placement can expose all aligned heap bytes, not just
+/// the logical Shadow slice. Retain the whole extent through both native
+/// objects. Refuse before publication if the driver cannot attach it.
+pub(crate) fn retain_private_placement(start: u64, len: u64,
+    buffer: &ID3D12Object, heap: &ID3D12Object) -> bool {
+    if !enabled() { return true; }
+    let Some(owner) = track(start, Some(len)) else { return false; };
+    let span = SpanOwner::native(owner);
+    span.attach(buffer) && span.attach(heap)
+}
+
+/// A native title buffer's existing mapping notice already proves actual
+/// physical retirement, including descriptor-only COM references and a
+/// failed unmap. Reuse that lifetime instead of pinning another resource.
+pub(super) fn track_mapping(start: u64, len: u64, lifetime: Weak<()>) -> bool {
+    if !enabled() { return true; }
+    let Some(owner) = track(start, Some(len)) else { return false; };
+    let mut index = INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    index.add_native(owner.id, lifetime);
+    let admitted = !index.sealed;
+    drop(index);
+    drop(owner);
+    admitted
 }
 
 pub(crate) struct IssueLease(#[allow(dead_code)] MutexGuard<'static, Index>);
@@ -225,5 +323,42 @@ fn cpu_b174_alias_span_retained_through_native_owner_and_issue() {
     drop(ordinary);
     assert!(source.clear_epoch(Some(1)).is_some());
     drop(sparse);
+    assert!(source.clear_epoch(Some(0)).is_some());
+}
+
+#[test]
+fn cpu_b175_alias_native_notice_outlives_wrapper_and_never_locks_issue() {
+    let source = track(0x1235_0000_0000, Some(0x1000)).unwrap();
+    let writer = track(0x1235_0000_0080, Some(0x80)).unwrap();
+    let native = SpanOwner::native(writer.clone());
+    let mut com = None;
+    assert!(retain_notice(native.life.clone(), |notice| {
+        com = Some(notice.clone());
+        true
+    }));
+    drop(writer);
+    drop(native);
+    assert!(source.clear_epoch(None).is_none(), "descriptor-only native ref");
+    drop(com.take());
+    assert!(source.clear_epoch(Some(0)).is_some());
+    let current = SpanOwner::native(source.clone());
+    let replaced = SpanOwner::native(source.clone());
+    assert!(retain_notice(replaced.life.clone(), |notice| {
+        com = Some(notice.clone());
+        true
+    }));
+    drop(replaced);
+    assert!(source.clear_epoch(Some(1)).is_none());
+    let epoch = source.clear_epoch(Some(2)).unwrap();
+    let lease = issue_at_epoch(epoch).unwrap();
+    // Actual IUnknown Release under the issue lock must not deadlock.
+    drop(com.take());
+    drop(lease);
+    assert!(source.clear_epoch(Some(1)).is_some());
+    drop(current);
+    let mapped = Arc::new(());
+    assert!(track_mapping(0x1235_0000_0000, 0x1000, Arc::downgrade(&mapped)));
+    assert!(source.clear_epoch(None).is_none());
+    drop(mapped);
     assert!(source.clear_epoch(Some(0)).is_some());
 }

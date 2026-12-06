@@ -642,3 +642,45 @@ owner and `alias_with` / `is_aliased` establish a live, compatible
 ordinary alias, not arbitrary disjoint spans or retired native ownership.
 Do not substitute it for this exclusion or use a miss to release source
 memory. No Hydra alias code was imported in B174.
+
+B175 narrows private sparse captures to real committed private pages,
+excluding registered physical views (including logical soft views) and
+native MEM_MAPPED pages. The capture lease is nonblocking and never calls
+materialization, soft-view reads, or ordinary fault-copy helpers. Scratch
+growth and descriptor judgement happen before the lease; only exact
+selected blocks are read using checked full kernel copies. The selected
+digest reserves the largest requested block once, not a full chain or
+an allocation for each mip/slice. The full initial capture still
+requires every canonical block; partial restore/eviction need only
+the exact retained groups. Recheck judgement, mapping epoch and the
+independent alias receipt after capture. No source data is discarded.
+Ordinary replacement and the normal renderer retain their original
+mapped/soft-view support. This is not admission of arbitrary shared
+physical source pages; those stay on the ordinary path pending a
+complete retained physical alias contract.
+
+The B174 native count now retains actual COM lifetime. Each native
+texture has an independent weak generation token; the D3D12 object
+retains a unit-Arc IUnknown notice alongside the Rust wrapper. Last
+native release can expire the token without acquiring the alias index
+or running resource callbacks under the issue lease. Unknown attachment
+failure marks the ordinary owner uncertain; private admission refuses.
+Direct private buffer placement retains the complete aligned native
+range (including padding) through both buffer and heap COM notices
+before publication, refusing the placement if attachment fails. Owned
+native title allocations reuse the existing mapping-notice lifetime,
+including the actual unmap, rather than retaining another resource.
+Expired metadata is ignored and pruned before index capacity exhaustion.
+New owners and generations still advance the exact issue epoch; a
+retirement can only remove a conflict. Raw unproved borrows remain
+sticky. CPU tests use real private and mapped pages, a registered
+physical-view exclusion, actual IUnknown refcount lifetimes and a
+release under the issue lock. No physical GPU claim or hard gate change.
+
+Hydra's pinned GPL-3.0-or-later source
+`60d36c72792e60643b6905947444af4ea98c0c58` was reviewed for
+`texture::committed`, `refresh_unlocked` and `inplace::place_part`.
+Its ordinary soft-view/materialization and unlocked refresh behavior is
+not an immutable sparse-source proof; the checked native placement
+extent and callback-free capture here are independent adaptations,
+not a blanket merge or removal of ordinary source storage.

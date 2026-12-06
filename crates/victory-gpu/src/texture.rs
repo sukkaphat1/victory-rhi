@@ -2743,21 +2743,30 @@ impl Staging {
     /// complete, currently owned chain. Partial source coverage remains
     /// on the ordinary path; it is not evidence for arbitrary consumers.
     fn capture_initial<R>(&self, all: u32, accept: impl FnOnce(&[u8], Digest) -> Option<R>) -> Option<R> {
+        let judgement = self.judgement();
         with_reserved_read(self.read, |read| {
-            let held = {
-                let _mapped = crate::watch::title_memory_reading();
-                let judgement = self.judgement();
+            let held = self.private_capture(judgement, |source| {
                 reserved_source_levels(&self.layout, judgement, read, |offset, slice| {
                     let start = (self.memory as usize).checked_add(offset)?;
-                    start.checked_add(slice.len())?;
-                    let address = start as *const u8;
-                    if !committed(address, slice.len()) { return Some(false); }
-                    crate::host::read_into(address, slice).then_some(true)
-                })?
-            };
+                    source.read(start, slice).then_some(true)
+                })
+            })?;
             if held != all || all == 0 { return None; }
             accept(read, digest(read))
         })
+    }
+
+    /// Scratch growth and descriptor geometry queries must precede the
+    /// mapping lease. Only callback-free private reads and pure geometry
+    /// run under it. Check the same judgement and epoch after capture,
+    /// before using the immutable scratch to build a native upload.
+    fn private_capture<R>(&self, judgement: [u64; 2],
+        capture: impl FnOnce(&crate::watch::PrivateSourceRead) -> Option<R>) -> Option<R> {
+        let source = crate::watch::PrivateSourceRead::new(self.memory as usize, self.read)?;
+        let epoch = source.epoch();
+        let result = capture(&source)?;
+        drop(source);
+        (self.judgement() == judgement && crate::watch::changes() == epoch).then_some(result)
     }
 
     /// A committed replacement uses the ordinary strict snapshot's raw
@@ -4612,10 +4621,13 @@ pub(crate) fn recoverable_sparse_mask(resource: This, copy: &crate::resource::Ho
     // immutable geometry from the completed private flight instead. This
     // also prevents the sparse check displacing the ordinary cache entry.
     let Some(staging) = &copy.sparse_source else { return 0; };
+    let Some(alias_epoch) = crate::resource::private_span_epoch(resource) else { return 0; };
     if staging.serial != copy.serial || !staging.on_demand
         || staging.buffer.is_some() || !staging.initial_source_current(resource) { return 0; }
     staging.capture_initial(all, |_, hash| {
-        staging.initial_source_current(resource).then(|| tiled.source_sampleable_mask(hash))
+        (staging.initial_source_current(resource)
+            && crate::resource::private_span_epoch(resource) == Some(alias_epoch))
+            .then(|| tiled.source_sampleable_mask(hash))
     }).unwrap_or(0)
 }
 
@@ -4628,6 +4640,7 @@ pub(crate) fn capture_eviction_source(resource: This, copy: &crate::resource::Ho
     use crate::tiles::EvictionCaptureScope;
     let tiled = copy.tiled.as_ref()?;
     let staging = copy.sparse_source.as_ref()?;
+    let alias_epoch = crate::resource::private_span_epoch(resource)?;
     if staging.serial != copy.serial || !staging.on_demand
         || staging.buffer.is_some() || !staging.initial_source_current(resource) {
         return None;
@@ -4643,7 +4656,8 @@ pub(crate) fn capture_eviction_source(resource: This, copy: &crate::resource::Ho
         ahead::capture_private_range(staging, coverage)
     }, || staging.capture_initial(tiled.every_level(), |read, digest|
         Some((digest, ahead::private_source_levels(&staging.layout, read)))))?;
-    if !staging.initial_source_current(resource) { return None; }
+    if !staging.initial_source_current(resource)
+        || crate::resource::private_span_epoch(resource) != Some(alias_epoch) { return None; }
     // A selected read cannot silently become a full proof if the
     // resident union or its historical level evidence changed.
     if matches!(scope, EvictionCaptureScope::Selected(_))

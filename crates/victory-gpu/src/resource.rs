@@ -1606,6 +1606,9 @@ fn publish_native_title_buffer(
     backing: NativeHostBacking, cpu: usize, mapped: usize, gpu: u64, size: u64, physical: u64,
     mapping_lifetime: std::sync::Weak<()>, memory_class: u32, primary_out: usize, primary_width: u64,
 ) -> Option<NativeTitleConstruction> {
+    if !alias_ownership::track_mapping(cpu as u64, physical, mapping_lifetime.clone()) {
+        return None;
+    }
     static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let generation = NEXT_GENERATION.fetch_update(
         std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed,
@@ -2985,7 +2988,7 @@ fn sparse_prefetch_eligible(this: This, r: &Resource, clear: *const c_void) -> b
     let bytes = footprint(&r.desc).map_or(0, |footprint| footprint.size);
     let start = r.data() as u64;
     bytes >= crate::tiles::floor()
-        && usize::try_from(bytes).ok().is_some_and(|len| crate::texture::committed(r.data().cast_const(), len))
+        && usize::try_from(bytes).ok().is_some_and(|len| crate::watch::private_source_committed(start as usize, len))
         && crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_none()
         && crate::descriptor::host::first_viewed(start).is_none_or(|first| first == 0)
 }
@@ -6470,6 +6473,11 @@ impl HostTexture {
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+        let alias_span = alias_span.map(|owner| {
+            let span = alias_ownership::SpanOwner::native(owner);
+            if !span.attach(&texture) { span.escaped(); }
+            span
+        });
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
@@ -6495,7 +6503,7 @@ impl HostTexture {
             host_written: std::sync::atomic::AtomicBool::new(false),
             host_written_generation: std::sync::atomic::AtomicU64::new(0),
             flags,
-            alias_span: alias_span.map(alias_ownership::SpanOwner::native),
+            alias_span,
         }
     }
 
@@ -6510,6 +6518,11 @@ impl HostTexture {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        let alias_span = alias_span.map(|owner| {
+            let span = alias_ownership::SpanOwner::native(owner);
+            if !span.attach(&texture) { span.escaped(); }
+            span
+        });
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
@@ -6535,7 +6548,7 @@ impl HostTexture {
             host_written: std::sync::atomic::AtomicBool::new(false),
             host_written_generation: std::sync::atomic::AtomicU64::new(0),
             flags,
-            alias_span: alias_span.map(alias_ownership::SpanOwner::native),
+            alias_span,
         }
     }
 }

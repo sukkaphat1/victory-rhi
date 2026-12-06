@@ -174,12 +174,16 @@ impl SectionBytes {
 /// (nothing was asked of the host), with the host's error if it refused.
 pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Option<windows::core::Error>> {
     let at = start & !(K64 as u64 - 1);
-    let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
+    let bytes = start.checked_add(len.max(1)).and_then(|end| end.checked_next_multiple_of(K64 as u64))
+        .and_then(|end| end.checked_sub(at)).ok_or(None)?;
     if !private_whole(at as usize, bytes as usize) {
         return Err(None);
     }
     let heap = open(device, From::Part(at as usize, bytes as usize)).map_err(Some)?;
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
+    if !crate::resource::alias_ownership::retain_private_placement(at, bytes, &buffer, &heap) {
+        return Err(None);
+    }
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
     Ok(Placed { buffer, heap, gpu, bias: start - at, section_backed: false, section: None })
@@ -658,6 +662,12 @@ pub(crate) fn shown_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
 /// scan of the intersecting views is needed under the remapping writer.
 pub(crate) fn no_shown_views(at: usize, len: usize) -> bool {
     no_shown_views_in(&views().views, at, len)
+}
+
+/// Private capture may hold the mapping lease and submission locks.
+/// Do not wait for view metadata or call a materialization callback.
+pub(crate) fn no_shown_views_now(at: usize, len: usize) -> bool {
+    VIEWS.try_read().ok().is_some_and(|v| no_shown_views_in(&v.views, at, len))
 }
 
 fn no_shown_views_in(views: &BTreeMap<usize, (usize, usize, u64)>,

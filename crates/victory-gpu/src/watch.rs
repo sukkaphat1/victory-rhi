@@ -2812,6 +2812,102 @@ pub(crate) fn committed_private(at: usize, len: usize) -> bool {
     true
 }
 
+/// A sparse CPU capture of native private memory only. Unlike
+/// texture::committed and host::read_into, none of these methods can
+/// materialize a view, take a guest fault, or invoke a mapping callback.
+/// The entire logical extent excludes registered physical views, but
+/// only the selected ranges actually need to be committed.
+pub(crate) struct PrivateSourceRead {
+    reading: Reading,
+    start: usize,
+    end: usize,
+    epoch: u64,
+}
+
+impl PrivateSourceRead {
+    pub(crate) fn new(start: usize, len: usize) -> Option<Self> {
+        let end = start.checked_add(len).filter(|&end| start != 0 && end > start)?;
+        let epoch = changes();
+        let reading = title_memory_reading_at_epoch(epoch)?;
+        if !crate::inplace::no_shown_views_now(start, len) { return None; }
+        Some(Self { reading, start, end, epoch })
+    }
+
+    pub(crate) fn committed(&self, at: usize, len: usize) -> bool {
+        at >= self.start && at.checked_add(len).is_some_and(|end| end <= self.end)
+            && committed_private(at, len)
+    }
+
+    pub(crate) fn read(&self, at: usize, dst: &mut [u8]) -> bool {
+        self.committed(at, dst.len())
+            && crate::host::read_private_landing(&self.reading, at, dst)
+    }
+
+    pub(crate) fn epoch(&self) -> u64 { self.epoch }
+}
+
+/// A preflight for new sparse identities. Do not change the ordinary
+/// texture eligibility path or infer that unmaterialized section pages
+/// are safe independent backing.
+pub(crate) fn private_source_committed(at: usize, len: usize) -> bool {
+    PrivateSourceRead::new(at, len).is_some_and(|source| source.committed(at, len))
+}
+
+#[test]
+fn cpu_b175_private_source_selected_reads_refuse_sections_and_uncommitted_pages() {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE,
+        MEM_RESERVE, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile, VirtualAlloc, VirtualFree,
+    };
+    const P: usize = 4096;
+    let raw = unsafe { VirtualAlloc(std::ptr::null(), 3 * P,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!raw.is_null());
+    let at = raw as usize;
+    unsafe { raw.cast::<u8>().write_bytes(0x71, 3 * P); }
+    let mut free = title_memory_preparing_free(at + P, P, MEM_DECOMMIT);
+    assert_ne!(unsafe { VirtualFree(raw.wrapping_byte_add(P), P, MEM_DECOMMIT) }, 0);
+    free.certify_private_free();
+    drop(free);
+    let source = PrivateSourceRead::new(at, 3 * P).expect("private selected extent");
+    let mut out = [0; 64];
+    assert!(source.read(at + P - 64, &mut out));
+    assert_eq!(out, [0x71; 64]);
+    assert!(!source.read(at + P, &mut out));
+    assert!(source.read(at + 2 * P, &mut out));
+    assert!(!source.committed(at - 1, 1));
+    assert!(!source.committed(at + 3 * P - 1, 2));
+    assert!(!source.committed(at, 0));
+    assert!(!source.committed(at, 3 * P));
+    let epoch = source.epoch();
+    drop(source);
+    // Even a still-committed address registered as a logical physical
+    // view is not independent private backing.
+    {
+        let _change = title_memory_remapping();
+        crate::inplace::title_memory_view(at + 2 * P, P, 0x175, 0);
+    }
+    assert!(PrivateSourceRead::new(at, 3 * P).is_none());
+    assert!(title_memory_reading_at_epoch(epoch).is_none());
+    {
+        let _change = title_memory_remapping();
+        crate::inplace::views_gone(at + 2 * P, P);
+    }
+    let mapping = unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(),
+        PAGE_READWRITE, 0, P as u32, std::ptr::null()) };
+    assert!(!mapping.is_null());
+    let view = unsafe { MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, P) };
+    assert!(!view.Value.is_null());
+    // Unregistered native MEM_MAPPED also refuses.
+    assert!(!private_source_committed(view.Value as usize, P));
+    assert_ne!(unsafe { UnmapViewOfFile(view) }, 0);
+    assert_ne!(unsafe { CloseHandle(mapping) }, 0);
+    let free = title_memory_preparing_free(at, 0, MEM_RELEASE);
+    assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
+    drop(free);
+}
+
 /// Acquire before classifying, and retain the lease until the raw kernel
 /// access completes. Never block on a writer that may need the submission
 /// or shadow locks. Positive retired parts need no live mapping access.
