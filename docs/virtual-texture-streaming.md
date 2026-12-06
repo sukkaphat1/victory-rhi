@@ -819,3 +819,30 @@ allocations. The CPU regression exercises a real Windows file mapping,
 descriptor-only notice ownership, queued unmap, disjoint gaps, requested
 overlap, and canonical exclusion. Physical memory or FPS savings remain
 unmeasured.
+
+B180 tracks HLE DirectStorage physical producers separately from virtual
+memory writes. A resolved WriteTarget retains exact allocation-generation
+byte ranges through cloned targets, short prefixes, windows, partial
+failures, retries and notification. The registration holds metadata only:
+no section registry lock, mapping lease or native heap is held over the
+actual write. Unrecognized ranges, pressure beyond 4096 active spans, or
+registration errors fail closed for tracked source capture. A bounded
+1024-entry mutation history detects transient overlapping producers even
+after their registrations retire; disjoint activity need not invalidate
+the receipt. Capture also checks the mapping epoch and view revision.
+Ordinary committed replacement capture checks this receipt across the
+actual read and canonicalization. Production tracking follows the
+existing sparse admission policy; with the hard gate closed it adds no
+registration allocation. This is not a proof of arbitrary raw CPU/GPU
+writes, nor does it admit shared physical sections to sparse sampling.
+
+Frozen reserved uploads now have a single exclusive source owner rather
+than duplicating ownership in the replayable list scratch. The ordinary
+fallback retains that owner until its list retires. An independently
+submitted COPY occurrence may relinquish the source only on exact
+successful mapping and COPY fence receipts, while keeping the native
+destination, occurrence identity, command and fence owners alive.
+The bounded weak collector does not extend transfer lifetimes. On
+incomplete or invalid completion, no source is recycled early. Dedicated
+native upload pooling may still retain its own conservative reuse delay.
+All existing hard sparse admission gates remain closed.
