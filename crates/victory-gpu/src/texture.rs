@@ -2430,7 +2430,7 @@ impl PreludeUpload {
     /// while its exact private upload is still retained by the flight.
     pub(crate) fn note_reserved_submitted(&self, fence: &ID3D12Fence, after: u64) {
         if let Some(transfer) = &self.reserved_transfer {
-            if !transfer.submitted() {
+            if !transfer.submitted() || !transfer.matches_upload(self) {
                 crate::host::fail(format_args!("reserved texture transfer was not ordered before its consumer"));
             }
         }
@@ -2466,8 +2466,7 @@ impl PreludeUpload {
         // The actual consumer queue is the queue that must order mapping,
         // alias activation, and the final COPY wait. Refuse a different
         // native queue before consuming the frozen mapping reservation.
-        if !host().is_some_and(|host| host.queue().as_raw() == queue.as_raw())
-            || self.reserved_transfer.as_ref().is_some_and(|transfer| !transfer.matches_direct(queue)) {
+        if !host().is_some_and(|host| host.queue().as_raw() == queue.as_raw()) {
             crate::host::fail(format_args!("reserved upload consumer queue changed before mapping"));
         }
         // This callback is followed by execution of an already-closed
@@ -2486,6 +2485,9 @@ impl PreludeUpload {
         };
         if !permit.matches(tiled, held) || !self.reserved_current(recording) {
             crate::host::fail(format_args!("reserved upload identity or refresh permit changed during submission"));
+        }
+        if self.reserved_transfer.as_ref().is_some_and(|transfer| !transfer.begin_mapping(queue, self)) {
+            crate::host::fail(format_args!("reserved COPY occurrence changed or was already mapped"));
         }
         use crate::tiles::RequiredMapping;
         let mapping = mapping.lock().unwrap_or_else(|e| e.into_inner()).take()
@@ -2520,7 +2522,7 @@ impl PreludeUpload {
         tiled.invalidate_snapshot();
         published.store(mapped, std::sync::atomic::Ordering::Release);
         if let Some(transfer) = &self.reserved_transfer {
-            transfer.send(queue, mapped, tiled.every_level());
+            transfer.send(queue, self, mapped, tiled.every_level());
         }
     }
 

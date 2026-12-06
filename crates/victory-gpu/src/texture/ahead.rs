@@ -229,10 +229,8 @@ struct InitialFlight {
     origin: Option<ReplacementOrigin>,
     resource: usize,
     _charge: InitialCharge,
-    _source: ID3D12Resource,
-    // The ordinary host completion watermark is not this private queue's
-    // completion. Retain the exact pool slice through the private fence.
-    _source_piece: Option<crate::pool::StagingPiece>,
+    // Publication and guest recapture may outlive the actual private copy.
+    source: Arc<PrivateUploadOwner>,
     quarantine: Option<QuarantineSlot<InitialFlight>>,
     receipt: Arc<InitialQueueReceipt>,
     began: std::time::Instant,
@@ -1250,7 +1248,7 @@ impl InitialSparse {
         collect_live_restore_sources();
         let limit = INITIAL_LIMIT.min(crate::tiles::private_candidate_limit());
         if !charge_bytes(&INITIAL_BYTES, bytes, limit) { return None; }
-        let charge = InitialCharge(bytes, &INITIAL_BYTES);
+        let mut charge = InitialCharge(bytes, &INITIAL_BYTES);
         let ((source_piece, source, source_base), digest, levels, raw_digest) = staging.capture_replacement(all, ordinary, |read, digest, raw_digest| {
             let (piece, buffer, base, data) = private_upload_source(host, upload_bytes)?;
             if data.is_null() || !private_source_bounds(base, upload_bytes, unsafe { buffer.GetDesc() }.Width) { return None; }
@@ -1341,6 +1339,12 @@ impl InitialSparse {
             device: host.device.clone(), mapping_queue: queue.clone(), destination: copy.texture.clone(),
             coverage, command, handoff, final_fence, phase: RestoreIssuePhase::new(),
         });
+        let source = Arc::new(PrivateUploadOwner {
+            receipt: PrivateUploadReceipt::Initial(receipt.clone()),
+            source: Mutex::new(Some(PrivateUploadSource {
+                _resource: source, _piece: source_piece, _charge: charge.split(upload_bytes),
+            })),
+        });
         let quarantine = QuarantineSlot::reserve(&INITIAL_QUARANTINE)?;
         if INITIAL_DISABLED.load(Acquire) || !crate::tiles::private_candidate_room()
             || copy.state.load(Acquire) != 0 || copy.host_written.load(Acquire)
@@ -1364,9 +1368,10 @@ impl InitialSparse {
         }
         // All owners exist before execution; retain them even if Signal
         // fails, because ExecuteCommandLists does not return a result.
+        LIVE_PRIVATE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).register(&source);
         let flight = InitialFlight { copy, staging, coverage, mip_upload, upload_bytes,
             digest, levels, raw_digest, origin, resource: resource as usize, _charge: charge,
-            _source: source, _source_piece: source_piece, quarantine: Some(quarantine),
+            source, quarantine: Some(quarantine),
             receipt, began: std::time::Instant::now() };
         if !flight.receipt.issue(&queue) { INITIAL_DISABLED.store(true, Release); }
         Some(Self { flight: Some(flight) })
@@ -1374,6 +1379,7 @@ impl InitialSparse {
 
     pub(crate) fn status(&self) -> InitialStatus {
         let Some(flight) = &self.flight else { return InitialStatus::Failed; };
+        flight.source.poll();
         initial_status(flight.receipt.signalled(), flight.completion_seen(),
             flight.began.elapsed().as_secs() >= 2)
     }
@@ -1463,6 +1469,7 @@ impl Drop for InitialSparse {
             // proof of completion. Transfer every actual owner together.
             let seen = flight.retirement_seen();
             if seen == u64::MAX { INITIAL_DISABLED.store(true, Release); }
+            flight.source.poll();
             if seen != 1 {
                 flight.quarantine.take().expect("preissued quarantine slot").park(flight);
             }
@@ -1475,10 +1482,12 @@ fn collect_initial_quarantine() {
         let mut pending = INITIAL_QUARANTINE.lock().unwrap_or_else(|e| e.into_inner());
         pending.landed::<8>(InitialFlight::retirement_seen)
     };
-    drop(complete);
+    for flight in complete.into_iter().flatten() {
+        flight.source.poll();
+    }
     let (sources, restored) = {
         let mut pending = RESTORE_QUARANTINE.lock().unwrap_or_else(|e| e.into_inner());
-        let mut sources: [Option<RestoreUploadSource>; 8] = std::array::from_fn(|_| None);
+        let mut sources: [Option<PrivateUploadSource>; 8] = std::array::from_fn(|_| None);
         let mut at = 0;
         for flight in &mut pending.pending {
             if let Some(source) = flight.take_landed_source() {
@@ -1751,7 +1760,7 @@ impl RestoreQueueReceipt {
     }
 
     fn source_landed(&self) -> bool {
-        let Some(handoff) = &self.handoff else { return false; };
+        let Some(handoff) = &self.handoff else { return self.retirement_seen() == 1; };
         restore_source_landed(self.copy_signalled.load(Acquire),
             unsafe { handoff.prepared.GetCompletedValue() },
             unsafe { handoff.copied.GetCompletedValue() },
@@ -1880,14 +1889,14 @@ struct RestoreFlight {
     _charge: InitialCharge,
     // An independent private queue may outlive ordinary submission
     // retirement. Keep the exact pool slice until its own COPY fence lands.
-    source: Arc<RestoreUploadOwner>,
+    source: Arc<PrivateUploadOwner>,
     quarantine: Option<QuarantineSlot<RestoreFlight>>,
     receipt: Arc<RestoreQueueReceipt>,
     restored_state: u32,
     began: std::time::Instant,
 }
 
-struct RestoreUploadSource {
+struct PrivateUploadSource {
     _resource: ID3D12Resource,
     _piece: Option<crate::pool::StagingPiece>,
     _charge: InitialCharge,
@@ -1895,25 +1904,39 @@ struct RestoreUploadSource {
 
 // SAFETY: the allocation and its unique pool slice move together; native
 // resources are free-threaded and the bytes are immutable until COPY lands.
-unsafe impl Send for RestoreUploadSource {}
+unsafe impl Send for PrivateUploadSource {}
 
-impl RestoreUploadSource {
+impl PrivateUploadSource {
     fn release_landed(mut self) {
         // SAFETY: only a source extracted using its exact successful
-        // COPY receipt reaches here. No ordinary list owns this slice.
+        // private transfer receipt reaches here. No ordinary list owns this slice.
         if let Some(piece) = self._piece.take() {
             unsafe { piece.return_private_completed(); }
         }
     }
 }
 
-struct RestoreUploadOwner {
-    receipt: Arc<RestoreQueueReceipt>,
-    source: Mutex<Option<RestoreUploadSource>>,
+enum PrivateUploadReceipt {
+    Initial(Arc<InitialQueueReceipt>),
+    Restore(Arc<RestoreQueueReceipt>),
 }
 
-impl RestoreUploadOwner {
-    fn take_landed(&self) -> Option<RestoreUploadSource> {
+impl PrivateUploadReceipt {
+    fn source_landed(&self) -> bool {
+        match self {
+            Self::Initial(receipt) => receipt.retirement_seen() == 1,
+            Self::Restore(receipt) => receipt.source_landed(),
+        }
+    }
+}
+
+struct PrivateUploadOwner {
+    receipt: PrivateUploadReceipt,
+    source: Mutex<Option<PrivateUploadSource>>,
+}
+
+impl PrivateUploadOwner {
+    fn take_landed(&self) -> Option<PrivateUploadSource> {
         take_landed_restore_source(&self.source, || self.receipt.source_landed())
     }
 
@@ -1951,16 +1974,42 @@ impl<T> LiveRestoreSources<T> {
     }
 }
 
-static LIVE_RESTORE_UPLOADS: Mutex<LiveRestoreSources<RestoreUploadOwner>> =
+static LIVE_PRIVATE_UPLOADS: Mutex<LiveRestoreSources<PrivateUploadOwner>> =
     Mutex::new(LiveRestoreSources::new());
 
 fn collect_live_restore_sources() {
-    let snapshot = LIVE_RESTORE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).snapshot();
+    let snapshot = LIVE_PRIVATE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).snapshot();
     // Upgrade, query native fences, return pool ranges and release COM
     // ownership outside the registry mutex.
     for weak in snapshot.into_iter().flatten() {
         if let Some(owner) = weak.upgrade() { owner.poll(); }
     }
+}
+
+#[test]
+fn cpu_b179_initial_upload_recycles_before_publication_without_releasing_destination() {
+    static LEDGER: AtomicU64 = AtomicU64::new(0);
+    assert!(charge_bytes(&LEDGER, 96, 96));
+    let mut destination = InitialCharge(96, &LEDGER);
+    let source = Mutex::new(Some(destination.split(32)));
+    // A mapping signal alone, a failed final signal and an impossible
+    // fence cannot authorize an upload return.
+    for (signalled, mapped, copied) in [(true, 1, 0), (false, 1, 1),
+        (true, 0, 1), (true, u64::MAX, 1), (true, 1, 2)] {
+        assert!(take_landed_restore_source(&source, ||
+            private_retirement_seen(signalled, initial_copy_completion(mapped, copied)) == 1).is_none());
+        assert_eq!(LEDGER.load(Acquire), 96);
+    }
+    drop(take_landed_restore_source(&source, ||
+        private_retirement_seen(true, initial_copy_completion(1, 1)) == 1));
+    assert_eq!(LEDGER.load(Acquire), 64);
+    // The destination remains private and charged while the CPU
+    // revalidates source bytes; another upload can use the freed budget.
+    assert!(charge_bytes(&LEDGER, 32, 96));
+    drop(InitialCharge(32, &LEDGER));
+    assert!(take_landed_restore_source(&source, || true).is_none());
+    drop(destination);
+    assert_eq!(LEDGER.load(Acquire), 0);
 }
 
 #[test]
@@ -2049,7 +2098,7 @@ impl RestoreFlight {
         self.receipt.retirement_seen()
     }
 
-    fn take_landed_source(&mut self) -> Option<RestoreUploadSource> {
+    fn take_landed_source(&mut self) -> Option<PrivateUploadSource> {
         self.source.take_landed()
     }
 
@@ -2076,11 +2125,11 @@ impl RestoreFlight {
     /// permit in quarantine until the collector lands this same chain.
     fn retire(mut self) -> Option<u32> {
         let seen = self.retirement_seen();
+        self.source.poll();
         if seen != 1 {
             let failed = !self.receipt.signalled() || seen == u64::MAX;
             if failed { INITIAL_DISABLED.store(true, Release); }
             self.permit.quarantine_transfer(failed);
-            self.source.poll();
             self.quarantine.take().expect("preissued quarantine slot").park(self);
             return None;
         }
@@ -2632,7 +2681,9 @@ impl InPlaceRestore {
         // quiescent restore permit may use this path. The existing private DIRECT path remains the fallback
         // if this preflight fails. The queue lock serializes issue of
         // each exact mapping/prepare/COPY/restore chain, not its execution.
-        if !queue_on_device(&queue, &host.device, D3D12_COMMAND_LIST_TYPE_DIRECT) { return None; }
+        if !queue_on_device(&queue, &host.device, D3D12_COMMAND_LIST_TYPE_DIRECT)
+            || !resource_on_device(&copy.texture, &host.device)
+            || !resource_on_device(&source, &host.device) { return None; }
         let private_transfer = if IN_PLACE_COPY_QUEUE && private_copy_requested()
             && immutable_copy_source(&source, source_base, plan.bytes) {
             (|| {
@@ -2712,8 +2763,8 @@ impl InPlaceRestore {
             destination: copy.texture.clone(), before: permit.before(), coverage: permit.coverage(), copied,
             final_fence, copy_signalled: AtomicBool::new(false), phase: RestoreIssuePhase::new(),
         });
-        let source = Arc::new(RestoreUploadOwner { receipt: receipt.clone(),
-            source: Mutex::new(Some(RestoreUploadSource {
+        let source = Arc::new(PrivateUploadOwner { receipt: PrivateUploadReceipt::Restore(receipt.clone()),
+            source: Mutex::new(Some(PrivateUploadSource {
                 _resource: source, _piece: source_piece, _charge: charge.split(plan.bytes),
             })) });
         let quarantine = QuarantineSlot::reserve(&RESTORE_QUARANTINE)?;
@@ -2736,9 +2787,7 @@ impl InPlaceRestore {
                 return None;
             }
         }
-        if receipt.handoff.is_some() {
-            LIVE_RESTORE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).register(&source);
-        }
+        LIVE_PRIVATE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).register(&source);
         let flight = RestoreFlight { copy, permit, plan, proof: Some(proof), copied, resource: resource as usize,
             _charge: charge, source, quarantine: Some(quarantine),
             receipt, restored_state: state.0 as u32, began: std::time::Instant::now() };
@@ -3036,11 +3085,35 @@ pub(crate) struct ReservedTransfer {
     copy_fence: ID3D12Fence,
     alias: ClosedTransferList,
     transfer: ClosedTransferList,
-    submitted: AtomicBool,
+    phase: RestoreIssuePhase,
     // Hold the exact source, destination, guest identity and mapping owner.
     // The retained upload also owns its exact upload-ring reservation,
     // independently of the HostList's scratch ownership.
     _upload: super::PreludeUpload,
+}
+
+#[test]
+fn cpu_b179_reserved_copy_cannot_issue_before_exact_mapping_or_reissue() {
+    let phase = RestoreIssuePhase::new();
+    let mut issued = Vec::new();
+    assert!(!phase.issue(|| panic!("unmapped occurrence")));
+    assert!(phase.begin_mapping());
+    assert!(!phase.begin_mapping());
+    assert!(!phase.issue(|| panic!("mapping not completed")));
+    assert!(!reserved_send_ready(17, 18, 3, 3));
+    assert!(!reserved_send_ready(17, 17, 1, 3));
+    assert!(reserved_send_ready(17, 17, 3, 3));
+    assert!(phase.mapped());
+    assert!(phase.issue(|| send_reserved(true, |op| {
+        issued.push(op);
+        Ok::<(), ()>(())
+    }).is_ok()));
+    assert_eq!(issued, [ReservedSend::Alias, ReservedSend::SignalMapping,
+        ReservedSend::WaitMapping, ReservedSend::Copy, ReservedSend::SignalCopy,
+        ReservedSend::WaitCopy]);
+    assert!(phase.signalled());
+    assert!(!phase.mapped());
+    assert!(!phase.issue(|| panic!("second issue")));
 }
 
 // SAFETY: the closed D3D12 lists and fences are free-threaded, never reset,
@@ -3062,6 +3135,21 @@ impl ReservedTransfer {
                 Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default()
             }).ok().map(Queue)
         }).as_ref()?.0.clone();
+        let direct = host.queue().clone();
+        let (source, base) = upload.strict_source.as_ref()?;
+        let all = upload.copy.tiled.as_ref()?.every_level();
+        if direct.as_raw() == copy.as_raw()
+            || !queue_on_device(&direct, &host.device, D3D12_COMMAND_LIST_TYPE_DIRECT)
+            || !queue_on_device(&copy, &host.device, D3D12_COMMAND_LIST_TYPE_COPY)
+            || !resource_on_device(&upload.copy.texture, &host.device)
+            || !resource_on_device(source, &host.device)
+            || !immutable_copy_source(source, *base, upload.staging.bytes)
+            || !crate::host::frozen_copy_source_matches(upload.reserved_source_lease.as_deref(),
+                source, *base, upload.staging.bytes)
+            || upload.reserved_coverage?.mapping(upload.copy.serial, all) != Some(all)
+            || !upload.reserved_mapped.as_ref().is_some_and(|mapped| mapped.load(Acquire) == 0) {
+            return None;
+        }
         let alias = ClosedTransferList::record(&host.device, D3D12_COMMAND_LIST_TYPE_DIRECT, |list| {
             // SAFETY: the mapping is ordered before this alias barrier at send.
             unsafe { list.ResourceBarrier(&[crate::host::aliasing_barrier(&upload.copy)]) };
@@ -3073,10 +3161,11 @@ impl ReservedTransfer {
             upload.record(list);
         }).ok()?;
         // SAFETY: new, private fences, each signalled exactly once.
-        let (mapping_fence, copy_fence) = unsafe {
+        let (mapping_fence, copy_fence): (ID3D12Fence, ID3D12Fence) = unsafe {
             (host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?,
              host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?)
         };
+        if mapping_fence.as_raw() == copy_fence.as_raw() { return None; }
         // The submitting PreludeUpload owns the RefreshPermit until the
         // ordinary signal; the fenced snapshot prevents new publication
         // before that signal completes. The list's long-lived retention
@@ -3084,45 +3173,72 @@ impl ReservedTransfer {
         let mut retained = upload.clone();
         retained.reserved_refresh = None;
         retained.reserved_mapping = None;
-        Some(Self { direct: host.queue().clone(), copy, mapping_fence, copy_fence,
-            alias, transfer, submitted: AtomicBool::new(false), _upload: retained })
+        Some(Self { direct, copy, mapping_fence, copy_fence,
+            alias, transfer, phase: RestoreIssuePhase::new(), _upload: retained })
     }
 
     pub(crate) fn submitted(&self) -> bool {
-        self.submitted.load(Acquire)
+        self.phase.signalled()
     }
 
-    pub(super) fn matches_direct(&self, actual: &ID3D12CommandQueue) -> bool {
-        self.direct.as_raw() == actual.as_raw()
+    pub(super) fn matches_upload(&self, upload: &super::PreludeUpload) -> bool {
+        let retained = &self._upload;
+        let (Some(mapped), Some(expected_mapped), Some(source), Some(expected_source)) =
+            (&upload.reserved_mapped, &retained.reserved_mapped,
+            &upload.strict_source, &retained.strict_source) else { return false; };
+        let lease_matches = match (&upload.reserved_source_lease, &retained.reserved_source_lease) {
+            (Some(lease), Some(expected)) => Arc::ptr_eq(lease, expected),
+            (None, None) => source.1 == 0,
+            _ => false,
+        };
+        Arc::ptr_eq(mapped, expected_mapped) && lease_matches
+            && Arc::ptr_eq(&upload.copy, &retained.copy)
+            && Arc::ptr_eq(&upload.staging, &retained.staging)
+            && upload.reserved_coverage == retained.reserved_coverage
+            && source.0.as_raw() == expected_source.0.as_raw() && source.1 == expected_source.1
     }
 
-    pub(crate) fn send(&self, actual: &ID3D12CommandQueue, mapped: u32, all: u32) {
+    pub(super) fn begin_mapping(&self, actual: &ID3D12CommandQueue, upload: &super::PreludeUpload) -> bool {
+        self.direct.as_raw() == actual.as_raw() && self.matches_upload(upload)
+            && upload.reserved_mapped.as_ref().is_some_and(|mapped| mapped.load(Acquire) == 0)
+            && self.phase.begin_mapping()
+    }
+
+    pub(crate) fn send(&self, actual: &ID3D12CommandQueue, upload: &super::PreludeUpload, mapped: u32, all: u32) {
         use ReservedSend::*;
-        if self.submitted() {
-            crate::host::fail(format_args!("reserved texture transfer occurrence was sent twice"));
-        }
         // SAFETY: these lists are closed and uniquely owned per occurrence.
         // The direct mapping callback is serialized with the ordinary send.
         let admitted = reserved_send_ready(self.direct.as_raw() as usize,
-            actual.as_raw() as usize, mapped, all);
-        let result = send_reserved(admitted, |op| unsafe {
-            match op {
-                Alias => actual.ExecuteCommandLists(&[Some(self.alias.list.clone())]),
-                SignalMapping => actual.Signal(&self.mapping_fence, 1)?,
-                WaitMapping => self.copy.Wait(&self.mapping_fence, 1)?,
-                Copy => self.copy.ExecuteCommandLists(&[Some(self.transfer.list.clone())]),
-                SignalCopy => self.copy.Signal(&self.copy_fence, 1)?,
-                WaitCopy => actual.Wait(&self.copy_fence, 1)?,
-            }
-            Ok::<(), windows::core::Error>(())
-        });
-        if let Err(error) = result {
-            // No ordinary execution, publication, or resource reuse can
-            // follow an uncertain cross-queue submission. This is the same
-            // terminal convention as an ordinary failed queue signal.
-            crate::host::fail(format_args!("reserved texture queue handoff failed ({error:?})"));
+            actual.as_raw() as usize, mapped, all)
+            && self.matches_upload(upload)
+            && self._upload.reserved_mapped.as_ref().is_some_and(|receipt| receipt.load(Acquire) == mapped)
+            && self._upload.copy.tiled.as_ref().is_some_and(|tiled| tiled.every_level() == all)
+            && self._upload.reserved_coverage.is_some_and(|coverage|
+                coverage.mapping(self._upload.copy.serial, all) == Some(all));
+        if !admitted || !self.phase.mapped() {
+            crate::host::fail(format_args!("reserved texture transfer lacks its exact mapped occurrence"));
         }
-        self.submitted.store(true, Release);
+        if !self.phase.issue(|| {
+            let result = send_reserved(admitted, |op| unsafe {
+                match op {
+                    Alias => actual.ExecuteCommandLists(&[Some(self.alias.list.clone())]),
+                    SignalMapping => actual.Signal(&self.mapping_fence, 1)?,
+                    WaitMapping => self.copy.Wait(&self.mapping_fence, 1)?,
+                    Copy => self.copy.ExecuteCommandLists(&[Some(self.transfer.list.clone())]),
+                    SignalCopy => self.copy.Signal(&self.copy_fence, 1)?,
+                    WaitCopy => actual.Wait(&self.copy_fence, 1)?,
+                }
+                Ok::<(), windows::core::Error>(())
+            });
+            if let Err(error) = result {
+                // No ordinary execution, publication, or resource reuse can
+                // follow an uncertain cross-queue submission.
+                crate::host::fail(format_args!("reserved texture queue handoff failed ({error:?})"));
+            }
+            true
+        }) {
+            crate::host::fail(format_args!("reserved texture transfer occurrence was sent twice"));
+        }
     }
 }
 

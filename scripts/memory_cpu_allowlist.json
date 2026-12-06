@@ -289,6 +289,8 @@
                       "texture::ahead::cpu_b176_restore_copy_source_can_retire_independently",
                       "texture::ahead::cpu_b178_live_restore_source_retirement_preserves_pending_flight",
                       "texture::ahead::cpu_b178_live_restore_index_is_bounded_and_weak",
+                      "texture::ahead::cpu_b179_initial_upload_recycles_before_publication_without_releasing_destination",
+                      "texture::ahead::cpu_b179_reserved_copy_cannot_issue_before_exact_mapping_or_reissue",
                       "texture::ahead::cpu_sparse_initial_publication_requires_completed_exact_current_source",
                       "texture::ahead::tests::cpu_b78_predictive_array_worker_requires_opt_in_and_supported_shape",
                       "texture::ahead::tests::cpu_cross_consumer_callbacks_drain_and_preserve_terminal_result",
