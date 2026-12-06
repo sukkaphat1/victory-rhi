@@ -3076,8 +3076,8 @@ fn cpu_b74_restore21_native_geometry_preserves_all_subresources() {
 }
 
 /// Both lists are prepared before this occurrence is removed from its
-/// ordinary prelude. The recording retains this owner and its immutable
-/// upload reservation until the direct queue's transitive completion fence.
+/// ordinary prelude. The recording retains this owner through ordinary
+/// retirement, but the shared source slot has an independent COPY receipt.
 pub(crate) struct ReservedTransfer {
     direct: ID3D12CommandQueue,
     copy: ID3D12CommandQueue,
@@ -3086,10 +3086,29 @@ pub(crate) struct ReservedTransfer {
     alias: ClosedTransferList,
     transfer: ClosedTransferList,
     phase: RestoreIssuePhase,
-    // Hold the exact source, destination, guest identity and mapping owner.
-    // The retained upload also owns its exact upload-ring reservation,
-    // independently of the HostList's scratch ownership.
+    // Hold the exact occurrence, destination and guest identity. Only
+    // the one-shot source slot may be cleared before ordinary completion.
     _upload: super::PreludeUpload,
+}
+
+static LIVE_RESERVED_COPIES: Mutex<LiveRestoreSources<ReservedTransfer>> =
+    Mutex::new(LiveRestoreSources::new());
+
+pub(crate) fn collect_reserved_copy_sources() {
+    if !RESERVED_COPY_QUEUE { return; }
+    let snapshot = LIVE_RESERVED_COPIES.lock().unwrap_or_else(|e| e.into_inner()).snapshot();
+    for weak in snapshot.into_iter().flatten() {
+        if let Some(transfer) = weak.upgrade() { transfer.poll_source(); }
+    }
+}
+
+pub(crate) fn take_reserved_copy_source<T>(slot: &Mutex<Option<T>>, signalled: bool,
+    fences: impl FnOnce() -> (u64, u64)) -> Option<T> {
+    if !signalled { return None; }
+    take_landed_restore_source(slot, || {
+        let (mapped, copied) = fences();
+        initial_copy_completion(mapped, copied) == 1
+    })
 }
 
 #[test]
@@ -3136,16 +3155,17 @@ impl ReservedTransfer {
             }).ok().map(Queue)
         }).as_ref()?.0.clone();
         let direct = host.queue().clone();
-        let (source, base) = upload.strict_source.as_ref()?;
+        let owner = upload.reserved_source.as_ref()?;
+        let guard = owner.lock().ok()?;
+        let source = guard.as_ref()?;
         let all = upload.copy.tiled.as_ref()?.every_level();
         if direct.as_raw() == copy.as_raw()
             || !queue_on_device(&direct, &host.device, D3D12_COMMAND_LIST_TYPE_DIRECT)
             || !queue_on_device(&copy, &host.device, D3D12_COMMAND_LIST_TYPE_COPY)
             || !resource_on_device(&upload.copy.texture, &host.device)
-            || !resource_on_device(source, &host.device)
-            || !immutable_copy_source(source, *base, upload.staging.bytes)
-            || !crate::host::frozen_copy_source_matches(upload.reserved_source_lease.as_deref(),
-                source, *base, upload.staging.bytes)
+            || !resource_on_device(&source.buffer, &host.device)
+            || !immutable_copy_source(&source.buffer, source.base, upload.staging.bytes)
+            || !source.matches(upload.staging.bytes)
             || upload.reserved_coverage?.mapping(upload.copy.serial, all) != Some(all)
             || !upload.reserved_mapped.as_ref().is_some_and(|mapped| mapped.load(Acquire) == 0) {
             return None;
@@ -3158,8 +3178,9 @@ impl ReservedTransfer {
             // COMMON implicitly promotes to COPY_DEST and decays after
             // completion of a COPY queue execution. No shader state is
             // legal on this queue; the direct prelude does those transitions.
-            upload.record(list);
+            upload.staging.record_full(list, &upload.copy.texture, &source.buffer, source.base);
         }).ok()?;
+        drop(guard);
         // SAFETY: new, private fences, each signalled exactly once.
         let (mapping_fence, copy_fence): (ID3D12Fence, ID3D12Fence) = unsafe {
             (host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?,
@@ -3181,26 +3202,38 @@ impl ReservedTransfer {
         self.phase.signalled()
     }
 
+    pub(super) fn register_source(self: &Arc<Self>) {
+        LIVE_RESERVED_COPIES.lock().unwrap_or_else(|e| e.into_inner()).register(self);
+    }
+
+    pub(super) fn poll_source(&self) {
+        let Some(source) = &self._upload.reserved_source else { return; };
+        // The receipt is private to this one immutable COPY occurrence.
+        // The consumer wait and ordinary fence retain destination/list
+        // ownership, but do not read any of these upload bytes.
+        drop(take_reserved_copy_source(source, self.phase.signalled(), || (
+            unsafe { self.mapping_fence.GetCompletedValue() },
+            unsafe { self.copy_fence.GetCompletedValue() })));
+    }
+
     pub(super) fn matches_upload(&self, upload: &super::PreludeUpload) -> bool {
         let retained = &self._upload;
         let (Some(mapped), Some(expected_mapped), Some(source), Some(expected_source)) =
             (&upload.reserved_mapped, &retained.reserved_mapped,
-            &upload.strict_source, &retained.strict_source) else { return false; };
-        let lease_matches = match (&upload.reserved_source_lease, &retained.reserved_source_lease) {
-            (Some(lease), Some(expected)) => Arc::ptr_eq(lease, expected),
-            (None, None) => source.1 == 0,
-            _ => false,
-        };
-        Arc::ptr_eq(mapped, expected_mapped) && lease_matches
+            &upload.reserved_source, &retained.reserved_source) else { return false; };
+        // The source slot is immutable except for one-way retirement;
+        // identity remains checkable after the physical source is gone.
+        Arc::ptr_eq(mapped, expected_mapped) && Arc::ptr_eq(source, expected_source)
             && Arc::ptr_eq(&upload.copy, &retained.copy)
             && Arc::ptr_eq(&upload.staging, &retained.staging)
             && upload.reserved_coverage == retained.reserved_coverage
-            && source.0.as_raw() == expected_source.0.as_raw() && source.1 == expected_source.1
     }
 
     pub(super) fn begin_mapping(&self, actual: &ID3D12CommandQueue, upload: &super::PreludeUpload) -> bool {
         self.direct.as_raw() == actual.as_raw() && self.matches_upload(upload)
             && upload.reserved_mapped.as_ref().is_some_and(|mapped| mapped.load(Acquire) == 0)
+            && upload.reserved_source.as_ref().is_some_and(|source|
+                source.try_lock().is_ok_and(|slot| slot.is_some()))
             && self.phase.begin_mapping()
     }
 
@@ -3840,6 +3873,7 @@ static QUARANTINE: Mutex<FlightQuarantine<Quarantined>> = Mutex::new(FlightQuara
 /// completed fence. Drop outside the lock because a guest reference's final
 /// Release may acquire resource/descriptor registry locks.
 pub(crate) fn collect_quarantine() {
+    collect_reserved_copy_sources();
     collect_live_restore_sources();
     collect_initial_quarantine();
     let completed = {

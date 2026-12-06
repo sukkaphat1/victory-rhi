@@ -337,6 +337,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cpu_b180_reserved_copy_recycles_exact_ring_while_ordinary_pin_lives() {
+        use crate::texture::ahead::take_reserved_copy_source;
+        let ring = Ring::new((), 1024);
+        // Actual range allocator, not a mock free counter: one ordinary
+        // replayable reservation and one exclusive frozen COPY range.
+        let ordinary = Arc::new(ring.take(512, 512).unwrap());
+        let copy = Arc::new(Mutex::new(Some(ring.take(512, 512).unwrap())));
+        let list_pin = copy.clone();
+        let transfer_pin = copy.clone();
+        let at = copy.lock().unwrap().as_ref().unwrap().at;
+        for (signalled, mapped, copied) in [(false, 1, 1), (true, 0, 1),
+            (true, 1, 0), (true, 1, u64::MAX), (true, 2, 1)] {
+            assert!(take_reserved_copy_source(&transfer_pin, signalled, || (mapped, copied)).is_none());
+            assert!(ring.take(512, 512).is_none());
+        }
+        let held = copy.lock().unwrap();
+        assert!(take_reserved_copy_source(&transfer_pin, true, || (1, 1)).is_none());
+        drop(held);
+        drop(take_reserved_copy_source(&transfer_pin, true, || (1, 1)).unwrap());
+        assert!(list_pin.lock().unwrap().is_none());
+        let reused = ring.take(512, 512).unwrap();
+        assert_eq!(reused.at, at);
+        assert!(take_reserved_copy_source(&copy, true, || (1, 1)).is_none());
+        assert!(ring.take(512, 512).is_none());
+        drop(ordinary);
+        assert_ne!(ring.take(512, 512).unwrap().at, at);
+        drop(reused);
+        assert_eq!(ring.state.lock().unwrap().occupied, 0);
+    }
+
+    #[test]
+    fn cpu_b180_frozen_direct_fallback_pin_preserves_independent_replay_ranges() {
+        let ring = Ring::new((), 1024);
+        // Each fresh occurrence freezes a new source; the recorded
+        // intent contains no old frozen range. Direct-only fallback is
+        // never entered into the independent COPY retirement registry.
+        let first = Arc::new(Mutex::new(Some(ring.take(512, 512).unwrap())));
+        let retained = first.clone();
+        drop(first);
+        let second = Arc::new(Mutex::new(Some(ring.take(512, 512).unwrap())));
+        assert_ne!(retained.lock().unwrap().as_ref().unwrap().at,
+            second.lock().unwrap().as_ref().unwrap().at);
+        assert!(ring.take(512, 512).is_none());
+        drop(second);
+        assert_eq!(ring.state.lock().unwrap().occupied, 512);
+        drop(retained);
+        assert_eq!(ring.state.lock().unwrap().occupied, 0);
+    }
+
+    #[test]
     fn shared_range_survives_until_last_owner() {
         let ring = Ring::new((), 1024);
         let recording = Arc::new(ring.take(1024, 256).unwrap());

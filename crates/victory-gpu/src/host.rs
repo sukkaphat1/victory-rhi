@@ -4887,6 +4887,32 @@ mod place;
 mod upload_ring;
 pub(crate) use upload_ring::Reservation as UploadReservation;
 
+/// A submission-local frozen upload, not a replayable recording's scratch.
+/// Its sole lease and native buffer move together. The ordinary path pins
+/// the shared owner through list retirement; a COPY-only occurrence may
+/// consume it earlier on its own exact fence.
+pub(crate) struct FrozenCopySource {
+    pub(crate) buffer: ID3D12Resource,
+    pub(crate) base: u64,
+    lease: Option<UploadReservation>,
+    dedicated_bytes: u64,
+}
+
+impl FrozenCopySource {
+    pub(crate) fn matches(&self, bytes: u64) -> bool {
+        frozen_copy_source_matches(self.lease.as_ref(), &self.buffer, self.base, bytes)
+    }
+}
+
+impl Drop for FrozenCopySource {
+    fn drop(&mut self) {
+        if self.dedicated_bytes != 0 {
+            ALIVE[6].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[7].fetch_sub(self.dedicated_bytes, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Recheck the exact suballocation named by an immutable frozen source.
 /// Dedicated upload buffers begin at zero and are kept by their COM
 /// owner. A ring range instead needs its independently retained lease.
@@ -9424,19 +9450,6 @@ impl HostList {
     /// offset. Stage 2 can write the old upload buffer from the GPU,
     /// so retain its dedicated writable allocation in that mode.
     pub(crate) fn copy_upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
-        self.copy_upload_inner(host, size, false).map(|(buffer, base, data, _)| (buffer, base, data))
-    }
-
-    /// A frozen sparse occurrence can retain its exact ring reservation
-    /// independently of the recording's scratch list. A COM reference to
-    /// the ring buffer alone does not protect the suballocated bytes.
-    pub(crate) fn copy_upload_frozen(&self, host: &Host, size: u64)
-        -> Option<(ID3D12Resource, u64, *mut u8, Option<Arc<UploadReservation>>)> {
-        self.copy_upload_inner(host, size, true)
-    }
-
-    fn copy_upload_inner(&self, host: &Host, size: u64, frozen: bool)
-        -> Option<(ID3D12Resource, u64, *mut u8, Option<Arc<UploadReservation>>)> {
         if size == 0 || size == u64::MAX {
             return None;
         }
@@ -9445,11 +9458,33 @@ impl HostList {
         {
             let reservation = Arc::new(reservation);
             let (buffer, base, data) = reservation.region();
-            let retained = frozen.then(|| reservation.clone());
             self.scratch.lock().unwrap_or_else(|e| e.into_inner()).ring.push(reservation);
-            return Some((buffer, base, data, retained));
+            return Some((buffer, base, data));
         }
-        self.upload(host, size).map(|(buffer, data)| (buffer, 0, data, None))
+        self.upload(host, size).map(|(buffer, data)| (buffer, 0, data))
+    }
+
+    /// Only the fresh reserved prelude records this range. Do not insert
+    /// another owner into replayable Scratch or Deferred.uploads.
+    pub(crate) fn copy_upload_frozen(&self, host: &Host, size: u64)
+        -> Option<(FrozenCopySource, *mut u8)> {
+        if size == 0 || size == u64::MAX { return None; }
+        crate::texture::ahead::collect_reserved_copy_sources();
+        if card_steps::stage() <= 1
+            && let Some(lease) = upload_ring::take_aligned(size, 512)
+        {
+            let (buffer, base, data) = lease.region();
+            return Some((FrozenCopySource { buffer, base, lease: Some(lease), dedicated_bytes: 0 }, data));
+        }
+        let (buffer, data) = if card_steps::stage() > 1 {
+            host.shared_buffer(size)?
+        } else {
+            host.upload_buffer(size)?
+        };
+        name(&buffer, || format!("frozen reserved upload {size:#x}"));
+        ALIVE[6].fetch_add(1, Ordering::Relaxed);
+        ALIVE[7].fetch_add(size, Ordering::Relaxed);
+        Some((FrozenCopySource { buffer, base: 0, lease: None, dedicated_bytes: size }, data))
     }
 
     /// `len` bytes of upload memory (256-byte aligned) until the list is

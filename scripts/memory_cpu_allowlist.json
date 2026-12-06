@@ -293,6 +293,8 @@
                       "texture::ahead::cpu_b178_live_restore_index_is_bounded_and_weak",
                       "texture::ahead::cpu_b179_initial_upload_recycles_before_publication_without_releasing_destination",
                       "texture::ahead::cpu_b179_reserved_copy_cannot_issue_before_exact_mapping_or_reissue",
+                      "host::upload_ring::tests::cpu_b180_reserved_copy_recycles_exact_ring_while_ordinary_pin_lives",
+                      "host::upload_ring::tests::cpu_b180_frozen_direct_fallback_pin_preserves_independent_replay_ranges",
                       "texture::ahead::cpu_sparse_initial_publication_requires_completed_exact_current_source",
                       "texture::ahead::tests::cpu_b78_predictive_array_worker_requires_opt_in_and_supported_shape",
                       "texture::ahead::tests::cpu_cross_consumer_callbacks_drain_and_preserve_terminal_result",
