@@ -139,7 +139,9 @@ pub(crate) struct SectionBytes {
 impl SectionBytes {
     #[cfg(test)]
     pub(crate) fn new(section: usize, offset: u64, len: u64) -> Option<Self> {
-        Self::with_identity(SectionIdentity { handle: section, generation: 0 }, offset, len)
+        // Synthetic producer fixtures have a known identity, unlike
+        // unregistered runtime views. Test the production predicate.
+        Self::with_identity(SectionIdentity { handle: section, generation: u64::MAX }, offset, len)
     }
 
     pub(crate) fn with_identity(section: SectionIdentity, offset: u64, len: u64) -> Option<Self> {
@@ -153,7 +155,7 @@ impl SectionBytes {
     }
 
     pub(crate) fn same_section(self, other: Self) -> bool {
-        self.section == other.section && (self.section.generation != 0 || cfg!(test))
+        self.section == other.section && self.section.generation != 0
     }
 
     pub(crate) fn contains(self, other: Self) -> bool {
@@ -1708,7 +1710,9 @@ pub(crate) mod tests {
         let new_bytes = SectionBytes::with_identity(new, 0, 64).unwrap();
         assert!(!old_bytes.same_section(new_bytes));
         assert!(!old_bytes.overlaps(new_bytes));
-        assert!(SectionBytes::new(handle, 0, 64).unwrap().overlaps(new_bytes));
+        let unknown = SectionBytes::with_identity(SectionIdentity { handle, generation: 0 }, 0, 64).unwrap();
+        assert!(unknown.overlaps(new_bytes));
+        assert!(!unknown.same_section(unknown));
         // Duplicate live registration is not proof of another allocation.
         title_memory_section(handle, 2 * K64 as u64, true);
         assert!(native_section_backing(next_at, 1).is_none());
