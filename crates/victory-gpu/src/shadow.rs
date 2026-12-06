@@ -3636,6 +3636,251 @@ fn merge_card_title(gpu: &[u8], old: &[u8], title: &mut [u8]) -> bool {
     changed
 }
 
+/// CPU-backed snapshots use a different conflict policy from carded
+/// mirrors: the title wins whenever it changed the historical byte.
+/// Do not modify the GPU copy until the destination is resolved.
+fn merge_cpu_title(host: &[u8], old: &[u8], title: &mut [u8]) -> bool {
+    let mut changed = false;
+    for ((t, h), o) in title.iter_mut().zip(host).zip(old) {
+        if h != o && t == o {
+            *t = *h;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Retired CPU-backed ranges keep their GPU copy exactly as on an absent
+/// title read; the immutable declaration snapshot is never overwritten.
+fn cpu_back_parts(address: usize, host: &mut [u8], old: &[u8], retired: &[(usize, usize)],
+    title: &mut Vec<u8>, epoch: u64, retries: u8, publish: &mut impl FnMut(usize, usize)) -> usize {
+    let mut cursor = 0;
+    let mut written = 0;
+    for &(lo, hi) in retired {
+        if cursor < lo {
+            written += cpu_back_span(address + cursor, &mut host[cursor..lo], &old[cursor..lo],
+                title, epoch, retries, publish);
+        }
+        cursor = hi;
+    }
+    if cursor < host.len() {
+        written += cpu_back_span(address + cursor, &mut host[cursor..], &old[cursor..],
+            title, epoch, retries, publish);
+    }
+    written
+}
+
+/// Preserve back_piece's trim and CPU conflict policy. Only a positive
+/// private free authorizes skipping a title destination. Unknown history
+/// and modes outside the direct contract retain the legacy merge.
+fn cpu_back_owned(address: usize, host: &mut [u8], old: &[u8], title: &mut Vec<u8>,
+    epoch: u64, retries: u8, publish: &mut impl FnMut(usize, usize)) -> usize {
+    let Some(first) = first_difference(host, old) else { return 0; };
+    let last = last_difference(host, old).unwrap_or(first);
+    let (address, host, old) = (address + first, &mut host[first..=last], &old[first..=last]);
+    cpu_back_span(address, host, old, title, epoch, retries, publish)
+}
+
+/// Children keep their entire share of the original trimmed interval.
+/// Even unchanged GPU bytes inside that interval take the live title's
+/// bytes into the CPU copy, as back_piece would without subdivision.
+fn cpu_back_span(address: usize, host: &mut [u8], old: &[u8], title: &mut Vec<u8>,
+    epoch: u64, retries: u8, publish: &mut impl FnMut(usize, usize)) -> usize {
+    let retired = crate::watch::private_retired_parts_since(epoch, address, host.len());
+    if !retired.is_empty() {
+        return cpu_back_parts(address, host, old, &retired, title, epoch, retries, publish);
+    }
+    if retries != 0 && exact_back() && crate::host::direct_writes()
+        && let Some(written) = cpu_back_private(address, host, old, title, epoch, retries, publish)
+    {
+        return written;
+    }
+    // The materializing read may itself change the mapping. Check again
+    // before modifying the host copy, not after losing its GPU bytes.
+    title.resize(host.len(), 0);
+    let read = crate::host::read_into(address as *const u8, title);
+    let retired = crate::watch::private_retired_parts_since(epoch, address, host.len());
+    if !retired.is_empty() {
+        return cpu_back_parts(address, host, old, &retired, title, epoch, retries, publish);
+    }
+    if read {
+        let was = title.clone();
+        let differs = merge_cpu_title(host, old, title);
+        host.copy_from_slice(title);
+        if differs { return put_changed(address, &was, title); }
+    }
+    0
+}
+
+/// Two-phase exact private writeback. No guard publication, fault handler
+/// or materialization under a mapping lease. The fresh read and actual
+/// kernel writes share the second lease, and the GPU copy takes the
+/// merged bytes only after the corresponding write attempt.
+fn cpu_back_private(address: usize, host: &mut [u8], old: &[u8], title: &mut Vec<u8>,
+    epoch: u64, retries: u8, publish: &mut impl FnMut(usize, usize)) -> Option<usize> {
+    use crate::watch::CardDestination;
+    let reading = match crate::watch::card_destination(epoch, address, host.len()) {
+        CardDestination::Retired(retired) => return Some(cpu_back_parts(address, host, old, &retired,
+            title, epoch, retries, publish)),
+        CardDestination::Private(reading) => reading,
+        CardDestination::Unknown => return None,
+    };
+    title.resize(host.len(), 0);
+    if !crate::host::read_private_landing(&reading, address, title) { return None; }
+    if !merge_cpu_title(host, old, title) {
+        host.copy_from_slice(title);
+        return Some(0);
+    }
+    drop(reading);
+    publish(address, host.len());
+    let reading = match crate::watch::card_destination(epoch, address, host.len()) {
+        CardDestination::Retired(retired) => return Some(cpu_back_parts(address, host, old, &retired,
+            title, epoch, retries, publish)),
+        CardDestination::Private(reading) => reading,
+        CardDestination::Unknown => return None,
+    };
+    if !crate::host::read_private_landing(&reading, address, title) { return None; }
+    let was = title.clone();
+    if !merge_cpu_title(host, old, title) {
+        host.copy_from_slice(title);
+        return Some(0);
+    }
+    let runs = word_runs(address, &was, title);
+    if runs.len() > PRIVATE_CARD_RUNS {
+        drop(reading);
+        // Strictly smaller dword-aligned children, each re-admitted from
+        // the original epoch, no parent write or replay.
+        let mid = ((address + host.len() / 2) & !3) - address;
+        assert!(mid > 0 && mid < host.len());
+        let (left, right) = host.split_at_mut(mid);
+        return Some(cpu_back_span(address, left, &old[..mid], title, epoch, retries, publish)
+            + cpu_back_span(address + mid, right, &old[mid..], title, epoch, retries, publish));
+    }
+    let mut failed = Vec::new();
+    let mut written = 0;
+    for &(offset, n) in &runs {
+        if crate::host::write_private_landing(&reading, address + offset, &title[offset..offset + n]) {
+            written += n;
+        } else {
+            failed.push((offset, offset + n));
+        }
+    }
+    let mut cursor = 0;
+    for &(lo, hi) in &failed {
+        host[cursor..lo].copy_from_slice(&title[cursor..lo]);
+        cursor = hi;
+    }
+    host[cursor..].copy_from_slice(&title[cursor..]);
+    drop(reading);
+    PUT[0].fetch_add(1, Ordering::Relaxed);
+    PUT[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
+    PUT[2].fetch_add(written as u64, Ordering::Relaxed);
+    for (lo, hi) in failed {
+        written += cpu_back_span(address + lo, &mut host[lo..hi], &old[lo..hi],
+            title, epoch, retries.saturating_sub(1), publish);
+    }
+    Some(written)
+}
+
+#[test]
+fn cpu_b175_private_cpu_back_preserves_title_conflicts_and_retired_destination() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    const PAGE: usize = 4096;
+    let raw = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!raw.is_null());
+    let at = raw as usize;
+    let old = vec![0; 2 * PAGE];
+    let mut host = old.clone();
+    host[0] = 7;
+    host[1] = 8;
+    host[PAGE] = 6;
+    host[2 * PAGE - 1] = 5;
+    let gpu = host.clone();
+    let epoch = crate::watch::changes();
+    let mut title = Vec::new();
+    let mut published = 0;
+    let written = cpu_back_private(at, &mut host, &old, &mut title, epoch, 2,
+        &mut |address, len| {
+            crate::watch::landing(address, len);
+            published += 1;
+            if len == 2 * PAGE {
+                let tail = raw.wrapping_byte_add(PAGE);
+                let mut free = crate::watch::title_memory_preparing_free(at + PAGE, PAGE, MEM_DECOMMIT);
+                assert_ne!(unsafe { VirtualFree(tail, PAGE, MEM_DECOMMIT) }, 0);
+                free.certify_private_free();
+                drop(free);
+                assert_eq!(unsafe { VirtualAlloc(tail, PAGE, MEM_COMMIT, PAGE_READWRITE) }, tail);
+                unsafe {
+                    tail.cast::<u8>().write_bytes(77, PAGE);
+                    raw.cast::<u8>().add(1).write(99);
+                    raw.cast::<u8>().add(2).write(55);
+                    raw.cast::<u8>().add(PAGE - 1).write(44);
+                }
+            }
+        });
+    assert_eq!(written, Some(4));
+    assert_eq!(published, 2);
+    let actual = unsafe { std::slice::from_raw_parts(raw.cast::<u8>(), 2 * PAGE) };
+    assert_eq!(&actual[..4], &[7, 99, 55, 0]);
+    assert_eq!(actual[PAGE - 1], 44);
+    assert!(actual[PAGE..].iter().all(|&b| b == 77));
+    assert_eq!(&host[..PAGE], &actual[..PAGE]);
+    assert_eq!(&host[PAGE..], &gpu[PAGE..]);
+    assert!(old.iter().all(|&b| b == 0));
+    let free = crate::watch::title_memory_preparing_free(at, 0, MEM_RELEASE);
+    assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
+    drop(free);
+}
+
+#[test]
+fn cpu_b175_private_cpu_back_scatter_preserves_snapshot_and_live_gap() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    const PAGE: usize = 4096;
+    let raw = unsafe { VirtualAlloc(std::ptr::null(), PAGE,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!raw.is_null());
+    let at = raw as usize;
+    let epoch = crate::watch::changes();
+    let old = vec![0; PAGE];
+    let mut host = old.clone();
+    for offset in (0..PAGE).step_by(64) { host[offset] = 7; }
+    host[PAGE - 1] = 7;
+    let mut title = Vec::new();
+    let mut published = Vec::new();
+    let written = cpu_back_owned(at, &mut host, &old, &mut title, epoch, 2,
+        &mut |address, len| {
+            crate::watch::landing(address, len);
+            published.push((address - at, len));
+            if address == at + PAGE / 2 {
+                // The earlier child has completed. A subsequent title
+                // write in that child must not be replayed by the parent.
+                assert_eq!(unsafe { raw.cast::<u8>().read() }, 7);
+                unsafe {
+                    raw.cast::<u8>().write(55);
+                    raw.cast::<u8>().add(PAGE / 2).write(99);
+                    raw.cast::<u8>().add(PAGE / 2 + 4).write(88);
+                }
+            }
+        });
+    assert_eq!(written, PAGE / 64 * 4);
+    assert_eq!(published, [(0, PAGE), (0, PAGE / 2), (PAGE / 2, PAGE / 2)]);
+    let actual = unsafe { std::slice::from_raw_parts(raw.cast::<u8>(), PAGE) };
+    assert_eq!(actual[0], 55);
+    assert_eq!(host[0], 7);
+    assert_eq!(actual[PAGE / 2], 99);
+    assert_eq!(actual[PAGE / 2 + 4], 88);
+    assert_eq!(&host[1..], &actual[1..]);
+    assert!(old.iter().all(|&b| b == 0));
+    let free = crate::watch::title_memory_preparing_free(at, 0, MEM_RELEASE);
+    assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
+    drop(free);
+}
+
 // Bound kernel calls under one mapping lease. Scattered pieces are split
 // at whole dword boundaries and re-admitted, never sent to the legacy
 // path merely because the run count exceeds this budget.
@@ -5007,13 +5252,14 @@ impl Shadow {
     /// [`Shadow::writing`] and not yet done: `Host::execute` passes the
     /// union of a submission's ranges, each byte once, then calls
     /// [`Shadow::copy_back_done`].
-    pub(crate) fn copy_back(&self, address: usize, len: usize) -> usize {
-        self.copy_back_with(address, len, None)
+    pub(crate) fn copy_back(&self, address: usize, len: usize, write_epoch: Option<u64>) -> usize {
+        self.copy_back_with(address, len, None, write_epoch)
     }
 
     /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
     /// that differ from the snapshot, found beforehand ([`find_all`]).
-    pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
+    pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>,
+        write_epoch: Option<u64>) -> usize {
         if self.place.is_some() || self.direct || self.card.is_some() {
             return 0;
         }
@@ -5058,6 +5304,11 @@ impl Shadow {
                 // writes it.
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                 let old = &before[at - from..at - from + n];
+                if let Some(epoch) = write_epoch {
+                    written += cpu_back_owned(start + at, host, old, &mut title,
+                        epoch, 2, &mut crate::watch::landing);
+                    continue;
+                }
                 let read = |first: usize, title: &mut [u8]| crate::host::read_into((start + at + first) as *const u8, title);
                 let Some((first, n)) = back_piece(host, old, &mut title, &mut mask, &mut runs, read) else {
                     continue;

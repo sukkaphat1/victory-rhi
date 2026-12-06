@@ -240,6 +240,8 @@
                       "shadow::cpu_b171_card_private_rechecks_after_publication_and_preserves_live_bytes",
                       "shadow::cpu_b173_scattered_private_card_rechecks_each_child_without_replaying",
                       "shadow::cpu_b173_private_card_scatter_can_appear_after_guard_publication",
+                      "shadow::cpu_b175_private_cpu_back_preserves_title_conflicts_and_retired_destination",
+                      "shadow::cpu_b175_private_cpu_back_scatter_preserves_snapshot_and_live_gap",
                       "shadow::cpu_b94_hydra_window_policy_scales_with_budget_without_extending_ram_retention",
                       "shadow::cpu_b94_hydra_window_reclamation_excludes_every_unproved_source_or_owner",
                       "shadow::cpu_b99_private_card_backing_requires_immutable_send_and_no_gpu_checker",

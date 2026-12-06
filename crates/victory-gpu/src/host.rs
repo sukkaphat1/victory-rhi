@@ -5018,7 +5018,7 @@ fn read_backs(list: &HostList) {
 
 /// After the card ran what declared `back`: what shaders wrote there goes
 /// into title memory, and the ranges are done with.
-fn hand_back(back: &[Declared]) {
+fn hand_back(back: &[Declared], write_epoch: Option<u64>) {
     if crate::shadow::wide_back() {
         // Every range first (the pieces that differ, found on several
         // threads), then the merges, in order, as below.
@@ -5044,7 +5044,7 @@ fn hand_back(back: &[Declared]) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
         for ((shadow, from, to), found) in work.iter().zip(found) {
-            let written = shadow.copy_back_with(*from, to - from, Some(found));
+            let written = shadow.copy_back_with(*from, to - from, Some(found), write_epoch);
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(*from, to - from, written);
@@ -5076,7 +5076,7 @@ fn hand_back(back: &[Declared]) {
             }
         }
         for (from, to) in spans {
-            let written = shadow.copy_back(from, to - from);
+            let written = shadow.copy_back(from, to - from, write_epoch);
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(from, to - from, written);
@@ -6634,7 +6634,7 @@ impl Host {
                         }
                     }
                 }
-                hand_back(&back);
+                hand_back(&back, None);
                 COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
             // In the order given: what tells the title the card is done.
@@ -6902,6 +6902,7 @@ impl Host {
         // occurrence, including grouped lists. Final admission requires a
         // single native issue group; never a fetch of several flights.
         batch.card_write_epoch = CardWriteEpoch::for_submission(late, two_queues::on(), runs.len());
+        batch.cpu_write_epoch = CardWriteEpoch::for_submission(late, two_queues::on(), runs.len());
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
         // wait for the card and the copy-back have their own places on the
@@ -7218,6 +7219,7 @@ impl Host {
         let groups = [0..lists.len()];
         submitting(2, runs.len());
         let mut card_write_epoch = None;
+        let mut cpu_write_epoch = None;
         for (i, group) in groups.iter().enumerate() {
             // Section-backed occurrences run synchronously as one group.
             // With no reserved map callbacks, close the final check-to-send
@@ -7260,6 +7262,10 @@ impl Host {
                 // callbacks makes this occurrence ineligible.
                 if let Some(epoch) = batch.card_write_epoch.as_ref() {
                     card_write_epoch = epoch.issued_group(groups.len(), !picked.written.is_empty(),
+                        !reserved_maps.is_empty(), section_epoch.is_some(), issue_epoch, crate::watch::changes());
+                }
+                if let Some(epoch) = batch.cpu_write_epoch.as_ref() {
+                    cpu_write_epoch = epoch.issued_group(groups.len(), !picked.written.is_empty(),
                         !reserved_maps.is_empty(), section_epoch.is_some(), issue_epoch, crate::watch::changes());
                 }
                 drop(issue_mapping);
@@ -7380,7 +7386,7 @@ impl Host {
             self.card_back(card, &mut submitted, &mut std::collections::HashSet::new(), card_write_epoch);
         }
         let back = crate::picked::with(declared, &picked.written);
-        hand_back(&back);
+        hand_back(&back, cpu_write_epoch);
         if let Some(card) = card {
             self.card_done(card);
         }
@@ -10721,9 +10727,16 @@ impl HostList {
                     let snapshot = std::time::Instant::now();
                     let declaration_epoch = (shadow.carded() && batch.card_write_epoch.is_some())
                         .then(crate::watch::changes);
+                    let cpu_declaration_epoch = (!shadow.carded() && !shadow.in_place()
+                        && batch.cpu_write_epoch.is_some()).then(crate::watch::changes);
                     shadow.writing(*address, *len);
                     if let Some(before) = declaration_epoch
                         && let Some(epoch) = batch.card_write_epoch.as_mut()
+                    {
+                        epoch.declare(before, crate::watch::changes());
+                    }
+                    if let Some(before) = cpu_declaration_epoch
+                        && let Some(epoch) = batch.cpu_write_epoch.as_mut()
                     {
                         epoch.declare(before, crate::watch::changes());
                     }
@@ -11030,6 +11043,7 @@ mod wide_refresh_tests {
 #[derive(Default)]
 struct Batch {
     card_write_epoch: Option<CardWriteEpoch>,
+    cpu_write_epoch: Option<CardWriteEpoch>,
     refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     /// Where each copy (by address) is in `refreshes`: the list that makes
     /// the heap's buffers ready adds some 4,100 copies, and searching them
@@ -11298,6 +11312,7 @@ impl Batch {
     /// Emptied (the room kept) for the thread's next submission.
     fn give_back(mut self) {
         self.card_write_epoch = None;
+        self.cpu_write_epoch = None;
         self.refreshes.clear();
         self.index.clear();
         self.textures.clear();
