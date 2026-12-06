@@ -4,7 +4,6 @@
 //! native execution and its actual completion, not either credit counter.
 use super::*;
 
-const HEAD: usize = SUBMIT + 0x1b2c;
 const FRAME_TOKEN: usize = 0x75e0e88;
 const FRAME_DEVICE: usize = 0x8759d00;
 const FRAME_QUEUE: usize = 0x8759ff8;
@@ -17,6 +16,27 @@ const FRAME_PACKET: usize = 0x75e0e28;
 const PACKET_BYTES: usize = 0x50;
 const MAX_LISTS: usize = 256;
 static DIRECT_CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// Admission exists only while the checked replacement actually owns
+// the single submit loop. A second owner is a permanent contradiction.
+static PRESSURE_CONSUMER: AtomicU32 = AtomicU32::new(0);
+pub(super) fn pressure_live() -> bool { PRESSURE_CONSUMER.load(SeqCst) == 1 }
+fn stop_pressure() {
+    let _ = PRESSURE_CONSUMER.compare_exchange(1, 0, SeqCst, SeqCst);
+}
+struct PressureConsumerScope(bool);
+impl PressureConsumerScope {
+    fn enter() -> Self {
+        if !PRESSURE_DRAIN_CHECKED.load(Relaxed) { return Self(false); }
+        if PRESSURE_CONSUMER.compare_exchange(0, 1, SeqCst, SeqCst).is_err() {
+            PRESSURE_CONSUMER.store(2, SeqCst);
+            return Self(false);
+        }
+        Self(true)
+    }
+}
+impl Drop for PressureConsumerScope {
+    fn drop(&mut self) { if self.0 { stop_pressure(); } }
+}
 #[derive(Clone, Copy, Default)]
 pub(super) struct Direct {
     checked: bool,
@@ -82,6 +102,8 @@ trait Receiver: Memory {
     fn claim_ready(&mut self);
     fn lock(&mut self);
     fn unlock(&mut self);
+    fn pressure_active(&self) -> bool;
+    fn stop_pressure(&mut self);
     fn slot(&self, index: u32) -> Submission;
     fn credit(&mut self, address: usize, count: u32);
     fn execute(&mut self, queue: usize, lists: &[usize]);
@@ -157,6 +179,14 @@ fn receive(host: &mut impl Receiver, base: usize) -> Receive {
     // can validate up to 255 packets without holding the producer lock.
     host.unlock();
     if !supported_packets(host,args,base) {
+        // Serialize the ownership withdrawal with optional early
+        // publishers. The checked consumer owns no packet callback
+        // or outer graphics lock at this record boundary.
+        if host.pressure_active() {
+            host.lock();
+            host.stop_pressure();
+            host.unlock();
+        }
         host.credit(base+READY,1);
         return Receive::Original;
     }
@@ -166,6 +196,9 @@ fn receive(host: &mut impl Receiver, base: usize) -> Receive {
         host.unlock();
         return Receive::Invalid;
     }
+    // Withdraw optional producer admission while the same FIFO mutex
+    // still protects the termination record and its unadvanced head.
+    if args.queue == 0 { host.stop_pressure(); }
     host.put_dword(base+HEAD,next);
     host.put_dword(base+COUNT,count-1);
     host.unlock();
@@ -363,6 +396,8 @@ impl Receiver for Live {
     fn claim_ready(&mut self) { self.claim_credit(READY); }
     fn lock(&mut self) { Queue::lock(self); }
     fn unlock(&mut self) { Queue::unlock(self); }
+    fn pressure_active(&self) -> bool { pressure_live() }
+    fn stop_pressure(&mut self) { stop_pressure(); }
     fn slot(&self,index:u32)->Submission { self.get(self.0+SUBMIT+0x10+index as usize*0x48) }
     fn credit(&mut self,address:usize,count:u32) { self.return_credits(address,count); }
     fn execute(&mut self,queue:usize,lists:&[usize]) {
@@ -401,6 +436,7 @@ extern "win64" fn entry(context:usize) {
     let base=BASE.load(Relaxed);
     if context==base+SUBMIT && writable(context,0x1bf0) && writable(base+CLOSE,CLOSE_SIZE)
         && writable(base+PRESENT_PACKET,PACKET_BYTES) && writable(base+FRAME_PACKET,PACKET_BYTES) {
+        let _pressure = PressureConsumerScope::enter();
         let mut host=Live(base);
         loop {
             match receive(&mut host,base) {
@@ -494,6 +530,8 @@ mod tests {
         fn claim_ready(&mut self){self.event("claim",1);}
         fn lock(&mut self){assert!(!self.locked);self.locked=true;self.event("lock",0);}
         fn unlock(&mut self){assert!(self.locked);self.locked=false;self.event("unlock",0);}
+        fn pressure_active(&self)->bool{true}
+        fn stop_pressure(&mut self){self.event("pressure_stop",u64::from(self.locked));}
         fn slot(&self,_:u32)->Submission{assert!(self.locked);self.record}
         fn credit(&mut self,a:usize,n:u32){assert!(!self.locked);self.event(&format!("credit:{a}"),n as u64);}
         fn execute(&mut self,_:usize,lists:&[usize]){assert!(!self.locked);for &l in lists {self.event("execute",l as u64);}}
@@ -532,7 +570,8 @@ mod tests {
         f.put_dword(HEAD,3);f.put_dword(COUNT,5);
         assert!(matches!(receive(&mut f,0),Receive::Original));
         assert_eq!(f.dword(HEAD),3);assert_eq!(f.dword(COUNT),5);
-        assert_eq!(f.events,vec![("claim".into(),1),("lock".into(),0),("unlock".into(),0),(format!("credit:{READY}"),1)]);
+        assert_eq!(f.events,vec![("claim".into(),1),("lock".into(),0),("unlock".into(),0),
+            ("lock".into(),0),("pressure_stop".into(),1),("unlock".into(),0),(format!("credit:{READY}"),1)]);
         f.events.clear(); f.put_dword(COUNT,0);
         assert!(matches!(receive(&mut f,0),Receive::Invalid));
         assert_eq!(f.dword(HEAD),3);
@@ -550,6 +589,7 @@ mod tests {
         let stop=Submission::new(0,255,0,0,0,1,0,0,0,u64::MAX);
         f.record=stop;f.put_dword(HEAD,7);f.put_dword(COUNT,1);
         assert!(matches!(receive(&mut f,0),Receive::Record(s) if s.queue==0));
+        assert_eq!(&f.events[f.events.len()-3..],&[("pressure_stop".into(),1),("unlock".into(),0),(format!("credit:{FREE}"),1)]);
         assert_eq!(f.events.last(),Some(&(format!("credit:{FREE}"),1)));
     }
     #[test]

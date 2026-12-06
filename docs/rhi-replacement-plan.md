@@ -2120,3 +2120,50 @@ unknown outer lock set, or that a drained range owns the exact needed
 allocator. A sleeping submit thread with no ready credit and a
 competing unchecked original pop still lack a proved continuation.
 Strict all-busy admission remains disabled.
+
+### B179: live submit consumer and native idle wake admission
+
+B178's positive-READY requirement excluded an otherwise empty FIFO and
+its signal ran before mutex release, unlike the original enqueue. B179
+requires an actual live checked submit-loop owner, checks the native
+head/tail/count geometry (including the initial all-ones index), and
+audits the queued records under the original mutex to refuse any
+termination record ahead of the new range. The consumer withdraws
+optional admission under that same mutex before consuming termination
+or handing an unsupported record back to the original loop. A second
+replacement consumer owner permanently disables the optional path.
+
+The pressure transaction accepts zero READY or one actual parked
+consumer deficit as well as positive credits. It claims the real
+FREE credit with one CAS, writes the exact FIFO record and original
+close-ring serial/index transition, unlocks with the original helper,
+then signals exactly one native READY credit. This uses the ordinary
+signal implementation: a nonnegative word is incremented atomically,
+and a negative word invokes the original checked native slow signal.
+A competing wake or transition into sleep is handled by that protocol,
+not by a synthetic ready count, packet credit or completion. There is
+no added native wait for a queue slot or mutex acquisition.
+
+The checked native slow signal has a static initialization branch.
+Before acquiring the submit mutex, the optional path decodes the
+initialization epoch operand from its complete checked fingerprint
+and requires the actual calling thread's static TLS epoch to cover
+an initialized guard. Cold or unknown TLS state refuses before any
+mutation, including on the previously admitted positive-READY path.
+The remaining native wake/release helper's complete transitive lock
+relationship to unknown outer graphics locks is not proved. The
+revised early handoff therefore additionally requires the separate
+default-off experimental flag VICTORY_RING_POOL_NATIVE_WAKE_PROGRESS=1
+along with both existing pool-progress opt-ins and checked hooks;
+when absent it retains the original dispatcher drain boundaries.
+
+The CPU fixtures exercise exact credit and serial transfer at an
+empty FIFO, a parked consumer, a consumer parking after unlock, a
+competing wake, malformed queue geometry, termination ahead, inactive
+consumer, and initialization preflight. Native semaphore wake,
+physical GPU execution and arbitrary transitive outer locks remain
+unvalidated. No guarantee is made that the early range owns the
+desired allocator. Genuinely open, held, unsubmitted or foreign
+recordings still cannot be force-closed; the original unchecked pop
+race is unresolved. The existing bounded receipt scans and strict
+all-busy gate are unchanged.
