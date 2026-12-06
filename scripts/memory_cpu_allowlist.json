@@ -13,6 +13,7 @@
                       "host::cpu_b174_card_epoch_admits_multiple_lists_only_as_one_stable_native_group",
                       "host::cpu_b176_late_writeback_receipt_requires_isolated_preparation_and_landing",
                       "host::cpu_b176_late_writeback_selects_actual_flight_not_landing_item_count",
+                      "host::late_landing::cpu_b183_landing_dependencies_cover_callbacks_and_relay_suffix",
                       "host::relay_tests::cpu_b149_late_span_refusal_precedes_every_descriptor_write",
                       "descriptor::host::ahead_descriptor_admission_tests::list_local_cache_hit_rejects_replaced_copy_then_dynamic_fallback_can_recover",
                       "descriptor::host::changed_records_tests::changed_records_are_those_that_differ_one_by_one",
