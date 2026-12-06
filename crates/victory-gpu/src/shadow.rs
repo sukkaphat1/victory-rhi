@@ -3633,8 +3633,9 @@ fn merge_card_title(gpu: &[u8], old: &[u8], title: &mut [u8]) -> bool {
     changed
 }
 
-// Kernel calls are substantially more expensive than the ordinary vector
-// copy. Admit the bounded direct case; scattered pieces keep the old path.
+// Bound kernel calls under one mapping lease. Scattered pieces are split
+// at whole dword boundaries and re-admitted, never sent to the legacy
+// path merely because the run count exceeds this budget.
 const PRIVATE_CARD_RUNS: usize = 32;
 
 #[test]
@@ -3675,7 +3676,7 @@ fn cpu_b171_card_private_rechecks_after_publication_and_preserves_live_bytes() {
     let mut old = vec![0; gpu.len()];
     let mut title = Vec::new();
     let written = Shadow::card_merge_private(at, &gpu, &mut old, &mut title, epoch, 2,
-        |address, len| {
+        &mut |address, len| {
             crate::watch::landing(address, len);
             // Retire and recommit the second page between the first read
             // and the actual write. The adjacent page remains live.
@@ -3696,6 +3697,104 @@ fn cpu_b171_card_private_rechecks_after_publication_and_preserves_live_bytes() {
     assert!(actual[PAGE..].iter().all(|&b| b == 77));
     assert_eq!(&old[..4], &[7, 99, 9, 9]);
     assert_eq!(&old[PAGE..], &gpu[PAGE..]);
+    let free = crate::watch::title_memory_preparing_free(at, 0, MEM_RELEASE);
+    assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
+    drop(free);
+}
+
+#[test]
+fn cpu_b173_scattered_private_card_rechecks_each_child_without_replaying() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    const PAGE: usize = 4096;
+    let raw = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!raw.is_null());
+    let at = raw as usize;
+    unsafe { raw.cast::<u8>().write_bytes(9, 2 * PAGE) };
+    let epoch = crate::watch::changes();
+    let mut gpu = vec![0; 2 * PAGE];
+    for offset in (0..gpu.len()).step_by(64) { gpu[offset] = 7; }
+    let mut old = vec![0; gpu.len()];
+    let mut title = Vec::new();
+    let mut published = Vec::new();
+    let written = Shadow::card_merge_private(at, &gpu, &mut old, &mut title, epoch, 2,
+        &mut |address, len| {
+            crate::watch::landing(address, len);
+            published.push((address - at, len));
+            if address == at + PAGE / 2 {
+                // The first child already landed. Preserve a newer CPU
+                // write there and retire the as-yet-unprocessed tail.
+                assert_eq!(unsafe { raw.cast::<u8>().read() }, 7);
+                let tail = raw.wrapping_byte_add(PAGE);
+                let mut free = crate::watch::title_memory_preparing_free(at + PAGE, PAGE, MEM_DECOMMIT);
+                assert_ne!(unsafe { VirtualFree(tail, PAGE, MEM_DECOMMIT) }, 0);
+                free.certify_private_free();
+                drop(free);
+                assert_eq!(unsafe { VirtualAlloc(tail, PAGE, MEM_COMMIT, PAGE_READWRITE) }, tail);
+                unsafe {
+                    tail.cast::<u8>().write_bytes(77, PAGE);
+                    raw.cast::<u8>().write(55);
+                    raw.cast::<u8>().add(PAGE / 2 + 1).write(99);
+                }
+            }
+        });
+    assert_eq!(written, Some(PAGE / 64 * 4));
+    assert_eq!(published, [(0, PAGE / 2), (PAGE / 2, PAGE / 2)]);
+    let actual = unsafe { std::slice::from_raw_parts(raw.cast::<u8>(), 2 * PAGE) };
+    assert_eq!(actual[0], 55);
+    assert_eq!(old[0], 7);
+    for offset in 1..PAGE {
+        let expected = if offset == PAGE / 2 + 1 { 99 }
+            else if offset % 64 == 0 { 7 } else { 9 };
+        assert_eq!(actual[offset], expected, "title at {offset}");
+        assert_eq!(old[offset], expected, "baseline at {offset}");
+    }
+    assert!(actual[PAGE..].iter().all(|&b| b == 77));
+    assert_eq!(&old[PAGE..], &gpu[PAGE..]);
+    let free = crate::watch::title_memory_preparing_free(at, 0, MEM_RELEASE);
+    assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
+    drop(free);
+}
+
+#[test]
+fn cpu_b173_private_card_scatter_can_appear_after_guard_publication() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    const PAGE: usize = 4096;
+    let raw = unsafe { VirtualAlloc(std::ptr::null(), PAGE,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!raw.is_null());
+    let at = raw as usize;
+    let epoch = crate::watch::changes();
+    let mut gpu = vec![0; PAGE];
+    unsafe { raw.cast::<u8>().write_bytes(9, PAGE) };
+    for offset in (0..PAGE).step_by(64) {
+        gpu[offset] = 7;
+        if offset != 0 { unsafe { raw.cast::<u8>().add(offset).write(7) }; }
+    }
+    let mut old = vec![0; PAGE];
+    let mut title = Vec::new();
+    let mut published = Vec::new();
+    let written = Shadow::card_merge_private(at, &gpu, &mut old, &mut title, epoch, 2,
+        &mut |address, len| {
+            crate::watch::landing(address, len);
+            published.push((address - at, len));
+            if len == PAGE {
+                // Only one dword initially differs; the later title
+                // writes force the final classification to split.
+                unsafe { raw.cast::<u8>().write_bytes(9, PAGE) };
+            }
+        });
+    assert_eq!(written, Some(PAGE / 64 * 4));
+    assert_eq!(published, [(0, PAGE), (0, PAGE / 2), (PAGE / 2, PAGE / 2)]);
+    let actual = unsafe { std::slice::from_raw_parts(raw.cast::<u8>(), PAGE) };
+    for offset in 0..PAGE {
+        assert_eq!(actual[offset], if offset % 64 == 0 { 7 } else { 9 });
+    }
+    assert_eq!(old, actual);
     let free = crate::watch::title_memory_preparing_free(at, 0, MEM_RELEASE);
     assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
     drop(free);
@@ -6120,7 +6219,7 @@ impl Shadow {
         if let Some(epoch) = epoch {
             if retries != 0 && exact_back() && crate::host::direct_writes()
                 && let Some(written) = Self::card_merge_private(address, gpu, old, title, epoch,
-                    retries, crate::watch::landing)
+                    retries, &mut crate::watch::landing)
             {
                 return written;
             }
@@ -6164,7 +6263,7 @@ impl Shadow {
     /// potentially blocking work, classify again and read fresh title
     /// bytes under the same lease as the actual kernel writes.
     fn card_merge_private(address: usize, gpu: &[u8], old: &mut [u8], title: &mut Vec<u8>,
-        epoch: u64, retries: u8, publish: impl FnOnce(usize, usize)) -> Option<usize> {
+        epoch: u64, retries: u8, publish: &mut impl FnMut(usize, usize)) -> Option<usize> {
         use crate::watch::CardDestination;
         let reading = match crate::watch::card_destination(epoch, address, gpu.len()) {
             CardDestination::Retired(retired) => return Some(card_merge_parts(gpu, old, &retired,
@@ -6180,7 +6279,10 @@ impl Shadow {
             return Some(0);
         }
         let runs = word_runs(address, &was, title);
-        if runs.len() > PRIVATE_CARD_RUNS { return None; }
+        if runs.len() > PRIVATE_CARD_RUNS {
+            drop(reading);
+            return Some(Self::card_merge_private_split(address, gpu, old, title, epoch, retries, publish));
+        }
         drop(reading);
         publish(address, gpu.len());
 
@@ -6197,7 +6299,10 @@ impl Shadow {
             return Some(0);
         }
         let runs = word_runs(address, &was, title);
-        if runs.len() > PRIVATE_CARD_RUNS { return None; }
+        if runs.len() > PRIVATE_CARD_RUNS {
+            drop(reading);
+            return Some(Self::card_merge_private_split(address, gpu, old, title, epoch, retries, publish));
+        }
         let mut failed = Vec::new();
         let mut written = 0;
         for &(offset, n) in &runs {
@@ -6226,6 +6331,31 @@ impl Shadow {
             written += Self::card_merge_live(address + lo, gpu, old, title, Some(epoch), retries.saturating_sub(1));
         }
         Some(written)
+    }
+
+    /// A positively admitted piece may contain thousands of small writes.
+    /// Split before any write, so each child can independently acquire a
+    /// short lease, reclassify retirement, and read current title bytes.
+    /// The midpoint is dword aligned: no dword is divided or replayed.
+    /// A split strictly shrinks both children and >32 disjoint dword runs
+    /// cannot fit in a range too small to split.
+    fn card_merge_private_split(address: usize, gpu: &[u8], old: &mut [u8], title: &mut Vec<u8>,
+        epoch: u64, retries: u8, publish: &mut impl FnMut(usize, usize)) -> usize {
+        let mid = ((address + gpu.len() / 2) & !3) - address;
+        assert!(mid > 0 && mid < gpu.len());
+        let (left_gpu, right_gpu) = gpu.split_at(mid);
+        let (left_old, right_old) = old.split_at_mut(mid);
+        let mut written = 0;
+        for (at, gpu, old) in [(address, left_gpu, left_old), (address + mid, right_gpu, right_old)] {
+            // Do not retry the parent once a child has landed. Only a child
+            // whose own identity or kernel access is unproved retains the
+            // existing fallback, with its untouched historical baseline.
+            written += match Self::card_merge_private(at, gpu, old, title, epoch, retries, publish) {
+                Some(written) => written,
+                None => Self::card_merge_live(at, gpu, old, title, Some(epoch), retries.saturating_sub(1)),
+            };
+        }
+        written
     }
 
     /// [`relay`], for a copy in the card's memory: `gpu` is what the
