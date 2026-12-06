@@ -1785,3 +1785,65 @@ idle-reset/reuse epoch. It does not prove progress for arbitrary
 outer-lock or all-busy scheduling, nor solve the delayed nonhead
 release race across native reset. Strict pressure admission and
 hardware validation remain unchanged.
+
+### B171: shared native release entry and reset/reuse exclusion
+
+Static inspection of the original release leaf and its three
+callers establishes a shared consumer boundary. All three load
+the arena and sealed token from the consumed root immediately
+before their final call or tail jump to the same leaf. The
+previously native-only alternate submission caller has already
+completed its packet traversal and optional callback at that
+boundary. An executable-section direct relative call/jump scan
+and function-boundary disassembly confirm the three entry
+references; the apparent interior reference is an instruction
+operand byte, not a branch. The leaf itself acquires no outer
+lock, invokes no caller callback, and only tail-calls the native
+nonblocking semaphore release after a head CAS consumes a waiter.
+
+The independent default-off `RING_ARENA_RETIRE_SERIAL` switch
+requires the existing checked dispatcher retirement contract and
+successful dispatcher installation. The shared leaf is installed
+last, after the original leaf fingerprint consumers, and the
+remaining native caller, leaf and release wrappers are checked
+again before patching. Both replaced dispatchers then enter that
+same leaf rather than bypass it with their former direct release
+path. The original leaf trampoline remains available.
+
+The leaf derives the consumed root address from the arena/token
+using the original first-reservation geometry and checks its
+identity with the existing exact section-retirement proof. A
+fixed 64-stripe arena-address mutex table covers the complete
+release operation, including unsupported native trampoline
+fallback with its unchanged argument pair. This is consumer-only
+serialization: the recording writer, original slow allocator,
+parking and reset do not take a stripe. The guard is not held
+across packet callbacks, submission, or an arena semaphore wait.
+No new owner/arena registry, allocation, scheduler credit, wake,
+forced close, or speculative reset is introduced. Stripe
+collisions may serialize unrelated releases.
+
+Under the covered leaf contract, a delayed nonhead release
+cannot be swept by another consumer before it finishes its
+mark/tag publication. A subsequent head can consume that mark
+only after the nonhead leaves the stripe. A writer cannot reach
+the idle zero header while the earlier frontier is blocked by
+that outstanding section. After a successful head CAS, the
+release no longer inspects arena headers or updates the tagged
+cell; it may only signal the original captured semaphore. The
+writer may then reset/reuse the backing without an outstanding
+consumer CAS from the previous epoch. Writer registration races
+still use the native CAS retry protocol. The original idle-reset
+stores are unchanged.
+
+Exact CPU regressions exercise two actual release threads on the
+same arena, a delayed nonhead mark preventing a preceding head
+from sweeping it, actual head reclamation and original reset
+geometry/store fixture after the final release, wrapped root
+rederivation with a racing native waiter registration, and
+unsupported fallback under the same stripe. The reset is a CPU
+fixture rather than native title execution. This excludes the
+delayed release/reset race for the covered shared entry only;
+unverified interior/alternate entry paths, arena destruction
+lifetime, arbitrary outer-lock/all-busy scheduler progress and
+hardware parity are not established. No strict gate is enabled.

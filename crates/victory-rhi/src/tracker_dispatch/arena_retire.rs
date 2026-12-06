@@ -1,13 +1,16 @@
 //! Exact section retirement at the original dispatcher release
 //! boundary. The dispatcher has finished consuming the unique root;
 //! no GPU fence, allocator slot or scheduler credit is inferred here.
-//! The alternate native submission path keeps the original release
-//! leaf. The native writer still owns parking.
+//! The optional shared leaf covers all three native release callers,
+//! including the alternate submission path. The native writer still
+//! owns parking and reset.
 use super::{Mode, matches, read, writable};
+use crate::{Site, shadow::{self, Shadow}, tramp::{Jump, ShadowSite}};
 use crate::ring_arena_tagged::{WAITER, cas, snapshot};
 #[cfg(test)]
 use crate::ring_arena_tagged::Tagged;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, SeqCst}};
+use std::sync::Mutex;
 
 const MARK: u32 = 1 << 31;
 const ROOT_SIZE: usize = 0x70;
@@ -15,6 +18,32 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static RETIRED: AtomicU64 = AtomicU64::new(0);
 static FALLBACK: AtomicU64 = AtomicU64::new(0);
 static WAKES: AtomicU64 = AtomicU64::new(0);
+const LEAF_RVA: usize = 0x55ac400;
+static LEAF: Shadow = Shadow::new("RING_ARENA_RETIRE_SERIAL", ShadowSite {
+    site: Site { name: "RING_ARENA_RETIRE_SERIAL", rva: LEAF_RVA,
+        expected: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54] },
+    insns: &[&[0x41, 0x57], &[0x41, 0x56], &[0x41, 0x54]], jump: Jump::Near5,
+});
+// No allocation or per-arena identity cache. Only release leaves take
+// a stripe, never producers or waiters. Collisions serialize unrelated
+// releases but cannot add a dependency on another native writer.
+static RELEASE_LOCKS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+
+fn release_lock(arena: usize) -> &'static Mutex<()> {
+    &RELEASE_LOCKS[(arena >> 4 ^ arena >> 12) & (RELEASE_LOCKS.len() - 1)]
+}
+
+fn expected_root(base: usize, cap: usize, start: usize) -> Option<usize> {
+    if base == 0 || cap < ROOT_SIZE + 8 || cap >= MARK as usize
+        || (base | cap | start) & 3 != 0 || start.checked_add(4)? > cap {
+        return None;
+    }
+    let end = base.checked_add(cap)?;
+    let direct = base.checked_add(start)?.checked_add(4)?.checked_add(7)? & !7;
+    let root = if direct.checked_add(ROOT_SIZE + 4)? <= end { direct }
+        else { base.checked_add(7)? & !7 };
+    (root.checked_add(ROOT_SIZE)? <= end).then_some(root)
+}
 
 struct Section {
     base: usize,
@@ -71,11 +100,7 @@ fn prepare(root: usize, arena: usize, token: u64) -> Option<Section> {
     if cap < ROOT_SIZE + 8 || cap >= MARK as usize || cap & 3 != 0
         || base & 3 != 0 || start & 3 != 0 || start.checked_add(4)? > cap
         || handle == 0 || handle == usize::MAX || !writable(base, cap) { return None; }
-    let end = base.checked_add(cap)?;
-    let direct = base.checked_add(start)?.checked_add(4)?.checked_add(7)? & !7;
-    let expected = if direct.checked_add(ROOT_SIZE + 4)? <= end { direct }
-        else { base.checked_add(7)? & !7 };
-    if root != expected || root.checked_add(ROOT_SIZE)? > end
+    if root != expected_root(base, cap, start)?
         || read::<[u64; 2]>(root)? != [arena as u64, token] { return None; }
     let cell = arena.checked_add(0x20)?;
     let state = snapshot(cell);
@@ -145,6 +170,46 @@ fn retire(root: usize, arena: usize, token: u64,
     }
 }
 
+/// The original leaf receives the consumed arena/token, not the root.
+/// All statically verified callers load those two words from their
+/// consumed root immediately before entry. Re-derive its first
+/// reservation and validate the exact root identity under the stripe.
+/// Native fallback MUST remain inside the same stripe: it can mark
+/// and sweep a predecessor just as the replacement can.
+fn serialized_release(arena: usize, token: u64,
+    before_cas: impl FnMut(usize), wake: impl FnOnce(usize),
+    fallback: impl FnOnce(usize, u64)) -> bool {
+    let _guard = release_lock(arena).lock().unwrap_or_else(|_| std::process::abort());
+    let root = (|| {
+        let base = read::<usize>(arena)?;
+        let cap = read::<u32>(arena.checked_add(8)?)? as usize;
+        expected_root(base, cap, token as u32 as usize)
+    })();
+    if root.is_some_and(|root| retire(root, arena, token, before_cas, wake)) {
+        true
+    } else {
+        fallback(arena, token);
+        false
+    }
+}
+
+extern "win64" fn release_leaf(arena: usize, token: u64) {
+    let base = super::BASE.load(Relaxed);
+    LEAF.stats.calls.fetch_add(1, Relaxed);
+    let done = serialized_release(arena, token, |_| {}, |handle| {
+        let release: extern "win64" fn(usize, u32) =
+            unsafe { std::mem::transmute(base + 0x4daa220) };
+        release(handle, 1);
+        WAKES.fetch_add(1, Relaxed);
+    }, |arena, token| {
+        let original: extern "win64" fn(usize, u64) =
+            unsafe { std::mem::transmute(LEAF.original()) };
+        original(arena, token);
+    });
+    if done { LEAF.stats.matches.fetch_add(1, Relaxed); }
+    else { LEAF.stats.skip(); }
+}
+
 #[cfg(test)]
 pub(crate) fn retire_for_test(root: usize, arena: usize, token: u64,
     wake: impl FnOnce(usize)) -> bool {
@@ -169,8 +234,25 @@ pub(super) fn configure(base: usize, size: usize) {
     ENABLED.store(true, Relaxed);
 }
 
+// Called after every original leaf fingerprint consumer. The early
+// configure check proved all three original callers before patching.
+pub(super) fn install_leaf(base: usize, size: usize) {
+    if !ENABLED.load(Relaxed) || Mode::of(LEAF.name) != Mode::On
+        || !super::DISPATCH.stats.installed.load(Relaxed)
+        || ![(LEAF_RVA, 0x177, 0xac0222cde9ad52c1),
+            (0x1f6130, 0x1f5, 0xa235ed43f0283793),
+            (0x4daa220, 5, 0xa13d9ced7e7a8d98),
+            (0x7330, 0xa, 0xc39c99f52998791a)]
+            .into_iter().all(|(a,n,h)| matches(base,size,a,n,h)) {
+        return;
+    }
+    let _ = shadow::install_replacement(base, size, &LEAF, release_leaf as *const () as usize);
+}
+
 pub(super) fn try_live(base: usize, root: usize, arena: usize, token: u64) -> bool {
-    if !ENABLED.load(Relaxed) { return false; }
+    // When the shared leaf is installed, the dispatcher must enter it
+    // as well, not take the old unlocked direct replacement path.
+    if !ENABLED.load(Relaxed) || LEAF.stats.installed.load(Relaxed) { return false; }
     let done = retire(root, arena, token, |_| {}, |handle| {
         let release: extern "win64" fn(usize, u32) =
             unsafe { std::mem::transmute(base + 0x4daa220) };
@@ -183,8 +265,10 @@ pub(super) fn try_live(base: usize, root: usize, arena: usize, token: u64) -> bo
 
 #[cfg(feature = "diagnostics")]
 pub(super) fn summary() -> Option<String> {
-    ENABLED.load(Relaxed).then(|| format!("arena section retirement replaced={} original={} wakes={}",
-        RETIRED.load(Relaxed), FALLBACK.load(Relaxed), WAKES.load(Relaxed)))
+    ENABLED.load(Relaxed).then(|| format!("arena section retirement replaced={} original={} wakes={}; shared leaf installed={} replaced={} original={}",
+        RETIRED.load(Relaxed), FALLBACK.load(Relaxed), WAKES.load(Relaxed),
+        LEAF.stats.installed.load(Relaxed), LEAF.stats.matches.load(Relaxed),
+        LEAF.stats.skipped.load(Relaxed)))
 }
 
 #[cfg(test)]
@@ -409,5 +493,121 @@ mod tests {
         }, |_| panic!("nonhead cannot wake")));
         assert_eq!(attempts, 2);
         assert_eq!(snapshot(f.cell()), Tagged { head: (2u64 << 32) | 0x80, tag: WAITER | 11 });
+    }
+
+    #[test]
+    fn b171_shared_leaf_serializes_delayed_nonhead_before_real_head_sweep_and_reset() {
+        use std::sync::{TryLockError, mpsc};
+        // Exact two sealed sections followed by a zero active header.
+        let f = Fixture::new(0x100, 0x78, 3, 0);
+        f.set_head(0x80, 2, WAITER | 9);
+        f.header(0x80).store(0x80, SeqCst);
+        let arena = f.arena();
+        let first_token = (2u64 << 32) | 0x80;
+        unsafe {
+            ((f.base() + 0x88) as *mut usize).write(arena);
+            ((f.base() + 0x90) as *mut u64).write(first_token);
+            ((arena + 0xc) as *mut u32).write(0x178);
+            ((arena + 0x10) as *mut u32).write(0x17c);
+            ((arena + 0x14) as *mut u32).write(4);
+        }
+        let (marked_tx, marked_rx) = mpsc::channel();
+        let (blocked_tx, blocked_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let f = &f;
+            scope.spawn(move || {
+                marked_rx.recv().unwrap();
+                assert_eq!(f.header(0x100).load(Acquire), MARK | 0x78);
+                // The earlier consumer cannot sweep while the delayed
+                // nonhead owner is between its mark and tagged CAS.
+                assert!(matches!(release_lock(arena).try_lock(), Err(TryLockError::WouldBlock)));
+                blocked_tx.send(()).unwrap();
+                assert!(serialized_release(arena, first_token, |_| {
+                    assert_eq!(snapshot(f.cell()), Tagged { head: first_token, tag: WAITER | 10 });
+                }, |handle| {
+                    assert_eq!(handle, 0x1234);
+                    assert_eq!(snapshot(f.cell()), Tagged { head: (4u64 << 32) | 0x178, tag: 11 });
+                    // CPU fixture of the original idle-reset stores
+                    // for a general slow reservation of 0xf00 bytes.
+                    // Neither the tail nor the prefix can fit this
+                    // request until reset, while the fresh arena can.
+                    // The writer never acquires the release stripe.
+                    let request = 0xf00;
+                    assert!(0x180 + request > 0x1000 && request >= 0x178);
+                    assert!(8 + request <= 0x1000);
+                    unsafe {
+                        ((arena + 0x20) as *mut u64).write(0);
+                        ((arena + 0x28) as *mut u64).write(0);
+                        ((arena + 0xc) as *mut u32).write(0);
+                        ((arena + 0x10) as *mut u32).write(4);
+                        ((arena + 0x14) as *mut u32).write(0);
+                    }
+                    f.header(0).store(0, SeqCst);
+                    // Old bytes may immediately become writer storage.
+                    f.header(0x100).store(0, SeqCst);
+                    unsafe { ((arena + 0x10) as *mut u32).write((8 + request) as u32); }
+                }, |_, _| panic!("head fallback")));
+            });
+            let mut attempts = 0;
+            assert!(serialized_release(arena, f.token, |_| {
+                attempts += 1;
+                assert_eq!(attempts, 1);
+                marked_tx.send(()).unwrap();
+                blocked_rx.recv().unwrap();
+                assert_eq!(snapshot(f.cell()), Tagged { head: first_token, tag: WAITER | 9 });
+            }, |_| panic!("nonhead must not wake"), |_, _| panic!("nonhead fallback")));
+            assert_eq!(attempts, 1);
+        });
+        assert_eq!(snapshot(f.cell()), Tagged { head: 0, tag: 0 });
+        assert_eq!(f.header(0x100).load(Acquire), 0);
+        assert_eq!(read::<[u32; 3]>(arena + 0xc), Some([0, 0xf08, 0]));
+    }
+
+    #[test]
+    fn b171_leaf_fallback_holds_same_stripe_and_keeps_unadmitted_token_untouched() {
+        use std::sync::TryLockError;
+        let f = Fixture::new(0x100, 0x78, 3, 0x24);
+        let before = f.snap();
+        let mut calls = 0;
+        // A root mismatch must preserve the original native argument
+        // pair, with the same exclusion as the replacement path.
+        let unknown = f.token + 8;
+        assert!(!serialized_release(f.arena(), unknown, |_| panic!("CAS"),
+            |_| panic!("wake"), |a, t| {
+                assert_eq!((a, t), (f.arena(), unknown));
+                assert!(matches!(release_lock(a).try_lock(), Err(TryLockError::WouldBlock)));
+                calls += 1;
+            }));
+        assert_eq!(calls, 1);
+        assert_eq!(f.snap(), before);
+        drop(release_lock(f.arena()).lock().unwrap());
+        assert!(serialized_release(f.arena(), f.token, |_| {
+            assert!(matches!(release_lock(f.arena()).try_lock(), Err(TryLockError::WouldBlock)));
+        }, |_| panic!("wake"), |_, _| panic!("fallback")));
+        assert_eq!(snapshot(f.cell()), Tagged { head: (4u64 << 32) | 0x178, tag: 0x25 });
+        drop(release_lock(f.arena()).lock().unwrap());
+    }
+
+    #[test]
+    fn b171_shared_leaf_rederives_wrapped_root_and_preserves_native_waiter_wake() {
+        let f = Fixture::new(0xfe0, 0x90, u32::MAX, 0x123);
+        let mut wakes = 0;
+        let mut attempts = 0;
+        assert!(serialized_release(f.arena(), f.token, |cell| {
+            attempts += 1;
+            if attempts == 1 {
+                // A writer registers without acquiring the release
+                // stripe, so the original CAS retry still matters.
+                let old = snapshot(cell);
+                assert_eq!(cas(cell, old, old.parked()), old);
+            }
+        }, |handle| {
+            assert_eq!(handle, 0x1234);
+            assert_eq!(snapshot(f.cell()), Tagged { head: 0x70, tag: 0x124 });
+            wakes += 1;
+        }, |_, _| panic!("wrapped root fallback")));
+        assert_eq!((attempts, wakes), (2, 1));
+        assert_eq!(f.header(0xfe0).load(Acquire), MARK | 0x90);
+        for insn in LEAF.site.insns { assert!(crate::tramp::parse(insn).is_ok()); }
     }
 }
