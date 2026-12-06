@@ -638,6 +638,7 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 fn sweep() {
     // Fence-proven retirement is correctness, not an optional cache sweep.
     crate::texture::ahead::collect_quarantine();
+    crate::descriptor::host::collect_private_read_quarantine();
     // Native aliases retain backing until the final COM reference and
     // successful unmap, even with optional cache sweeps disabled.
     crate::port::collect_retired_views();

@@ -266,6 +266,7 @@
                       "texture::ahead::tests::cpu_cross_consumer_pending_blocks_then_completed_identity_is_shared",
                       "texture::ahead::tests::cpu_cross_consumer_presubmit_refusal_allows_only_ordinary_retry",
                       "texture::ahead::tests::cpu_cross_consumer_quarantine_reclaims_only_exact_completed_fences",
+                      "texture::ahead::tests::cpu_b169_bounded_quarantine_reserves_before_issue_and_never_reaps_unknown",
                       "texture::ahead::tests::cpu_cross_consumer_static_admission_and_recovery_fence",
                       "texture::ahead::tests::cpu_cross_consumer_unknown_never_reused_or_published",
                       "texture::ahead::tests::cpu_cross_consumer_worker_never_owns_a_pooled_or_reserved_allocation",

@@ -109,17 +109,21 @@ impl Drop for InitialCharge {
 
 // Reserve the failure-retention slot before issuing any native work.
 // A failed signal must not need a new host allocation to keep its owners.
-struct FlightQuarantine<T> {
+pub(crate) struct FlightQuarantine<T> {
     pending: Vec<T>,
     reserved: usize,
 }
 impl<T> FlightQuarantine<T> {
-    const fn new() -> Self { Self { pending: Vec::new(), reserved: 0 } }
+    pub(crate) const fn new() -> Self { Self { pending: Vec::new(), reserved: 0 } }
     fn reserve(&mut self) -> Option<()> {
         let needed = self.reserved.checked_add(1)?;
         self.pending.try_reserve(needed).ok()?;
         self.reserved = needed;
         Some(())
+    }
+    fn reserve_bounded(&mut self, limit: usize) -> Option<()> {
+        if self.pending.len().checked_add(self.reserved)? >= limit { return None; }
+        self.reserve()
     }
     fn release(&mut self) {
         self.reserved = self.reserved.checked_sub(1).expect("live quarantine reservation");
@@ -132,7 +136,7 @@ impl<T> FlightQuarantine<T> {
     fn landed<const N: usize>(&mut self, mut seen: impl FnMut(&T) -> u64) -> [Option<T>; N] {
         self.landed_exact(|flight| (seen(flight), 1))
     }
-    fn landed_exact<const N: usize>(&mut self, mut fence: impl FnMut(&T) -> (u64, u64)) -> [Option<T>; N] {
+    pub(crate) fn landed_exact<const N: usize>(&mut self, mut fence: impl FnMut(&T) -> (u64, u64)) -> [Option<T>; N] {
         let mut complete = std::array::from_fn(|_| None);
         let mut at = 0;
         for slot in &mut complete {
@@ -147,7 +151,7 @@ impl<T> FlightQuarantine<T> {
         complete
     }
 }
-struct QuarantineSlot<T: 'static> {
+pub(crate) struct QuarantineSlot<T: 'static> {
     pool: &'static Mutex<FlightQuarantine<T>>,
     active: bool,
 }
@@ -156,7 +160,11 @@ impl<T> QuarantineSlot<T> {
         pool.lock().unwrap_or_else(|e| e.into_inner()).reserve()?;
         Some(Self { pool, active: true })
     }
-    fn park(mut self, flight: T) {
+    pub(crate) fn reserve_bounded(pool: &'static Mutex<FlightQuarantine<T>>, limit: usize) -> Option<Self> {
+        pool.lock().unwrap_or_else(|e| e.into_inner()).reserve_bounded(limit)?;
+        Some(Self { pool, active: true })
+    }
+    pub(crate) fn park(mut self, flight: T) {
         self.pool.lock().unwrap_or_else(|e| e.into_inner()).park(flight);
         self.active = false;
     }
@@ -3800,6 +3808,29 @@ mod tests {
         assert_eq!(pending.pending.len(), 1);
         assert_eq!(pending.pending[0].id, 3);
         assert_eq!(pending.pending.capacity(), capacity);
+    }
+
+    #[test]
+    fn cpu_b169_bounded_quarantine_reserves_before_issue_and_never_reaps_unknown() {
+        let mut q = FlightQuarantine::new();
+        assert_eq!(q.reserve_bounded(0), None);
+        assert_eq!(q.reserve_bounded(2), Some(()));
+        assert_eq!(q.reserve_bounded(2), Some(()));
+        assert_eq!(q.reserve_bounded(2), None);
+        let cap = q.pending.capacity();
+        q.park((0u64, 0u64)); // unknown issue
+        q.park((3u64, 4u64)); // successfully signalled, not completed
+        assert_eq!(q.reserve_bounded(2), None);
+        assert!(q.landed_exact::<8>(|h| *h).iter().all(Option::is_none));
+        q.pending[0].0 = 100;
+        q.pending[1].0 = u64::MAX; // removed device, not completion
+        assert!(q.landed_exact::<8>(|h| *h).iter().all(Option::is_none));
+        q.pending[1].0 = 4;
+        assert_eq!(q.landed_exact::<8>(|h| *h)[0], Some((4, 4)));
+        assert_eq!(q.reserve_bounded(2), Some(()));
+        q.release();
+        assert_eq!(q.pending, vec![(100, 0)]);
+        assert_eq!(q.pending.capacity(), cap);
     }
 
     #[test]

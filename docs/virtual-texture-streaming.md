@@ -540,3 +540,17 @@ the ownership after exact completion. No title-memory
 mapping lock is held across a fence wait. This does not make the guest
 source immutable or qualify runtime alias/COPY behavior. The original
 fallback and hard gates remain unchanged.
+
+B169 replaces the B168 unexpected-drop leak with a pre-reserved
+reader retention slot using the existing transfer quarantine mechanism.
+Admission reserves before native issue, with at most 256 live reservations
+and parked occurrences combined. A successful exact queue signal can be
+reaped after its retained native fence completes; an unconfirmed issue
+has no valid retirement target and remains retained, even if an unrelated
+later fence value appears sufficient. Removed-device values never certify
+completion. Collection is part of the ordinary correctness sweep, not
+the optional cache sweep, and drops owners outside the quarantine lock.
+This is a bounded occurrence count, not a bound on total retained texture
+bytes. Exhausted admission fails closed before issuing the new occurrence.
+The original terminal send/wait failures remain terminal. This does not
+establish general native COPY admission or physical runtime parity.

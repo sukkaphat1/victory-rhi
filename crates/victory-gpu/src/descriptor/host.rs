@@ -345,12 +345,46 @@ impl ReadIssueState {
             ReadIssuePhase::Issued(_) => false,
         }
     }
+
+    // Only a successful Signal on this occurrence's exact queue makes
+    // its numeric target meaningful. Never reap an unconfirmed issue.
+    fn quarantine_target(&self) -> u64 {
+        match self.phase {
+            ReadIssuePhase::Signalled(target) => target,
+            _ => 0,
+        }
+    }
 }
 
 struct PrivateReadOwnership {
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     groups: Vec<PrivateReadGroup>,
+}
+
+struct RetiredPrivateReads {
+    owner: PrivateReadOwnership,
+    target: u64,
+}
+
+// SAFETY: the same move-only retained COM objects and synchronized tile
+// pins as PrivateSubmissionReads, released only after native completion.
+unsafe impl Send for RetiredPrivateReads {}
+
+use crate::texture::ahead::{FlightQuarantine, QuarantineSlot};
+const PRIVATE_READ_RETENTION_LIMIT: usize = 256;
+static PRIVATE_READ_QUARANTINE: Mutex<FlightQuarantine<RetiredPrivateReads>> =
+    Mutex::new(FlightQuarantine::new());
+
+pub(crate) fn collect_private_read_quarantine() {
+    let completed = {
+        let mut pending = PRIVATE_READ_QUARANTINE.lock().unwrap_or_else(|e| e.into_inner());
+        pending.landed_exact::<8>(|entry| (
+            unsafe { entry.owner.fence.GetCompletedValue() }, entry.target))
+    };
+    // Releasing descriptor pins may take resource and tile locks.
+    // Never destroy them while holding the quarantine mutex.
+    drop(completed);
 }
 
 /// One actual host submission owns these already-validated readers.
@@ -361,6 +395,7 @@ struct PrivateReadOwnership {
 pub(crate) struct PrivateSubmissionReads {
     owner: Option<PrivateReadOwnership>,
     issue: ReadIssueState,
+    retention: Option<QuarantineSlot<RetiredPrivateReads>>,
 }
 
 // SAFETY: retained D3D12 objects are free-threaded. This move-only
@@ -383,8 +418,14 @@ impl PrivateSubmissionReads {
         }
         let issue = ReadIssueState { queue: queue.as_raw() as usize, fence: fence.as_raw() as usize,
             phase: ReadIssuePhase::Prepared };
+        // Reserve before any native issue; the failure path cannot
+        // allocate a new retention entry. Reap settled entries before
+        // admission, including when optional sweeps are disabled.
+        collect_private_read_quarantine();
+        let retention = QuarantineSlot::reserve_bounded(
+            &PRIVATE_READ_QUARANTINE, PRIVATE_READ_RETENTION_LIMIT)?;
         Some(Self { owner: Some(PrivateReadOwnership { queue: queue.clone(),
-            fence: fence.clone(), groups }), issue })
+            fence: fence.clone(), groups }), issue, retention: Some(retention) })
     }
 
     pub(crate) fn conflicts(&self, copy: &crate::resource::HostTexture) -> bool {
@@ -420,16 +461,16 @@ impl PrivateSubmissionReads {
 impl Drop for PrivateSubmissionReads {
     fn drop(&mut self) {
         if let Some(owner) = self.owner.take() {
-            // The host's failed-send/wait path is terminal. If an
-            // unexpected unwind nevertheless drops an issued occurrence,
-            // deliberately retain its actual owners rather than unpin
-            // native storage which might still be sampled by the GPU.
-            // This is a terminal fail-closed leak, not recoverable
-            // quarantine; normal synchronous/late landing reaps it.
+            // Preserve the exact owners if an unexpected drop occurs
+            // before a proven landing. Only a confirmed signal may be
+            // reaped by the collector; unconfirmed issue stays retained.
             let seen = if matches!(self.issue.phase, ReadIssuePhase::Signalled(_)) {
                 unsafe { owner.fence.GetCompletedValue() }
             } else { 0 };
-            if !self.issue.releasable(seen) { std::mem::forget(owner); }
+            if !self.issue.releasable(seen) {
+                self.retention.take().expect("preissued reader retention slot")
+                    .park(RetiredPrivateReads { owner, target: self.issue.quarantine_target() });
+            }
         }
     }
 }
@@ -444,12 +485,14 @@ fn cpu_b168_static_reader_retirement_requires_exact_native_issue_and_signal() {
     assert!(!issue.begin(7, 9, 11, u64::MAX));
     assert!(!issue.begin(7, 9, u64::MAX, 10));
     assert!(issue.begin(7, 9, 11, 10));
+    assert_eq!(issue.quarantine_target(), 0);
     assert!(!issue.releasable(11));
     assert!(!issue.begin(7, 9, 12, 10));
     assert!(!issue.land(9, 11, 11));
     assert!(!issue.signal(8, 9, 11));
     assert!(!issue.signal(7, 9, 12));
     assert!(issue.signal(7, 9, 11));
+    assert_eq!(issue.quarantine_target(), 11);
     assert!(!issue.signal(7, 9, 11));
     assert!(!issue.land(8, 11, 11));
     assert!(!issue.land(9, 12, 12));
@@ -459,6 +502,7 @@ fn cpu_b168_static_reader_retirement_requires_exact_native_issue_and_signal() {
     assert!(!issue.releasable(10));
     assert!(issue.releasable(11));
     assert!(issue.land(9, 11, 11));
+    assert_eq!(issue.quarantine_target(), 0);
     assert!(!issue.begin(7, 9, 11, 10));
     assert!(issue.begin(7, 9, 12, 11));
     assert!(!issue.releasable(12));
