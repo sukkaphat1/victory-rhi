@@ -1472,6 +1472,17 @@ fn root_view(list: &HostList, address: u64, srv: bool, key: Option<crate::shadow
         }
         return list.fill_scratch(address as *const u8, len);
     }
+    // An aligned CBV may still read beyond the earlier mixed producer's
+    // extent. Record the exact full consumer before considering a direct
+    // address, so subsequent copies cannot overwrite its input early.
+    if !srv && gpu.is_multiple_of(256) && crate::port::ordering_used()
+        && list.native_gpu_dependent(address, len)
+    {
+        if let Some((_, gpu)) = list.mixed_constant_view(&shadow, address, len) {
+            return Some(gpu);
+        }
+        crate::host::fail(format_args!("unsupported native-dependent aligned root CBV range"));
+    }
     if srv || gpu % 256 == 0 {
         shadow.refresh(list, address, len);
         #[cfg(feature = "diagnostics")]

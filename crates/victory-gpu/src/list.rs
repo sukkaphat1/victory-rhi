@@ -2205,10 +2205,11 @@ extern "system" fn copy_texture_region(
                 if is_native_source { crate::host::fail(format_args!("native texture source footprint exceeds its resource")); }
                 return;
             };
-            // Native source bytes may have been written by a previous GPU
-            // command in this same list. Match the actual destination plane
-            // before recording a direct source or exact row repack.
-            let native = if dst.kind == 0 && is_native_source {
+            // A mixed ordinary shadow can also hold the only current
+            // bytes of a preceding native GPU producer. Use the exact
+            // resource and row layout, never an address-only CPU snapshot.
+            let ordered_source = is_native_source || list.native_gpu_dependent(data as u64, bytes);
+            let native = if dst.kind == 0 && ordered_source {
                 use windows::Win32::Graphics::Direct3D12::*;
                 let desc = unsafe { to.GetDesc() };
                 let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 0 };
@@ -2234,8 +2235,8 @@ extern "system" fn copy_texture_region(
                 from.footprint = footprint;
                 native_source = Some((buffer.clone(),private));
                 (buffer,footprint.offset)
-            } else if is_native_source {
-                crate::host::fail(format_args!("unsupported native texture source footprint; CPU staging would read stale bytes"))
+            } else if ordered_source {
+                crate::host::fail(format_args!("unsupported native-dependent texture source footprint; CPU staging would read stale bytes"))
             } else { match list.place_source_owned(src.resource, data as usize, bytes as usize) {
                 // What shaders wrote to it, at this place of the list.
                 Some(buffer) => (buffer, 0),

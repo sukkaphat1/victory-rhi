@@ -553,9 +553,9 @@ impl HostList {
         self.place_source(src, len)
     }
 
-    /// Native title buffer -> texture: use the actual GPU bytes, not a
-    /// deferred CPU snapshot. Repack the exact copied rows if the title's
-    /// offset or pitch does not satisfy the host footprint constraints.
+    /// Native or mixed producer buffer -> texture: use the actual GPU
+    /// bytes, not a deferred CPU snapshot. Repack the exact copied rows
+    /// if the title's offset or pitch violates host footprint constraints.
     pub(crate) fn place_native_texture_source(
         &self, resource: crate::object::This, address: usize,
         footprint: crate::resource::PlacedFootprint,
@@ -563,19 +563,41 @@ impl HostList {
         plan: crate::resource::NativeReadbackRows,
     ) -> Option<(ID3D12Resource, crate::resource::PlacedFootprint, bool)> {
         let (base, _) = crate::resource::buffer_bytes(resource)?;
+        let bytes = usize::try_from(plan.span).ok()?;
         let from = crate::shadow::explicit_copy_shadow(resource as usize,base as u64,address as u64,plan.span,true)
-            .or_else(|| crate::shadow::ordered_section_resource(resource as usize,base as u64,address as u64,plan.span))?;
-        if !from.ordered_shared() { return None; }
+            .or_else(|| crate::shadow::ordered_section_resource(resource as usize,base as u64,address as u64,plan.span))
+            .or_else(|| crate::shadow::explicit_copy_shadow(resource as usize,base as u64,address as u64,plan.span,false))?;
+        let mixed = !from.ordered_shared();
+        if mixed {
+            if copy_backing(&from, address, bytes) != Some(CopyBacking::Ordinary) {
+                return None;
+            }
+            let deferred = self.deferred();
+            if !mixed_source_owned(std::sync::Arc::as_ptr(&from) as usize, address, bytes,
+                    &deferred.native_mixed_reads, &deferred.native_mixed_writes)
+            { return None; }
+        }
         let offset = from.offset(address as u64);
         let physical = unsafe { from.buffer.GetDesc().Width };
         if offset.checked_add(plan.span)? > physical { return None; }
         let host = host()?;
-        if from.ordered_section() && enhanced_list(host, &self.list).is_none() { return None; }
+        if (from.ordered_section() || mixed) && enhanced_list(host, &self.list).is_none() { return None; }
+        if !crate::shadow::pin_copy_endpoint(resource as usize, base as u64,
+            address as u64, plan.span, &from) { return None; }
+        let owner = ConstantOwner(resource as usize);
+        let retain_source = || {
+            let mut deferred = self.deferred();
+            if mixed {
+                deferred.native_mixed_reads.insert((std::sync::Arc::as_ptr(&from) as usize, address, bytes));
+            }
+            deferred.native_table_owners.push(owner);
+        };
         if offset.is_multiple_of(512) && plan.pitch.is_multiple_of(256) {
             from.refresh(self,address as u64,plan.span);
             unsafe { wait_for_all(host,&self.list) };
             let mut direct = footprint;
             direct.offset = offset;
+            retain_source();
             return Some((from.buffer.clone(),direct,false));
         }
         let scratch = host.uav_buffer(plan.size)?;
@@ -590,6 +612,7 @@ impl HostList {
             self.list.ResourceBarrier(&[transition(&scratch,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
         }
         packed.offset = 0;
+        retain_source();
         Some((scratch,packed,true))
     }
 
@@ -810,15 +833,19 @@ impl HostList {
             let exact = {
                 let deferred = self.deferred();
                 let owner = std::sync::Arc::as_ptr(from) as usize;
-                let (owned, alias) = super::native_order::mixed_access(owner, at, bytes,
-                    deferred.native_mixed_writes.iter().copied());
-                owned && !alias
+                mixed_source_owned(owner, at, bytes, &deferred.native_mixed_reads,
+                    &deferred.native_mixed_writes)
             };
             // Unlike the immediate private-copy ticket, the exact live
             // destination reflects all preceding GPU commands, including
             // intervening writes and partially covered constant views.
             if exact {
-                return self.gpu_constant_view(from, address, len, true);
+                let view = self.gpu_constant_view(from, address, len, true)?;
+                // The consumer may read untouched bytes beyond the
+                // producer's range. A later CPU copy cannot overwrite
+                // those bytes before this recorded GPU read.
+                self.deferred().native_mixed_reads.insert((std::sync::Arc::as_ptr(from) as usize, at, bytes));
+                return Some(view);
             }
         }
         let (source, offset) = {
@@ -1055,6 +1082,20 @@ fn chained_copy_plan(source: usize, destination: usize, same_buffer: bool,
     } else { SectionCopy::Direct })
 }
 
+/// A texture or constant consumer must read the same live ordinary shadow as the
+/// earlier mixed GPU producer. Partial coverage is valid: untouched bytes
+/// are refreshed, while already-declared GPU writes are not overwritten.
+/// An alias of either an earlier read or write cannot prove that backing.
+fn mixed_source_owned(owner: usize, at: usize, len: usize,
+    reads: &std::collections::HashSet<(usize, usize, usize)>,
+    writes: &std::collections::HashSet<(usize, usize, usize)>) -> bool {
+    use super::native_order::mixed_access;
+    if owner == 0 { return false; }
+    let (written, write_alias) = mixed_access(owner, at, len, writes.iter().copied());
+    let (_, read_alias) = mixed_access(owner, at, len, reads.iter().copied());
+    written && !write_alias && !read_alias
+}
+
 fn section_copy_plan(from: crate::inplace::SectionBytes, to: crate::inplace::SectionBytes,
     same_buffer: bool, src: u64, dst: u64, len: u64, src_width: u64, dst_width: u64)
     -> Option<SectionCopy> {
@@ -1187,6 +1228,34 @@ mod tests {
         assert_eq!(run(Direct(2), Direct(3), true, 0x1000, 0x2000), None);
         assert_eq!(run(Ordinary, Ordinary, false, 0x1000, 0x2000), None);
         assert_eq!(run(Section(SectionBytes::new(1, 17, 64).unwrap()), Ordinary, false, 0x1000, 0x2000), None);
+    }
+
+    #[test]
+    fn cpu_b181_mixed_texture_source_requires_exact_producer_and_read_owner() {
+        use super::{chained_copy_plan, mixed_source_owned, SectionCopy};
+        use std::collections::HashSet;
+        let base = 0x10000;
+        let owner = 7;
+        let other = 8;
+        let writes = HashSet::from([(owner, base + 512, 32)]);
+        let mut reads = HashSet::new();
+        // The footprint contains bytes outside the producer. They must
+        // retain the same ordinary shadow and be read at this command.
+        assert!(mixed_source_owned(owner, base, 1024, &reads, &writes));
+        assert!(!mixed_source_owned(other, base, 1024, &reads, &writes));
+        assert!(!mixed_source_owned(owner, base, 512, &reads, &writes));
+        assert!(!mixed_source_owned(owner, usize::MAX, 2, &reads, &writes));
+        reads.insert((other, base + 256, 32));
+        assert!(!mixed_source_owned(owner, base, 1024, &reads, &writes));
+        reads.clear();
+        reads.insert((owner, base, 1024));
+        assert!(mixed_source_owned(owner, base, 1024, &reads, &writes));
+        // A subsequent copy into previously untouched footprint bytes
+        // must stay at its command position because the texture read them.
+        assert_eq!(chained_copy_plan(other, owner, false, 0x20000, base + 256,
+            0, 256, 16, 1024, 1024, &reads, &writes), Some(SectionCopy::Direct));
+        assert_eq!(chained_copy_plan(other, owner, false, 0x20000, base + 256,
+            0, 256, 16, 1024, 1024, &HashSet::new(), &writes), None);
     }
 
     #[test]
