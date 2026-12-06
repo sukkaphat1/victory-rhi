@@ -86,6 +86,8 @@
                       "host::place::tests::b154_raw_constant_requires_emitted_copy_and_exact_physical_coverage",
                       "host::place::tests::b161_raw_constant_union_requires_complete_physical_producer_coverage",
                       "host::place::tests::b151_ordered_copy_plans_mixed_backings_and_refuses_aliases",
+                      "host::place::tests::cpu_b179_mixed_copy_chain_tracks_exact_producer_and_destination_access",
+                      "host::place::tests::cpu_b179_mixed_chain_uses_gpu_order_and_retains_small_constant_source",
                       "host::place::tests::b150_section_copy_plans_exact_alias_identity_and_bounds",
                       "host::place::tests::b150_section_copy_chunks_preserve_overlapping_bytes",
                       "port::tests::b150_whole_section_aliases_use_physical_offsets",

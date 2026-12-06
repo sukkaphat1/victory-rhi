@@ -323,7 +323,19 @@ impl HostList {
         };
         let native_to = shared(dst_resource, dst_base, dst);
         let native_from = shared(src_resource, src_base, src);
-        if native_to.is_none() && native_from.is_none() { return false; }
+        let chained = native_to.is_none() && native_from.is_none();
+        if chained {
+            // Do not create ordinary mirrors just to probe unrelated
+            // copies. An earlier emitted mixed endpoint must require
+            // command-position ordering at this source or destination.
+            let deferred = self.deferred();
+            use super::native_order::dependent_range;
+            if !dependent_range(src, len, deferred.native_mixed_writes.iter().map(|&(_, at, n)| (at, n)))
+                && !dependent_range(dst, len, deferred.native_mixed_reads.iter()
+                    .chain(&deferred.native_mixed_writes).map(|&(_, at, n)| (at, n))) {
+                return false;
+            }
+        }
         let Some(to) = native_to.or_else(|| exact(dst_resource, dst_base, dst, false)) else { return false; };
         let Some(from) = native_from.or_else(|| exact(src_resource, src_base, src, false)) else { return false; };
         if !to.ordered_copy_writable() || from.in_place() && !from.ordered_shared() { return false; }
@@ -331,9 +343,21 @@ impl HostList {
         let Some(destination_kind) = copy_backing(&to, dst, len) else { return false; };
         let src_offset = from.offset(src as u64);
         let dst_offset = to.offset(dst as u64);
-        let Some(plan) = ordered_copy_plan(source_kind, destination_kind,
-            from.buffer.as_raw() == to.buffer.as_raw(), src, dst, src_offset, dst_offset,
-            len as u64, from.width(), to.width()) else { return false; };
+        let same_buffer = from.buffer.as_raw() == to.buffer.as_raw();
+        let plan = if chained {
+            if source_kind != CopyBacking::Ordinary || destination_kind != CopyBacking::Ordinary {
+                return false;
+            }
+            let deferred = self.deferred();
+            chained_copy_plan(
+                std::sync::Arc::as_ptr(&from) as usize, std::sync::Arc::as_ptr(&to) as usize,
+                same_buffer, src, dst, src_offset, dst_offset, len as u64, from.width(), to.width(),
+                &deferred.native_mixed_reads, &deferred.native_mixed_writes)
+        } else {
+            ordered_copy_plan(source_kind, destination_kind, same_buffer, src, dst,
+                src_offset, dst_offset, len as u64, from.width(), to.width())
+        };
+        let Some(plan) = plan else { return false; };
         if plan == SectionCopy::Noop { return true; }
 
         // The exact guest allocation has to survive CPU preparation and
@@ -344,7 +368,7 @@ impl HostList {
         if !crate::shadow::pin_copy_endpoint(dst_resource as usize, dst_base as u64, dst as u64, len as u64, &to) { return false; }
         let destination_owner = ConstantOwner(dst_resource as usize);
         let Some(host) = host() else { return false; };
-        let section = from.ordered_section() || to.ordered_section();
+        let section = from.ordered_section() || to.ordered_section() || chained;
         let enhanced = if section {
             let Some(list) = enhanced_list(host, &self.list) else { return false; };
             Some(list)
@@ -353,7 +377,7 @@ impl HostList {
         // unaligned root CBV. Retain its exact GPU bytes in a private
         // intermediate; the consumer never has to guess the state of the
         // shared destination or read its stale CPU mirror.
-        let retain_for_constants = from.ordered_shared() && !to.ordered_shared() && len <= 65536;
+        let retain_for_constants = (from.ordered_shared() || chained) && !to.ordered_shared() && len <= 65536;
         let between = if plan == SectionCopy::Staged {
             let Some(buffer) = self.between(host, len.min(MOST) as u64) else { return false; };
             Some(buffer)
@@ -1001,6 +1025,36 @@ fn ordered_copy_plan(from: CopyBacking, to: CopyBacking, same_buffer: bool,
     }
 }
 
+/// Continue an emitted mixed-copy dependency through two exact ordinary
+/// owners. The same-owner GPU shadow, not the CPU's not-yet-landed bytes,
+/// is the source. A destination read also requires the later write to
+/// stay at its command position. Unrelated copies retain their old path.
+fn chained_copy_plan(source: usize, destination: usize, same_buffer: bool,
+    src_guest: usize, dst_guest: usize, src: u64, dst: u64, len: u64,
+    src_width: u64, dst_width: u64,
+    reads: &std::collections::HashSet<(usize, usize, usize)>,
+    writes: &std::collections::HashSet<(usize, usize, usize)>) -> Option<SectionCopy> {
+    use super::native_order::{mixed_access, Span};
+    if source == 0 || destination == 0 || (source == destination) != same_buffer
+        || len == 0 || src.checked_add(len)? > src_width || dst.checked_add(len)? > dst_width {
+        return None;
+    }
+    let bytes = usize::try_from(len).ok()?;
+    let source_span = Span::new(src_guest, bytes)?;
+    let destination_span = Span::new(dst_guest, bytes)?;
+    if !same_buffer && source_span.overlaps(destination_span) { return None; }
+    let (source_written, source_alias) = mixed_access(source, src_guest, bytes, writes.iter().copied());
+    let (_, source_read_alias) = mixed_access(source, src_guest, bytes, reads.iter().copied());
+    let (destination_accessed, destination_alias) = mixed_access(destination, dst_guest, bytes,
+        reads.iter().chain(writes).copied());
+    if source_alias || source_read_alias || destination_alias || !source_written && !destination_accessed {
+        return None;
+    }
+    Some(if same_buffer {
+        if src == dst && src_guest == dst_guest { SectionCopy::Noop } else { SectionCopy::Staged }
+    } else { SectionCopy::Direct })
+}
+
 fn section_copy_plan(from: crate::inplace::SectionBytes, to: crate::inplace::SectionBytes,
     same_buffer: bool, src: u64, dst: u64, len: u64, src_width: u64, dst_width: u64)
     -> Option<SectionCopy> {
@@ -1133,6 +1187,66 @@ mod tests {
         assert_eq!(run(Direct(2), Direct(3), true, 0x1000, 0x2000), None);
         assert_eq!(run(Ordinary, Ordinary, false, 0x1000, 0x2000), None);
         assert_eq!(run(Section(SectionBytes::new(1, 17, 64).unwrap()), Ordinary, false, 0x1000, 0x2000), None);
+    }
+
+    #[test]
+    fn cpu_b179_mixed_copy_chain_tracks_exact_producer_and_destination_access() {
+        use super::{chained_copy_plan as plan, SectionCopy::*};
+        use std::collections::HashSet;
+        let mut reads = HashSet::new();
+        let mut writes = HashSet::from([(7, 0x1000, 64)]);
+        let test = |src, dst, same, a, b, ao, bo, n, reads: &HashSet<_>, writes: &HashSet<_>|
+            plan(src, dst, same, a, b, ao, bo, n, 256, 256, reads, writes);
+        // Partial overlap with the real source producer; remaining bytes
+        // come from the same refreshed ordinary GPU shadow.
+        assert_eq!(test(7, 8, false, 0x1030, 0x2000, 48, 0, 32, &reads, &writes), Some(Direct));
+        assert_eq!(test(9, 8, false, 0x1030, 0x2000, 48, 0, 32, &reads, &writes), None);
+        assert_eq!(test(7, 8, false, 0x1040, 0x2000, 64, 0, 32, &reads, &writes), None);
+        // Production records these endpoints only after the actual copy.
+        reads.insert((7, 0x1030, 32));
+        writes.insert((8, 0x2000, 32));
+        assert_eq!(test(8, 10, false, 0x2010, 0x3000, 16, 0, 16, &reads, &writes), Some(Direct));
+        // A later ordinary copy must not overwrite an earlier GPU input
+        // in the CPU prelude, even if its source is independent.
+        assert_eq!(test(10, 7, false, 0x3000, 0x1048, 0, 72, 8, &reads, &writes), Some(Direct));
+        assert_eq!(test(10, 9, false, 0x3000, 0x1048, 0, 72, 8, &reads, &writes), None);
+        assert_eq!(test(7, 7, true, 0x1010, 0x1018, 16, 24, 16, &reads, &writes), Some(Staged));
+        assert_eq!(test(7, 7, true, 0x1010, 0x1010, 16, 16, 16, &reads, &writes), Some(Noop));
+        assert_eq!(test(7, 8, true, 0x1010, 0x2000, 16, 0, 16, &reads, &writes), None);
+        assert_eq!(test(7, 8, false, 0x1010, 0x1018, 16, 0, 16, &reads, &writes), None);
+        assert_eq!(test(7, 8, false, 0x1010, 0x2000, 250, 0, 16, &reads, &writes), None);
+        reads.insert((99, 0x1010, 4));
+        assert_eq!(test(7, 8, false, 0x1010, 0x2000, 16, 0, 16, &reads, &writes), None);
+    }
+
+    #[test]
+    fn cpu_b179_mixed_chain_uses_gpu_order_and_retains_small_constant_source() {
+        use super::{chained_copy_plan as plan, section_copy_chunks, SectionCopy::*};
+        use super::super::native_order::CopyTicket;
+        use std::collections::HashSet;
+        let mut writes = HashSet::from([(1, 0x1000, 16)]);
+        let reads = HashSet::new();
+        let cpu = [0x11u8; 32];
+        let mut gpu = cpu;
+        gpu[..16].fill(0x77); // preceding native-to-ordinary command
+        assert_eq!(plan(1, 1, true, 0x1000, 0x1008, 0, 8, 16, 32, 32,
+            &reads, &writes), Some(Staged));
+        let mut expected = gpu;
+        expected.copy_within(0..16, 8);
+        for (offset, n) in section_copy_chunks(0, 8, 16, 4) {
+            let (offset, n) = (offset as usize, n as usize);
+            let scratch = gpu[offset..offset+n].to_vec();
+            gpu[8+offset..8+offset+n].copy_from_slice(&scratch);
+        }
+        assert_eq!(gpu, expected);
+        writes.insert((1, 0x1008, 16));
+        assert_eq!(plan(1, 2, false, 0x1010, 0x2000, 16, 0, 8, 32, 32,
+            &reads, &writes), Some(Direct));
+        let producer = &gpu[16..24];
+        let ticket = CopyTicket::new(2, 0x2000, 8, 10, 2, 3).unwrap();
+        let offset = ticket.source_offset(2, 0x2002, 4, 11, 3, [].into_iter()).unwrap() as usize;
+        assert_eq!(&producer[offset..offset+4], &[0x77;4]);
+        assert_ne!(&producer[offset..offset+4], &cpu[18..22]);
     }
     #[test]
     fn b150_section_copy_plans_exact_alias_identity_and_bounds() {
