@@ -1287,6 +1287,7 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
     let Some((page, shown)) = crate::inplace::beside_page(block * BLOCK) else {
         return Beside::Cannot;
     };
+    let _physical_write = crate::inplace::begin_virtual_write(block * BLOCK, BLOCK);
     put(page.wrapping_sub(block * BLOCK));
     count.fetch_add(weight, Relaxed);
     for view in shown.iter().filter(|&&view| view != 0) {
@@ -2446,7 +2447,7 @@ pub fn writing(at: usize, len: usize) {
 
 /// The kernel writes title memory `[at, at + len)` until what this returns
 /// is dropped ([`kernel_writing`]).
-pub struct KernelWrite(usize, usize);
+pub struct KernelWrite(usize, usize, #[allow(dead_code)] crate::inplace::PhysicalSectionWrite);
 
 /// The runtime is about to have the kernel write title memory
 /// `[at, at + len)` (a file read): its guarded blocks are opened, as by
@@ -2455,6 +2456,7 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    let physical_write = crate::inplace::begin_virtual_write(at, len);
     // The kernel's write does not fault into the handler.
     materialize(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -2474,7 +2476,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
         }
     }
     crate::descriptor::host::remapped(at, len);
-    KernelWrite(first, if len == 0 { first } else { last })
+    KernelWrite(first, if len == 0 { first } else { last }, physical_write)
 }
 
 impl Drop for KernelWrite {
@@ -2822,6 +2824,7 @@ pub(crate) struct PrivateSourceRead {
     start: usize,
     end: usize,
     epoch: u64,
+    producer: crate::inplace::PhysicalSourceReadReceipt,
 }
 
 impl PrivateSourceRead {
@@ -2830,7 +2833,8 @@ impl PrivateSourceRead {
         let epoch = changes();
         let reading = title_memory_reading_at_epoch(epoch)?;
         if !crate::inplace::no_shown_views_now(start, len) { return None; }
-        Some(Self { reading, start, end, epoch })
+        let producer = crate::inplace::physical_source_read_receipt(start, len)?;
+        Some(Self { reading, start, end, epoch, producer })
     }
 
     pub(crate) fn committed(&self, at: usize, len: usize) -> bool {
@@ -2844,13 +2848,15 @@ impl PrivateSourceRead {
     }
 
     pub(crate) fn epoch(&self) -> u64 { self.epoch }
+
+    pub(crate) fn current(&self) -> bool { self.producer.current() }
 }
 
 /// A preflight for new sparse identities. Do not change the ordinary
 /// texture eligibility path or infer that unmaterialized section pages
 /// are safe independent backing.
 pub(crate) fn private_source_committed(at: usize, len: usize) -> bool {
-    PrivateSourceRead::new(at, len).is_some_and(|source| source.committed(at, len))
+    PrivateSourceRead::new(at, len).is_some_and(|source| source.committed(at, len) && source.current())
 }
 
 #[test]

@@ -11854,6 +11854,7 @@ impl Batch {
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    let _producer = title_dst.then(|| crate::inplace::begin_virtual_write(dst as usize, len));
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {

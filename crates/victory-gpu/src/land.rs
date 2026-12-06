@@ -485,6 +485,7 @@ pub(crate) struct Notes {
     /// Per piece put beside the guards, all of it: its 64 KiB block and the
     /// copy it was landed through (which the job holds until the flush).
     landed: Vec<(usize, *const crate::shadow::Shadow)>,
+    producers: Vec<crate::inplace::PhysicalSectionWrite>,
 }
 
 // SAFETY: the pointers are used by the job that has the notes, in `flush`.
@@ -519,6 +520,7 @@ impl Notes {
     /// At the end of a job: what it wrote beside the guards is noted.
     pub(crate) fn flush(&mut self) {
         if self.pages.is_empty() {
+            self.producers.clear();
             return;
         }
         let noting = std::time::Instant::now();
@@ -540,6 +542,7 @@ impl Notes {
         self.pages.clear();
         self.spans.clear();
         self.landed.clear();
+        self.producers.clear();
         spent(stat::NOTES, noting);
     }
 }
@@ -588,6 +591,7 @@ unsafe fn direct_landing_attempt(at: usize, now: *const u8, held: *mut u8,
         return (crate::safecopy::Merged { new: u64::from(changed), dwords: 0,
             there: !changed }, true);
     }
+    let _producer = crate::inplace::begin_virtual_write(at, n);
     (unsafe { crate::safecopy::merge(at as *mut u8, now, held, n, take_missing) }, false)
 }
 
@@ -614,6 +618,11 @@ unsafe fn piece_at(
     // ([`anytime`]), or the title's own address.
     let reading = beside.then(crate::watch::title_memory_reading_now).flatten();
     let beside = if reading.is_some() || beside && anytime() { crate::inplace::beside(title, end) } else { None };
+    let producer = beside.map(|_| if reading.is_some() {
+        crate::inplace::begin_virtual_write(title, end)
+    } else {
+        crate::inplace::begin_unknown_write()
+    });
     let since = crate::watch::changes();
     count(stat::PIECES, 1);
     count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
@@ -692,6 +701,9 @@ unsafe fn piece_at(
         }
     });
     if let Some((from, to)) = span {
+        if let Some(producer) = producer.filter(|guard| guard.active()) {
+            notes.producers.push(producer);
+        }
         notes.spans.push((from, to - from));
         // Not through a copy that is not to be noted, if that is asked: the
         // block then has two.

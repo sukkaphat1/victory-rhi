@@ -2781,6 +2781,7 @@ impl Staging {
         let source = crate::watch::PrivateSourceRead::new(self.memory as usize, self.read)?;
         let epoch = source.epoch();
         let result = capture(&source)?;
+        if !source.current() { return None; }
         drop(source);
         (self.judgement() == judgement && crate::watch::changes() == epoch).then_some(result)
     }

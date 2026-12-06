@@ -846,3 +846,30 @@ The bounded weak collector does not extend transfer lifetimes. On
 incomplete or invalid completion, no source is recycled early. Dedicated
 native upload pooling may still retain its own conservative reuse delay.
 All existing hard sparse admission gates remain closed.
+
+B181 unifies the capture exclusion of physical DirectStorage producers,
+renderer-owned title-memory writes, and native section imports. A
+capture resolves exact allocation-generation physical intersections,
+coalescing contiguous physical ranges and refusing unknown identities
+or excessive fragmentation. Its mapping and view-registration receipt
+also changes on duplicate or retired section registrations. All native
+section imports (canonical and nonordered) publish an exact physical
+extent before exposing a resource; the bounded 1024-entry import
+history detects overlapping imports that appear and retire during
+capture. A retained heap or pending unmap cannot masquerade as an
+unowned source merely because its virtual cache entry disappeared.
+
+The existing producer index now also records renderer-owned virtual
+write extents and their corresponding physical ranges. Kernel-write
+guards, actual title-destination copies, direct readback merges,
+guarded beside stores, and beside landing batches retain registration
+through the write (and deferred beside notifications). Virtual writers
+whose mappings change during their lifetime lose disjointness proof.
+An unstable hidden view is an unknown writer, not a guessed address.
+Private-only selected capture now checks the same active/transient
+producer receipt before accepting bytes; ordinary replacement capture
+also checks retained native import history. Registration and capture
+locks are metadata-only and never held over writes or materialization.
+This remains a capture-time exclusion, not a proof against arbitrary
+raw stores or a reservation through native submission. Shared physical
+sources still cannot enter the sparse private path.

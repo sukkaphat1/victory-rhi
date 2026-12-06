@@ -1,6 +1,6 @@
 //! Physical producers that write through HLE-owned views rather than a
 //! title VA. This is a capture exclusion, not a general CPU/GPU write barrier.
-use super::{registered_generation, section_cpu_conflict_matching, SectionBytes, SectionIdentity, VIEWS, Views};
+use super::{capture_section_spans, registered_generation, SectionBytes, SectionIdentity, VIEWS};
 use std::sync::Mutex;
 
 const MAX_ACTIVE: usize = 4096;
@@ -9,11 +9,38 @@ const HISTORY: usize = 1024;
 #[derive(Clone, Copy)]
 struct Mutation {
     epoch: u64,
-    span: Option<SectionBytes>,
+    span: Option<WriteSpan>,
+}
+
+#[derive(Clone, Copy)]
+enum WriteSpan {
+    Physical(SectionBytes),
+    // A virtual write may outlive a change of backing. In that case
+    // its original physical extent no longer proves disjointness.
+    Virtual { at: usize, end: usize, mapping: u64, revision: u64 },
+}
+
+struct CaptureGeometry {
+    at: usize,
+    end: usize,
+    mapping: u64,
+    revision: u64,
+    spans: Vec<SectionBytes>,
+}
+
+impl WriteSpan {
+    fn conflicts(self, source: &CaptureGeometry) -> bool {
+        match self {
+            Self::Physical(span) => source.spans.iter().any(|other| other.overlaps(span)),
+            Self::Virtual { at, end, mapping, revision } =>
+                mapping != source.mapping || revision != source.revision
+                    || at < source.end && source.at < end,
+        }
+    }
 }
 
 struct WriterIndex {
-    active: Vec<(u64, SectionBytes)>,
+    active: Vec<(u64, WriteSpan)>,
     unknown: usize,
     epoch: u64,
     sealed: bool,
@@ -37,7 +64,7 @@ impl WriterIndex {
         }
     }
 
-    fn record(&mut self, span: Option<SectionBytes>) {
+    fn record(&mut self, span: Option<WriteSpan>) {
         let Some(epoch) = self.epoch.checked_add(1) else {
             self.sealed = true;
             return;
@@ -46,7 +73,7 @@ impl WriterIndex {
         self.history[(epoch % HISTORY as u64) as usize] = Mutation { epoch, span };
     }
 
-    fn begin(&mut self, spans: Option<&[SectionBytes]>) -> Option<Registration> {
+    fn begin(&mut self, spans: Option<&[WriteSpan]>) -> Option<Registration> {
         if self.sealed { return None; }
         if let Some(spans) = spans {
             if spans.is_empty() { return None; }
@@ -87,13 +114,12 @@ impl WriterIndex {
         }
     }
 
-    fn clear(&self, v: &Views, at: usize, len: usize) -> bool {
+    fn clear(&self, source: &CaptureGeometry) -> bool {
         !self.sealed && self.unknown == 0
-            && !section_cpu_conflict_matching(&v.views, at, len,
-                |view| self.active.iter().any(|&(_, span)| span.overlaps(view)))
+            && !self.active.iter().any(|&(_, span)| span.conflicts(source))
     }
 
-    fn unchanged(&self, v: &Views, at: usize, len: usize, epoch: u64) -> bool {
+    fn unchanged(&self, source: &CaptureGeometry, epoch: u64) -> bool {
         if self.sealed || self.unknown != 0 { return false; }
         let Some(count) = self.epoch.checked_sub(epoch) else { return false; };
         if count > HISTORY as u64 { return false; }
@@ -102,7 +128,7 @@ impl WriterIndex {
             let mutation = self.history[(expected % HISTORY as u64) as usize];
             if mutation.epoch != expected { return false; }
             let Some(span) = mutation.span else { return false; };
-            if section_cpu_conflict_matching(&v.views, at, len, |view| span.overlaps(view)) {
+            if span.conflicts(source) {
                 return false;
             }
         }
@@ -170,46 +196,83 @@ pub fn begin_physical_section_write(ranges: impl IntoIterator<Item = (usize, u64
                 .and_then(|generation| SectionBytes::with_identity(SectionIdentity { handle, generation }, offset, len))
                 .filter(|span| v.sections.iter().any(|s| s.0 == handle && span.end <= s.1));
             match span {
-                Some(span) => spans.push(span),
+                Some(span) => spans.push(WriteSpan::Physical(span)),
                 None => { complete = false; break; }
             }
         }
     }
     // Lock order: VIEWS -> WRITERS. Drop takes WRITERS only.
+    register(complete.then_some(spans.as_slice()))
+}
+
+fn register(spans: Option<&[WriteSpan]>) -> PhysicalSectionWrite {
     let registration = match WRITERS.lock() {
-        Ok(mut index) => index.begin(complete.then_some(spans.as_slice())),
+        Ok(mut index) => index.begin(spans),
         Err(poison) => { poison.into_inner().sealed = true; None }
     };
     PhysicalSectionWrite(registration)
 }
 
+/// For the renderer's own writes through a title VA (including kernel
+/// I/O and readback). Capture the actual physical aliases before writing.
+/// A change of mapping while the writer lives invalidates disjointness.
+pub(crate) fn begin_virtual_write(at: usize, len: usize) -> PhysicalSectionWrite {
+    if !enabled() || len == 0 { return PhysicalSectionWrite(None); }
+    let Some(end) = at.checked_add(len).filter(|_| at != 0) else { return register(None); };
+    let mapping = crate::watch::changes();
+    let Ok(v) = VIEWS.try_read() else { return register(None); };
+    if mapping % 2 != 0 || v.view_revision == u64::MAX { return register(None); }
+    let Some(physical) = capture_section_spans(&v, at, len) else { return register(None); };
+    let mut spans = Vec::new();
+    if spans.try_reserve(physical.len() + 1).is_err() { return register(None); }
+    spans.push(WriteSpan::Virtual { at, end, mapping, revision: v.view_revision });
+    spans.extend(physical.into_iter().map(WriteSpan::Physical));
+    if crate::watch::changes() != mapping { return register(None); }
+    register(Some(&spans))
+}
+
+/// A retained hidden view without a stable mapping lease cannot be
+/// identified from a later virtual lookup. Exclude captures instead.
+pub(crate) fn begin_unknown_write() -> PhysicalSectionWrite {
+    if enabled() { register(None) } else { PhysicalSectionWrite(None) }
+}
+
 pub(crate) struct PhysicalSourceReadReceipt {
-    tracked: Option<(usize, usize, u64, u64, u64)>,
+    tracked: Option<(CaptureGeometry, u64)>,
+    native: Option<u64>,
 }
 
 impl PhysicalSourceReadReceipt {
     pub(crate) fn current(&self) -> bool {
-        let Some((at, len, revision, epoch, mapping)) = self.tracked else { return true; };
+        let Some((source, epoch)) = &self.tracked else { return true; };
         let Ok(v) = VIEWS.try_read() else { return false; };
         let Ok(index) = WRITERS.try_lock() else { return false; };
-        v.view_revision == revision && crate::watch::changes() == mapping
-            && index.unchanged(&v, at, len, epoch)
+        v.view_revision == source.revision && crate::watch::changes() == source.mapping
+            && index.unchanged(source, *epoch)
+            && self.native.is_none_or(|epoch|
+                crate::port::physical_capture_current(&source.spans, epoch))
     }
 }
 
 /// Call inside the mapping read lease. Neither registry is held across
 /// capture/materialization. A transient writer also invalidates the read.
 pub(crate) fn physical_source_read_receipt(at: usize, len: usize) -> Option<PhysicalSourceReadReceipt> {
-    if !enabled() { return Some(PhysicalSourceReadReceipt { tracked: None }); }
-    if at == 0 || len == 0 || at.checked_add(len).is_none() { return None; }
+    if !enabled() { return Some(PhysicalSourceReadReceipt { tracked: None, native: None }); }
+    let end = at.checked_add(len).filter(|&end| at != 0 && end > at)?;
     let mapping = crate::watch::changes();
     if mapping % 2 != 0 { return None; }
     let v = VIEWS.try_read().ok()?;
+    let source = CaptureGeometry { at, end, mapping, revision: v.view_revision,
+        spans: capture_section_spans(&v, at, len)? };
     let index = WRITERS.try_lock().ok()?;
-    if v.view_revision == u64::MAX || !index.clear(&v, at, len)
+    if v.view_revision == u64::MAX || !index.clear(&source)
         || crate::watch::changes() != mapping { return None; }
+    let native = if source.spans.is_empty() { None } else {
+        Some(crate::port::physical_capture_epoch(&source.spans)?)
+    };
     Some(PhysicalSourceReadReceipt {
-        tracked: Some((at, len, v.view_revision, index.epoch, mapping)),
+        tracked: Some((source, index.epoch)),
+        native,
     })
 }
 
@@ -218,9 +281,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cpu_b181_virtual_producer_receipts_cover_private_and_physical_destinations() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_RESERVE, MEM_COMMIT, MEM_RELEASE, PAGE_READWRITE};
+        let raw = unsafe { VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!raw.is_null());
+        let at = raw as usize;
+        // The real kernel-write guard spans the actual write, not just
+        // the notification that opens a guarded page.
+        let write = crate::watch::kernel_writing(at+32, 16);
+        assert!(crate::watch::PrivateSourceRead::new(at, 64).is_none());
+        assert!(crate::watch::PrivateSourceRead::new(at+4096, 64).is_some());
+        unsafe { raw.cast::<u8>().add(32).write_bytes(0x72, 16); }
+        drop(write);
+        let source = crate::watch::PrivateSourceRead::new(at, 64).unwrap();
+        let mut out = [0; 16];
+        assert!(source.read(at+32, &mut out));
+        assert_eq!(out, [0x72; 16]);
+        assert!(source.current());
+        drop(source);
+        let old = physical_source_read_receipt(at, 64).unwrap();
+        crate::host::copy_mapped(raw.cast(), [0x93u8; 16].as_ptr(), 16, true);
+        assert!(!old.current(), "completed renderer write invalidates capture");
+        let fresh = physical_source_read_receipt(at, 64).unwrap();
+        let disjoint = begin_virtual_write(at+4096, 64);
+        assert!(fresh.current());
+        // A virtual producer can continue at the new VA backing after
+        // remapping; its old physical classification is then insufficient.
+        { let _change = crate::watch::title_memory_remapping(); }
+        assert!(physical_source_read_receipt(at, 64).is_none());
+        drop(disjoint);
+        assert!(physical_source_read_receipt(at, 64).is_some());
+        assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
+
+        let handle = 0x1810f3;
+        let a = 0x181200000usize;
+        let b = 0x181300000usize;
+        super::super::title_memory_section(handle, 0x10000, true);
+        super::super::title_memory_view(a, 0x10000, handle, 0);
+        super::super::title_memory_view(b, 0x10000, handle, 0);
+        let before = physical_source_read_receipt(b+32, 16).unwrap();
+        let write = begin_virtual_write(a+32, 16);
+        assert!(physical_source_read_receipt(b+32, 16).is_none());
+        assert!(physical_source_read_receipt(b+48, 16).is_some());
+        drop(write);
+        assert!(!before.current());
+        let current = physical_source_read_receipt(b+32, 16).unwrap();
+        let unknown = begin_unknown_write();
+        assert!(physical_source_read_receipt(b+32, 16).is_none());
+        drop(unknown);
+        assert!(!current.current());
+        super::super::views_gone(a, 0x10000);
+        super::super::views_gone(b, 0x10000);
+        super::super::title_memory_section_gone(handle);
+    }
+
+    #[test]
     fn cpu_b180_physical_writer_capacity_and_history_fail_closed() {
         let mut index = WriterIndex::new();
-        let span = SectionBytes::new(0x1800f2, 0, 16).unwrap();
+        let span = WriteSpan::Physical(SectionBytes::new(0x1800f2, 0, 16).unwrap());
         let registration = index.begin(Some(&vec![span; MAX_ACTIVE])).unwrap();
         let overflow = index.begin(Some(&[span])).unwrap();
         assert!(matches!(overflow, Registration::Unknown));
@@ -230,19 +348,20 @@ mod tests {
         index.end(registration);
         assert!(index.active.is_empty());
         assert_eq!(index.unknown, 0);
-        let v = VIEWS.read().unwrap();
+        let source = CaptureGeometry { at: 0x180100000, end: 0x180100010,
+            mapping: 0, revision: 0, spans: Vec::new() };
         let epoch = index.epoch;
-        assert!(index.clear(&v, 0x180100000, 16));
+        assert!(index.clear(&source));
         for _ in 0..=HISTORY {
             let write = index.begin(Some(&[span])).unwrap();
             index.end(write);
         }
-        assert!(!index.unchanged(&v, 0x180100000, 16, epoch));
-        assert!(index.unchanged(&v, 0x180100000, 16, index.epoch));
+        assert!(!index.unchanged(&source, epoch));
+        assert!(index.unchanged(&source, index.epoch));
         index.epoch = u64::MAX;
         assert!(index.begin(Some(&[span])).is_none());
         assert!(index.sealed);
-        assert!(!index.clear(&v, 0x180100000, 16));
+        assert!(!index.clear(&source));
     }
 
     #[test]

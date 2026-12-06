@@ -128,18 +128,35 @@ struct SectionLifetime {
     canonical: bool,
 }
 
-struct SectionLifetimes(Vec<SectionLifetime>);
+const IMPORT_HISTORY: usize = 1024;
+
+#[derive(Clone, Copy)]
+struct ImportMutation {
+    epoch: u64,
+    span: Option<crate::inplace::SectionBytes>,
+}
+
+struct SectionLifetimes {
+    owners: Vec<SectionLifetime>,
+    epoch: u64,
+    history: [ImportMutation; IMPORT_HISTORY],
+}
 
 impl SectionLifetimes {
     const MAX: usize = 4096;
 
+    const fn new() -> Self {
+        Self { owners: Vec::new(), epoch: 0,
+            history: [ImportMutation { epoch: 0, span: None }; IMPORT_HISTORY] }
+    }
+
     fn prune(&mut self) {
-        self.0.retain(|owner| owner.mapping.strong_count() != 0);
+        self.owners.retain(|owner| owner.mapping.strong_count() != 0);
     }
 
     fn retains_section(&mut self, section: SectionIdentity) -> bool {
         self.prune();
-        self.0.iter().any(|owner| owner.section == section)
+        self.owners.iter().any(|owner| owner.section == section)
     }
 
     fn publish(&mut self, section: SectionIdentity, offset: u64, len: u64,
@@ -148,14 +165,38 @@ impl SectionLifetimes {
         self.prune();
         // Canonical means one resource owns the entire physical allocation.
         // Do not mix a whole-section import with retained nonordered heaps.
-        if mapping.strong_count() == 0 || self.0.iter().any(|owner|
+        if mapping.strong_count() == 0 || self.owners.iter().any(|owner|
             owner.section == section && (canonical || owner.canonical))
-            || self.0.len() >= Self::MAX {
+            || self.owners.len() >= Self::MAX {
             return None;
         }
-        self.0.try_reserve(1).ok()?;
-        self.0.push(SectionLifetime { section, span, mapping, canonical });
+        self.owners.try_reserve(1).ok()?;
+        // Publication is before exposure, and each occurrence receives
+        // a nonwrapping receipt even if its native owner dies immediately.
+        let epoch = self.epoch.checked_add(1)?;
+        self.epoch = epoch;
+        self.history[(epoch % IMPORT_HISTORY as u64) as usize] =
+            ImportMutation { epoch, span: Some(span) };
+        self.owners.push(SectionLifetime { section, span, mapping, canonical });
         Some(())
+    }
+
+    fn capture_epoch(&self, spans: &[crate::inplace::SectionBytes]) -> Option<u64> {
+        if self.owners.iter().any(|owner| owner.mapping.strong_count() != 0
+            && spans.iter().any(|span| span.overlaps(owner.span))) { return None; }
+        Some(self.epoch)
+    }
+
+    fn capture_current(&self, spans: &[crate::inplace::SectionBytes], epoch: u64) -> bool {
+        let Some(count) = self.epoch.checked_sub(epoch) else { return false; };
+        if count > IMPORT_HISTORY as u64 { return false; }
+        for delta in 1..=count {
+            let expected = epoch + delta;
+            let mutation = self.history[(expected % IMPORT_HISTORY as u64) as usize];
+            if mutation.epoch != expected || mutation.span.is_none_or(|import|
+                spans.iter().any(|span| span.overlaps(import))) { return false; }
+        }
+        true
     }
 
     // Do not pin surrounding pages that are already imported by an
@@ -174,7 +215,7 @@ impl SectionLifetimes {
             return None;
         }
         let (mut lo, mut hi) = (offset, end);
-        for owner in self.0.iter().filter(|owner| owner.section == section) {
+        for owner in self.owners.iter().filter(|owner| owner.section == section) {
             if owner.canonical { return None; }
             let (a, b) = owner.span.bounds();
             if b <= offset || a >= end { continue; }
@@ -196,7 +237,7 @@ impl SectionLifetimes {
     fn snapshot(&mut self) -> Option<CanonicalBackings> {
         self.prune();
         let mut backings = CanonicalBackings::new();
-        for owner in self.0.iter().filter(|owner| owner.canonical) {
+        for owner in self.owners.iter().filter(|owner| owner.canonical) {
             backings.push(owner.span)?;
         }
         Some(backings)
@@ -207,7 +248,19 @@ impl SectionLifetimes {
 // this leaf lock while acquiring the title view registry. Actual COM
 // retirement only drops the unit Arc; it never enters this ledger.
 static SECTION_LIFETIMES: Mutex<SectionLifetimes> =
-    Mutex::new(SectionLifetimes(Vec::new()));
+    Mutex::new(SectionLifetimes::new());
+
+/// A source capture must exclude both ordered and ordinary native
+/// physical heaps, including retained mappings that lost their cache
+/// entry. These checks consume only already resolved physical metadata,
+/// never take VIEWS under the port lock, and never wait for a heap.
+pub(crate) fn physical_capture_epoch(spans: &[crate::inplace::SectionBytes]) -> Option<u64> {
+    SECTION_LIFETIMES.try_lock().ok()?.capture_epoch(spans)
+}
+
+pub(crate) fn physical_capture_current(spans: &[crate::inplace::SectionBytes], epoch: u64) -> bool {
+    SECTION_LIFETIMES.try_lock().ok().is_some_and(|owners| owners.capture_current(spans, epoch))
+}
 
 /// Short-lived physical metadata snapshot, not native ownership.
 /// Keep common small sets on the stack; larger sets spill fallibly.
@@ -843,7 +896,7 @@ mod tests {
         let life = mapping.track_lifetime();
         let notice = mapping.into_notice();
         let descriptor_only = notice.clone();
-        let mut owners = SectionLifetimes(Vec::new());
+        let mut owners = SectionLifetimes::new();
         assert!(owners.publish(identity, 0, K64, life.clone(), true).is_some());
         assert!(owners.snapshot().unwrap().conflicts(at + 16, 32));
         assert!(!owners.snapshot().unwrap().conflicts(at + K64 as usize, 1));
@@ -879,7 +932,7 @@ mod tests {
         title_memory_view(old_at, K64 as usize, handle, 0);
         let (_, _, old, _) = native_section_backing(old_at, 1).unwrap();
         let old_mapping = std::sync::Arc::new(());
-        let mut owners = SectionLifetimes(Vec::new());
+        let mut owners = SectionLifetimes::new();
         assert!(owners.publish(old, 0, K64, std::sync::Arc::downgrade(&old_mapping), true).is_some());
         title_memory_section_gone(handle);
         title_memory_section(handle, K64, true);
@@ -903,6 +956,85 @@ mod tests {
     }
 
     #[test]
+    fn cpu_b181_capture_receipt_excludes_retained_and_transient_native_imports() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use crate::inplace::{physical_source_read_receipt, title_memory_section, title_memory_section_gone, title_memory_view, views_gone};
+        let k = K64 as usize;
+        let handle = unsafe { mem::CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(),
+            mem::PAGE_READWRITE, 0, (4*k) as u32, std::ptr::null()) };
+        assert!(!handle.is_null());
+        let a = unsafe { mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, 0, 4*k) };
+        let b = unsafe { mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, 0, 4*k) };
+        assert!(!a.Value.is_null() && !b.Value.is_null());
+        let (at, alias) = (a.Value as usize, b.Value as usize);
+        title_memory_section(handle as usize, (4*k) as u64, true);
+        title_memory_view(at, 4*k, handle as usize, 0);
+        title_memory_view(alias, 4*k, handle as usize, 0);
+        let (_, _, identity, _) = native_section_backing(at, k).unwrap();
+        let before = physical_source_read_receipt(alias+16, 32).unwrap();
+        let disjoint = std::sync::Arc::new(());
+        assert!(SECTION_LIFETIMES.lock().unwrap().publish(identity, K64, K64,
+            std::sync::Arc::downgrade(&disjoint), false).is_some());
+        assert!(before.current());
+        let (view, charge) = crate::inplace::map_native_section(identity, 0, K64).unwrap();
+        let mut mapping = unsafe { owner::View::from_raw(view) }.with_section_charge(charge);
+        let life = mapping.track_lifetime();
+        let notice = mapping.into_notice();
+        let descriptor_only = notice.clone();
+        assert!(SECTION_LIFETIMES.lock().unwrap().publish(identity, 0, K64, life.clone(), false).is_some());
+        assert!(physical_source_read_receipt(alias+16, 32).is_none());
+        assert!(physical_source_read_receipt(at+2*k, 32).is_some());
+        drop(notice);
+        owner::collect();
+        assert!(physical_source_read_receipt(at, 1).is_none());
+        drop(descriptor_only);
+        assert!(physical_source_read_receipt(at, 1).is_none(), "queued unmap still owns physical bytes");
+        owner::collect();
+        assert_eq!(life.strong_count(), 0);
+        assert!(physical_source_read_receipt(at, 1).is_some());
+        assert!(!before.current(), "transient native alias invalidates earlier capture");
+        // Section identity changes invalidate a receipt even when the
+        // virtual mapping table has not itself changed.
+        let fresh = physical_source_read_receipt(at, 1).unwrap();
+        title_memory_section(handle as usize, (4*k) as u64, true);
+        assert!(!fresh.current());
+        assert!(physical_source_read_receipt(at, 1).is_none());
+        drop(disjoint);
+        views_gone(at, 4*k);
+        views_gone(alias, 4*k);
+        title_memory_section_gone(handle as usize);
+        assert_ne!(unsafe { mem::UnmapViewOfFile(a) }, 0);
+        assert_ne!(unsafe { mem::UnmapViewOfFile(b) }, 0);
+        assert_ne!(unsafe { CloseHandle(handle) }, 0);
+    }
+
+    #[test]
+    fn cpu_b181_import_history_gap_never_certifies_disjointness() {
+        use crate::inplace::{title_memory_section, title_memory_section_gone, title_memory_view, views_gone, SectionBytes};
+        let handle = 0x1810f1;
+        let at = 0x181010000usize;
+        title_memory_section(handle, 2*K64, true);
+        title_memory_view(at, (2*K64) as usize, handle, 0);
+        let (_, _, identity, _) = native_section_backing(at, 1).unwrap();
+        let source = SectionBytes::with_identity(identity, 0, K64).unwrap();
+        let mut owners = SectionLifetimes::new();
+        let epoch = owners.capture_epoch(&[source]).unwrap();
+        for _ in 0..IMPORT_HISTORY {
+            let life = std::sync::Arc::new(());
+            assert!(owners.publish(identity, K64, K64, std::sync::Arc::downgrade(&life), false).is_some());
+        }
+        assert!(owners.capture_current(&[source], epoch));
+        let life = std::sync::Arc::new(());
+        assert!(owners.publish(identity, K64, K64, std::sync::Arc::downgrade(&life), false).is_some());
+        assert!(!owners.capture_current(&[source], epoch));
+        assert!(owners.capture_current(&[source], owners.epoch));
+        owners.epoch = u64::MAX;
+        assert!(owners.publish(identity, K64, K64, std::sync::Arc::downgrade(&life), false).is_none());
+        views_gone(at, (2*K64) as usize);
+        title_memory_section_gone(handle);
+    }
+
+    #[test]
     fn cpu_b179_nonordered_import_layout_respects_retained_physical_pages() {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use crate::inplace::{title_memory_section, title_memory_section_gone, title_memory_view, views_gone};
@@ -921,7 +1053,7 @@ mod tests {
         let life = mapping.track_lifetime();
         let notice = mapping.into_notice();
         let last_native_ref = notice.clone();
-        let mut owners = SectionLifetimes(Vec::new());
+        let mut owners = SectionLifetimes::new();
         assert!(owners.publish(identity, 2*k, 2*k, life.clone(), false).is_some());
         let whole = (at as u64, 8*k, 0);
         let before = (at as u64, 2*k, 0);

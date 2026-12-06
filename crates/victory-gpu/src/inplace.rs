@@ -424,10 +424,48 @@ fn registered_generation(v: &Views, section: usize) -> Option<u64> {
     (known && generation != 0).then_some(generation)
 }
 
+/// Exact physical intersections of a capture's virtual extent. Private
+/// gaps are legal on the ordinary path. Unknown section identities,
+/// invalid ranges and excessive fragmentation are not proof of safety.
+/// Callers hold VIEWS; no mapping/materialization callback is permitted.
+fn capture_section_spans(v: &Views, at: usize, len: usize) -> Option<Vec<SectionBytes>> {
+    let end = at.checked_add(len).filter(|&end| end > at)?;
+    let first = v.views.range(..=at).next_back()
+        .filter(|(base, view)| base.checked_add(view.0).is_none_or(|stop| stop > at));
+    let mut spans: Vec<SectionBytes> = Vec::new();
+    let mut reached = at;
+    for (&base, &(bytes, section, offset, generation)) in
+        first.into_iter().chain(v.views.range(at.saturating_add(1)..end))
+    {
+        let stop = base.checked_add(bytes)?;
+        let lo = base.max(at);
+        let hi = stop.min(end);
+        if lo >= hi || lo < reached || registered_generation(v, section) != Some(generation) {
+            return None;
+        }
+        let offset = offset.checked_add((lo - base) as u64)?;
+        let span = SectionBytes::with_identity(SectionIdentity { handle: section, generation },
+            offset, (hi - lo) as u64)?;
+        let capacity = v.sections.iter().find(|s| s.0 == section)?.1;
+        if span.end > capacity { return None; }
+        // Contiguous physical runs need not consume one entry per view.
+        if let Some(last) = spans.last_mut()
+            && last.same_section(span) && last.end == span.offset
+        {
+            last.end = span.end;
+        } else {
+            if spans.len() >= 256 || spans.try_reserve(1).is_err() { return None; }
+            spans.push(span);
+        }
+        reached = hi;
+    }
+    Some(spans)
+}
+
 #[path = "inplace_writers.rs"]
 mod writers;
 pub use writers::{begin_physical_section_write, PhysicalSectionWrite};
-pub(crate) use writers::physical_source_read_receipt;
+pub(crate) use writers::{begin_virtual_write, begin_unknown_write, physical_source_read_receipt, PhysicalSourceReadReceipt};
 
 /// Test the currently registered CPU views of an extent against the
 /// section bytes retained by a recorded GPU access. A reused numeric
@@ -498,6 +536,7 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 pub fn title_memory_section_owned(section: usize, bytes: u64, committed: bool,
     charge: Option<std::sync::Arc<dyn Send + Sync>>) {
     let mut v = views_mut();
+    v.view_revision = v.view_revision.saturating_add(1);
     if v.sections.iter().any(|s| s.0 == section) {
         // An overlapping registration is not a proven handle reuse.
         // Preserve the original watcher alias key, mapping and charge,
@@ -560,6 +599,7 @@ pub(crate) fn map_native_section(section: SectionIdentity, offset: u64, bytes: u
 pub fn title_memory_section_gone(section: usize) {
     let (whole, charge) = {
         let mut v = views_mut();
+        v.view_revision = v.view_revision.saturating_add(1);
         v.sections.retain(|s| s.0 != section);
         v.section_generations.remove(&section);
         let at = v.whole.iter().position(|w| w.0 == section);
