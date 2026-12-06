@@ -2574,8 +2574,9 @@ struct CardPlan {
     sends: Option<send::Memory>,
 }
 
-/// Mapping observation shared by all declarations of one synchronous
-/// card occurrence, including multiple lists sent in one native group.
+/// Mapping observation shared by all declarations of one occurrence,
+/// including multiple lists sent in one native group. Late candidates
+/// require separate isolation proof at landing.
 /// Any intervening mutation, including one during a
 /// declaration, rejects the observation instead of guessing which allocation
 /// the GPU commands referred to.
@@ -2590,6 +2591,14 @@ enum CardWriteEpoch {
 impl CardWriteEpoch {
     fn for_submission(late: bool, separate_queues: bool, lists: usize) -> Option<Self> {
         (!late && !separate_queues && lists != 0).then(Self::default)
+    }
+
+    /// Non-relay preparation with no outstanding predecessor can collect
+    /// a candidate, but cannot spend it until settlement proves isolation.
+    fn for_isolated_late(relay: bool, behind: bool, taken: bool, separate_queues: bool,
+        lists: usize) -> Option<Self> {
+        if relay || behind || taken { return None; }
+        Self::for_submission(false, separate_queues, lists)
     }
 
     fn declare(&mut self, before: u64, after: u64) {
@@ -2617,6 +2626,57 @@ impl CardWriteEpoch {
         if groups != 1 || picked || reserved || section { return None; }
         self.issued(before, after)
     }
+}
+
+/// Candidate receipts travel with the actual successful late send, not
+/// with reusable command lists or the line's most recent epoch.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct FlightWriteEpochs {
+    card: Option<u64>,
+    cpu: Option<u64>,
+}
+
+impl FlightWriteEpochs {
+    fn for_landing(self, flights: usize, number: u64, started: u64,
+        fence: u64, waited: u64) -> Self {
+        // Under the same submission mutex as issue. In particular a
+        // newer preparation can call settle before sending its own list;
+        // its CPU refreshes may already have changed a shared baseline.
+        if flights == 1 && number == started && fence == waited {
+            self
+        } else {
+            Self::default()
+        }
+    }
+}
+
+#[test]
+fn cpu_b176_late_writeback_receipt_requires_isolated_preparation_and_landing() {
+    let mut receipt = CardWriteEpoch::for_isolated_late(false, false, false, false, 2)
+        .expect("isolated candidate");
+    receipt.declare(8, 8);
+    receipt.declare(8, 8);
+    let epochs = FlightWriteEpochs {
+        card: receipt.issued_group(1, false, false, false, 8, 8),
+        cpu: None,
+    };
+    assert_eq!(epochs.card, Some(8));
+    assert_eq!(epochs.for_landing(1, 21, 21, 44, 44), epochs);
+    for (flights, started, waited) in [(0, 21, 44), (2, 21, 44), (1, 22, 44),
+        (1, 21, 45), (1, 21, 43)] {
+        assert_eq!(epochs.for_landing(flights, 21, started, 44, waited), FlightWriteEpochs::default());
+    }
+    let cpu = FlightWriteEpochs { card: None, cpu: epochs.card };
+    assert_eq!(cpu.for_landing(1, 21, 21, 44, 44), cpu);
+    for (relay, behind, taken, separate) in [(true, false, false, false),
+        (false, true, false, false), (false, false, true, false), (false, false, false, true)] {
+        assert!(CardWriteEpoch::for_isolated_late(relay, behind, taken, separate, 2).is_none());
+    }
+    assert!(CardWriteEpoch::for_isolated_late(false, false, false, false, 0).is_none());
+    assert_eq!(receipt.issued_group(2, false, false, false, 8, 8), None);
+    assert_eq!(receipt.issued_group(1, false, false, false, 8, 10), None);
+    receipt.declare(10, 10);
+    assert_eq!(receipt.issued_group(1, false, false, false, 10, 10), None);
 }
 
 #[test]
@@ -3411,6 +3471,7 @@ struct Sent {
     number: u64,
     card: Option<CardPlan>,
     back: Vec<Declared>,
+    write_epochs: FlightWriteEpochs,
     /// What was taken off it to be done on the card.
     own: Option<card_steps::Taken>,
     /// Title-memory ranges written when its shader textures are copied back.
@@ -3439,6 +3500,7 @@ struct Flight {
     order: Vec<usize>,
     card: Option<CardPlan>,
     back: Vec<Declared>,
+    write_epochs: FlightWriteEpochs,
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
     texture_back_ranges: Vec<(usize, usize)>,
@@ -3676,6 +3738,41 @@ enum Late {
     Signal(crate::fence::FenceRef, u64, Option<SignalProducer>),
     /// Ordered immediately after this flight's writes/readbacks.
     Complete(Landing),
+}
+
+/// Called only by non-relay settle under the submission mutex, after its
+/// fence wait. Use the actual flight items, not the count of host lists
+/// or the epoch from the most recent send.
+fn isolated_late_write_epochs(items: &[Late], started: u64, waited: u64) -> FlightWriteEpochs {
+    let mut runs = items.iter().filter_map(|item| match item {
+        Late::Run(flight) => Some(flight),
+        _ => None,
+    });
+    let Some(flight) = runs.next() else { return FlightWriteEpochs::default(); };
+    if runs.next().is_some() { return FlightWriteEpochs::default(); }
+    flight.write_epochs.for_landing(1, flight.number, started, flight.fence, waited)
+}
+
+#[test]
+fn cpu_b176_late_writeback_selects_actual_flight_not_landing_item_count() {
+    let epochs = FlightWriteEpochs { card: Some(8), cpu: Some(10) };
+    let flight = |number, fence, write_epochs| Late::Run(Flight {
+        number, fence, write_epochs, lists: Vec::new(), order: Vec::new(),
+        card: None, back: Vec::new(), own: None, texture_back_ranges: Vec::new(),
+        private_reads: None,
+    });
+    let completion = || Late::Complete(std::sync::Arc::new(LandingReceipt::new(21)));
+    let items = [flight(21, 44, epochs), completion()];
+    assert_eq!(isolated_late_write_epochs(&items, 21, 44), epochs);
+    assert_eq!(isolated_late_write_epochs(&items, 22, 44), FlightWriteEpochs::default());
+    assert_eq!(isolated_late_write_epochs(&items, 21, 45), FlightWriteEpochs::default());
+    assert_eq!(isolated_late_write_epochs(&[completion()], 21, 44), FlightWriteEpochs::default());
+    // Even identical candidate epochs do not make a combined fetch an
+    // isolated flight. A later unknown receipt must not inherit the first.
+    for later in [epochs, FlightWriteEpochs::default()] {
+        let items = [flight(21, 44, epochs), completion(), flight(22, 45, later)];
+        assert_eq!(isolated_late_write_epochs(&items, 22, 45), FlightWriteEpochs::default());
+    }
 }
 
 struct Line {
@@ -6437,6 +6534,7 @@ impl Host {
                 order,
                 card: sent.card,
                 back: sent.back,
+                write_epochs: sent.write_epochs,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
                 private_reads: sent.private_reads,
@@ -6502,6 +6600,7 @@ impl Host {
                 order: Vec::new(),
                 card: sent.card,
                 back: sent.back,
+                write_epochs: sent.write_epochs,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
                 private_reads: sent.private_reads,
@@ -6612,14 +6711,16 @@ impl Host {
                 let copying = std::time::Instant::now();
                 let mut seen = std::collections::HashSet::new();
                 let mut back: Vec<Declared> = Vec::new();
+                // Freeze the fence actually waited for: card_back may
+                // submit a fetch and advance the counter. Only the sole
+                // latest flight can authorize either merge.
+                let epochs = isolated_late_write_epochs(&items, STARTED.load(Ordering::Acquire), *submitted);
                 for item in &items {
                     let Late::Run(flight) = item else {
                         continue;
                     };
                     if let Some(card) = &flight.card {
-                        // A combined fetch may include newer writes to the
-                        // same range; an earlier flight's epoch is not its identity.
-                        self.card_back(card, submitted, &mut seen, None);
+                        self.card_back(card, submitted, &mut seen, epochs.card);
                     }
                     for (shadow, ranges) in &flight.back {
                         match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
@@ -6634,7 +6735,7 @@ impl Host {
                         }
                     }
                 }
-                hand_back(&back, None);
+                hand_back(&back, epochs.cpu);
                 COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
             // In the order given: what tells the title the card is done.
@@ -6898,11 +6999,16 @@ impl Host {
         let mut ordinary_uploads = Vec::with_capacity(runs.len());
         let mut aliasing_planned = std::collections::HashSet::new();
         let mut batch = Batch::reused();
-        // One receipt covers every declaration in the synchronous
-        // occurrence, including grouped lists. Final admission requires a
-        // single native issue group; never a fetch of several flights.
-        batch.card_write_epoch = CardWriteEpoch::for_submission(late, two_queues::on(), runs.len());
-        batch.cpu_write_epoch = CardWriteEpoch::for_submission(late, two_queues::on(), runs.len());
+        // One receipt per mirror class covers an occurrence's declarations.
+        // Late non-relay candidates also require an isolated preparation
+        // and sole-flight settlement, never a fetch of several flights.
+        let write_epoch = || if late {
+            CardWriteEpoch::for_isolated_late(relay(), behind, own.is_some(), two_queues::on(), runs.len())
+        } else {
+            CardWriteEpoch::for_submission(false, two_queues::on(), runs.len())
+        };
+        batch.card_write_epoch = write_epoch();
+        batch.cpu_write_epoch = write_epoch();
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
         // wait for the card and the copy-back have their own places on the
@@ -7136,11 +7242,13 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            let issue_groups = cuts.len() + 1;
             let private_mapping = private_reads.as_mut().map(|reads|
                 reads.begin(&self.queue, &self.fence, *submitted, section_epoch, ||
                     section_epoch.is_none() || runs.iter().all(|run| run.deferred().section_mappings_current()))
                     .unwrap_or_else(|| fail(format_args!("private static reader native issue refused"))));
             // SAFETY: closed lists; the fence is ours.
+            let issue_epoch = crate::watch::changes();
             let signalled = unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
@@ -7155,6 +7263,7 @@ impl Host {
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
+            let issued_epoch = crate::watch::changes();
             drop(private_mapping);
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
@@ -7164,6 +7273,13 @@ impl Host {
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
+            let issued = |epoch: &CardWriteEpoch| epoch.issued_group(issue_groups,
+                !picked.written.is_empty(), !reserved_maps.is_empty(), section_epoch.is_some(),
+                issue_epoch, issued_epoch);
+            let write_epochs = FlightWriteEpochs {
+                card: batch.card_write_epoch.as_ref().and_then(issued),
+                cpu: batch.cpu_write_epoch.as_ref().and_then(issued),
+            };
             if let Some(reads) = private_reads.as_mut()
                 && !reads.signal(&self.queue, &self.fence, *submitted) {
                 fail(format_args!("private static reader native signal mismatch"));
@@ -7195,6 +7311,7 @@ impl Host {
                 number: this_submission,
                 card,
                 back,
+                write_epochs,
                 own,
                 texture_back_ranges,
                 writes,
