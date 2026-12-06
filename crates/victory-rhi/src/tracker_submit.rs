@@ -446,16 +446,32 @@ impl PressureQueue for Live {
     }
 }
 
-pub(super) fn try_pressure_drain(base: usize, at: usize) -> bool {
+pub(super) fn try_pressure_drain(base: usize, at: usize) -> (bool, Option<super::ring_provenance::PressureTarget>) {
     if !PRESSURE_DRAIN_CHECKED.load(Relaxed) || BASE.load(Relaxed) != base
         || !DRAIN.stats.installed.load(Relaxed) || !ENQUEUE.stats.installed.load(Relaxed)
         || !consumer::CONSUMER.stats.installed.load(Relaxed)
         || !consumer::pressure_live() || !pressure_signal_initialized(base)
         || !writable(base + SUBMIT, 0x1b40) {
-        return false;
+        return (false,None);
     }
-    let Some(ring) = live_close_ring(base, 0).filter(|r| r.at == at) else { return false; };
-    pressure_drain(&mut Live(base), base, ring)
+    let Some(ring) = live_close_ring(base, 0).filter(|r| r.at == at) else { return (false,None); };
+    let mut host=Live(base);
+    let first=host.dword(at+0x5038);
+    let next=host.dword(at+0x503c);
+    let serial=host.word(at+0x30);
+    // Capture the actual closed list identities before the consumer
+    // can recycle them. This is the existing exclusive close writer.
+    let target=if first<256 && next<256 && first!=next && serial<=MASK {
+        let mut lists=[0usize;256];
+        let n=occupancy(first,next) as usize;
+        for (i,list) in lists[..n].iter_mut().enumerate() {
+            let packet=at+0x38+((first as usize+i)%256)*0x50;
+            *list=host.word(packet+8) as usize;
+        }
+        super::ring_handout::pressure_target(serial,&lists[..n])
+    } else { None };
+    let drained=pressure_drain(&mut host,base,ring);
+    (drained,if drained {target} else {None})
 }
 
 extern "win64" fn drain_entry(ring:usize,out:usize) {

@@ -58,25 +58,37 @@ static ALTERNATE: Shadow = Shadow::new("TRACK_DISPATCH_CLASS", ShadowSite {
 
 thread_local! {
     static PRESSURE_DRAIN_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PRESSURE_TARGET: std::cell::RefCell<Option<super::ring_provenance::PressureTarget>> = const { std::cell::RefCell::new(None) };
 }
 
-struct PressureDrainScope(bool);
+struct PressureDrainScope(bool,Option<super::ring_provenance::PressureTarget>);
 impl PressureDrainScope {
     fn enter(drained: bool) -> Self {
+        Self::with_target(drained,None)
+    }
+    fn with_target(drained: bool,target: Option<super::ring_provenance::PressureTarget>) -> Self {
+        let prior=PRESSURE_TARGET.with(|scope| {
+            let mut scope=scope.borrow_mut();
+            if drained { std::mem::replace(&mut *scope,target) } else { scope.clone() }
+        });
         Self(PRESSURE_DRAIN_SCOPE.with(|scope| {
             let prior = scope.get();
             scope.set(prior || drained);
             prior
-        }))
+        }),prior)
     }
 }
 impl Drop for PressureDrainScope {
     fn drop(&mut self) {
         PRESSURE_DRAIN_SCOPE.with(|scope| scope.set(self.0));
+        PRESSURE_TARGET.with(|scope| *scope.borrow_mut()=self.1.take());
     }
 }
 pub(super) fn pressure_drain_in_scope(class: super::ring_provenance::PoolClass) -> bool {
     class == super::ring_provenance::PoolClass::Graphics && PRESSURE_DRAIN_SCOPE.with(|scope| scope.get())
+}
+pub(super) fn pressure_target() -> Option<super::ring_provenance::PressureTarget> {
+    PRESSURE_TARGET.with(|scope| scope.borrow().clone())
 }
 
 trait Host {
@@ -295,10 +307,11 @@ impl Host for Live {
     }
     fn resolve_with_pressure(&mut self, head: usize, eligible: bool) {
         use super::ring_provenance::{self as provenance, PoolClass, PoolHead};
-        let drained = eligible && provenance::bounded_landing_progress_enabled()
-            && provenance::pool_head(PoolClass::Graphics) == PoolHead::Empty
-            && super::tracker_submit::try_pressure_drain(self.0, self.1);
-        let _scope = PressureDrainScope::enter(drained);
+        let (drained,target) = if eligible && provenance::bounded_landing_progress_enabled()
+            && provenance::pool_head(PoolClass::Graphics) == PoolHead::Empty {
+            super::tracker_submit::try_pressure_drain(self.0, self.1)
+        } else { (false,None) };
+        let _scope = PressureDrainScope::with_target(drained,target);
         self.resolve(head);
     }
     fn publish(&mut self, head: usize) {

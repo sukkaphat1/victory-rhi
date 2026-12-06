@@ -40,6 +40,160 @@ pub(super) fn checked(base: usize, size: usize) -> bool {
         })
 }
 
+pub(super) fn pressure_checked(base: usize, size: usize) -> bool {
+    checked(base,size) && [
+        // Native downward bump and graphics sideband reservation body.
+        (0x4d9d9a0,0x46,0xddbe65ace8bc8a39),
+        (0x4f20320,0x11e,0x88e6b610bef77983),
+    ].into_iter().all(|(at,n,hash)| at+n<=size
+        && crate::ring_outer::fingerprint(unsafe {
+            std::slice::from_raw_parts((base+at) as *const u8,n)
+        })==hash)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PressureBump {
+    node: Node,
+    previous: usize,
+    record: usize,
+    remaining: u32,
+}
+
+/// Exact native downward allocation, aligned relative to the original
+/// backing base rather than assuming the absolute address is aligned.
+/// No block selection, fence wait or old-node retirement is performed.
+fn pressure_bump_geometry(backing: usize, node: Node, cursor: usize, room: u32) -> Option<(usize,u32)> {
+    if node.start.checked_add(room as usize)? != cursor
+        || room as usize > node.size || node.start < backing { return None; }
+    let record=cursor.checked_sub(backing)?.checked_sub(RECORD)? & !7;
+    let record=backing.checked_add(record)?;
+    let debit=cursor.checked_sub(record)?;
+    if debit > room as usize || !node.record(record) { return None; }
+    Some((record,room-debit as u32))
+}
+
+unsafe fn prepare_pressure_bump(base: usize, l: usize) -> Option<PressureBump> {
+    use crate::tracker_close::{read,writable};
+    let ctx=l.checked_sub(CTX_OFFSET[0])?;
+    // Only the original resolver context's actual caller-owned list,
+    // retaining a block after the previous close detached its allocator.
+    if ctx==0 || read::<usize>(base+0x75defe8)?!=ctx
+        || read::<u8>(ctx+0xc)?!=1
+        || read::<usize>(l+8)?!=0 || read::<usize>(l+0x10)?!=0
+        || read::<usize>(l+0x18)?!=0 || read::<usize>(l+0x48)?!=0
+        || read::<usize>(base+CACHE[0])?==0
+        || !writable(l+8,0x18) || !writable(l+0x90,12) { return None; }
+    let at=read::<usize>(l+0x88)?;
+    let node=unsafe { node_at(base,at) }?;
+    if read::<usize>(at+0x40)?!=ctx || read::<u32>(at+0x20)?==0
+        || read::<[usize;2]>(at)?!=[0,0] || read::<u64>(at+0x18)?!=u64::MAX-1
+        || !writable(at+0x48,8) { return None; }
+    let previous=read::<usize>(at+0x48)?;
+    let (record,remaining)=pressure_bump_geometry(read(base+BLOCK_BASE)?,node,
+        read(l+0x90)?,read(l+0x98)?)?;
+    if previous!=0 && (!node.record(previous) || previous<record+RECORD)
+        || !writable(record,RECORD) { return None; }
+    // The original cache/sideband tail must have an independently
+    // admitted current packet reservation, not a blocking arena wrap.
+    crate::ring_context_release::packet_reservation(l,true)?;
+    Some(PressureBump {node,previous,record,remaining})
+}
+
+/// Linearize the native push+pop pair without exposing a reusable
+/// intermediate slot. Empty head is still the exact count sentinel;
+/// only the original pop's high tag advances. A concurrent push or
+/// pop invalidates this one-shot claim before serial mutation.
+fn claim_empty_head(head: &AtomicU64, count: u32, observed: u64) -> bool {
+    observed as u32==count && head.compare_exchange(observed,
+        observed.wrapping_add(1u64<<32),AcqRel,Acquire).is_ok()
+}
+
+unsafe fn reserve_retired_slot(slot: Slot, serial: u32) -> bool {
+    if unsafe { slot.current() } != serial || unsafe { slot.completed() }.wrapping_add(1)!=serial {
+        return false;
+    }
+    let head=unsafe { &*(slot.head as *const AtomicU64) };
+    let old=head.load(Acquire);
+    if !claim_empty_head(head,slot.count,old) { return false; }
+    // The slot lock excludes the native serial-wait Reset. No original
+    // pop sees this slot; its former serial is passed, new serial owned.
+    unsafe {
+        (&*((slot.at+0x2c) as *const AtomicU32)).store(slot.count,Relaxed);
+        (&*((slot.at+0xc) as *const AtomicU32)).store(serial,Release);
+        (&*((slot.at+8) as *const AtomicU32)).store(serial.wrapping_add(1),Release);
+    }
+    true
+}
+
+/// Only on the actual outer resolve path after a targeted submission.
+/// Refusal before the ownership transaction leaves the native lazy
+/// publisher unchanged. Once committed, enter its already-allocated
+/// branch exactly once, with the exact new producer epoch.
+pub(super) unsafe fn try_pressure_create(l: usize, original: Original, target: &PressureTarget) -> Option<usize> {
+    let base=BASE.load(Relaxed);
+    let bump=unsafe { prepare_pressure_bump(base,l) }?;
+    let deadline=std::time::Instant::now()+std::time::Duration::from_millis(2);
+    let mut reserved=None;
+    for _ in 0..32 {
+        if pool_head(PoolClass::Graphics)!=PoolHead::Empty { return None; }
+        reserved=crate::ring_handout::with_completed_pressure_target(target,|| unsafe {
+            if prepare_pressure_bump(base,l)!=Some(bump) { return None; }
+            claim_pressure_target(target,bump.node,bump.previous,|stamp,slot| {
+                reserve_retired_slot(slot,stamp.link.serial)
+            })
+        });
+        if reserved.is_some() { break; }
+        if std::time::Instant::now()>=deadline { break; }
+        if let Some(wait)=target.stamp.epoch.bounded_landing_wait(target.stamp.com) {
+            let _=wait.wait_until(deadline);
+        } else { std::thread::yield_now(); }
+    }
+    let (lease,producer)=reserved?;
+    let allocator=target.stamp.link.allocator;
+    let serial=target.stamp.link.serial.wrapping_add(1);
+    let ctx=l-CTX_OFFSET[0];
+    unsafe {
+        // Consume the already-proved native bump reservation. This
+        // context's owner is the current resolver thread throughout.
+        write(l+0x90,bump.record);
+        ((l+0x98) as *mut u32).write_unaligned(bump.remaining);
+        let tag:unsafe extern "win64" fn(usize,usize,usize)=
+            std::mem::transmute(get(get(target.stamp.com)+0x48));
+        tag(target.stamp.com,base+OWNER_TAG[0],ctx);
+        write(bump.record,bump.previous);
+        write(bump.record+8,allocator);
+        ((bump.record+0x10) as *mut u32).write_unaligned(serial);
+        write(l+0x10,bump.node.at);
+        write(bump.node.at+0x48,bump.record);
+        write(l+8,allocator);
+        // Native lazy's nonzero-allocator branch performs its actual
+        // cache ResetX, sideband and finish, but never pops the pool.
+        let result=original(l);
+        let list=get(l+0x48);
+        if get(l+8)!=allocator || get(l+0x10)!=bump.node.at
+            || get(allocator)!=target.stamp.com || get32(allocator+8)!=serial
+            || node_at(base,bump.node.at)!=Some(bump.node)
+            || get(bump.node.at+0x48)!=bump.record
+            || read_link(bump.node,bump.record)!=Some(Link { at:bump.record,next:bump.previous,allocator,serial }) {
+            fault("direct pressure native tail changed reserved identity");
+        }
+        let epoch=producer.finish_native_tail(list)
+            .unwrap_or_else(||fault("direct pressure native tail lost exact ResetX producer"));
+        let stamp=Stamp { link:Link { at:bump.record,next:bump.previous,allocator,serial },
+            com:target.stamp.com,epoch,pool:target.stamp.pool };
+        // The original caller still owns this active node. A contended
+        // ledger means missing provenance, not a fabricated stamp or a
+        // replay of the already consumed producer; the actual chain
+        // check will reject the stale ledger.
+        if let Ok(mut held)=ledger().try_lock() {
+            held.publish(bump.node,Some(stamp),false);
+            CAPTURED.fetch_add(1,Relaxed);
+        } else { MISSING.fetch_add(1,Relaxed); }
+        drop(lease);
+        Some(result)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Pop<T> {
     Reserved(T),
@@ -367,6 +521,44 @@ pub(super) unsafe fn create(l: usize, compute: bool) -> usize {
 mod tests {
     use super::*;
     use std::sync::Barrier;
+
+    #[test]
+    fn b181_direct_slot_transfer_keeps_empty_head_and_passes_only_old_serial() {
+        let mut bytes=[0u64;6];
+        bytes[0]=0x1234;
+        bytes[1]=(u64::from(u32::MAX-1)<<32)|u64::from(u32::MAX);
+        let head=AtomicU64::new(0xffffffff00000001);
+        let slot=unsafe { Slot::of(bytes.as_mut_ptr() as usize,1,&head as *const _ as usize,
+            bytes.as_mut_ptr() as usize,PoolClass::Graphics) }.unwrap();
+        assert!(unsafe { reserve_retired_slot(slot,u32::MAX) });
+        assert_eq!(head.load(Acquire),1);
+        assert_eq!(unsafe { slot.completed() },u32::MAX);
+        assert_eq!(unsafe { slot.current() },0);
+        assert!(serial_passed(unsafe { slot.completed() },u32::MAX));
+        assert!(!serial_passed(unsafe { slot.completed() },0));
+        assert_eq!(unsafe { get32(slot.at+0x2c) },1);
+        assert!(!unsafe { reserve_retired_slot(slot,u32::MAX) });
+        assert_eq!(head.load(Acquire),1);
+        // A competing legitimate publication wins the exact tagged CAS
+        // without any mutation of the selected native slot.
+        head.store(0x100000000,Release);
+        assert!(!claim_empty_head(&head,1,1));
+        assert!(!unsafe { reserve_retired_slot(slot,0) });
+        assert_eq!(head.load(Acquire),0x100000000);
+        assert_eq!(unsafe { slot.current() },0);
+        assert_eq!(unsafe { slot.completed() },u32::MAX);
+    }
+
+    #[test]
+    fn b181_pressure_bump_exact_current_block_geometry_refuses_rotation() {
+        let node=Node { at:0x1000,generation:7,start:0x2000,size:0x100 };
+        assert_eq!(pressure_bump_geometry(0x1000,node,0x2100,0x100),Some((0x20e8,0xe8)));
+        assert_eq!(pressure_bump_geometry(0x1000,node,0x20ff,0xff),Some((0x20e0,0xe0)));
+        assert_eq!(pressure_bump_geometry(0x1000,node,0x2018,0x18),Some((0x2000,0)));
+        assert_eq!(pressure_bump_geometry(0x1000,node,0x2017,0x17),None);
+        assert_eq!(pressure_bump_geometry(0x1000,node,0x2100,0x80),None);
+        assert_eq!(pressure_bump_geometry(0x1000,node,0x2108,0x108),None);
+    }
 
     #[test]
     fn b153_tagged_claim_refusal_and_failed_cas_never_transfer_slot() {

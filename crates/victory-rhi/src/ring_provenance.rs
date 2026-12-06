@@ -120,6 +120,7 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 // publisher and during the original hand-out without replacing either
 // publisher. This is separate from strict ownership admission.
 static POOL_PROGRESS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PRESSURE_LAZY_CHECKED: AtomicBool = AtomicBool::new(false);
 // Separate from speculative pressure recovery: this executes only at
 // an original selected node's serial-wait call position.
 static SELECTED_RETIRE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -529,6 +530,7 @@ unsafe fn read_link(node: Node, at: usize) -> Option<Link> {
     Some(link)
 }
 
+#[derive(Clone)]
 struct Stamp {
     link: Link,
     com: usize,
@@ -539,6 +541,20 @@ struct Chain {
     node: Node,
     links: Vec<Stamp>, // head first
     complete: bool,
+}
+
+/// The concrete, sole closed recording in an actual pending graphics
+/// submission, together with its released node and original serial.
+#[derive(Clone)]
+pub(super) struct PressureTarget {
+    node: Node,
+    stamp: Stamp,
+    token: u64,
+}
+
+impl PressureTarget {
+    pub(super) fn node(&self) -> usize { self.node.at }
+    pub(super) fn token(&self) -> u64 { self.token }
 }
 impl Chain {
     fn append(&mut self, stamp: Stamp) {
@@ -841,6 +857,14 @@ unsafe fn lazy(site: &Shadow, l: usize) -> usize {
     } else {
         PoolClass::Graphics
     };
+    if new_record && class == PoolClass::Graphics
+        && PRESSURE_LAZY_CHECKED.load(Acquire) && bounded_landing_progress_enabled() {
+        if let Some(target) = super::tracker_dispatch::pressure_target() {
+            if let Some(value) = unsafe { ring_lazy::try_pressure_create(l, original, &target) } {
+                return value;
+            }
+        }
+    }
     let result = original_with_pool_progress(
         new_record,
         pressure_progress_enabled(),
@@ -1003,6 +1027,7 @@ pub(super) fn install(base: usize, size: usize) {
         std::env::var_os("VICTORY_RING_POOL_PROGRESS").is_some_and(|v| v == "1");
     let progress = progress_requested && retirement_checked();
     POOL_PROGRESS_ACTIVE.store(progress, Release);
+    PRESSURE_LAZY_CHECKED.store(progress && ring_lazy::pressure_checked(base, size), Release);
     if progress_requested && !progress {
         eprintln!("VIctory: original allocator pool progress refused (missing checked retirement dependencies)");
     }
@@ -1816,6 +1841,84 @@ unsafe fn with_pool_records(
             else { return false; };
         check(base, lifetime, &mut admitted.into_iter())
     }) }
+}
+
+/// Called under the original validated linked-list lock, before the
+/// pending range leaves the close ring. A node token alone cannot name
+/// the list whose actual execution will retire this allocator.
+pub(super) unsafe fn pressure_target_for_node(at: usize, token: u64, lists: &[usize]) -> Option<PressureTarget> {
+    let mut target = None;
+    if !PRESSURE_LAZY_CHECKED.load(Acquire) { return None; }
+    let valid = unsafe { with_pool_records(at, |base, lifetime, stamps| {
+        if get(at+0x18) as u64 != token || token >> 56 != 0 { return false; }
+        let Some(node) = node_at(base, at) else { return false; };
+        for stamp in stamps.filter(|s| s.pool.class == PoolClass::Graphics) {
+            let Some(slot) = slot_for(base, lifetime, stamp) else { continue; };
+            if get(slot.at) != stamp.com || slot.current() != stamp.link.serial
+                || slot.completed().wrapping_add(1) != stamp.link.serial { continue; }
+            if lists.iter().any(|&list| list != 0
+                && lists.iter().filter(|&&other| other == list).count() == 1
+                && stamp.epoch.sole_closed_list(stamp.com, list)) {
+                target=Some(PressureTarget { node, stamp: stamp.clone(), token });
+                break;
+            }
+        }
+        true
+    }) };
+    valid.then_some(target).flatten()
+}
+
+/// Revalidate the target's generation, node, original serial and exact
+/// host identity at the actual completion boundary. The caller holds
+/// the shared ring lock and has checked that the node fence passed.
+unsafe fn claim_pressure_target(target: &PressureTarget,
+    destination: Node, previous: usize,
+    claim: impl FnOnce(&Stamp, Slot) -> bool) -> Option<(
+        std::sync::RwLockReadGuard<'static, PoolLifetime>, victory_gpu::list::AllocatorProducer)> {
+    use victory_gpu::list::AllocatorPoolClaim;
+    let base=BASE.load(Relaxed);
+    let lifetime=pool_lifetime().try_read().ok()?;
+    let mut held=ledger().try_lock().ok()?;
+    unsafe {
+        // The new native record must append to an independently owned
+        // complete chain. Reserve its ledger capacity before transfer.
+        // A released source cannot also be the active destination.
+        if destination.at == target.node.at
+            || node_at(base,destination.at) != Some(destination)
+            || get(destination.at+0x48) != previous { return None; }
+        let dest_chain=held.0.get_mut(&destination.at)?;
+        if dest_chain.node != destination || !exact_chain(destination,previous,dest_chain)
+            || dest_chain.links.len() >= MAX_RECORDS { return None; }
+        dest_chain.links.try_reserve(1).ok()?;
+        if node_at(base,target.node.at) != Some(target.node)
+            || get(target.node.at+0x18) as u64 != target.token
+            || get32(target.node.at+0x20) != 0 || get(target.node.at+0x40) != 0
+            || *((base+WAIT_DISABLED) as *const u8)&1 != 0 { return None; }
+        let chain=held.0.get(&target.node.at)?;
+        if chain.node != target.node { return None; }
+        let head=get(target.node.at+0x48);
+        let matches=|s: &&Stamp| s.link == target.stamp.link
+            && s.com == target.stamp.com && s.pool == target.stamp.pool
+            && s.epoch.same_epoch(&target.stamp.epoch);
+        let stamp=if chain.complete {
+            if !exact_chain(target.node,head,chain) { return None; }
+            chain.links.iter().find(matches)?
+        } else { partial_chain_stamps(base,&lifetime,target.node,head,chain)?.into_iter().find(matches)? };
+        let slot=slot_for(base,&lifetime,stamp)?;
+        if !slot.try_lock() { return None; }
+        let unlock: Unlock = std::mem::transmute(base+SLOT_UNLOCK);
+        let _slot = SlotLock { slot, unlock };
+        if get(slot.at) != stamp.com || slot.current() != stamp.link.serial
+            || slot.completed().wrapping_add(1) != stamp.link.serial
+            || POOL_QUARANTINED.load(Acquire) { return None; }
+        match stamp.epoch.try_retire_reserve(stamp.com, || claim(stamp,slot)) {
+            AllocatorPoolClaim::Reserved(producer) => {
+                RETIRED.fetch_add(1, Relaxed);
+                Some((lifetime,producer))
+            }
+            _ => None,
+        }
+    }
 }
 pub(super) unsafe fn eligible(at: usize) -> bool {
     unsafe {

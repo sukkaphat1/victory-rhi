@@ -298,6 +298,52 @@ fn try_pressure_lock(base: usize) -> Option<Locked> {
     unsafe { try_lock_uncontended(addr, owner, unlock) }
 }
 
+/// Locate a real candidate from the exact range being drained. The
+/// ordinary packet attachment published the node under this lock.
+pub(super) fn pressure_target(serial: u64, lists: &[usize]) -> Option<super::ring_provenance::PressureTarget> {
+    let base=BASE.load(Relaxed);
+    unsafe {
+        let _guard=try_pressure_lock(base)?;
+        let count=((base+COUNT) as *const u32).read_unaligned() as usize;
+        let ring=Ring::new(base+HEAD,get(base+TABLE),count).filter(|r|r.validate())?;
+        let mut at=get(ring.head+8);
+        for _ in 0..ring.count {
+            if at==ring.head { break; }
+            if get(at+0x18) as u64==serial {
+                if let Some(target)=super::ring_provenance::pressure_target_for_node(at,serial,lists) {
+                    return Some(target);
+                }
+            }
+            at=get(at+8);
+        }
+        None
+    }
+}
+
+/// Wait-free admission attempt: the actual native node token must
+/// pass, and the target must still be a member of the original list.
+/// Never keep the shared ring lock across the subsequent lazy tail.
+pub(super) fn with_completed_pressure_target<T>(target: &super::ring_provenance::PressureTarget,
+    claim: impl FnOnce() -> Option<T>) -> Option<T> {
+    let base=BASE.load(Relaxed);
+    unsafe {
+        let _guard=try_pressure_lock(base)?;
+        let count=((base+COUNT) as *const u32).read_unaligned() as usize;
+        let ring=Ring::new(base+HEAD,get(base+TABLE),count).filter(|r|r.validate())?;
+        let mut at=get(ring.head+8);
+        for _ in 0..ring.count {
+            if at==ring.head { break; }
+            if at==target.node() {
+                if get(at+0x18) as u64 != target.token() { return None; }
+                let done:Done=std::mem::transmute(base+FENCE_DONE);
+                return if done(target.token()) != 0 { claim() } else { None };
+            }
+            at=get(at+8);
+        }
+        None
+    }
+}
+
 /// Independent pressure progress for a lazy publisher that had space in
 /// its current ring block but no free allocator. No pool-lifetime read
 /// guard may be held by this caller. Use only the uncontended original

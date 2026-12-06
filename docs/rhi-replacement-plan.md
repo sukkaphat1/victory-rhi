@@ -2217,3 +2217,74 @@ the initialized native release-side lock dependency, not the
 remaining arbitrary open/held/foreign recording closure, exact
 allocator ownership of the drained range, or original unchecked
 pool-pop race.
+
+### B181: targeted graphics allocator retirement directly into a new recording
+
+The original close-ring writer attaches released nodes to the pending
+queue serial before publishing its ordinary closed-list packets. The
+outer resolver may need a new graphics allocator before the next
+packet can be dispatched. Before the checked early drain, snapshot a
+candidate from the actual packet list identities: a linked owner-free
+node with the exact pending graphics serial, its live pool generation
+and native slot serial, and a registered host epoch whose only
+outstanding recording is a single closed, unclaimed list occurring
+exactly once in this range. No inferred completion from a credit or
+unrelated fence. Carry the candidate only into that resolver scope if
+the actual enqueue committed.
+
+The native retained graphics close can detach the previous allocator
+while retaining a different current bump block. The direct path is
+restricted to the original default resolver context, an empty list,
+an exclusively owned current bump block with sufficient exact
+downward-bump room, a complete destination record chain and an
+independently admissible sideband packet reservation. The native
+allocator-reset path is synthetic: its successful operation advances
+the host epoch; it does not reset a physical host command allocator.
+The combined owner transaction requires actual quiescence and the
+native node fence to pass before committing. Under the original shared
+ring lock, revalidate the released source, generation, token, chain,
+slot serial and COM identity; acquire the original slot lock without
+waiting; then acquire the host registry and owner locks by try-lock.
+The callback only performs the native empty tagged-head CAS and
+serial/link stores. A competing publication invalidates the CAS before
+any serial mutation.
+
+The native push preserves the high tag and links the retired slot to
+the old head; the subsequent native pop advances the tag and restores
+that old index. Fuse the pair while the original head is the exact
+count sentinel: CAS the sentinel to itself with the next tag, store
+the sentinel as the retired slot's link, pass only the old serial and
+advance the current serial once. The selected slot never becomes
+visible to another pop. Advance the host epoch and establish one
+same-thread producer in the same owner transaction. Old chain records
+are left intact; a later original wait sees its old serial passed,
+and the host epoch proof rejects retiring the newer recording using
+that old stamp.
+
+Drop the ring, slot, registry, owner and ledger locks before calling
+the original lazy tail; retain only the existing pool lifetime read
+lease. Commit the already-proved native bump, owner tag and new chain
+record; set the list allocator so the original nonzero-allocator
+continuation executes its usual cache ResetX, sideband and finish
+without a second unchecked pop. The ResetX receipt is published only
+after actual successful reset, binds the single producer to the
+returned list address, and is rechecked with the new epoch and the
+actual destination chain. Publish the new provenance, never replay
+after the transfer. A lost post-transfer identity is terminal rather
+than a second acquisition. Contended provenance publication leaves
+the actual native chain intact and prevents claiming the missing stamp.
+
+Existing two pool-progress opt-ins apply; the strict all-busy gate is
+unchanged. This addresses the selected allocator's competing-pop
+window, not the general native sentinel read by another unchecked
+caller. Bounded recovery still falls back before ownership mutation
+if a real completion does not arrive, if a different slot becomes
+available, if a source node is recycled, or if the exact destination
+does not have room. Open/held/foreign recordings, outstanding
+translation obligations, block rotation and arbitrary compute pressure
+remain outside this path. No title execution or GPU validation was
+performed. The CPU fixtures test exact closed-epoch completion and
+one-use ResetX receipt, refusal of wrong/unbound list identity, native
+tag and serial wrap without intermediate free publication, and exact
+current-block bump geometry. They do not prove live scheduler
+reachability or complete all-busy progress.

@@ -1,7 +1,7 @@
 //! The title allocator is distinct from a host list's private allocators.
 //! Track its recording epoch and outstanding submissions without draining
 //! queues or reporting a queued operation as completed.
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
 #[derive(Default)]
@@ -26,6 +26,17 @@ struct Counts {
 
 struct ProducerIdentity {
     thread: std::thread::ThreadId,
+    list: AtomicUsize,
+}
+
+/// One ResetX invocation carries this receipt until its actual reset
+/// work returns successfully. It is not published at ResetX admission.
+pub(super) struct ProducerResetReceipt(Arc<ProducerIdentity>);
+impl ProducerResetReceipt {
+    pub(super) fn complete(self, list: usize) -> bool {
+        list != 0 && self.0.thread == std::thread::current().id()
+            && self.0.list.compare_exchange(0,list,Ordering::AcqRel,Ordering::Acquire).is_ok()
+    }
 }
 
 struct Producer {
@@ -114,6 +125,44 @@ pub struct AllocatorEpoch {
 impl AllocatorEpoch {
     pub fn same_epoch(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.owner, &other.owner) && self.epoch == other.epoch
+    }
+
+    /// A single closed, unclaimed recording on this exact allocator is
+    /// the only work preventing completion. Match the actual registered
+    /// list, not an address or a fence alone. Nonblocking snapshot only.
+    pub fn sole_closed_list(&self, allocator: usize, list: usize) -> bool {
+        let Some(owner) = registry().try_lock().ok().and_then(|r| r.get(&allocator)?.upgrade()) else { return false; };
+        if !Arc::ptr_eq(&owner, &self.owner) { return false; }
+        let Some(cell) = list_registry().try_lock().ok().and_then(|r| r.get(&list)?.upgrade()) else { return false; };
+        let Ok(recording) = cell.try_lock() else { return false; };
+        let Some(recording) = recording.as_ref() else { return false; };
+        if !Arc::ptr_eq(&recording.owner, &owner) || recording.epoch != self.epoch
+            || recording.open || !matches!(recording.claim, Claim::Fresh) { return false; }
+        owner.counts.try_lock().is_ok_and(|s| s.epoch == self.epoch
+            && !s.poisoned && s.producer.is_none() && s.open == 0 && s.unclaimed == 1
+            && s.translating == 0 && s.queued == 0 && s.executing == 0 && s.landing == 0)
+    }
+
+    /// Combined exact Reset and producer admission. The caller owns the
+    /// native slot lock, and must perform an irrevocable native transfer
+    /// in claim without exposing this slot as free. False means no title
+    /// or owner mutation. No lock is retained across the native list tail.
+    pub fn try_retire_reserve(&self, allocator: usize, claim: impl FnOnce() -> bool) -> AllocatorPoolClaim {
+        let Ok(registry) = registry().try_lock() else { return AllocatorPoolClaim::Contended; };
+        let Some(owner) = registry.get(&allocator).and_then(Weak::upgrade) else { return AllocatorPoolClaim::Refused; };
+        if !Arc::ptr_eq(&owner, &self.owner) { return AllocatorPoolClaim::Refused; }
+        let Ok(mut state) = owner.counts.try_lock() else { return AllocatorPoolClaim::Contended; };
+        if state.epoch != self.epoch || !quiescent(&state) { return AllocatorPoolClaim::Refused; }
+        let Some(epoch) = state.epoch.checked_add(1) else { return AllocatorPoolClaim::Refused; };
+        let identity = Arc::new(ProducerIdentity { thread: std::thread::current().id(), list: AtomicUsize::new(0) });
+        if !claim() { return AllocatorPoolClaim::Contended; }
+        state.epoch = epoch;
+        state.producer = Some(Producer { identity: identity.clone(), consumed: false });
+        owner.changed.notify_all();
+        drop(state);
+        AllocatorPoolClaim::Reserved(AllocatorProducer {
+            owner, address: allocator, epoch, identity, finished: false, _thread: Default::default(),
+        })
     }
 
     /// Nonblocking positive proof only after the actual allocator Reset
@@ -314,6 +363,11 @@ enum Claim {
 }
 
 impl Recording {
+    /// Retain the exact one-use ResetX producer across the actual reset.
+    /// The caller may publish its list identity only after success.
+    pub(super) fn producer_reset_receipt(&self) -> Option<ProducerResetReceipt> {
+        self.producer.as_ref().map(|p| ProducerResetReceipt(p.clone()))
+    }
     fn claim_fresh(&mut self) {
         if matches!(self.claim, Claim::Fresh) {
             // The reserved/admitted ticket prevents a concurrent Reset
@@ -662,7 +716,7 @@ pub(super) fn reserve_pool(address: usize, claim: impl FnOnce() -> bool) -> Allo
     if !quiescent(&state) || state.epoch == u64::MAX { return AllocatorPoolClaim::Refused; }
     // Construct before the real ownership transfer. After a successful
     // CAS there is no fallible allocation or independent idle observation.
-    let identity = Arc::new(ProducerIdentity { thread: std::thread::current().id() });
+    let identity = Arc::new(ProducerIdentity { thread: std::thread::current().id(), list: AtomicUsize::new(0) });
     if !claim() { return AllocatorPoolClaim::Contended; }
     state.producer = Some(Producer { identity: identity.clone(), consumed: false });
     let epoch = state.epoch;
@@ -674,6 +728,22 @@ pub(super) fn reserve_pool(address: usize, claim: impl FnOnce() -> bool) -> Allo
 }
 
 impl AllocatorProducer {
+    /// Complete the direct-retirement native tail without a second
+    /// contended registry observation. Only the successful same-thread
+    /// ResetX binds this exact list. The caller has returned from the
+    /// checked native tail and holds no native ring/slot/ledger mutex.
+    pub fn finish_native_tail(mut self, list: usize) -> Option<AllocatorEpoch> {
+        let mut state = self.owner.lock();
+        if list == 0 || self.identity.list.load(Ordering::Acquire) != list
+            || state.poisoned || state.epoch != self.epoch || state.open != 1 || state.unclaimed != 1
+            || !state.producer.as_ref().is_some_and(|p| p.consumed && Arc::ptr_eq(&p.identity,&self.identity)) {
+            return None;
+        }
+        state.producer=None;
+        self.owner.changed.notify_all();
+        self.finished=true;
+        Some(AllocatorEpoch { owner:self.owner.clone(), epoch:self.epoch })
+    }
     /// Validate the actual registered list after ResetX. Merely naming
     /// another list of the same allocator/epoch is insufficient.
     pub fn recording_epoch(&self, list: usize) -> Option<AllocatorEpoch> {
@@ -768,6 +838,77 @@ pub(super) fn capture_epoch(allocator: usize, list: usize) -> Option<AllocatorEp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn b181_exact_closed_epoch_completes_into_one_new_native_producer() {
+        use std::sync::atomic::{AtomicU64,Ordering::*};
+        let owner=Arc::new(Owner::default());
+        let address=0xb18101;
+        let list=0xb18111;
+        register(address,&owner);
+        let old=Arc::new(Mutex::new(Some(owner.begin())));
+        register_list(list,&old);
+        let epoch=capture_epoch(address,list).unwrap();
+        assert!(!epoch.sole_closed_list(address,list));
+        old.lock().unwrap().as_mut().unwrap().close();
+        assert!(epoch.sole_closed_list(address,list));
+        assert!(!epoch.sole_closed_list(address,list+1));
+        let held=owner.begin();
+        assert!(!epoch.sole_closed_list(address,list));
+        drop(held);
+        assert!(epoch.sole_closed_list(address,list));
+        assert!(matches!(epoch.try_retire_reserve(address,||panic!("unclaimed")),AllocatorPoolClaim::Refused));
+        let ticket=old.lock().unwrap().as_mut().unwrap().claim_submission().unwrap();
+        assert!(!epoch.sole_closed_list(address,list));
+        assert!(matches!(epoch.try_retire_reserve(address,||panic!("queued")),AllocatorPoolClaim::Refused));
+        ticket.started();
+        ticket.sent_to_relay();
+        assert!(matches!(epoch.try_retire_reserve(address,||panic!("landing")),AllocatorPoolClaim::Refused));
+        ticket.completed();
+        let head=AtomicU64::new(0xffffffff00000002);
+        assert!(matches!(epoch.try_retire_reserve(address,||false),AllocatorPoolClaim::Contended));
+        assert!(epoch.ready_to_retire(address));
+        let AllocatorPoolClaim::Reserved(producer)=epoch.try_retire_reserve(address,|| {
+            assert!(owner.counts.try_lock().is_err());
+            head.compare_exchange(0xffffffff00000002,2,AcqRel,Acquire).is_ok()
+        }) else { panic!("completed source must reserve"); };
+        assert_eq!(head.load(Acquire),2); // empty, never published the selected slot
+        assert!(epoch.retired());
+        assert!(!pool_idle(address));
+        assert!(matches!(epoch.try_retire_reserve(address,||panic!("stale epoch")),AllocatorPoolClaim::Refused));
+        assert!(old.lock().unwrap().as_mut().unwrap().claim_synchronous(true).is_none());
+        let next=owner.begin_checked(true).unwrap();
+        assert!(next.producer_reset_receipt().unwrap().complete(list+1));
+        assert!(!next.producer_reset_receipt().unwrap().complete(list+2));
+        let new=producer.finish_native_tail(list+1).unwrap();
+        assert!(!new.same_epoch(&epoch));
+        assert!(!new.ready_to_retire(address));
+        assert!(!epoch.try_retire(address)); // old node cannot release the new owner
+        drop(next);
+        assert!(new.ready_to_retire(address));
+        forget_list(list);
+        forget(address);
+    }
+
+    #[test]
+    fn b181_native_tail_cannot_finish_unbound_or_wrong_reset_list() {
+        for (address,bound) in [(0xb18102,false),(0xb18103,true)] {
+            let owner=Arc::new(Owner::default());
+            register(address,&owner);
+            let old=owner.begin();
+            let epoch=old.epoch_for(&owner).unwrap();
+            drop(old);
+            let AllocatorPoolClaim::Reserved(producer)=epoch.try_retire_reserve(address,||true)
+                else { panic!("reserve"); };
+            let next=owner.begin_checked(true).unwrap();
+            if bound { assert!(next.producer_reset_receipt().unwrap().complete(address+1)); }
+            assert!(producer.finish_native_tail(address+2).is_none());
+            assert!(!owner.reset());
+            assert!(!pool_idle(address));
+            drop(next);
+            forget(address);
+        }
+    }
 
     #[test]
     fn b153_free_head_claim_is_atomic_and_consumed_by_exact_reset_x() {

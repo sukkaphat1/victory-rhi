@@ -747,6 +747,7 @@ fn list_reset_impl(this: This, allocator: This, pipeline: This, reset_x: bool) -
         return E_INVALIDARG;
     }
     let Ok(recording) = super::allocator_recording_for_reset(allocator, reset_x) else { return E_INVALIDARG };
+    let receipt=recording.as_ref().and_then(|r|r.producer_reset_receipt());
     let list = unsafe { &*this.cast::<List>() };
     let translation = recording.as_ref().map(|r| r.translating());
     let old = std::mem::replace(&mut *list.allocator_recording.lock().unwrap_or_else(|e| e.into_inner()), recording);
@@ -757,6 +758,7 @@ fn list_reset_impl(this: This, allocator: This, pipeline: This, reset_x: bool) -
         front(this).retain_translation(translation);
     }
     drop(old);
+    if !receipt.is_none_or(|r|r.complete(this as usize)) { return E_INVALIDARG; }
     S_OK
 }
 extern "system" fn list_reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {

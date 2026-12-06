@@ -2928,7 +2928,10 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
 extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
     if allocator.is_null() { return E_INVALIDARG; }
     let Ok(recording) = allocator_recording_for_reset(allocator, true) else { return E_INVALIDARG };
-    reset_recording(this, recording, pipeline)
+    let receipt=recording.as_ref().and_then(|r|r.producer_reset_receipt());
+    let hr=reset_recording(this, recording, pipeline);
+    if hr==S_OK && !receipt.is_none_or(|r|r.complete(this as usize)) { return E_INVALIDARG; }
+    hr
 }
 
 #[cfg(windows)]
