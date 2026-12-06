@@ -2574,8 +2574,9 @@ struct CardPlan {
     sends: Option<send::Memory>,
 }
 
-/// Mapping observation shared only by the declarations of one synchronous
-/// card occurrence. Any intervening mutation, including one during a
+/// Mapping observation shared by all declarations of one synchronous
+/// card occurrence, including multiple lists sent in one native group.
+/// Any intervening mutation, including one during a
 /// declaration, rejects the observation instead of guessing which allocation
 /// the GPU commands referred to.
 #[derive(Default)]
@@ -2587,6 +2588,10 @@ enum CardWriteEpoch {
 }
 
 impl CardWriteEpoch {
+    fn for_submission(late: bool, separate_queues: bool, lists: usize) -> Option<Self> {
+        (!late && !separate_queues && lists != 0).then(Self::default)
+    }
+
     fn declare(&mut self, before: u64, after: u64) {
         *self = match self {
             Self::Unobserved if before == after && before.is_multiple_of(2) => Self::Stable(before),
@@ -2600,6 +2605,17 @@ impl CardWriteEpoch {
             Self::Stable(epoch) if *epoch == before && before == after => Some(*epoch),
             _ => None,
         }
+    }
+
+    /// The compare/fetch observes the final state of the union of declared
+    /// ranges, not individual list results. A single native group with
+    /// all declarations at one epoch has one destination identity. Timed
+    /// groups, picked writes without declarations, and mapping callbacks
+    /// retain the unadmitted path.
+    fn issued_group(&self, groups: usize, picked: bool, reserved: bool, section: bool,
+        before: u64, after: u64) -> Option<u64> {
+        if groups != 1 || picked || reserved || section { return None; }
+        self.issued(before, after)
     }
 }
 
@@ -2620,6 +2636,30 @@ fn cpu_b170_card_copyback_epoch_requires_stable_declarations_and_issue() {
         epoch.declare(before, after);
         assert_eq!(epoch.issued(after, after), None);
     }
+}
+
+#[test]
+fn cpu_b174_card_epoch_admits_multiple_lists_only_as_one_stable_native_group() {
+    let mut receipt = CardWriteEpoch::for_submission(false, false, 3).expect("one synchronous occurrence");
+    // run_deferred shares this receipt across lists. Overlap and repeated
+    // declarations do not introduce a different destination identity.
+    for declarations in [[(8, 8), (8, 8)], [(8, 8), (8, 8)], [(8, 8), (8, 8)]] {
+        for (before, after) in declarations { receipt.declare(before, after); }
+    }
+    assert_eq!(receipt.issued_group(1, false, false, false, 8, 8), Some(8));
+    assert_eq!(receipt.issued_group(3, false, false, false, 8, 8), None);
+    assert_eq!(receipt.issued_group(1, true, false, false, 8, 8), None);
+    assert_eq!(receipt.issued_group(1, false, true, false, 8, 8), None);
+    assert_eq!(receipt.issued_group(1, false, false, true, 8, 8), None);
+    assert_eq!(receipt.issued_group(1, false, false, false, 8, 10), None);
+    assert_eq!(receipt.issued_group(1, false, false, false, 10, 10), None);
+    receipt.declare(10, 10);
+    assert_eq!(receipt.issued_group(1, false, false, false, 10, 10), None);
+    assert!(CardWriteEpoch::for_submission(true, false, 3).is_none());
+    assert!(CardWriteEpoch::for_submission(false, true, 3).is_none());
+    assert!(CardWriteEpoch::for_submission(false, false, 0).is_none());
+    let receipt = CardWriteEpoch::for_submission(false, false, 3).unwrap();
+    assert_eq!(receipt.issued_group(1, false, false, false, 8, 8), None);
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -6858,11 +6898,10 @@ impl Host {
         let mut ordinary_uploads = Vec::with_capacity(runs.len());
         let mut aliasing_planned = std::collections::HashSet::new();
         let mut batch = Batch::reused();
-        // This receipt is scoped to a single synchronous list on the
-        // single host queue, never a fetch of several flights.
-        if !late && runs.len() == 1 && !two_queues::on() {
-            batch.card_write_epoch = Some(CardWriteEpoch::default());
-        }
+        // One receipt covers every declaration in the synchronous
+        // occurrence, including grouped lists. Final admission requires a
+        // single native issue group; never a fetch of several flights.
+        batch.card_write_epoch = CardWriteEpoch::for_submission(late, two_queues::on(), runs.len());
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
         // wait for the card and the copy-back have their own places on the
@@ -7219,11 +7258,9 @@ impl Host {
                 // No mapping lock across native calls or fence waits.
                 // A change during issue, untracked picked writes or mapping
                 // callbacks makes this occurrence ineligible.
-                if groups.len() == 1 && picked.written.is_empty()
-                    && reserved_maps.is_empty() && section_epoch.is_none()
-                    && let Some(epoch) = batch.card_write_epoch.as_ref()
-                {
-                    card_write_epoch = epoch.issued(issue_epoch, crate::watch::changes());
+                if let Some(epoch) = batch.card_write_epoch.as_ref() {
+                    card_write_epoch = epoch.issued_group(groups.len(), !picked.written.is_empty(),
+                        !reserved_maps.is_empty(), section_epoch.is_some(), issue_epoch, crate::watch::changes());
                 }
                 drop(issue_mapping);
                 // Clock creation and its locks are outside the new leaf
