@@ -7097,7 +7097,8 @@ impl Host {
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             let private_mapping = private_reads.as_mut().map(|reads|
-                reads.begin(&self.queue, &self.fence, *submitted, section_epoch)
+                reads.begin(&self.queue, &self.fence, *submitted, section_epoch, ||
+                    section_epoch.is_none() || runs.iter().all(|run| run.deferred().section_mappings_current()))
                     .unwrap_or_else(|| fail(format_args!("private static reader native issue refused"))));
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
@@ -7187,12 +7188,9 @@ impl Host {
             // ownership of an arbitrary remap after commands are queued.
             let issue_mapping = if let Some(reads) = private_reads.as_mut() {
                 let reading = reads.begin(&self.queue, &self.fence, (*submitted).checked_add(1)
-                    .unwrap_or_else(|| fail(format_args!("private static reader fence exhausted"))), section_epoch)
+                    .unwrap_or_else(|| fail(format_args!("private static reader fence exhausted"))), section_epoch,
+                    || section_epoch.is_none() || runs.iter().all(|run| run.deferred().section_mappings_current()))
                     .unwrap_or_else(|| fail(format_args!("private static reader native issue refused")));
-                if section_epoch.is_some()
-                    && runs.iter().any(|run| !run.deferred().section_mappings_current()) {
-                    fail(format_args!("section backing changed before private native issue"));
-                }
                 Some(reading)
             } else if let Some(epoch) = section_epoch && reserved_maps.is_empty() {
                 let reading = crate::watch::title_memory_reading_at_epoch(epoch)
@@ -7200,7 +7198,7 @@ impl Host {
                 if runs.iter().any(|run| !run.deferred().section_mappings_current()) {
                     fail(format_args!("section backing changed before native issue"));
                 }
-                Some(reading)
+                Some(crate::descriptor::host::PrivateIssueLease::section(reading))
             } else { None };
             *submitted += 1;
             let started = std::time::Instant::now();
@@ -7214,7 +7212,7 @@ impl Host {
                         maps.iter().for_each(|upload| upload.map_reserved(&self.queue));
                         writes.iter().for_each(crate::texture::PreparedReservedWrite::map);
                     });
-                self.card_sent();
+                if private_reads.is_none() { self.card_sent(); }
                 if let Err(e) = self.queue.Signal(&self.fence, *submitted) {
                     fail(format_args!("host submission could not be followed by a signal ({e})"));
                 }
@@ -7228,6 +7226,9 @@ impl Host {
                     card_write_epoch = epoch.issued(issue_epoch, crate::watch::changes());
                 }
                 drop(issue_mapping);
+                // Clock creation and its locks are outside the new leaf
+                // alias exclusion. This matches the late private path.
+                if private_reads.is_some() { self.card_sent(); }
                 if let Some(reads) = private_reads.as_mut()
                     && !reads.signal(&self.queue, &self.fence, *submitted) {
                     fail(format_args!("private static reader native signal mismatch"));

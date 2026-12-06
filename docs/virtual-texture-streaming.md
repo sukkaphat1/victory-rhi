@@ -598,3 +598,47 @@ they do not accumulate on a reusable closed list. Recording reset
 retires the serial set. Earlier local fallback checks also consult it.
 This is conservative exclusion, not a rewrite of a closed command list
 or proof of arbitrary raw descriptor/CPU-store coverage.
+
+B174 separates sparse source ownership from the format-compatible
+ordinary alias-copy table. Under private admission, each actual guest
+resource registers a checked virtual address interval (all buffers and
+textures, including possible copy destinations). Unsupported texture
+layout extents and overflow are unknown, not an approximate no-alias
+proof. The index keeps independent owner identities at identical starts,
+rejects contained and partially overlapping ranges, and is not cleared
+by ordinary alias invalidation. Native texture generations and twins
+retain the same guest span token until their actual lifetime ends;
+buffer shadows, including raw windows, register their own retained
+interval. Final private read identity must name the only exact native
+generation, or exact sparse/ordinary pair, of that guest owner.
+
+An untracked native texture borrow permanently marks its span uncertain,
+including after the last known native owner leaves. This retains only
+metadata, never a texture allocation, and deliberately refuses reuse
+until a future exact raw retirement contract exists. The index is bounded
+to 65,536 entries; exhaustion or generation wrap seals private admission
+instead of silently omitting an owner. With the existing private gate
+closed, there is no new allocation or interval census in ordinary mode.
+
+An occurrence captures the alias generation before validating its source
+bytes, checks it again after capture, and holds the nonblocking exact
+alias lease through the real native issue and Signal alongside the
+mapping lease. All groups must agree. Section validation runs before
+the leaf alias lock; clock publication is outside it for private issue.
+The index never calls the driver, resource/descriptor registries, or
+callbacks while mutating. This conservative global generation may refuse
+on unrelated creations/retirements. It proves virtual spans of tracked
+owners, not arbitrary physical aliases, unregistered raw buffer borrows,
+unsynchronized CPU stores, or general native queue parity. No hard gate
+is opened. CPU fixtures cover actual guest address wrappers, partial
+overlaps, raw uncertainty, retained native ownership, replaced native
+generations, and a concurrent registration blocked through an exact
+issue lease.
+
+The pinned Hydra resource implementation at
+`60d36c72792e60643b6905947444af4ea98c0c58` (GPL-3.0-or-later)
+was also reviewed: its `TARGETS_AT` maps a start address to a single
+owner and `alias_with` / `is_aliased` establish a live, compatible
+ordinary alias, not arbitrary disjoint spans or retired native ownership.
+Do not substitute it for this exclusion or use a miss to release source
+memory. No Hydra alias code was imported in B174.

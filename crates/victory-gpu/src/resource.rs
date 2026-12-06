@@ -16,6 +16,9 @@ use crate::object::{
     guid,
 };
 
+#[cfg(windows)]
+pub(crate) mod alias_ownership;
+
 /// The interfaces every device child also answers for.
 pub(crate) const PAGEABLE_IIDS: [Iid; 3] = [
     guid(
@@ -448,6 +451,7 @@ pub(crate) fn twin_plane_resource<'a>(
 fn twin_texture(
     desc: &ResourceDesc,
     depth: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    span: Option<std::sync::Arc<alias_ownership::SpanOwner>>,
 ) -> Option<std::sync::Arc<Twin>> {
     use std::sync::atomic::Ordering::Relaxed;
     use windows::Win32::Graphics::Direct3D12::*;
@@ -574,14 +578,14 @@ fn twin_texture(
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
-            std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS, false))
+            std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS, false, span.clone()))
         })
     } else {
         None
     };
     TWINS[0].fetch_add(1, Relaxed);
     Some(std::sync::Arc::new(Twin {
-        colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS, false)),
+        colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS, false, span)),
         behind: std::sync::atomic::AtomicU32::new(0),
         through,
         plane,
@@ -1976,6 +1980,9 @@ struct Resource {
     heap: HeapProperties,
     heap_flags: u32,
     backing: Backing,
+    /// Independent address exclusion survives remaps/alias-table replacement.
+    #[cfg(windows)]
+    alias_span: Option<std::sync::Arc<alias_ownership::SpanOwner>>,
     /// Textures also live on the host GPU (decision 0007); buffers do not
     /// yet. With, for a depth texture the title also writes as unordered
     /// access, the colour texture shaders write instead ([`Twin`]).
@@ -2057,6 +2064,8 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// Retain the title span while a native recording can still refer to it.
+    alias_span: Option<alias_ownership::NativeSpan>,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -2675,6 +2684,26 @@ pub(crate) fn has_alias_target(this: This) -> bool {
     alias_target(this, |_| Some(())).is_some()
 }
 
+/// Unlike has_alias_target, this does not depend on the alias-copy option,
+/// matching formats, placement flags, or the compatibility table's latest
+/// owner. The caller retains a live guest identity.
+#[cfg(windows)]
+pub(crate) fn private_span_epoch(this: This) -> Option<u64> {
+    if this.is_null() { return None; }
+    resource(this).alias_span.as_ref()?.clear_epoch(None)
+}
+
+#[cfg(windows)]
+fn exact_alias_span_len(desc: &ResourceDesc) -> Option<u64> {
+    if desc.dimension == BUFFER { return (desc.width != 0).then_some(desc.width); }
+    // Do not turn the approximate unsupported-format allocation fallback
+    // into proof that an adjacent texture is disjoint.
+    let layout = texture_layout(desc)?;
+    let alignment = desc.alignment.max(layout.alignment);
+    if !alignment.is_power_of_two() { return None; }
+    layout.size.checked_next_multiple_of(alignment).filter(|&n| n != 0)
+}
+
 #[cfg(windows)]
 fn alias_target<T>(this: This, take: impl FnOnce(&AliasTarget) -> Option<T>) -> Option<T> {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2941,6 +2970,7 @@ fn sparse_prefetch_eligible(this: This, r: &Resource, clear: *const c_void) -> b
         || !r.host.placed.load(Relaxed)
         || !clear.is_null()
         || has_alias_target(this)
+        || private_span_epoch(this).is_none()
         || r.desc.flags & 7 != 0
         || !fills(&r.desc)
         || r.desc.dimension != TEXTURE_2D
@@ -3046,7 +3076,7 @@ fn make_ordinary_fallback_attempt(r: &Resource, single_native: bool,
         return Err(Refused);
     }
     let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
-    let mut copy = HostTexture::new(texture, state, false);
+    let mut copy = HostTexture::new(texture, state, false, r.alias_span.clone());
     copy.base = 0;
     copy.ahead_committed = true;
     copy.pooled = false;
@@ -3116,7 +3146,8 @@ fn start_sparse_candidate(this: This, r: &Resource, ordinary: Option<&Made>,
         return None;
     }
     if !crate::tiles::private_candidate_room() { return None; }
-    let flight = crate::texture::ahead::InitialSparse::start_masked(this, HostTexture::new_tiled(texture, 0, tiled), requested)?;
+    let flight = crate::texture::ahead::InitialSparse::start_masked(this,
+        HostTexture::new_tiled(texture, 0, tiled, r.alias_span.clone()), requested)?;
     Some(PendingResidency { replaces, sparse: true,
         ordinary_serial: ordinary.map_or(0, |ordinary| ordinary.0.serial), requested, single_native,
         flight: ResidencyFlight::Replacement(Box::new(flight)) })
@@ -3288,7 +3319,8 @@ fn single_native_owner_ready(copy: &HostTexture) -> bool {
 /// excludes sampling. Tile/queue exclusion is a separate requirement.
 #[cfg(windows)]
 pub(crate) fn single_native_refresh_owner(this: This, expected: &std::sync::Arc<HostTexture>) -> bool {
-    if this.is_null() || !single_native_owner_ready(expected) || has_alias_target(this) {
+    if this.is_null() || !single_native_owner_ready(expected) || has_alias_target(this)
+        || private_span_epoch(this).is_none() {
         return false;
     }
     let r = resource(this);
@@ -3297,6 +3329,7 @@ pub(crate) fn single_native_refresh_owner(this: This, expected: &std::sync::Arc<
     ordinary.is_none() && made.as_ref().is_some_and(|(copy, twin)|
         twin.is_none() && std::sync::Arc::ptr_eq(copy, expected))
         && single_native_owner_ready(expected) && !has_alias_target(this)
+        && private_span_epoch(this).is_some()
 }
 
 #[cfg(windows)]
@@ -4139,7 +4172,7 @@ fn hosted_candidate_mode(this: This, make: bool, access: TextureAccess) -> Optio
                 return None;
             }
         };
-        let twin = twin_texture(&r.desc, &texture);
+        let twin = twin_texture(&r.desc, &texture, r.alias_span.clone());
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
         // name.
@@ -4152,7 +4185,7 @@ fn hosted_candidate_mode(this: This, make: bool, access: TextureAccess) -> Optio
             );
         }
         let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
-        let mut host = HostTexture::new(texture, state, pooled);
+        let mut host = HostTexture::new(texture, state, pooled, r.alias_span.clone());
         host.base = base;
         host.ahead_committed = committed;
         host.pooled = pooled;
@@ -4675,6 +4708,12 @@ pub(crate) fn private_read_identity_current(this: This,
         || expected.tiled.is_none() {
         return false;
     }
+    let Some(span) = resource(this).alias_span.as_ref() else { return false; };
+    if !expected.alias_span.as_ref().is_some_and(|native| native.belongs_to(span))
+        || paired.is_some_and(|copy| !copy.alias_span.as_ref().is_some_and(|native| native.belongs_to(span)))
+        || span.clear_epoch(Some(1 + usize::from(paired.is_some()))).is_none() {
+        return false;
+    }
     match paired {
         None => single_native_refresh_owner(this, expected),
         Some(ordinary) => !expected.single_native_private
@@ -4693,7 +4732,7 @@ pub(crate) fn sparse_source_current(this: This, expected: &std::sync::Arc<HostTe
         || expected.ahead.load(std::sync::atomic::Ordering::Acquire) != crate::texture::ahead::DONE
         || expected.base != 0 || expected.flags() & 0x7 != 0 || expected.pooled
         || expected.host_written.load(std::sync::atomic::Ordering::Acquire)
-        || has_alias_target(this)
+        || has_alias_target(this) || private_span_epoch(this).is_none()
     {
         return false;
     }
@@ -4728,6 +4767,7 @@ pub(crate) fn sparse_source_current(this: This, expected: &std::sync::Arc<HostTe
         && ordinary_fallback_ready(&ordinary)
         && is_current_copy(this, &ordinary)
         && !has_alias_target(this)
+        && private_span_epoch(this).is_some()
         && existing_sparse_copy(this).is_some_and(|current| std::sync::Arc::ptr_eq(&current, expected))
 }
 
@@ -6405,7 +6445,7 @@ impl HostTexture {
     /// identities permanently from future one-native migration, and never
     /// let a lazy recovery's uninitialized native copy escape this way.
     fn raw_ordinary_borrow(&self) -> bool {
-        use std::sync::atomic::Ordering::Release;
+        use std::sync::atomic::Ordering::{Acquire, Release};
         if self.tiled.is_some() { return false; }
         if self.single_native_recovery {
             crate::texture::ahead::ordinary_landed(self);
@@ -6413,11 +6453,17 @@ impl HostTexture {
                 return false;
             }
         }
+        // Publish the untracked-borrow exclusion before exposing the raw
+        // object. Another borrower seeing true also sees this exclusion.
+        if !self.raw_exposed.load(Acquire) && let Some(span) = &self.alias_span {
+            span.escaped();
+        }
         self.raw_exposed.store(true, Release);
         true
     }
 
-    fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32, pooled: bool) -> HostTexture {
+    fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32, pooled: bool,
+        alias_span: Option<std::sync::Arc<alias_ownership::SpanOwner>>) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
@@ -6449,6 +6495,7 @@ impl HostTexture {
             host_written: std::sync::atomic::AtomicBool::new(false),
             host_written_generation: std::sync::atomic::AtomicU64::new(0),
             flags,
+            alias_span: alias_span.map(alias_ownership::SpanOwner::native),
         }
     }
 
@@ -6458,6 +6505,7 @@ impl HostTexture {
         texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
         state: u32,
         tiled: std::sync::Arc<crate::tiles::Tiled>,
+        alias_span: Option<std::sync::Arc<alias_ownership::SpanOwner>>,
     ) -> HostTexture {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: a live texture.
@@ -6487,6 +6535,7 @@ impl HostTexture {
             host_written: std::sync::atomic::AtomicBool::new(false),
             host_written_generation: std::sync::atomic::AtomicU64::new(0),
             flags,
+            alias_span: alias_span.map(alias_ownership::SpanOwner::native),
         }
     }
 }
@@ -7033,12 +7082,14 @@ fn hand_out_resource(
     if out.is_null() {
         return crate::object::S_FALSE;
     }
-    let resource = Box::new(Resource {
+    let mut resource = Box::new(Resource {
         object: Object::new(&RESOURCE_FUNCTIONS),
         desc,
         heap,
         heap_flags,
         backing,
+        #[cfg(windows)]
+        alias_span: None,
         #[cfg(windows)]
         host: Hosted {
             made: std::sync::Mutex::new(None),
@@ -7061,6 +7112,13 @@ fn hand_out_resource(
             ahead_recover: std::sync::atomic::AtomicBool::new(false),
         },
     });
+    // Register before either texture/descriptor publication or buffer
+    // registration. Expensive layout work is outside the ownership lock.
+    #[cfg(windows)]
+    if alias_ownership::enabled() {
+        resource.alias_span = alias_ownership::track(resource.data() as u64,
+            exact_alias_span_len(&resource.desc));
+    }
     // The host copy waits for the texture's first use ([`Hosted`]).
     #[cfg(windows)]
     if desc.dimension != BUFFER {
@@ -8511,6 +8569,42 @@ mod tests {
         assert!(!textures().contains(&address), "final pin drop unregisters before freeing");
         assert!(pin_texture_identity_live(guest).is_none());
         assert_eq!(descriptor_generations(guest), (None, None));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cpu_b174_actual_guest_spans_exclude_partial_aliases_and_retained_generations() {
+        let desc = texture(64, 64, 28, 1);
+        let size = exact_alias_span_len(&desc).unwrap() as usize;
+        let memory = vec![0u8; size * 3];
+        let at = memory.as_ptr() as u64;
+        let null = std::ptr::null();
+        let create = |addr: u64, d: &ResourceDesc| {
+            let mut guest = null;
+            assert_eq!(create_at_address(null, addr, d, 0, null.cast(),
+                &RESOURCE_IIDS[0], &mut guest), S_OK);
+            guest
+        };
+        let source = create(at, &desc);
+        let adjacent = create(at + size as u64, &desc);
+        assert!(private_span_epoch(source).is_some());
+        let writer = create(at + 4, &ResourceDesc { flags: 4, ..desc });
+        let owner = resource(writer).alias_span.clone().unwrap();
+        let native = alias_ownership::SpanOwner::native(owner);
+        assert!(!has_alias_target(source)); // different address/ordinary lookup
+        assert!(private_span_epoch(source).is_none());
+        forget_address_aliases(at as usize, size);
+        assert!(private_span_epoch(source).is_none());
+        assert_eq!(resource_release(writer), 0);
+        assert!(private_span_epoch(source).is_none());
+        drop(native);
+        assert!(private_span_epoch(source).is_some());
+        let buffer = create(at + 8, &buffer(16));
+        assert!(private_span_epoch(source).is_none());
+        assert_eq!(resource_release(buffer), 0);
+        assert!(private_span_epoch(source).is_some());
+        assert_eq!(resource_release(adjacent), 0);
+        assert_eq!(resource_release(source), 0);
     }
 
     #[cfg(windows)]

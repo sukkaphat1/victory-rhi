@@ -237,10 +237,11 @@ impl TextureDescriptorPin {
         if pins.iter().any(|pin| pin.pending()) { return None; }
         let first = pins.first()?;
         if first.single_native != paired.is_none() { return None; }
+        let alias_epoch = crate::resource::private_span_epoch(first.resource())?;
         let stamp = ReadSourceStamp::observe(&first.copy, paired.as_deref());
         if !stamp.epoch.is_multiple_of(2) { return None; }
         let union = Self::source_group_union(&pins)?;
-        let group = PrivateReadGroup { pins, union, paired, stamp };
+        let group = PrivateReadGroup { pins, union, paired, stamp, alias_epoch };
         group.current().then_some(group)
     }
 
@@ -291,6 +292,7 @@ pub(crate) struct PrivateReadGroup {
     union: crate::tiles::PrivateReadUnion,
     paired: Option<std::sync::Arc<crate::resource::HostTexture>>,
     stamp: ReadSourceStamp,
+    alias_epoch: u64,
 }
 
 /// This receipt excludes registered remaps, not unsynchronized CPU stores.
@@ -332,6 +334,7 @@ impl PrivateReadGroup {
         let first = &self.pins[0];
         self.unchanged()
             && crate::resource::private_read_identity_current(first.resource(), &first.copy, self.paired.as_ref())
+            && crate::resource::private_span_epoch(first.resource()) == Some(self.alias_epoch)
             && self.union.current(&first.copy.texture)
             && self.unchanged()
     }
@@ -443,6 +446,19 @@ pub(crate) struct PrivateSubmissionReads {
     retention: Option<QuarantineSlot<RetiredPrivateReads>>,
 }
 
+/// Both exclusions are short-lived, only through actual native issue and
+/// Signal. Drop the alias index first; do not hold either across a wait.
+pub(crate) struct PrivateIssueLease {
+    _alias: Option<crate::resource::alias_ownership::IssueLease>,
+    _mapping: crate::watch::Reading,
+}
+
+impl PrivateIssueLease {
+    pub(crate) fn section(mapping: crate::watch::Reading) -> Self {
+        Self { _alias: None, _mapping: mapping }
+    }
+}
+
 // SAFETY: retained D3D12 objects are free-threaded. This move-only
 // owner is transferred to the landing thread after successful signal;
 // its tile pin release uses the same Given lock as every other reader.
@@ -462,6 +478,9 @@ impl PrivateSubmissionReads {
                 || group.paired.as_ref().is_some_and(|paired|
                     !crate::texture::ahead::resource_on_device(&paired.texture, device))
                 || group.stamp.epoch != groups[0].stamp.epoch) {
+            return None;
+        }
+        if groups.iter().any(|group| group.alias_epoch != groups[0].alias_epoch) {
             return None;
         }
         let issue = ReadIssueState { queue: queue.as_raw() as usize, fence: fence.as_raw() as usize,
@@ -500,17 +519,22 @@ impl PrivateSubmissionReads {
     /// never through callbacks or a GPU wait. A section uses this same
     /// lease, not a second recursive acquisition.
     pub(crate) fn begin(&mut self, queue: &ID3D12CommandQueue, fence: &ID3D12Fence, target: u64,
-        section_epoch: Option<u64>) -> Option<crate::watch::Reading> {
+        section_epoch: Option<u64>, section_current: impl FnOnce() -> bool) -> Option<PrivateIssueLease> {
         use windows::core::Interface;
         let owner = self.owner.as_ref()?;
         if owner.queue.as_raw() != queue.as_raw() || owner.fence.as_raw() != fence.as_raw()
             || owner.groups.iter().any(|group| !group.current()) { return None; }
         let reading = owner.groups.first()?.stamp.lease(section_epoch)?;
+        // Section validation may inspect its own registries. Complete it
+        // before taking the leaf alias lock, never while holding both.
+        if !section_current() { return None; }
+        let alias = crate::resource::alias_ownership::issue_at_epoch(owner.groups[0].alias_epoch)?;
         // Only atomics here: no resource registry/tile locks beneath the
         // mapping lease. The retained union excludes native remapping.
         if owner.groups.iter().any(|group| !group.unchanged()) { return None; }
         self.issue.begin(queue.as_raw() as usize, fence.as_raw() as usize, target,
-            unsafe { owner.fence.GetCompletedValue() }).then_some(reading)
+            unsafe { owner.fence.GetCompletedValue() })
+            .then_some(PrivateIssueLease { _alias: Some(alias), _mapping: reading })
     }
 
     /// Called only after the actual queue's Signal returned success.

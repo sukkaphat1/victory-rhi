@@ -113,6 +113,9 @@ pub(crate) struct Shadow {
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64, bool)>,
     /// Exact physical extent retained by this section placement.
     section: Option<crate::inplace::SectionBytes>,
+    /// Retains the virtual address exclusion for raw windows and native
+    /// buffer copies even after their guest wrapper leaves the registry.
+    _alias_span: Option<Arc<crate::resource::alias_ownership::SpanOwner>>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -4770,6 +4773,7 @@ impl Shadow {
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
+            _alias_span: crate::resource::alias_ownership::track(start, Some(len)),
             landings: Mutex::default(),
             landing: Default::default(),
             width: Default::default(),
