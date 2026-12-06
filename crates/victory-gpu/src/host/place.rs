@@ -243,6 +243,12 @@ impl HostList {
         if offset.checked_add(bytes).is_none_or(|end| end > physical) { return false; }
         let Some(host) = host() else { return false; };
         if to.ordered_section() && enhanced_list(host, &self.list).is_none() { return false; }
+        // As for native buffer copies, keep the exact destination
+        // Resource alive, not just its host buffer. Raw alias consumers
+        // may use the emitted physical producer after the title drops it.
+        if !crate::shadow::pin_copy_endpoint(resource as usize, base as u64,
+            address as u64, bytes, &to) { return false; }
+        let owner = ConstantOwner(resource as usize);
         // When the title already uses a legal placed footprint, copy into
         // the native buffer itself, without allocating a staging resource.
         if offset.is_multiple_of(512) && plan.pitch == plan.host_pitch {
@@ -250,11 +256,7 @@ impl HostList {
             unsafe { wait_for_all(host, &self.list) };
             record(&to.buffer, offset);
             unsafe { wait_for_all(host, &self.list) };
-            for (dst, _, row) in plan.ranges() {
-                to.gpu_writes(self, address as u64 + dst, row);
-            }
-            self.deferred().title_written_range(Some((address, bytes as usize)));
-            self.changed_something();
+            self.finish_native_readback(&to, address, plan, owner);
             return true;
         }
         let Some(scratch) = host.uav_buffer(plan.size) else { return false; };
@@ -273,12 +275,31 @@ impl HostList {
             wait_for_all(host, &self.list);
             self.list.ResourceBarrier(&[transition(&scratch, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
         }
-        for (dst, _, row) in plan.ranges() {
-            to.gpu_writes(self, address as u64 + dst, row);
-        }
-        self.deferred().title_written_range(Some((address, bytes as usize)));
-        self.changed_something();
+        self.finish_native_readback(&to, address, plan, owner);
         true
+    }
+
+    /// Both the direct texture copy and the scratch row-copy route call
+    /// this only after the final native command and completion barrier.
+    /// Declare and certify exactly those physical bytes that were emitted.
+    fn finish_native_readback(&self, to: &std::sync::Arc<Shadow>, address: usize,
+        plan: crate::resource::NativeReadbackRows, owner: ConstantOwner) {
+        let key = std::sync::Arc::as_ptr(to) as usize;
+        let ranges = readback_producer_ranges(address, plan);
+        for (at, bytes) in ranges {
+            to.gpu_writes(self, at as u64, bytes as u64);
+            if to.ordered_section() {
+                // The real GpuWrite step retains this shadow and is
+                // checked against the canonical COM identity at the
+                // consumer. Deduplicated declarations still name it.
+                self.deferred().raw_section_producers.insert((key, at, bytes));
+            }
+        }
+        let mut deferred = self.deferred();
+        deferred.native_table_owners.push(owner);
+        deferred.title_written_range(Some((address, plan.span as usize)));
+        drop(deferred);
+        self.changed_something();
     }
 
     /// A native allocation already is the title's memory. Record the copy
@@ -861,6 +882,25 @@ impl HostList {
     }
 }
 
+/// Coalesce only physically adjacent emitted rows. This avoids exhausting
+/// the bounded union of producer extents for a tightly packed readback;
+/// padding, skipped columns/rows and slice gaps are never certified.
+/// The caller has checked the full destination extent before recording.
+fn readback_producer_ranges(address: usize, plan: crate::resource::NativeReadbackRows)
+    -> impl Iterator<Item = (usize, usize)> {
+    let mut rows = plan.ranges().peekable();
+    std::iter::from_fn(move || {
+        let (first, _, bytes) = rows.next()?;
+        let mut end = first + bytes;
+        while let Some(&(next, _, bytes)) = rows.peek() {
+            if next != end { break; }
+            end += bytes;
+            rows.next();
+        }
+        Some((address + first as usize, (end - first) as usize))
+    })
+}
+
 fn raw_section_producer_emitted(
     copies: &std::collections::HashSet<(usize, usize, usize)>,
     key: (usize, usize, usize), producer_buffer: usize, consumer_buffer: usize,
@@ -1156,6 +1196,54 @@ mod tests {
         assert_eq!(span(80, 2, 80, 256, 511), None);
         assert_eq!(span(80, 2, u64::MAX, 256, 512), None);
         assert_eq!(span(80, u64::MAX, 80, 256, u64::MAX), None);
+    }
+
+    #[test]
+    fn cpu_b178_readback_producers_certify_only_emitted_physical_rows() {
+        use super::{readback_producer_ranges, raw_section_producer_emitted, raw_section_union};
+        use crate::{inplace::SectionBytes, resource::PlacedFootprint};
+        use windows::Win32::Graphics::{Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT, Dxgi::Common::DXGI_FORMAT};
+        let title = PlacedFootprint::test_shape(512, 28, 8, 5, 3, 40);
+        let source = D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(28), Width: 10, Height: 10, Depth: 4, RowPitch: 256 };
+        let (_, plan) = title.native_readback_rows(&source, 10, 40, [1, 2, 1],
+            Some([2, 4, 0, 5, 6, 2]), false).unwrap();
+        let base = 0x10000usize;
+        let physical = 4096u64;
+        let ranges = readback_producer_ranges(base, plan).collect::<Vec<_>>();
+        assert_eq!(ranges, [(base+284, 12), (base+324, 12), (base+484, 12), (base+524, 12)]);
+        let mut emitted = std::collections::HashSet::new();
+        let covers = |keys: &std::collections::HashSet<_>, consumer, offset, len| {
+            let wanted = SectionBytes::new(7, physical+offset, len).unwrap();
+            raw_section_union(wanted, || ranges.iter().filter_map(|&(at, bytes)| {
+                raw_section_producer_emitted(keys, (9, at, bytes), 42, consumer)
+                    .then(|| SectionBytes::new(7, physical+(at-base) as u64, bytes as u64).unwrap())
+            }))
+        };
+        assert!(!covers(&emitted, 42, 284, 12));
+        for &(at, bytes) in &ranges { emitted.insert((9, at, bytes)); }
+        assert!(covers(&emitted, 42, 284, 12));
+        assert!(covers(&emitted, 42, 328, 8));
+        assert!(!covers(&emitted, 43, 284, 12));
+        assert!(!covers(&emitted, 42, 283, 12));
+        assert!(!covers(&emitted, 42, 284, 52));
+        assert!(!covers(&emitted, 42, 296, 28));
+        assert!(!covers(&emitted, 42, 336, 148));
+    }
+
+    #[test]
+    fn cpu_b178_dense_readback_producer_coalesces_without_certifying_padding() {
+        use super::readback_producer_ranges;
+        use crate::resource::PlacedFootprint;
+        use windows::Win32::Graphics::{Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT, Dxgi::Common::DXGI_FORMAT};
+        let source = D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(28), Width: 64, Height: 64, Depth: 1, RowPitch: 256 };
+        let title = PlacedFootprint::test_shape(512, 28, 64, 64, 1, 256);
+        let (_, plan) = title.native_readback_rows(&source, 64, 256, [0;3], None, false).unwrap();
+        assert_eq!(readback_producer_ranges(0x10000, plan).collect::<Vec<_>>(), [(0x10000, 16384)]);
+        let (_, padded) = PlacedFootprint::test_shape(512, 28, 64, 64, 1, 272)
+            .native_readback_rows(&source, 64, 256, [0;3], None, false).unwrap();
+        let ranges = readback_producer_ranges(0x10000, padded).collect::<Vec<_>>();
+        assert_eq!(ranges.len(), 64);
+        assert!(ranges.iter().enumerate().all(|(i, &(at, n))| at == 0x10000 + 272*i && n == 256));
     }
 
     #[test]

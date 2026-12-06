@@ -94,6 +94,8 @@
                       "port::tests::cpu_b176_canonical_conflict_retains_actual_mapping_after_cache_removal",
                       "port::tests::cpu_b178_retained_canonical_ledger_admits_proven_new_section_generation",
                       "host::place::tests::native_readback_rows_preserve_padding_and_reject_invalid_extents",
+                      "host::place::tests::cpu_b178_readback_producers_certify_only_emitted_physical_rows",
+                      "host::place::tests::cpu_b178_dense_readback_producer_coalesces_without_certifying_padding",
                       "host::place::tests::native_table_constant_owner_holds_exact_title_allocation",
                       "inplace::tests::b146_section_alias_hazards_across_five_views",
                       "inplace::tests::b162_private_free_view_exclusion_requires_exact_nonoverlap",

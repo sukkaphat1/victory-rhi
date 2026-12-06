@@ -787,6 +787,12 @@ impl NativeReadbackRows {
 }
 
 impl PlacedFootprint {
+    #[cfg(test)]
+    pub(crate) fn test_shape(offset: u64, format: u32, width: u32, height: u32,
+        depth: u32, row_pitch: u32) -> Self {
+        Self { offset, format, width, height, depth, row_pitch }
+    }
+
     /// The texel extent of this placed source/destination footprint.
     pub(crate) fn dimensions(&self) -> (u32, u32, u32) {
         (self.width, self.height, self.depth)
