@@ -142,11 +142,153 @@ pub(crate) struct Back {
     buffer: ID3D12Resource,
     device: Option<ID3D12Device>,
     width: u64,
+    plan: ReadbackPlan,
+    layout: victory_formats::texture::Layout,
+    ticket: Arc<Ticket>,
+}
+
+struct FootprintPlan {
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
-    layout: victory_formats::texture::Layout,
-    ticket: Arc<Ticket>,
+    width: u64,
+}
+
+enum ReadbackPlan {
+    Owned(FootprintPlan),
+    Shared(Arc<FootprintPlan>),
+}
+
+impl std::ops::Deref for ReadbackPlan {
+    type Target = FootprintPlan;
+    fn deref(&self) -> &FootprintPlan {
+        match self {
+            Self::Owned(plan) => plan,
+            Self::Shared(plan) => plan,
+        }
+    }
+}
+
+// Include every native descriptor field, not just dimensions/format.
+// In particular do not alias linear and tiled, multisampled and
+// single-sampled, or differently aligned native descriptions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FootprintKey([u64; 10]);
+
+impl FootprintKey {
+    fn of(d: &D3D12_RESOURCE_DESC) -> Self {
+        Self([d.Dimension.0 as u64, d.Alignment, d.Width, u64::from(d.Height),
+            u64::from(d.DepthOrArraySize), u64::from(d.MipLevels), d.Format.0 as u64,
+            (u64::from(d.SampleDesc.Count) << 32) | u64::from(d.SampleDesc.Quality),
+            d.Layout.0 as u64, d.Flags.0 as u64])
+    }
+}
+
+const FOOTPRINT_CACHE_ENTRIES: usize = 64;
+const FOOTPRINT_CACHE_SUBRESOURCES: usize = 256;
+
+struct FootprintCache<T> {
+    entries: Vec<(usize, FootprintKey, T)>,
+}
+
+impl<T> FootprintCache<T> {
+    const fn new() -> Self { Self { entries: Vec::new() } }
+    fn get(&self, device: usize, key: FootprintKey) -> Option<&T> {
+        self.entries.iter().find(|(d, k, _)| *d == device && *k == key)
+            .map(|(_, _, value)| value)
+    }
+    // Do not evict live plans: only remove this cache's reference.
+    // Return all displaced owners for destruction outside the lock.
+    fn insert(&mut self, device: usize, key: FootprintKey, value: T,
+        limit: usize) -> Option<T> {
+        if limit == 0 || self.get(device, key).is_some() { return Some(value); }
+        let retired = if self.entries.len() >= limit {
+            Some(self.entries.remove(0).2)
+        } else {
+            if self.entries.try_reserve(1).is_err() { return Some(value); }
+            None
+        };
+        self.entries.push((device, key, value));
+        retired
+    }
+    fn detach(&mut self) -> Vec<(usize, FootprintKey, T)> {
+        std::mem::take(&mut self.entries)
+    }
+}
+
+type CachedFootprint = (ID3D12Device, Arc<FootprintPlan>);
+static FOOTPRINT_CACHE: Mutex<FootprintCache<CachedFootprint>> =
+    Mutex::new(FootprintCache::new());
+
+fn cache_footprints() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HYDRA_READBACK_FOOTPRINTS")
+        .is_some_and(|v| v == "1"))
+}
+
+fn trim_footprints() {
+    if !cache_footprints() { return; }
+    let retired = FOOTPRINT_CACHE.lock().unwrap_or_else(|e| e.into_inner()).detach();
+    let had_entries = !retired.is_empty();
+    drop(retired);
+    if had_entries { crate::residency::note_host_commit_changed(); }
+}
+
+fn footprint_plan(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<ReadbackPlan> {
+    let mips = u32::from(desc.MipLevels.max(1));
+    let count = mips.checked_mul(u32::from(desc.DepthOrArraySize.max(1)))?;
+    // Preserve the ordinary path's subresource selection; only cache
+    // exact single-sample 2D descriptions in this initial adaptation.
+    let enabled = cache_footprints();
+    if enabled && idle_blocked() { trim_footprints(); }
+    let cache = enabled && !idle_blocked()
+        && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.SampleDesc.Count == 1 && desc.MipLevels != 0 && desc.DepthOrArraySize != 0
+        && count as usize <= FOOTPRINT_CACHE_SUBRESOURCES;
+    let identity = device.as_raw() as usize;
+    let key = FootprintKey::of(desc);
+    if cache {
+        let found = FOOTPRINT_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+            .get(identity, key).map(|(_, plan)| plan.clone());
+        if let Some(found) = found { return Some(ReadbackPlan::Shared(found)); }
+    }
+    let n = count as usize;
+    let mut footprints = Vec::new();
+    let mut rows = Vec::new();
+    footprints.try_reserve_exact(n).ok()?;
+    rows.try_reserve_exact(n).ok()?;
+    footprints.resize(n, D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default());
+    rows.resize(n, 0u32);
+    let mut total = 0u64;
+    // SAFETY: both output arrays hold exactly count elements.
+    unsafe { device.GetCopyableFootprints(desc, 0, count, 0,
+        Some(footprints.as_mut_ptr()), Some(rows.as_mut_ptr()), None, Some(&mut total)) };
+    if total == u64::MAX { return None; }
+    // Include the last row's padding, as the original tiler requires.
+    for (footprint, &rows) in footprints.iter().zip(&rows) {
+        let f = footprint.Footprint;
+        if f.RowPitch == 0 || rows == 0 || f.Depth == 0 { return None; }
+        let pitched = u64::from(f.RowPitch).checked_mul(u64::from(rows))?
+            .checked_mul(u64::from(f.Depth))?;
+        total = total.max(footprint.Offset.checked_add(pitched)?);
+    }
+    let plan = FootprintPlan { footprints, rows, mips, width: total.max(1) };
+    if !cache || idle_blocked() { return Some(ReadbackPlan::Owned(plan)); }
+    let built = Arc::new(plan);
+    let (selected, retired) = {
+        let mut retained = FOOTPRINT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, found)) = retained.get(identity, key) {
+            (found.clone(), None)
+        } else if idle_blocked() {
+            (built.clone(), None)
+        } else {
+            let retired = retained.insert(identity, key, (device.clone(), built.clone()),
+                FOOTPRINT_CACHE_ENTRIES);
+            (built.clone(), retired)
+        }
+    };
+    drop(retired);
+    Some(ReadbackPlan::Shared(selected))
 }
 
 // Adapt Hydra's bounded idle readback reuse, but do not recycle on Drop:
@@ -221,6 +363,7 @@ fn idle_cap() -> u64 {
 }
 
 pub(crate) fn trim_idle_readbacks() -> u64 {
+    trim_footprints();
     if !reuse_readbacks() { return 0; }
     let (retired, charge) = IDLE_READBACKS.lock().unwrap_or_else(|e| e.into_inner()).detach();
     drop(retired);
@@ -285,37 +428,10 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     let texture = &target.copy.texture;
     // SAFETY: a live texture kept through the command list's state tracking.
     let desc = unsafe { texture.GetDesc() };
-    let mips = u32::from(desc.MipLevels.max(1));
-    let subresources = mips * u32::from(desc.DepthOrArraySize.max(1));
-    let n = subresources as usize;
-    let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];
-    let mut rows = vec![0u32; n];
-    let mut total = 0u64;
-    // SAFETY: out arrays of `n` entries.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            &desc,
-            0,
-            subresources,
-            0,
-            Some(footprints.as_mut_ptr()),
-            Some(rows.as_mut_ptr()),
-            None,
-            Some(&mut total),
-        )
-    };
-    // The last footprint's advertised extent can omit row-end padding.
-    // The tiler reads a pitched slice, so the mapped buffer must include it.
-    for (footprint, &rows) in footprints.iter().zip(&rows) {
-        let format = footprint.Footprint;
-        let pitched = u64::from(format.RowPitch)
-            .checked_mul(u64::from(rows))?
-            .checked_mul(u64::from(format.Depth))?;
-        total = total.max(footprint.Offset.checked_add(pitched)?);
-    }
-    let width = total.max(1);
+    let plan = footprint_plan(&host.device, &desc)?;
+    let width = plan.width;
     let buffer = take_readback(host, width)?;
-    for (i, footprint) in footprints.iter().enumerate() {
+    for (i, footprint) in plan.footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(&buffer) },
@@ -331,7 +447,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, device: reuse_readbacks().then(|| host.device.clone()), width, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back { buffer, device: reuse_readbacks().then(|| host.device.clone()), width, plan, layout: target.layout, ticket: target.ticket })
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
@@ -387,7 +503,7 @@ fn land_into(back: &Back, tiled: &mut [u8]) -> bool {
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     if !back.ticket.valid.load(Ordering::Acquire) { return false; }
     let (at, end) = back.range();
-    if tiled.len() != end - at || back.mips == 0 || back.footprints.len() != back.rows.len() {
+    if tiled.len() != end - at || back.plan.mips == 0 || back.plan.footprints.len() != back.plan.rows.len() {
         return false;
     }
     // Keep title bytes the subresources do not cover.
@@ -396,7 +512,7 @@ fn land_into(back: &Back, tiled: &mut [u8]) -> bool {
     }
     let Ok(capacity) = usize::try_from(unsafe { back.buffer.GetDesc() }.Width) else { return false; };
     // Validate all mapped extents before exposing any linear pointer.
-    if back.footprints.iter().zip(&back.rows).any(|(footprint, &rows)| {
+    if back.plan.footprints.iter().zip(&back.plan.rows).any(|(footprint, &rows)| {
         let f = footprint.Footprint;
         footprint_bytes(footprint.Offset, f.RowPitch as usize, rows as usize, f.Depth as usize,
             capacity).is_none()
@@ -412,8 +528,8 @@ fn land_into(back: &Back, tiled: &mut [u8]) -> bool {
     if mapped.data.is_null() || mapped.data.addr().checked_add(mapped.capacity).is_none() {
         return false;
     }
-    for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
-        let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
+    for (i, (footprint, &rows)) in back.plan.footprints.iter().zip(&back.plan.rows).enumerate() {
+        let (mip, slice) = (i as u32 % back.plan.mips, i as u32 / back.plan.mips);
         let f = footprint.Footprint;
         let pitch = f.RowPitch as usize;
         let Some((range, slice_pitch)) = footprint_bytes(footprint.Offset, pitch,
@@ -435,6 +551,52 @@ fn land_into(back: &Back, tiled: &mut [u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_b170_readback_footprint_cache_exact_keys_and_live_plan_retention() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let base = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0, Width: 256, Height: 256, DepthOrArraySize: 1,
+            MipLevels: 1, Format: DXGI_FORMAT_R32_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        };
+        let key = FootprintKey::of(&base);
+        for changed in [
+            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..base },
+            D3D12_RESOURCE_DESC { Alignment: 65536, ..base },
+            D3D12_RESOURCE_DESC { Width: 257, ..base },
+            D3D12_RESOURCE_DESC { Height: 257, ..base },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..base },
+            D3D12_RESOURCE_DESC { MipLevels: 2, ..base },
+            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R32_UINT, ..base },
+            D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 2, Quality: 0 }, ..base },
+            D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 1 }, ..base },
+            D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..base },
+            D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..base },
+        ] { assert_ne!(FootprintKey::of(&changed), key); }
+        let mut cache = FootprintCache::new();
+        let plan = Arc::new(FootprintPlan { footprints: Vec::new(), rows: Vec::new(),
+            mips: 1, width: 65536 });
+        assert!(cache.insert(1, key, plan.clone(), 2).is_none());
+        let in_flight = cache.get(1, key).unwrap().clone();
+        assert!(Arc::ptr_eq(&plan, &in_flight));
+        assert!(cache.get(2, key).is_none());
+        let other = Arc::new(FootprintPlan { footprints: Vec::new(), rows: Vec::new(),
+            mips: 1, width: 131072 });
+        assert!(cache.insert(1, key, other.clone(), 2).is_some());
+        assert_eq!(cache.get(1, key).unwrap().width, 65536);
+        assert!(cache.insert(2, key, other.clone(), 2).is_none());
+        assert!(cache.insert(3, key, other.clone(), 2).is_some());
+        assert!(cache.get(1, key).is_none());
+        assert_eq!(cache.entries.len(), 2);
+        drop(cache.detach());
+        assert!(cache.entries.is_empty());
+        assert_eq!(in_flight.width, 65536);
+        assert!(cache.insert(1, key, plan, 0).is_some());
+    }
 
     #[test]
     fn cpu_b168_readback_reuse_exact_device_width_and_bounded_idle_charge() {

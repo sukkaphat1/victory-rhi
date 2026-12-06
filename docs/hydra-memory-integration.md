@@ -899,3 +899,34 @@ a preceding observation exists; it reports allocation/hit counts as
 counts, not traffic bytes. A configured switch without observed hits is
 not evidence that reuse occurred. Idle charge is not summed with DXGI or
 process commitment.
+
+### B170: bounded immutable readback footprint sharing
+
+Reviewed the actual public Hydra `texback.rs` `FootprintKey`,
+`Footprints`, `footprints_cache` and `footprints_of` at
+`60d36c72792e60643b6905947444af4ea98c0c58` (GPL-3.0-or-later;
+repository LICENSE GPLv3). Its reusable native copy metadata avoids
+repeating GetCopyableFootprints and duplicate per-recording arrays.
+Adapt that idea through `VICTORY_HYDRA_READBACK_FOOTPRINTS=1` (off by
+default), retaining the complete native description and exact device
+identity, including a strong device reference while cached. The cache
+admits only single-sample 2D descriptions with explicit positive
+mip/array counts and no more than 256 subresources. It retains at most
+64 plans, uses bounded FIFO replacement, and releases cache owners
+outside its mutex. An in-flight recording's immutable Arc keeps its
+own exact plan even after eviction. Ordinary uncached descriptions
+retain their owned vectors and existing subresource selection.
+
+The actual recording path uses the plan's native offsets, pitches,
+rows and checked padded allocation size; it refuses invalid sentinel
+or zero-pitch results. No new GPU allocations or changes to title
+texture addresses, source retention, writeback order, or existing
+readback buffer recycling. Pressure and required recovery detach
+cache references using the existing readback trim path, including
+when buffer pooling is disabled; metadata retention is not counted
+as recovered GPU bytes. Do not port Hydra's split-lock full-buffer
+writeback: padding must still be preserved without a stale allocation.
+CPU regression checks all descriptor fields, device separation,
+bounded retention, duplicate keys, and live plan ownership across
+eviction and trim. Native cache-hit frequency and measured performance
+remain unverified.
