@@ -1911,7 +1911,8 @@ extern "system" fn copy_buffer_region(
     {
         if list.place_native_copy(dst, to as usize, src, from as usize, len as usize) {
             with_state_on(Some(list), this, |_, state| state.copied());
-        } else if len != 0 && (crate::resource::ordered_shared_buffer(dst) || crate::resource::ordered_shared_buffer(src)) {
+        } else if len != 0 && (crate::resource::ordered_shared_buffer(dst) || crate::resource::ordered_shared_buffer(src)
+            || list.native_copy_requires_order(to as usize, from as usize, len as usize)) {
             crate::host::fail(format_args!("unsupported native CopyBufferRegion; CPU fallback would change command order"));
         } else {
             buffer_copy(this, list, to, from, len as usize);
@@ -2010,7 +2011,8 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             let len = a.min(b) as usize;
             if list.place_native_copy(dst, to as usize, src, from as usize, len) {
                 with_state_on(Some(list), this, |_, state| state.copied());
-            } else if len != 0 && (crate::resource::ordered_shared_buffer(dst) || crate::resource::ordered_shared_buffer(src)) {
+            } else if len != 0 && (crate::resource::ordered_shared_buffer(dst) || crate::resource::ordered_shared_buffer(src)
+                || list.native_copy_requires_order(to as usize, from as usize, len)) {
                 crate::host::fail(format_args!("unsupported native CopyResource; CPU fallback would change command order"));
             } else {
                 buffer_copy(this, list, to, from, len);
@@ -2770,7 +2772,8 @@ extern "system" fn clear_dsv(
 }
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
-/// are title memory, copied at submission like buffer copies (if mapped).
+/// are title memory. Native dependencies require two exact live endpoints
+/// and a GPU-ordered copy; other ranges retain the mapped CPU fallback.
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     #[cfg(windows)]
     if let Some(list) = host_list(this)
@@ -2778,6 +2781,14 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && src != 0
     {
         let len = len as usize;
+        match list.place_raw_native_copy(dst as usize, src as usize, len) {
+            Some(true) => {
+                with_state_on(Some(list), this, |_, state| state.copied());
+                return;
+            }
+            Some(false) => crate::host::fail(format_args!("unsupported native CopyMemoryToMemoryX; raw CPU fallback would change command order")),
+            None => {}
+        }
         if list.place_copy(dst as usize, src as usize, len) {
             with_state(this, |_, state| state.copied());
             return;

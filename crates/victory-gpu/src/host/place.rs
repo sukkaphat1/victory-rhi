@@ -452,6 +452,52 @@ impl HostList {
         true
     }
 
+    /// Address-only copies have no Resource arguments. Resolve both exact
+    /// live owners under the buffer registry before using the same ordered
+    /// copy implementation as CopyBufferRegion. The temporary pins bridge
+    /// resolution to the recording's own retained endpoint references.
+    /// None means unrelated; Some(false) is an ordered copy that cannot
+    /// be supported. Never retry classification after a failed pin.
+    pub(crate) fn place_raw_native_copy(&self, dst: usize, src: usize, len: usize) -> Option<bool> {
+        if !self.native_copy_requires_order(dst, src, len) { return None; }
+        let Some((destination, source)) = pin_raw_copy_owners(dst, src, len) else { return Some(false); };
+        Some(self.place_native_copy(destination.0 as crate::object::This, dst,
+            source.0 as crate::object::This, src, len))
+    }
+
+    /// CPU fallback cannot read a prior GPU producer, nor overwrite an
+    /// earlier GPU input. Physical aliases are checked alongside virtual
+    /// addresses. Also refuse fallback for native-owned or retained
+    /// canonical bytes even before their first access in this recording.
+    pub(crate) fn native_copy_requires_order(&self, dst: usize, src: usize, len: usize) -> bool {
+        if len == 0 || !crate::resource::native_title_used() && !crate::port::ordering_used() {
+            return false;
+        }
+        for at in [src, dst] {
+            if at.checked_add(len).is_none()
+                || !matches!(crate::resource::native_title_lease(at as u64, len as u64),
+                    crate::resource::NativeRange::Unknown)
+                || crate::port::canonical_conflict(at, len)
+                || self.native_gpu_dependent(at as u64, len as u64)
+            {
+                return true;
+            }
+        }
+        let deferred = self.deferred();
+        let section_reads = deferred.copies.iter().filter_map(|step| match step {
+            Step::Refresh(shadow, at, len) if shadow.ordered_section() && *len != 0 =>
+                Some(shadow.section_bytes(*at, *len)),
+            _ => None,
+        });
+        crate::inplace::section_write_conflict(section_reads, dst, len)
+            || super::native_order::dependent_range(dst, len,
+                deferred.native_mixed_reads.iter().map(|&(_, at, len)| (at, len))
+                    .chain(deferred.copies.iter().filter_map(|step| match step {
+                        Step::Refresh(shadow, at, len) if shadow.ordered_shared() => Some((*at, *len)),
+                        _ => None,
+                    })))
+    }
+
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
     /// the list (see the file). `false` if it is to be done at submission.
     pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> bool {
@@ -933,6 +979,15 @@ impl HostList {
     }
 }
 
+fn pin_raw_copy_owners(dst: usize, src: usize, len: usize) -> Option<(ConstantOwner, ConstantOwner)> {
+    if len == 0 || dst == 0 || src == 0 || dst.checked_add(len).is_none() || src.checked_add(len).is_none() {
+        return None;
+    }
+    let source = ConstantOwner(crate::shadow::pin_buffer(src as u64, Some(len as u64))?.resource);
+    let destination = ConstantOwner(crate::shadow::pin_buffer(dst as u64, Some(len as u64))?.resource);
+    Some((destination, source))
+}
+
 /// Coalesce only physically adjacent emitted rows. This avoids exhausting
 /// the bounded union of producer extents for a tightly packed readback;
 /// padding, skipped columns/rows and slice gaps are never certified.
@@ -1348,6 +1403,30 @@ mod tests {
             assert_eq!(bytes, expected);
         }
     }
+    #[test]
+    fn cpu_b182_raw_copy_pins_both_exact_owners_and_releases_on_refusal() {
+        use super::pin_raw_copy_owners;
+        let source = crate::resource::test_buffer(256);
+        let destination = crate::resource::test_buffer(256);
+        let src = crate::resource::buffer_bytes(source).unwrap().0 as usize;
+        let dst = crate::resource::buffer_bytes(destination).unwrap().0 as usize;
+        assert!(pin_raw_copy_owners(dst + 240, src, 32).is_none());
+        assert!(pin_raw_copy_owners(dst, src + 240, 32).is_none());
+        assert!(pin_raw_copy_owners(dst, src, 0).is_none());
+        assert!(pin_raw_copy_owners(usize::MAX, src, 2).is_none());
+        // No speculative pin remains after either endpoint was refused.
+        let (to, from) = pin_raw_copy_owners(dst + 16, src + 8, 32).unwrap();
+        assert_eq!(to.0, destination as usize);
+        assert_eq!(from.0, source as usize);
+        let (same_to, same_from) = pin_raw_copy_owners(src + 16, src + 8, 32).unwrap();
+        assert_eq!(same_to.0, same_from.0);
+        drop((same_to, same_from));
+        assert_eq!(crate::resource::resource_release(source), 1);
+        assert_eq!(crate::resource::resource_release(destination), 1);
+        drop((to, from));
+        assert!(pin_raw_copy_owners(dst, src, 32).is_none());
+    }
+
     #[test]
     fn native_table_constant_owner_holds_exact_title_allocation() {
         let resource = crate::resource::test_buffer(256);
