@@ -106,6 +106,13 @@ struct InitialCharge(u64, &'static AtomicU64);
 impl Drop for InitialCharge {
     fn drop(&mut self) { self.1.fetch_sub(self.0, AcqRel); }
 }
+impl InitialCharge {
+    // Split an already charged allocation without charging either part twice.
+    fn split(&mut self, bytes: u64) -> Self {
+        self.0 = self.0.checked_sub(bytes).expect("exact source charge");
+        Self(bytes, self.1)
+    }
+}
 
 // Reserve the failure-retention slot before issuing any native work.
 // A failed signal must not need a new host allocation to keep its owners.
@@ -1468,10 +1475,22 @@ fn collect_initial_quarantine() {
         pending.landed::<8>(InitialFlight::retirement_seen)
     };
     drop(complete);
-    let restored = {
+    let (sources, restored) = {
         let mut pending = RESTORE_QUARANTINE.lock().unwrap_or_else(|e| e.into_inner());
-        pending.landed::<8>(RestoreFlight::retirement_seen)
+        let mut sources: [Option<RestoreUploadSource>; 8] = std::array::from_fn(|_| None);
+        let mut at = 0;
+        for flight in &mut pending.pending {
+            if let Some(source) = flight.take_landed_source() {
+                sources[at] = Some(source);
+                at += 1;
+                if at == sources.len() { break; }
+            }
+        }
+        (sources, pending.landed::<8>(RestoreFlight::retirement_seen))
     };
+    // Returning pool slices and dropping native allocations can acquire
+    // other locks; never do either under the quarantine lock.
+    drop(sources);
     for mut flight in restored.into_iter().flatten() {
         // The GPU copy physically landed even if its worker timed out.
         // Preserve the exact copied-byte proof, not a claim that the
@@ -1501,9 +1520,14 @@ struct RestoreCopyHandoff {
 pub(crate) struct RestoreQueueReceipt {
     device: ID3D12Device,
     mapping_queue: ID3D12CommandQueue,
+    destination: ID3D12Resource,
+    before: u32,
+    coverage: u32,
+    copied: u32,
     command: ClosedTransferList,
     handoff: Option<RestoreCopyHandoff>,
     final_fence: ID3D12Fence,
+    copy_signalled: AtomicBool,
     phase: RestoreIssuePhase,
 }
 
@@ -1603,9 +1627,77 @@ fn restore_copy_completion(prepared: u64, copied: u64, restored: u64) -> u64 {
     if prepared == 1 && copied == 1 && restored == 1 { 1 } else { 0 }
 }
 
+fn restore_transfer_matches(expected: (usize, u32, u32, u32),
+    actual: (usize, u32, u32, u32)) -> bool {
+    let (native, before, coverage, copied) = expected;
+    expected == actual && native != 0 && before != 0
+        && before & !coverage == 0 && copied != 0 && copied & !coverage == 0
+        && (before == coverage || copied == coverage)
+}
+
+// The source is consumed only by COPY. Its successful signal and both
+// predecessor/COPY fences suffice to recycle it even if the final DIRECT
+// state transition is delayed or its Signal failed. Device removal or
+// impossible fence values are never evidence of completion.
+fn restore_source_landed(signalled: bool, prepared: u64, copied: u64, final_seen: u64) -> bool {
+    signalled && prepared == 1 && copied == 1 && final_seen <= 1
+}
+
+#[test]
+fn cpu_b176_restore_receipt_binds_native_mapping_and_copy() {
+    let remap = (17, 0b1000, 0b1100, 0b1100);
+    assert!(restore_transfer_matches(remap, remap));
+    for other in [(18, 0b1000, 0b1100, 0b1100),
+        (17, 0b0100, 0b1100, 0b1100), (17, 0b1000, 0b1110, 0b1110),
+        (17, 0b1000, 0b1100, 0b0100)] {
+        assert!(!restore_transfer_matches(remap, other));
+    }
+    let refresh = (17, 0b1100, 0b1100, 0b0100);
+    assert!(restore_transfer_matches(refresh, refresh));
+    for invalid in [(0, 8, 12, 12), (17, 0, 12, 12), (17, 8, 4, 4),
+        (17, 8, 12, 4), (17, 8, 8, 0), (17, 8, 8, 12)] {
+        assert!(!restore_transfer_matches(invalid, invalid));
+    }
+}
+
+#[test]
+fn cpu_b176_restore_copy_source_can_retire_independently() {
+    static LEDGER: AtomicU64 = AtomicU64::new(0);
+    for signalled in [false, true] {
+        for prepared in [0, 1, 2, u64::MAX] {
+            for copied in [0, 1, 2, u64::MAX] {
+                for restored in [0, 1, 2, u64::MAX] {
+                    assert_eq!(restore_source_landed(signalled, prepared, copied, restored),
+                        signalled && prepared == 1 && copied == 1 && restored <= 1);
+                }
+            }
+        }
+    }
+    assert!(charge_bytes(&LEDGER, 96, 96));
+    let mut mapping = InitialCharge(96, &LEDGER);
+    let mut source = Some(mapping.split(32));
+    assert_eq!(LEDGER.load(Acquire), 96);
+    // COPY has not landed: both ownership charges remain.
+    drop(source.take_if(|_| restore_source_landed(true, 1, 0, 0)));
+    assert_eq!(LEDGER.load(Acquire), 96);
+    // COPY landed, but final restore has not: only the exact upload
+    // charge may be released; full-chain retirement must still refuse.
+    assert!(!restored_contents_complete(true, restore_copy_completion(1, 1, 0), false));
+    drop(source.take_if(|_| restore_source_landed(true, 1, 1, 0)));
+    assert_eq!(LEDGER.load(Acquire), 64);
+    assert!(source.take_if(|_| restore_source_landed(true, 1, 1, 1)).is_none());
+    drop(mapping);
+    assert_eq!(LEDGER.load(Acquire), 0);
+}
+
 impl RestoreQueueReceipt {
     pub(crate) fn device(&self) -> &ID3D12Device { &self.device }
     pub(crate) fn mapping_queue(&self) -> &ID3D12CommandQueue { &self.mapping_queue }
+    pub(crate) fn destination(&self) -> &ID3D12Resource { &self.destination }
+    pub(crate) fn matches_transfer(&self, native: usize, before: u32, coverage: u32, copied: u32) -> bool {
+        restore_transfer_matches((self.destination.as_raw() as usize, self.before, self.coverage, self.copied),
+            (native, before, coverage, copied))
+    }
     pub(crate) fn begin_mapping(&self) -> bool { self.phase.begin_mapping() }
     pub(crate) fn mark_mapped(&self) -> bool { self.phase.mapped() }
 
@@ -1625,7 +1717,10 @@ impl RestoreQueueReceipt {
                         RestoreCopyStep::SignalPrepared => target.Signal(&handoff.prepared, 1)?,
                         RestoreCopyStep::WaitPrepared => target.Wait(&handoff.prepared, 1)?,
                         RestoreCopyStep::Copy => target.ExecuteCommandLists(&[Some(self.command.list.clone())]),
-                        RestoreCopyStep::SignalCopied => target.Signal(&handoff.copied, 1)?,
+                        RestoreCopyStep::SignalCopied => {
+                            target.Signal(&handoff.copied, 1)?;
+                            self.copy_signalled.store(true, Release);
+                        }
                         RestoreCopyStep::WaitCopied => target.Wait(&handoff.copied, 1)?,
                         RestoreCopyStep::RestoreState => target.ExecuteCommandLists(&[Some(handoff.restore.list.clone())]),
                         RestoreCopyStep::SignalComplete => target.Signal(&self.final_fence, 1)?,
@@ -1652,6 +1747,14 @@ impl RestoreQueueReceipt {
 
     fn retirement_seen(&self) -> u64 {
         private_retirement_seen(self.signalled(), self.completion_seen())
+    }
+
+    fn source_landed(&self) -> bool {
+        let Some(handoff) = &self.handoff else { return false; };
+        restore_source_landed(self.copy_signalled.load(Acquire),
+            unsafe { handoff.prepared.GetCompletedValue() },
+            unsafe { handoff.copied.GetCompletedValue() },
+            unsafe { self.final_fence.GetCompletedValue() })
     }
 
     pub(crate) fn completed_fence(&self) -> Option<&ID3D12Fence> {
@@ -1774,15 +1877,19 @@ struct RestoreFlight {
     copied: u32,
     resource: usize,
     _charge: InitialCharge,
-    _source: ID3D12Resource,
     // An independent private queue may outlive ordinary submission
-    // retirement. Keep the exact pool slice until its own fence lands,
-    // including uncertain transfers held by quarantine.
-    _source_piece: Option<crate::pool::StagingPiece>,
+    // retirement. Keep the exact pool slice until its own COPY fence lands.
+    source: Option<RestoreUploadSource>,
     quarantine: Option<QuarantineSlot<RestoreFlight>>,
     receipt: Arc<RestoreQueueReceipt>,
     restored_state: u32,
     began: std::time::Instant,
+}
+
+struct RestoreUploadSource {
+    _resource: ID3D12Resource,
+    _piece: Option<crate::pool::StagingPiece>,
+    _charge: InitialCharge,
 }
 
 // SAFETY: exact immutable source, destination, queue and mapping exclusion
@@ -1796,6 +1903,10 @@ impl RestoreFlight {
 
     fn retirement_seen(&self) -> u64 {
         self.receipt.retirement_seen()
+    }
+
+    fn take_landed_source(&mut self) -> Option<RestoreUploadSource> {
+        self.source.take_if(|_| self.receipt.source_landed())
     }
 
     fn record_completed_contents(&mut self, seen: u64) -> bool {
@@ -1825,6 +1936,7 @@ impl RestoreFlight {
             let failed = !self.receipt.signalled() || seen == u64::MAX;
             if failed { INITIAL_DISABLED.store(true, Release); }
             self.permit.quarantine_transfer(failed);
+            drop(self.take_landed_source());
             self.quarantine.take().expect("preissued quarantine slot").park(self);
             return None;
         }
@@ -2358,7 +2470,7 @@ impl InPlaceRestore {
             // can use the newly validated proof immediately.
             return None;
         }
-        let ((source_piece, source, source_base), plan, charge) = (source?, plan?, charge?);
+        let ((source_piece, source, source_base), plan, mut charge) = (source?, plan?, charge?);
         struct Queue(Mutex<ID3D12CommandQueue>);
         unsafe impl Send for Queue {}
         unsafe impl Sync for Queue {}
@@ -2450,7 +2562,8 @@ impl InPlaceRestore {
         }
         let receipt = Arc::new(RestoreQueueReceipt {
             device: host.device.clone(), mapping_queue: queue.clone(), command, handoff,
-            final_fence, phase: RestoreIssuePhase::new(),
+            destination: copy.texture.clone(), before: permit.before(), coverage: permit.coverage(), copied,
+            final_fence, copy_signalled: AtomicBool::new(false), phase: RestoreIssuePhase::new(),
         });
         let quarantine = QuarantineSlot::reserve(&RESTORE_QUARANTINE)?;
         if INITIAL_DISABLED.load(Acquire)
@@ -2462,7 +2575,7 @@ impl InPlaceRestore {
             return None;
         }
         use crate::tiles::RequiredMapping;
-        match permit.map(&receipt, &copy.texture, allocation_refused, recovery) {
+        match permit.map(&receipt, &proof, allocation_refused, recovery) {
             RequiredMapping::Ready { mapped, changed }
                 if mapped == permit.coverage() && changed == permit.changes_mapping() => {}
             RequiredMapping::Refused => return None,
@@ -2472,8 +2585,9 @@ impl InPlaceRestore {
                 return None;
             }
         }
+        let source = RestoreUploadSource { _resource: source, _piece: source_piece, _charge: charge.split(plan.bytes) };
         let flight = RestoreFlight { copy, permit, plan, proof: Some(proof), copied, resource: resource as usize,
-            _charge: charge, _source: source, _source_piece: source_piece, quarantine: Some(quarantine),
+            _charge: charge, source: Some(source), quarantine: Some(quarantine),
             receipt, restored_state: state.0 as u32, began: std::time::Instant::now() };
         if !flight.receipt.issue(&queue) {
             INITIAL_DISABLED.store(true, Release);

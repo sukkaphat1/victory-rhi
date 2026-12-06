@@ -2689,6 +2689,7 @@ fn restore_pins_allowed(submission: bool, before: u32, coverage: u32, pinned: u3
 }
 
 impl RestorePermit {
+    pub(crate) fn before(&self) -> u32 { self.before }
     pub(crate) fn coverage(&self) -> u32 { self.coverage }
     pub(crate) fn extra_bytes(&self) -> u64 { self.extra_bytes }
     pub(crate) fn changes_mapping(&self) -> bool { self.before != self.coverage }
@@ -2808,8 +2809,10 @@ impl RestorePermit {
     }
 
     pub(crate) fn map(&mut self, receipt: &Arc<crate::texture::ahead::RestoreQueueReceipt>,
-        texture: &ID3D12Resource, allocation_refused: &mut bool,
+        proof: &RestoreSourceProof, allocation_refused: &mut bool,
         recovery: Option<&RecoveryCapacity>) -> RequiredMapping {
+        let texture = receipt.destination();
+        let Some(copied) = self.copy_mask_for(proof) else { return RequiredMapping::Refused; };
         let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
         if recovery.is_some_and(|owner| !self.required
             || self.submission != (owner.lane == RecoveryLane::Settled)
@@ -2817,6 +2820,7 @@ impl RestorePermit {
             || self.mapped || !given.restoring || given.refreshing != 1 || !self.pins_allowed(given.pins.mask(), given.pending_pins.mask())
             || given.gpu_written || given.failed || given.reservation.active.is_some()
             || !self.owner.matches_native(texture)
+            || !receipt.matches_transfer(self.owner.native, self.before, self.coverage, copied)
             || self.owner.sampleable_locked(&given) != self.before
             || self.receipt.is_some() || !receipt.begin_mapping() {
             return RequiredMapping::Refused;
@@ -2843,7 +2847,8 @@ impl RestorePermit {
 
     pub(crate) fn finish(&self, proof: RestoreSourceProof, copied: u32,
         receipt: &Arc<crate::texture::ahead::RestoreQueueReceipt>) -> bool {
-        if !self.receipt.as_ref().is_some_and(|bound| Arc::ptr_eq(bound, receipt)) { return false; }
+        if !self.receipt.as_ref().is_some_and(|bound| Arc::ptr_eq(bound, receipt))
+            || !receipt.matches_transfer(self.owner.native, self.before, self.coverage, copied) { return false; }
         let Some(fence) = receipt.completed_fence() else { return false; };
         let after = 1;
         let mut given = self.owner.given.lock().unwrap_or_else(|e| e.into_inner());
