@@ -370,7 +370,10 @@ type View = (usize, usize, u64, u64);
 
 struct Views {
     views: BTreeMap<usize, View>,
-    section_generations: BTreeMap<usize, u64>,
+    // Generation and whether the allocation has an unambiguous current
+    // registration. Watcher aliases keep the original generation even
+    // when a duplicate registration invalidates native admission.
+    section_generations: BTreeMap<usize, (u64, bool)>,
     last_generation: u64,
     /// By section and byte offset of a 64 KiB page: the address of that
     /// page in every view that shows it. A write through one view of a
@@ -408,6 +411,11 @@ fn views() -> std::sync::RwLockReadGuard<'static, Views> {
 
 fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
     VIEWS.write().unwrap_or_else(|e| e.into_inner())
+}
+
+fn registered_generation(v: &Views, section: usize) -> Option<u64> {
+    let &(generation, known) = v.section_generations.get(&section)?;
+    (known && generation != 0).then_some(generation)
 }
 
 /// Test the currently registered CPU views of an extent against the
@@ -479,14 +487,18 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 pub fn title_memory_section_owned(section: usize, bytes: u64, committed: bool,
     charge: Option<std::sync::Arc<dyn Send + Sync>>) {
     let mut v = views_mut();
-    let duplicate = v.sections.iter().any(|s| s.0 == section);
-    v.sections.retain(|s| s.0 != section);
-    v.section_generations.remove(&section);
-    // An overlapping registration is not a proven handle reuse. Do not
-    // invent a disjoint allocation identity until closure and recreation.
-    if !duplicate && let Some(next) = v.last_generation.checked_add(1) {
+    if v.sections.iter().any(|s| s.0 == section) {
+        // An overlapping registration is not a proven handle reuse.
+        // Preserve the original watcher alias key, mapping and charge,
+        // but do not authorize a new native placement with this identity.
+        if let Some(entry) = v.section_generations.get_mut(&section) {
+            entry.1 = false;
+        }
+        return;
+    }
+    if let Some(next) = v.last_generation.checked_add(1) {
         v.last_generation = next;
-        v.section_generations.insert(section, next);
+        v.section_generations.insert(section, (next, true));
     }
     // A handle's number given out again: the view was of the section that
     // had it before (it stays mapped: someone may be writing through it).
@@ -506,7 +518,7 @@ pub(crate) fn section_commit_owner(section: usize) -> Option<std::sync::Arc<dyn 
 /// title mapping read guard while creating or reusing a native heap.
 pub(crate) fn section_capacity(section: SectionIdentity) -> Option<u64> {
     let v = views();
-    if v.section_generations.get(&section.handle) != Some(&section.generation) { return None; }
+    if registered_generation(&v, section.handle) != Some(section.generation) { return None; }
     v.sections.iter().find(|s| s.0 == section.handle).map(|s| s.1)
 }
 
@@ -520,7 +532,7 @@ pub(crate) fn map_native_section(section: SectionIdentity, offset: u64, bytes: u
     let Some(len) = usize::try_from(bytes).ok().filter(|&len| len != 0) else {
         return Err("invalid native section mapping length".to_owned());
     };
-    if v.section_generations.get(&section.handle) != Some(&section.generation)
+    if registered_generation(&v, section.handle) != Some(section.generation)
         || capacity.is_none_or(|capacity| offset.checked_add(bytes).is_none_or(|end| end > capacity)) {
         return Err("native section allocation changed".to_owned());
     }
@@ -558,7 +570,7 @@ pub fn title_memory_section_gone(section: usize) {
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
         let mut v = views_mut();
-        let generation = v.section_generations.get(&section).copied().unwrap_or(0);
+        let generation = v.section_generations.get(&section).map_or(0, |entry| entry.0);
         v.views.insert(at, (len, section, offset, generation));
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, generation, offset + (k * K64) as u64)).or_default();
@@ -653,7 +665,7 @@ pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(
         return Vec::new();
     }
     let v = views();
-    let generation = v.section_generations.get(&section).copied().unwrap_or(0);
+    let generation = v.section_generations.get(&section).map_or(0, |entry| entry.0);
     let end = offset.saturating_add(len as u64);
     let mut pages: Vec<usize> = Vec::new();
     let mut at = offset - offset % K64 as u64;
@@ -766,17 +778,21 @@ fn cover_in(views: &BTreeMap<usize, View>, at: usize, len: usize) -> Cover {
     let Some(end) = at.checked_add(len.max(1)) else {
         return Cover::Holes;
     };
-    let Some((&base, &(bytes, section, offset, generation))) = views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at) else {
+    let Some((&base, &(bytes, section, offset, generation))) = views.range(..=at).next_back() else {
         return Cover::None;
     };
-    let first = (section, offset + (at - base) as u64);
-    let (mut reached, mut one) = (base + bytes, true);
+    let Some(mut reached) = base.checked_add(bytes) else { return Cover::Holes; };
+    if reached <= at { return Cover::None; }
+    let Some(first_offset) = offset.checked_add((at - base) as u64) else { return Cover::Holes; };
+    let first = (section, first_offset);
+    let mut one = true;
     while reached < end {
         let Some(&(bytes, s, o, g)) = views.get(&reached) else {
             return Cover::Holes;
         };
-        one &= s == first.0 && g == generation && o == first.1 + (reached - at) as u64;
-        reached += bytes;
+        one &= s == first.0 && g == generation && Some(o) == first.1.checked_add((reached - at) as u64);
+        let Some(next) = reached.checked_add(bytes).filter(|&next| next > reached) else { return Cover::Holes; };
+        reached = next;
     }
     if one { Cover::Run(first.0, first.1) } else { Cover::Scattered }
 }
@@ -802,7 +818,7 @@ pub(crate) fn native_section_backing(at: usize, len: usize) -> Option<(usize, us
     // physical allocator registers the section's actual capacity when
     // creating it and removes it before closing its handle.
     let &(_, capacity, _) = v.sections.iter().find(|s| s.0 == section)?;
-    let generation = *v.section_generations.get(&section)?;
+    let generation = registered_generation(&v, section)?;
     if offset.checked_add(bytes as u64)? > capacity
         || !v.views.range(first..first.checked_add(bytes)?)
             .all(|(_, view)| view.3 == generation) { return None; }
@@ -814,12 +830,12 @@ pub(crate) fn native_section_backing(at: usize, len: usize) -> Option<(usize, us
 /// mapping after numeric handle reuse.
 fn current_view_run(v: &Views, at: usize, len: usize) -> Option<(usize, u64)> {
     let Cover::Run(section, offset) = cover_in(&v.views, at, len) else { return None; };
-    let generation = v.section_generations.get(&section)?;
+    let generation = registered_generation(v, section)?;
     let (&first, _) = v.views.range(..=at).next_back()?;
     let end = at.checked_add(len.max(1))?;
     let capacity = v.sections.iter().find(|s| s.0 == section)?.1;
     if offset.checked_add(len.max(1) as u64)? > capacity { return None; }
-    v.views.range(first..end).all(|(_, view)| view.3 == *generation)
+    v.views.range(first..end).all(|(_, view)| view.3 == generation)
         .then_some((section, offset))
 }
 
@@ -834,19 +850,19 @@ fn stretch_in(views: &BTreeMap<usize, View>, at: usize, len: usize) -> Option<(u
         s == section && g == generation && a as i128 - o as i128 == delta;
     let mut start = first;
     for (&a, &(n, s, o, g)) in views.range(..first).rev() {
-        if a + n != start || !follows(a, s, o, g) {
+        if a.checked_add(n) != Some(start) || !follows(a, s, o, g) {
             break;
         }
         start = a;
     }
-    let mut stop = first + n;
-    for (&a, &(n, s, o, g)) in views.range(first + 1..) {
+    let mut stop = first.checked_add(n)?;
+    for (&a, &(n, s, o, g)) in views.range(first.checked_add(1)?..) {
         if a != stop || !follows(a, s, o, g) {
             break;
         }
-        stop = a + n;
+        stop = a.checked_add(n)?;
     }
-    Some((start, stop - start, section, (start as i128 - delta) as u64))
+    Some((start, stop.checked_sub(start)?, section, u64::try_from(start as i128 - delta).ok()?))
 }
 
 /// Another address of the title memory `[at, at + len)`, if it is a view of
@@ -894,7 +910,7 @@ pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8])> {
         {
             let v = views();
             let (&base, &(bytes, section, offset, generation)) = v.views.range(..=page).next_back()?;
-            if v.section_generations.get(&section) != Some(&generation) { return None; }
+            if registered_generation(&v, section) != Some(generation) { return None; }
             let within = page.wrapping_sub(base);
             if within >= bytes || !within.is_multiple_of(K64) {
                 return None;
@@ -1697,8 +1713,16 @@ pub(crate) mod tests {
         title_memory_section(handle, 2 * K64 as u64, true);
         assert!(native_section_backing(next_at, 1).is_none());
         assert!(map_native_section(new, 0, K64 as u64).is_err());
+        // Refusing a native placement must not sever CPU watcher aliases
+        // if the duplicate registration actually named the same section.
+        let ambiguous_alias = next_at + 6 * K64;
+        title_memory_view(ambiguous_alias, K64, handle, 0);
+        assert_eq!(pages_of(next_at), vec![next_at, ambiguous_alias]);
+        assert!(native_section_backing(ambiguous_alias, 1).is_none());
+        assert!(section_cpu_conflict(&[new_bytes], ambiguous_alias, 1));
         views_gone(old_at, 2 * K64);
         views_gone(old_alias, K64);
+        views_gone(ambiguous_alias, K64);
         title_memory_section_gone(handle);
     }
 
