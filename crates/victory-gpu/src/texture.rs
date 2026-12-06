@@ -4621,12 +4621,12 @@ pub(crate) fn recoverable_sparse_mask(resource: This, copy: &crate::resource::Ho
     // immutable geometry from the completed private flight instead. This
     // also prevents the sparse check displacing the ordinary cache entry.
     let Some(staging) = &copy.sparse_source else { return 0; };
-    let Some(alias_epoch) = crate::resource::private_span_epoch(resource) else { return 0; };
+    let Some(alias_receipt) = crate::resource::private_span_receipt(resource) else { return 0; };
     if staging.serial != copy.serial || !staging.on_demand
         || staging.buffer.is_some() || !staging.initial_source_current(resource) { return 0; }
     staging.capture_initial(all, |_, hash| {
         (staging.initial_source_current(resource)
-            && crate::resource::private_span_epoch(resource) == Some(alias_epoch))
+            && crate::resource::private_span_current(resource, alias_receipt))
             .then(|| tiled.source_sampleable_mask(hash))
     }).unwrap_or(0)
 }
@@ -4640,7 +4640,7 @@ pub(crate) fn capture_eviction_source(resource: This, copy: &crate::resource::Ho
     use crate::tiles::EvictionCaptureScope;
     let tiled = copy.tiled.as_ref()?;
     let staging = copy.sparse_source.as_ref()?;
-    let alias_epoch = crate::resource::private_span_epoch(resource)?;
+    let alias_receipt = crate::resource::private_span_receipt(resource)?;
     if staging.serial != copy.serial || !staging.on_demand
         || staging.buffer.is_some() || !staging.initial_source_current(resource) {
         return None;
@@ -4657,7 +4657,7 @@ pub(crate) fn capture_eviction_source(resource: This, copy: &crate::resource::Ho
     }, || staging.capture_initial(tiled.every_level(), |read, digest|
         Some((digest, ahead::private_source_levels(&staging.layout, read)))))?;
     if !staging.initial_source_current(resource)
-        || crate::resource::private_span_epoch(resource) != Some(alias_epoch) { return None; }
+        || !crate::resource::private_span_current(resource, alias_receipt) { return None; }
     // A selected read cannot silently become a full proof if the
     // resident union or its historical level evidence changed.
     if matches!(scope, EvictionCaptureScope::Selected(_))

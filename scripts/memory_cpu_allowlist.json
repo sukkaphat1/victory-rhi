@@ -183,6 +183,8 @@
                       "resource::alias_ownership::cpu_b174_alias_index_rejects_unknown_duplicate_and_containing_spans",
                       "resource::alias_ownership::cpu_b174_alias_span_retained_through_native_owner_and_issue",
                       "resource::alias_ownership::cpu_b175_alias_native_notice_outlives_wrapper_and_never_locks_issue",
+                      "resource::alias_ownership::cpu_b177_range_receipts_refuse_transient_conflicts_and_overwritten_history",
+                      "resource::alias_ownership::cpu_b177_issue_admits_distinct_disjoint_receipts_but_refuses_wrong_owner",
                       "resource::cpu_b102_prediction_expires_individual_mips_and_never_promotes_speculation",
                       "resource::cpu_b81_sparse_candidate_requires_both_generations_and_quiescence",
                       "resource::cpu_b82_pressure_demotion_preserves_exact_ordinary_owner_and_claim",

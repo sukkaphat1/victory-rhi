@@ -715,3 +715,23 @@ while retaining the destination, mapping permit and final transition
 contract. Live pending ordinary flights still retain their upload.
 No shared-source admission, arbitrary CPU-store exclusion, hard gate
 change or measured memory saving is claimed.
+
+B177 replaces the global alias epoch equality requirement with exact
+owner receipts and a bounded 1024-entry mutation history. The initial
+receipt still requires positive exclusion of every live overlapping
+or unknown virtual extent and, where specified, the exact native
+generation count. Subsequent checks accept only a complete history of
+disjoint mutations; an overlapping allocation that appeared and then
+vanished, an own native generation change, unknown extent, overwritten
+history, capacity refusal or epoch exhaustion invalidates the receipt.
+Retirement of a weak native token can only remove a conflict.
+Sparse initial capture, restore, eviction and selected-source checks
+retain their original owner receipt across the capture. Static reader
+groups may now have different alias history positions, but the final
+native issue takes one leaf index lock and validates every retained
+receipt before Execute/Signal. Mapping epoch and native identity
+checks remain unchanged. This avoids global false invalidation by
+unrelated address churn without accepting unproved physical aliases.
+CPU regressions cover disjoint/overlapping temporary allocations,
+unknown extents, exact history capacity, native generation changes,
+wrong owners and combined distinct receipts. No gate is opened.

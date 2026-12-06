@@ -499,14 +499,14 @@ pub(crate) fn private_range_current(resource: This, copy: &HostTexture, requeste
     let tiled = copy.tiled.as_ref()?;
     if !tiled.has_private_level_proof() { return None; }
     let Some(staging) = &copy.sparse_source else { return Some(false); };
-    let Some(alias_epoch) = crate::resource::private_span_epoch(resource) else { return Some(false); };
+    let Some(alias_receipt) = crate::resource::private_span_receipt(resource) else { return Some(false); };
     if staging.serial != copy.serial || !staging.on_demand || staging.buffer.is_some()
         || !staging.initial_source_current(resource) || staging.read as u64 > INITIAL_LIMIT {
         return Some(false);
     }
     let levels = capture_private_range(staging, requested);
     Some(levels.is_some_and(|levels| staging.initial_source_current(resource)
-        && crate::resource::private_span_epoch(resource) == Some(alias_epoch)
+        && crate::resource::private_span_current(resource, alias_receipt)
         && tiled.private_level_current(requested, &levels)))
 }
 
@@ -628,14 +628,14 @@ pub(crate) fn pending_selected_source_committed(resource: This, copy: &HostTextu
         return false;
     }
     let judgement = staging.judgement();
-    let alias_epoch = crate::resource::private_span_epoch(resource);
+    let alias_receipt = crate::resource::private_span_receipt(resource);
     let committed = staging.private_capture(judgement, |source| {
         selected_source_committed(&staging.layout, coverage, judgement,
             staging.memory as usize, staging.read,
             |address, bytes| source.committed(address, bytes)).then_some(())
     }).is_some();
-    committed && staging.initial_source_current(resource) && alias_epoch.is_some()
-        && crate::resource::private_span_epoch(resource) == alias_epoch
+    committed && staging.initial_source_current(resource) && alias_receipt.is_some()
+        && alias_receipt.is_some_and(|receipt| crate::resource::private_span_current(resource, receipt))
 }
 
 #[test]
@@ -1220,8 +1220,8 @@ impl InitialSparse {
         let ordinary = tiled.is_none();
         // Ordinary recovery must remain able to capture mapped/soft views.
         // Only private sparse work requires the independent alias proof.
-        let alias_epoch = if ordinary { None }
-            else { Some(crate::resource::private_span_epoch(resource)?) };
+        let alias_receipt = if ordinary { None }
+            else { Some(crate::resource::private_span_receipt(resource)?) };
         // Ordinary replacement uses independently committed textures.
         // Never expose pooled placed memory through this private queue.
         if ordinary && (origin.is_none() || !copy.ahead_committed || copy.pooled) { return None; }
@@ -1343,8 +1343,8 @@ impl InitialSparse {
         let quarantine = QuarantineSlot::reserve(&INITIAL_QUARANTINE)?;
         if INITIAL_DISABLED.load(Acquire) || !crate::tiles::private_candidate_room()
             || copy.state.load(Acquire) != 0 || copy.host_written.load(Acquire)
-            || alias_epoch.is_some_and(|epoch|
-                crate::resource::private_span_epoch(resource) != Some(epoch))
+            || alias_receipt.is_some_and(|epoch|
+                !crate::resource::private_span_current(resource, epoch))
             || !staging.initial_source_current(resource) { return None; }
         use crate::tiles::RequiredMapping;
         if let Some(tiled) = tiled { match tiled.map_initial_receipt(&receipt,
@@ -1411,14 +1411,14 @@ impl InitialSparse {
         if flight.origin != origin || flight.resource != resource as usize { return None; }
         let all = super::mip_mask(flight.staging.mips as usize)?;
         let ordinary = flight.copy.tiled.is_none();
-        let alias_epoch = if ordinary { None }
-            else { Some(crate::resource::private_span_epoch(resource)?) };
+        let alias_receipt = if ordinary { None }
+            else { Some(crate::resource::private_span_receipt(resource)?) };
         let same = flight.staging.initial_source_current(resource);
         let actual = flight.staging.capture_replacement(all, ordinary, |_, digest, raw| Some((digest, raw)));
         if !replacement_publication_eligible(flight.origin, origin, flight.resource, resource as usize,
             (flight.digest, flight.raw_digest), actual, same)
-            || alias_epoch.is_some_and(|epoch|
-                crate::resource::private_span_epoch(resource) != Some(epoch)) {
+            || alias_receipt.is_some_and(|epoch|
+                !crate::resource::private_span_current(resource, epoch)) {
             return None;
         }
         // Source capture can take time. Keep the flight in its owning
@@ -2396,7 +2396,7 @@ impl InPlaceRestore {
         settled: Option<&crate::host::SettledPrivateSubmission<'_>>) -> Option<Self> {
         let submission = permit.submission_refresh();
         let required = permit.required_restore();
-        let alias_epoch = crate::resource::private_span_epoch(resource)?;
+        let alias_receipt = crate::resource::private_span_receipt(resource)?;
         if INITIAL_DISABLED.load(Acquire)
             || (!required && !crate::tiles::private_candidate_room())
             || (required && !crate::resource::single_native_refresh_owner(resource, &copy))
@@ -2463,7 +2463,7 @@ impl InPlaceRestore {
                 && !copy.host_written.load(Acquire) && staging.initial_source_current(resource)
                 && staging.capture_initial(all, |_, digest| Some(digest)) == Some(digest)
                 && staging.initial_source_current(resource)
-                && crate::resource::private_span_epoch(resource) == Some(alias_epoch) {
+                && crate::resource::private_span_current(resource, alias_receipt) {
                 permit.finish_unchanged(digest, levels);
             }
             // No pending GPU operation. The following qualified read
@@ -2570,7 +2570,7 @@ impl InPlaceRestore {
             || (!required && !crate::tiles::private_candidate_room())
             || (required && !crate::resource::single_native_refresh_owner(resource, &copy))
             || copy.host_written.load(Acquire) || !staging.initial_source_current(resource)
-            || crate::resource::private_span_epoch(resource) != Some(alias_epoch)
+            || !crate::resource::private_span_current(resource, alias_receipt)
             || copy.state.load(Acquire) != state.0 as u32 {
             return None;
         }
@@ -2748,10 +2748,10 @@ impl InPlaceRestore {
     pub(crate) fn finish(mut self, resource: This) -> Option<u32> {
         if self.status() != InitialStatus::Complete { return None; }
         let flight = self.flight.as_ref()?;
-        let alias_epoch = (resource as usize == flight.resource)
-            .then(|| crate::resource::private_span_epoch(resource)).flatten();
+        let alias_receipt = (resource as usize == flight.resource)
+            .then(|| crate::resource::private_span_receipt(resource)).flatten();
         let current = resource as usize == flight.resource
-            && alias_epoch.is_some()
+            && alias_receipt.is_some()
             && flight.copy.sparse_source.as_ref().is_some_and(|staging| {
                 flight.copy.tiled.as_ref().is_some_and(|tiled| {
                     staging.serial == flight.copy.serial && staging.on_demand
@@ -2762,7 +2762,7 @@ impl InPlaceRestore {
                             |requested| capture_private_range(staging, requested),
                             || staging.capture_initial(tiled.every_level(), |_, digest| Some(digest))))
                         && staging.initial_source_current(resource)
-                        && crate::resource::private_span_epoch(resource) == alias_epoch
+                        && alias_receipt.is_some_and(|receipt| crate::resource::private_span_current(resource, receipt))
                 })
             });
         // Record what the completed GPU operation actually copied even

@@ -237,11 +237,11 @@ impl TextureDescriptorPin {
         if pins.iter().any(|pin| pin.pending()) { return None; }
         let first = pins.first()?;
         if first.single_native != paired.is_none() { return None; }
-        let alias_epoch = crate::resource::private_span_epoch(first.resource())?;
+        let alias_receipt = crate::resource::private_span_receipt(first.resource())?;
         let stamp = ReadSourceStamp::observe(&first.copy, paired.as_deref());
         if !stamp.epoch.is_multiple_of(2) { return None; }
         let union = Self::source_group_union(&pins)?;
-        let group = PrivateReadGroup { pins, union, paired, stamp, alias_epoch };
+        let group = PrivateReadGroup { pins, union, paired, stamp, alias_receipt };
         group.current().then_some(group)
     }
 
@@ -292,7 +292,7 @@ pub(crate) struct PrivateReadGroup {
     union: crate::tiles::PrivateReadUnion,
     paired: Option<std::sync::Arc<crate::resource::HostTexture>>,
     stamp: ReadSourceStamp,
-    alias_epoch: u64,
+    alias_receipt: crate::resource::alias_ownership::SpanReceipt,
 }
 
 /// This receipt excludes registered remaps, not unsynchronized CPU stores.
@@ -334,7 +334,7 @@ impl PrivateReadGroup {
         let first = &self.pins[0];
         self.unchanged()
             && crate::resource::private_read_identity_current(first.resource(), &first.copy, self.paired.as_ref())
-            && crate::resource::private_span_epoch(first.resource()) == Some(self.alias_epoch)
+            && crate::resource::private_span_current(first.resource(), self.alias_receipt)
             && self.union.current(&first.copy.texture)
             && self.unchanged()
     }
@@ -480,9 +480,6 @@ impl PrivateSubmissionReads {
                 || group.stamp.epoch != groups[0].stamp.epoch) {
             return None;
         }
-        if groups.iter().any(|group| group.alias_epoch != groups[0].alias_epoch) {
-            return None;
-        }
         let issue = ReadIssueState { queue: queue.as_raw() as usize, fence: fence.as_raw() as usize,
             phase: ReadIssuePhase::Prepared };
         // Reserve before any native issue; the failure path cannot
@@ -528,7 +525,8 @@ impl PrivateSubmissionReads {
         // Section validation may inspect its own registries. Complete it
         // before taking the leaf alias lock, never while holding both.
         if !section_current() { return None; }
-        let alias = crate::resource::alias_ownership::issue_at_epoch(owner.groups[0].alias_epoch)?;
+        let alias = crate::resource::alias_ownership::issue_for_receipts(
+            owner.groups.iter().map(|group| group.alias_receipt))?;
         // Only atomics here: no resource registry/tile locks beneath the
         // mapping lease. The retained union excludes native remapping.
         if owner.groups.iter().any(|group| !group.unchanged()) { return None; }

@@ -11,7 +11,21 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Object;
 
 const MAX_SPANS: usize = 65_536;
 const MAX_NATIVE_GENERATIONS: usize = 64;
+const MUTATION_HISTORY: usize = 1024;
 type Span = (u64, u64);
+
+/// A positive exclusion receipt for one exact owner. The epoch names
+/// the mutation history position, not a requirement that unrelated
+/// allocations stay completely still.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SpanReceipt { id: u64, epoch: u64 }
+
+#[derive(Clone, Copy)]
+struct Mutation { epoch: u64, span: Option<Span> }
+
+fn overlaps(span: Span, other: Option<Span>) -> bool {
+    other.is_none_or(|(lo, hi)| lo < span.1 && span.0 < hi)
+}
 
 struct Record {
     span: Option<Span>,
@@ -32,22 +46,27 @@ impl Record {
     }
 }
 
-#[derive(Default)]
 struct Index {
     records: BTreeMap<u64, Record>,
     epoch: u64,
     sealed: bool,
+    history: [Mutation; MUTATION_HISTORY],
 }
 
 impl Index {
     const fn new() -> Self {
-        Self { records: BTreeMap::new(), epoch: 0, sealed: false }
+        Self { records: BTreeMap::new(), epoch: 0, sealed: false,
+            history: [Mutation { epoch: 0, span: None }; MUTATION_HISTORY] }
     }
 
-    fn advance(&mut self) -> Option<u64> {
+    fn advance(&mut self, span: Option<Span>) -> Option<u64> {
         if self.sealed { return None; }
         match self.epoch.checked_add(1) {
-            Some(epoch) => { self.epoch = epoch; Some(epoch) }
+            Some(epoch) => {
+                self.history[(epoch % MUTATION_HISTORY as u64) as usize] = Mutation { epoch, span };
+                self.epoch = epoch;
+                Some(epoch)
+            }
             None => { self.sealed = true; None }
         }
     }
@@ -62,19 +81,19 @@ impl Index {
             self.sealed = true;
             return None;
         }
-        let id = self.advance()?;
+        let id = self.advance(span)?;
         self.records.insert(id, Record { span, escaped: false, owner_live: true, native: Vec::new() });
         Some(id)
     }
 
     fn escape(&mut self, id: u64) {
         let changed = if let Some(record) = self.records.get_mut(&id) {
-            !std::mem::replace(&mut record.escaped, true)
+            (!std::mem::replace(&mut record.escaped, true)).then_some(record.span)
         } else {
             self.sealed = true;
-            false
+            None
         };
-        if changed { let _ = self.advance(); }
+        if let Some(span) = changed { let _ = self.advance(span); }
     }
 
     fn remove(&mut self, id: u64) {
@@ -83,8 +102,9 @@ impl Index {
         // or remap alone certifies that the original borrower is gone.
         let Some(record) = self.records.get_mut(&id) else { return; };
         record.owner_live = false;
+        let span = record.span;
         if !record.live() { self.records.remove(&id); }
-        let _ = self.advance();
+        let _ = self.advance(span);
     }
 
     fn add_native(&mut self, id: u64, life: Weak<()>) {
@@ -96,10 +116,11 @@ impl Index {
             return;
         }
         record.native.push(life);
-        let _ = self.advance();
+        let span = record.span;
+        let _ = self.advance(span);
     }
 
-    fn clear_epoch(&self, id: u64, native: Option<usize>) -> Option<u64> {
+    fn clear_receipt(&self, id: u64, native: Option<usize>) -> Option<SpanReceipt> {
         if self.sealed { return None; }
         let own = self.records.get(&id)?;
         let (start, end) = own.span?;
@@ -107,14 +128,28 @@ impl Index {
         // No fixed lookback: an earlier allocation can contain the whole
         // source. Unknown extents cannot prove disjointness.
         if self.records.iter().any(|(&other, record)| other != id && record.live()
-            && record.span.is_none_or(|(lo, hi)| lo < end && start < hi)) {
+            && overlaps((start, end), record.span)) {
             return None;
         }
-        Some(self.epoch)
+        Some(SpanReceipt { id, epoch: self.epoch })
     }
 
-    fn current(&self, epoch: u64) -> bool {
-        !self.sealed && self.epoch == epoch
+    fn current(&self, receipt: SpanReceipt) -> bool {
+        if self.sealed { return false; }
+        let Some(own) = self.records.get(&receipt.id) else { return false; };
+        let Some(span) = own.span else { return false; };
+        if !own.owner_live || own.escaped { return false; }
+        let Some(delta) = self.epoch.checked_sub(receipt.epoch) else { return false; };
+        // Every mutation must be present. A conflict that appeared and
+        // vanished after capture is still a conflict. A missing history
+        // entry never establishes disjointness.
+        if delta > MUTATION_HISTORY as u64 { return false; }
+        for step in 1..=delta {
+            let epoch = receipt.epoch + step;
+            let mutation = self.history[(epoch % MUTATION_HISTORY as u64) as usize];
+            if mutation.epoch != epoch || overlaps(span, mutation.span) { return false; }
+        }
+        true
     }
 }
 
@@ -126,8 +161,12 @@ static INDEX: Mutex<Index> = Mutex::new(Index::new());
 pub(crate) struct SpanOwner { id: u64 }
 
 impl SpanOwner {
-    pub(super) fn clear_epoch(&self, native: Option<usize>) -> Option<u64> {
-        INDEX.try_lock().ok()?.clear_epoch(self.id, native)
+    pub(super) fn clear_receipt(&self, native: Option<usize>) -> Option<SpanReceipt> {
+        INDEX.try_lock().ok()?.clear_receipt(self.id, native)
+    }
+
+    pub(super) fn current(&self, receipt: SpanReceipt) -> bool {
+        self.id == receipt.id && INDEX.try_lock().ok().is_some_and(|index| index.current(receipt))
     }
 
     pub(super) fn native(owner: Arc<Self>) -> NativeSpan {
@@ -252,9 +291,13 @@ pub(super) fn track_mapping(start: u64, len: u64, lifetime: Weak<()>) -> bool {
 
 pub(crate) struct IssueLease(#[allow(dead_code)] MutexGuard<'static, Index>);
 
-pub(crate) fn issue_at_epoch(epoch: u64) -> Option<IssueLease> {
+pub(crate) fn issue_for_receipts(receipts: impl IntoIterator<Item = SpanReceipt>) -> Option<IssueLease> {
     let index = INDEX.try_lock().ok()?;
-    index.current(epoch).then_some(IssueLease(index))
+    let mut receipts = receipts.into_iter();
+    if !index.current(receipts.next()?) || !receipts.all(|receipt| index.current(receipt)) {
+        return None;
+    }
+    Some(IssueLease(index))
 }
 
 #[test]
@@ -262,24 +305,24 @@ fn cpu_b174_alias_index_rejects_unknown_duplicate_and_containing_spans() {
     let mut index = Index::new();
     let source = index.insert(Some((0x2000, 0x4000))).unwrap();
     let adjacent = index.insert(Some((0x4000, 0x5000))).unwrap();
-    let before = index.clear_epoch(source, Some(0)).unwrap();
+    let before = index.clear_receipt(source, Some(0)).unwrap();
     for span in [Some((0x1000, 0x5000)), Some((0x2000, 0x4000)),
         Some((0x1fff, 0x2001)), Some((0x3fff, 0x4001)), None] {
         let id = index.insert(span).unwrap();
-        assert!(index.clear_epoch(source, None).is_none());
+        assert!(index.clear_receipt(source, None).is_none());
         index.remove(id);
-        assert!(index.clear_epoch(source, None).is_some());
+        assert!(index.clear_receipt(source, None).is_some());
         assert!(!index.current(before));
     }
     index.remove(adjacent);
     let raw = index.insert(Some((0x3000, 0x3001))).unwrap();
     index.escape(raw);
     index.remove(raw);
-    assert!(index.clear_epoch(source, None).is_none());
+    assert!(index.clear_receipt(source, None).is_none());
     assert!(index.records.contains_key(&raw));
     index.epoch = u64::MAX;
     assert!(index.insert(Some((0x8000, 0x9000))).is_none());
-    assert!(index.clear_epoch(source, None).is_none());
+    assert!(index.clear_receipt(source, None).is_none());
 }
 
 #[test]
@@ -289,12 +332,12 @@ fn cpu_b174_alias_span_retained_through_native_owner_and_issue() {
     let source = track(0x1234_0000_0000, Some(0x1000)).unwrap();
     let writer = track(0x1234_0000_0080, Some(0x80)).unwrap();
     let native = SpanOwner::native(writer.clone());
-    assert!(source.clear_epoch(None).is_none());
+    assert!(source.clear_receipt(None).is_none());
     drop(writer);
-    assert!(source.clear_epoch(None).is_none());
+    assert!(source.clear_receipt(None).is_none());
     drop(native);
-    let epoch = source.clear_epoch(Some(0)).expect("last native owner retired");
-    let lease = issue_at_epoch(epoch).expect("exact alias epoch");
+    let epoch = source.clear_receipt(Some(0)).expect("last native owner retired");
+    let lease = issue_for_receipts([epoch]).expect("exact alias epoch");
     let (ready, started) = mpsc::channel();
     let (done, completed) = mpsc::channel();
     std::thread::scope(|scope| {
@@ -307,23 +350,23 @@ fn cpu_b174_alias_span_retained_through_native_owner_and_issue() {
         assert!(completed.try_recv().is_err());
         drop(lease);
         let new = completed.recv().unwrap();
-        assert!(source.clear_epoch(None).is_none());
+        assert!(source.clear_receipt(None).is_none());
         drop(new);
     });
-    assert!(issue_at_epoch(epoch).is_none());
-    let prior = source.clear_epoch(Some(0)).unwrap();
+    assert!(issue_for_receipts([epoch]).is_none());
+    let prior = source.clear_receipt(Some(0)).unwrap();
     let sparse = SpanOwner::native(source.clone());
     let ordinary = SpanOwner::native(source.clone());
-    assert!(source.clear_epoch(Some(2)).is_some());
+    assert!(source.clear_receipt(Some(2)).is_some());
     let replaced = SpanOwner::native(source.clone());
-    assert!(source.clear_epoch(Some(2)).is_none());
+    assert!(source.clear_receipt(Some(2)).is_none());
     drop(replaced);
-    assert!(source.clear_epoch(Some(2)).is_some());
-    assert!(issue_at_epoch(prior).is_none());
+    assert!(source.clear_receipt(Some(2)).is_some());
+    assert!(issue_for_receipts([prior]).is_none());
     drop(ordinary);
-    assert!(source.clear_epoch(Some(1)).is_some());
+    assert!(source.clear_receipt(Some(1)).is_some());
     drop(sparse);
-    assert!(source.clear_epoch(Some(0)).is_some());
+    assert!(source.clear_receipt(Some(0)).is_some());
 }
 
 #[test]
@@ -338,9 +381,9 @@ fn cpu_b175_alias_native_notice_outlives_wrapper_and_never_locks_issue() {
     }));
     drop(writer);
     drop(native);
-    assert!(source.clear_epoch(None).is_none(), "descriptor-only native ref");
+    assert!(source.clear_receipt(None).is_none(), "descriptor-only native ref");
     drop(com.take());
-    assert!(source.clear_epoch(Some(0)).is_some());
+    assert!(source.clear_receipt(Some(0)).is_some());
     let current = SpanOwner::native(source.clone());
     let replaced = SpanOwner::native(source.clone());
     assert!(retain_notice(replaced.life.clone(), |notice| {
@@ -348,17 +391,68 @@ fn cpu_b175_alias_native_notice_outlives_wrapper_and_never_locks_issue() {
         true
     }));
     drop(replaced);
-    assert!(source.clear_epoch(Some(1)).is_none());
-    let epoch = source.clear_epoch(Some(2)).unwrap();
-    let lease = issue_at_epoch(epoch).unwrap();
+    assert!(source.clear_receipt(Some(1)).is_none());
+    let epoch = source.clear_receipt(Some(2)).unwrap();
+    let lease = issue_for_receipts([epoch]).unwrap();
     // Actual IUnknown Release under the issue lock must not deadlock.
     drop(com.take());
     drop(lease);
-    assert!(source.clear_epoch(Some(1)).is_some());
+    assert!(source.clear_receipt(Some(1)).is_some());
     drop(current);
     let mapped = Arc::new(());
     assert!(track_mapping(0x1235_0000_0000, 0x1000, Arc::downgrade(&mapped)));
-    assert!(source.clear_epoch(None).is_none());
+    assert!(source.clear_receipt(None).is_none());
     drop(mapped);
-    assert!(source.clear_epoch(Some(0)).is_some());
+    assert!(source.clear_receipt(Some(0)).is_some());
+}
+
+#[test]
+fn cpu_b177_range_receipts_refuse_transient_conflicts_and_overwritten_history() {
+    let mut index = Index::new();
+    let source = index.insert(Some((0x2000, 0x4000))).unwrap();
+    let receipt = index.clear_receipt(source, Some(0)).unwrap();
+    let adjacent = index.insert(Some((0x4000, 0x5000))).unwrap();
+    let adjacent_receipt = index.clear_receipt(adjacent, Some(0)).unwrap();
+    assert!(index.current(receipt));
+    let transient = index.insert(Some((0x3000, 0x4000))).unwrap();
+    index.remove(transient);
+    assert!(!index.current(receipt));
+    assert!(index.current(adjacent_receipt));
+    let receipt = index.clear_receipt(source, Some(0)).unwrap();
+    let native = Arc::new(());
+    index.add_native(source, Arc::downgrade(&native));
+    drop(native);
+    assert!(!index.current(receipt));
+    let receipt = index.clear_receipt(source, Some(0)).unwrap();
+    let unknown = index.insert(None).unwrap();
+    index.remove(unknown);
+    assert!(!index.current(receipt));
+    assert!(!index.current(adjacent_receipt));
+    let receipt = index.clear_receipt(source, Some(0)).unwrap();
+    for _ in 0..MUTATION_HISTORY / 2 {
+        let other = index.insert(Some((0x8000, 0x9000))).unwrap();
+        index.remove(other);
+    }
+    assert!(index.current(receipt));
+    index.insert(Some((0xa000, 0xb000))).unwrap();
+    assert!(!index.current(receipt));
+    assert!(index.clear_receipt(source, Some(0)).is_some());
+}
+
+#[test]
+fn cpu_b177_issue_admits_distinct_disjoint_receipts_but_refuses_wrong_owner() {
+    let a = track(0x1236_0000_0000, Some(0x1000)).unwrap();
+    let first = a.clear_receipt(Some(0)).unwrap();
+    let b = track(0x1236_0000_1000, Some(0x1000)).unwrap();
+    let second = b.clear_receipt(Some(0)).unwrap();
+    assert_ne!(first.epoch, second.epoch);
+    assert!(a.current(first));
+    assert!(!b.current(first));
+    assert!(issue_for_receipts([first, second]).is_some());
+    let writer = track(0x1236_0000_0080, Some(0x80)).unwrap();
+    drop(writer);
+    assert!(!a.current(first));
+    assert!(b.current(second));
+    assert!(issue_for_receipts([first, second]).is_none());
+    assert!(issue_for_receipts([a.clear_receipt(Some(0)).unwrap(), second]).is_some());
 }

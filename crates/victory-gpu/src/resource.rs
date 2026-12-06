@@ -2691,9 +2691,14 @@ pub(crate) fn has_alias_target(this: This) -> bool {
 /// matching formats, placement flags, or the compatibility table's latest
 /// owner. The caller retains a live guest identity.
 #[cfg(windows)]
-pub(crate) fn private_span_epoch(this: This) -> Option<u64> {
+pub(crate) fn private_span_receipt(this: This) -> Option<alias_ownership::SpanReceipt> {
     if this.is_null() { return None; }
-    resource(this).alias_span.as_ref()?.clear_epoch(None)
+    resource(this).alias_span.as_ref()?.clear_receipt(None)
+}
+
+#[cfg(windows)]
+pub(crate) fn private_span_current(this: This, receipt: alias_ownership::SpanReceipt) -> bool {
+    !this.is_null() && resource(this).alias_span.as_ref().is_some_and(|span| span.current(receipt))
 }
 
 #[cfg(windows)]
@@ -2973,7 +2978,7 @@ fn sparse_prefetch_eligible(this: This, r: &Resource, clear: *const c_void) -> b
         || !r.host.placed.load(Relaxed)
         || !clear.is_null()
         || has_alias_target(this)
-        || private_span_epoch(this).is_none()
+        || private_span_receipt(this).is_none()
         || r.desc.flags & 7 != 0
         || !fills(&r.desc)
         || r.desc.dimension != TEXTURE_2D
@@ -3323,7 +3328,7 @@ fn single_native_owner_ready(copy: &HostTexture) -> bool {
 #[cfg(windows)]
 pub(crate) fn single_native_refresh_owner(this: This, expected: &std::sync::Arc<HostTexture>) -> bool {
     if this.is_null() || !single_native_owner_ready(expected) || has_alias_target(this)
-        || private_span_epoch(this).is_none() {
+        || private_span_receipt(this).is_none() {
         return false;
     }
     let r = resource(this);
@@ -3332,7 +3337,7 @@ pub(crate) fn single_native_refresh_owner(this: This, expected: &std::sync::Arc<
     ordinary.is_none() && made.as_ref().is_some_and(|(copy, twin)|
         twin.is_none() && std::sync::Arc::ptr_eq(copy, expected))
         && single_native_owner_ready(expected) && !has_alias_target(this)
-        && private_span_epoch(this).is_some()
+        && private_span_receipt(this).is_some()
 }
 
 #[cfg(windows)]
@@ -4714,7 +4719,7 @@ pub(crate) fn private_read_identity_current(this: This,
     let Some(span) = resource(this).alias_span.as_ref() else { return false; };
     if !expected.alias_span.as_ref().is_some_and(|native| native.belongs_to(span))
         || paired.is_some_and(|copy| !copy.alias_span.as_ref().is_some_and(|native| native.belongs_to(span)))
-        || span.clear_epoch(Some(1 + usize::from(paired.is_some()))).is_none() {
+        || span.clear_receipt(Some(1 + usize::from(paired.is_some()))).is_none() {
         return false;
     }
     match paired {
@@ -4735,7 +4740,7 @@ pub(crate) fn sparse_source_current(this: This, expected: &std::sync::Arc<HostTe
         || expected.ahead.load(std::sync::atomic::Ordering::Acquire) != crate::texture::ahead::DONE
         || expected.base != 0 || expected.flags() & 0x7 != 0 || expected.pooled
         || expected.host_written.load(std::sync::atomic::Ordering::Acquire)
-        || has_alias_target(this) || private_span_epoch(this).is_none()
+        || has_alias_target(this) || private_span_receipt(this).is_none()
     {
         return false;
     }
@@ -4770,7 +4775,7 @@ pub(crate) fn sparse_source_current(this: This, expected: &std::sync::Arc<HostTe
         && ordinary_fallback_ready(&ordinary)
         && is_current_copy(this, &ordinary)
         && !has_alias_target(this)
-        && private_span_epoch(this).is_some()
+        && private_span_receipt(this).is_some()
         && existing_sparse_copy(this).is_some_and(|current| std::sync::Arc::ptr_eq(&current, expected))
 }
 
@@ -8600,22 +8605,22 @@ mod tests {
         };
         let source = create(at, &desc);
         let adjacent = create(at + size as u64, &desc);
-        assert!(private_span_epoch(source).is_some());
+        assert!(private_span_receipt(source).is_some());
         let writer = create(at + 4, &ResourceDesc { flags: 4, ..desc });
         let owner = resource(writer).alias_span.clone().unwrap();
         let native = alias_ownership::SpanOwner::native(owner);
         assert!(!has_alias_target(source)); // different address/ordinary lookup
-        assert!(private_span_epoch(source).is_none());
+        assert!(private_span_receipt(source).is_none());
         forget_address_aliases(at as usize, size);
-        assert!(private_span_epoch(source).is_none());
+        assert!(private_span_receipt(source).is_none());
         assert_eq!(resource_release(writer), 0);
-        assert!(private_span_epoch(source).is_none());
+        assert!(private_span_receipt(source).is_none());
         drop(native);
-        assert!(private_span_epoch(source).is_some());
+        assert!(private_span_receipt(source).is_some());
         let buffer = create(at + 8, &buffer(16));
-        assert!(private_span_epoch(source).is_none());
+        assert!(private_span_receipt(source).is_none());
         assert_eq!(resource_release(buffer), 0);
-        assert!(private_span_epoch(source).is_some());
+        assert!(private_span_receipt(source).is_some());
         assert_eq!(resource_release(adjacent), 0);
         assert_eq!(resource_release(source), 0);
     }
