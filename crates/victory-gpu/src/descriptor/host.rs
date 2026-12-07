@@ -427,9 +427,42 @@ impl ReadIssueState {
 }
 
 struct PrivateReadOwnership {
+    device: ID3D12Device,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     groups: Vec<PrivateReadGroup>,
+    observation: Mutex<ReadFenceObservation>,
+}
+
+/// Unlike a one-shot private upload fence, the host fence is shared
+/// across ordered submissions. A later value may prove an accepted
+/// earlier target, but a regression or device loss must not resurrect
+/// an uncertain read owner.
+#[derive(Default)]
+struct ReadFenceObservation {
+    last: u64,
+    invalid: bool,
+}
+
+impl ReadFenceObservation {
+    fn observe(&mut self, read: impl FnOnce() -> (u64, bool)) -> u64 {
+        if self.invalid { return u64::MAX; }
+        let (seen, healthy) = read();
+        if !healthy || seen == u64::MAX || seen < self.last {
+            self.invalid = true;
+            return u64::MAX;
+        }
+        self.last = seen;
+        seen
+    }
+}
+
+impl PrivateReadOwnership {
+    fn completion_seen(&self) -> u64 {
+        self.observation.lock().unwrap_or_else(|e| e.into_inner()).observe(|| unsafe {
+            (self.fence.GetCompletedValue(), self.device.GetDeviceRemovedReason().is_ok())
+        })
+    }
 }
 
 struct RetiredPrivateReads {
@@ -450,7 +483,7 @@ pub(crate) fn collect_private_read_quarantine() {
     let completed = {
         let mut pending = PRIVATE_READ_QUARANTINE.lock().unwrap_or_else(|e| e.into_inner());
         pending.landed_exact::<8>(|entry| (
-            unsafe { entry.owner.fence.GetCompletedValue() }, entry.target))
+            entry.owner.completion_seen(), entry.target))
     };
     // Releasing descriptor pins may take resource and tile locks.
     // Never destroy them while holding the quarantine mutex.
@@ -511,8 +544,8 @@ impl PrivateSubmissionReads {
         collect_private_read_quarantine();
         let retention = QuarantineSlot::reserve_bounded(
             &PRIVATE_READ_QUARANTINE, PRIVATE_READ_RETENTION_LIMIT)?;
-        Some(Self { owner: Some(PrivateReadOwnership { queue: queue.clone(),
-            fence: fence.clone(), groups }), issue, retention: Some(retention) })
+        Some(Self { owner: Some(PrivateReadOwnership { device: device.clone(), queue: queue.clone(),
+            fence: fence.clone(), groups, observation: Mutex::default() }), issue, retention: Some(retention) })
     }
 
     pub(crate) fn conflicts(&self, copy: &crate::resource::HostTexture) -> bool {
@@ -559,7 +592,7 @@ impl PrivateSubmissionReads {
         // mapping lease. The retained union excludes native remapping.
         if owner.groups.iter().any(|group| !group.unchanged()) { return None; }
         self.issue.begin(queue.as_raw() as usize, fence.as_raw() as usize, target,
-            unsafe { owner.fence.GetCompletedValue() })
+            owner.completion_seen())
             .then_some(PrivateIssueLease { _alias: Some(alias), _producer: Some(producer), _mapping: reading })
     }
 
@@ -574,7 +607,8 @@ impl PrivateSubmissionReads {
     pub(crate) fn land(&mut self, fence: &ID3D12Fence, target: u64) -> bool {
         use windows::core::Interface;
         let Some(owner) = &self.owner else { return false; };
-        self.issue.land(fence.as_raw() as usize, target, unsafe { owner.fence.GetCompletedValue() })
+        if owner.fence.as_raw() != fence.as_raw() { return false; }
+        self.issue.land(fence.as_raw() as usize, target, owner.completion_seen())
     }
 }
 
@@ -585,7 +619,7 @@ impl Drop for PrivateSubmissionReads {
             // before a proven landing. Only a confirmed signal may be
             // reaped by the collector; unconfirmed issue stays retained.
             let seen = if matches!(self.issue.phase, ReadIssuePhase::Signalled(_)) {
-                unsafe { owner.fence.GetCompletedValue() }
+                owner.completion_seen()
             } else { 0 };
             if !self.issue.releasable(seen) {
                 self.retention.take().expect("preissued reader retention slot")
@@ -593,6 +627,50 @@ impl Drop for PrivateSubmissionReads {
             }
         }
     }
+}
+
+#[test]
+fn cpu_b193_static_reader_retains_owner_on_regressed_or_removed_fence() {
+    use std::sync::Arc;
+    struct Retained {
+        owner: Arc<()>,
+        observation: Mutex<ReadFenceObservation>,
+        target: u64,
+    }
+    let mut issue = ReadIssueState { queue: 7, fence: 9, phase: ReadIssuePhase::Prepared };
+    let mut observation = ReadFenceObservation::default();
+    assert!(issue.begin(7, 9, 11, observation.observe(|| (10, true))));
+    assert!(issue.signal(7, 9, 11));
+    assert!(!issue.releasable(observation.observe(|| (10, true))));
+    // A later numeric completion on the same shared host fence is
+    // legitimate only for an accepted occurrence and healthy device.
+    assert!(issue.releasable(observation.observe(|| (15, true))));
+    assert!(!issue.releasable(observation.observe(|| (14, true))));
+    assert!(!issue.releasable(observation.observe(|| panic!("sticky invalid"))));
+    let owner = Arc::new(());
+    static PENDING: Mutex<FlightQuarantine<Retained>> = Mutex::new(FlightQuarantine::new());
+    QuarantineSlot::reserve_bounded(&PENDING, 2).unwrap()
+        .park(Retained { owner: owner.clone(), observation: Mutex::new(observation), target: 11 });
+    assert!(PENDING.lock().unwrap().landed_exact::<1>(|entry| (
+        entry.observation.lock().unwrap().observe(|| panic!("never revive invalid owner")), entry.target))[0].is_none());
+    assert_eq!(Arc::strong_count(&owner), 2);
+    // An unconfirmed issue has no accepted target, even with a large
+    // numeric fence. A healthy accepted owner can retire separately.
+    QuarantineSlot::reserve_bounded(&PENDING, 2).unwrap()
+        .park(Retained { owner: owner.clone(), observation: Mutex::default(), target: 19 });
+    let done = PENDING.lock().unwrap().landed_exact::<2>(|entry| (
+        entry.observation.lock().unwrap().observe(|| (20, true)), entry.target));
+    assert_eq!(done.iter().flatten().count(), 1);
+    assert!(Arc::ptr_eq(&done[0].as_ref().unwrap().owner, &owner));
+    drop(done);
+    assert_eq!(Arc::strong_count(&owner), 2);
+    let mut removed = ReadFenceObservation::default();
+    assert_eq!(removed.observe(|| (11, false)), u64::MAX);
+    assert_eq!(removed.observe(|| panic!("removed device is terminal")), u64::MAX);
+    let mut unconfirmed = ReadIssueState { queue: 7, fence: 9, phase: ReadIssuePhase::Prepared };
+    assert!(unconfirmed.begin(7, 9, 11, 10));
+    assert_eq!(unconfirmed.quarantine_target(), 0);
+    assert!(!unconfirmed.releasable(20));
 }
 
 #[test]
