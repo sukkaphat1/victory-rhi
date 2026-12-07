@@ -200,10 +200,53 @@ impl PrivateLedger {
             self.invalid = true;
             return;
         }
+        self.replace_with_survivors(index, cut, &mut budget);
+    }
+
+    // Native NT release can remove a nonzero interior range, leaving
+    // separate reservation identities on either side. Accept only the
+    // returned extent of a known owner and a confirmed free hole.
+    fn release_native_range(&mut self, before_base: usize, before_size: usize,
+        after_base: usize, after_size: usize) {
+        use windows_sys::Win32::System::Memory::MEM_FREE;
+        if self.invalid { return; }
+        let Some(after_end) = after_base.checked_add(after_size) else {
+            self.invalid = true;
+            return;
+        };
+        let index = self.owners.partition_point(|owner| owner.end <= before_base.min(after_base));
+        let Some(&owner) = self.owners.get(index) else { return; };
+        if owner.base > before_base.max(after_base)
+            && owner.base >= after_end { return; }
+        let end = if before_size == 0 && after_size == 0
+            && before_base == owner.base && after_base == owner.base {
+            owner.end
+        } else { after_end };
+        let cut = PrivateOwner { base: after_base, end };
+        let exact = owner.base <= cut.base && cut.base < cut.end && cut.end <= owner.end
+            && cut.base <= before_base && before_base < cut.end
+            && if before_size == 0 {
+                cut == owner
+            } else {
+                before_base.checked_add(before_size).is_some_and(|end| end <= cut.end)
+            };
+        if !exact || !query(cut.base).is_some_and(|info| {
+            info.State == MEM_FREE && info.BaseAddress as usize == cut.base
+                && info.RegionSize >= cut.end - cut.base
+        }) {
+            self.invalid = true;
+            return;
+        }
+        let mut budget = MAX_REGIONS;
+        self.replace_with_survivors(index, cut, &mut budget);
+    }
+
+    fn replace_with_survivors(&mut self, index: usize, cut: PrivateOwner, budget: &mut usize) {
+        let owner = self.owners[index];
         let survivors = [PrivateOwner { base: owner.base, end: cut.base },
             PrivateOwner { base: cut.end, end: owner.end }];
         let survivors = survivors.into_iter().filter(|owner| owner.base < owner.end);
-        if !survivors.clone().all(|owner| private_extent(owner.base, &mut budget)
+        if !survivors.clone().all(|owner| private_extent(owner.base, budget)
             .is_some_and(|(observed, _)| observed == owner)) {
             self.invalid = true;
             return;
@@ -276,7 +319,8 @@ fn private_extent(at: usize, budget: &mut usize) -> Option<(PrivateOwner, usize)
     loop {
         *budget = budget.checked_sub(1)?;
         let info = query(cursor)?;
-        if info.AllocationBase as usize != base { break; }
+        if info.State == windows_sys::Win32::System::Memory::MEM_FREE
+            || info.AllocationBase as usize != base { break; }
         if info.BaseAddress as usize != cursor
             || (info.State != MEM_RESERVE && info.State != MEM_COMMIT)
             || info.Type != MEM_PRIVATE || info.RegionSize == 0 {

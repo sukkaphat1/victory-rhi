@@ -827,6 +827,7 @@
                       "modules::xmem::tests::cpu_b185_soft_source_proof_requires_existing_exact_inaccessible_view",
                       "modules::xmem::title_memory::cpu_b154_native_free_ex_preserves_native_errors_and_scope",
                       "modules::xmem::title_memory::nt::cpu_b154_nt_free_preserves_outputs_and_native_thread_errors",
+                      "modules::xmem::title_memory::nt::cpu_b196_nt_partial_release_preserves_survivors_and_hole_reuse",
                       "modules::xmem::title_memory::cpu_b116_private_extent_counts_real_commit_not_repeated_requests",
                       "modules::xmem::title_memory::cpu_b121_existing_commit_never_claims_untracked_reservation",
                       "modules::xmem::title_memory::cpu_b121_sample_requires_both_ledgers_and_keeps_domains_separate",

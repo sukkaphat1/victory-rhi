@@ -109,27 +109,11 @@ fn record(ledger: &mut PrivateLedger, op: Operation, before: Range, after: Range
             }
         }
         Operation::Free(MEM_RELEASE) => {
-            // Native MEM_RELEASE with a zero input size releases the
-            // entire reservation. A nonzero successful request is only
-            // credited if the returned range exactly covers a known
-            // owner; never silently erase a partial allocation.
-            let end = after.base.checked_add(after.size);
-            if before.base == 0 || after.base == 0 || end.is_none() {
+            if before.base == 0 || after.base == 0 {
                 ledger.invalid = true;
                 return;
             }
-            let owner = ledger.owners.iter().copied().find(|owner| {
-                (owner.base <= before.base && before.base < owner.end)
-                    || (owner.base <= after.base && after.base < owner.end)
-                    || end.is_some_and(|end| after.base < owner.end && owner.base < end)
-            });
-            if let Some(owner) = owner {
-                let exact = after.base == owner.base
-                    && ((before.base == owner.base && before.size == 0 && after.size == 0)
-                        || (owner.base <= before.base && before.base < owner.end && end == Some(owner.end)));
-                if exact { ledger.forget(owner.base); }
-                else { ledger.invalid = true; }
-            }
+            ledger.release_native_range(before.base, before.size, after.base, after.size);
         }
         Operation::Free(kind) if kind == MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER => {
             if after.base == 0 || after.size == 0 { ledger.invalid = true; }
@@ -474,6 +458,61 @@ fn cpu_b144_nt_private_roundtrip_preserves_native_outputs_and_errors() {
     assert!(transaction(api, &ledger, process, b, s, Operation::Free(MEM_RELEASE),
         || unsafe { (api.free)(process, b, s, MEM_RELEASE) }) >= 0);
     assert_eq!(ledger.lock().unwrap().sample(), Some((0, 0)));
+}
+
+#[test]
+fn cpu_b196_nt_partial_release_preserves_survivors_and_hole_reuse() {
+    use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+    let api = api().unwrap();
+    let process = unsafe { GetCurrentProcess() };
+    for (offset, asked_size, cut_offset, cut_size) in [
+        (0, PAGE, 0, PAGE),
+        (PAGE, PAGE, PAGE, PAGE),
+        (PAGE + 1, PAGE, PAGE, PAGE + 4096),
+        (3 * PAGE, PAGE, 3 * PAGE, PAGE),
+    ] {
+        let ledger = Mutex::new(PrivateLedger::default());
+        let mut base = std::ptr::null_mut();
+        let mut size = 4 * PAGE;
+        assert!(transaction(api, &ledger, process, &raw mut base, &raw mut size,
+            Operation::Allocate(MEM_RESERVE | MEM_COMMIT), || unsafe {
+                (api.allocate)(process, &raw mut base, 0, &raw mut size,
+                    MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+            }) >= 0);
+        let root = base;
+        assert_eq!(ledger.lock().unwrap().sample(), Some((4 * PAGE, 4 * PAGE)));
+        base = root.wrapping_byte_add(offset);
+        size = asked_size;
+        let errors = ThreadErrors { win32: 0x196, nt: 0xc000000du32 as i32 };
+        errors.restore(api);
+        assert!(transaction(api, &ledger, process, &raw mut base, &raw mut size,
+            Operation::Free(MEM_RELEASE), || unsafe {
+                (api.free)(process, &raw mut base, &raw mut size, MEM_RELEASE)
+            }) >= 0);
+        assert_eq!(ThreadErrors::capture(api), errors);
+        assert_eq!(base, root.wrapping_byte_add(cut_offset));
+        assert_eq!(size, cut_size);
+        assert_eq!(ledger.lock().unwrap().sample(), Some((4 * PAGE - cut_size, 4 * PAGE - cut_size)));
+        let survivors = ledger.lock().unwrap().owners.clone();
+        assert_eq!(survivors.len(), if cut_offset == 0 || cut_offset + cut_size == 4 * PAGE { 1 } else { 2 });
+
+        // A new owner may take an aligned hole without inheriting or
+        // duplicating either surviving reservation's backing.
+        if cut_offset == PAGE && cut_size == PAGE {
+            let reused = private_alloc_in(&ledger, ProcessScope::Current, base, MEM_RESERVE | MEM_COMMIT,
+                || unsafe { VirtualAllocEx(process, base, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) });
+            assert_eq!(reused, base);
+            assert_eq!(ledger.lock().unwrap().sample(), Some((4 * PAGE, 4 * PAGE)));
+            assert_ne!(private_free_in(&ledger, ProcessScope::Current, reused as usize, 0, MEM_RELEASE,
+                || unsafe { VirtualFreeEx(process, reused, 0, MEM_RELEASE) }), 0);
+            assert_eq!(ledger.lock().unwrap().sample(), Some((3 * PAGE, 3 * PAGE)));
+        }
+        for owner in survivors {
+            assert_ne!(private_free_in(&ledger, ProcessScope::Current, owner.base, 0, MEM_RELEASE,
+                || unsafe { VirtualFreeEx(process, owner.base as *mut c_void, 0, MEM_RELEASE) }), 0);
+        }
+        assert_eq!(ledger.lock().unwrap().sample(), Some((0, 0)));
+    }
 }
 
 #[test]
