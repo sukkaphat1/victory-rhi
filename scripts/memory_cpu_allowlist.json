@@ -229,6 +229,8 @@
                       "pool::cpu_b200_native_retirement_rechecks_capacity_and_releases_before_growth",
                       "pool::cpu_b200_native_cap_counts_detached_owners_until_release",
                       "pool::cpu_b200_texture_retirement_preserves_ripe_selection_and_resumes_sweep",
+                      "pool::cpu_b202_large_staging_reuse_requires_exact_completed_capacity",
+                      "pool::cpu_b202_private_and_reuse_only_returns_preserve_idle_sweep",
                       "pool::tests::native_title_class_has_independent_writeback_heap_and_bounds",
                       "port::native_title_section_obeys_guest_bounds_and_last_reference",
                       "port::owner::tests::native_title_retired_mapping_lifetime_survives_failed_unmap",

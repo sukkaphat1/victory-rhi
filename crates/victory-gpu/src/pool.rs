@@ -300,7 +300,8 @@ struct Pool<B> {
     most: usize,
     retry_growth_at: u64,
     staging: bool,
-    // A bounded sweep left more whole idle owners to detach.
+    // A bounded sweep or a return without a sweep left idle owners to
+    // reconsider under the current spare policy.
     trim_pending: bool,
     // Only capped native heap classes need to count detached owners
     // until their Release returns. The counter lives outside the mutex.
@@ -356,12 +357,17 @@ impl<B: Clone> Pool<B> {
     /// Reuse only a fence/age-qualified existing block. An intentional
     /// refusal to grow must not start the ordinary pool's OOM cooldown.
     fn take_existing(&mut self, len: u64, align: u64, now: u64, finished: u64) -> Option<(Piece, B, bool)> {
-        if len == 0 || len > BLOCK / 2 || !align.is_power_of_two() || align > BLOCK {
+        // A reuse-only staging request may occupy a whole existing
+        // block. The ordinary growth path retains its half-block limit.
+        let max = if self.staging { BLOCK } else { BLOCK / 2 };
+        if len == 0 || len > max || !align.is_power_of_two() || align > BLOCK {
             return None;
         }
         // Apply return watermarks before taking a piece. Trimming here
         // could release the only suitable block just before this handout.
-        self.mature_returns(now, finished);
+        if self.mature_returns(now, finished) {
+            self.trim_pending = true;
+        }
         self.cut_existing(len, align)
     }
 
@@ -587,6 +593,10 @@ impl<B: Clone> Pool<B> {
     fn give_completed_private(&mut self, piece: Piece) {
         let block = self.blocks[piece.block].as_mut().expect("live private staging block");
         block.free.give(piece.start, piece.len);
+        // A private completion bypasses the ordinary resting queue.
+        // Preserve the whole-idle sweep trigger for the next allocator
+        // or completion tick, without retiring backing from this return.
+        self.trim_pending |= block.free.whole(BLOCK);
     }
 
     /// Makes the pieces that rested long enough free, and lets go of empty
@@ -1861,6 +1871,96 @@ fn cpu_b178_private_completed_slice_reuses_without_ordinary_watermark() {
     assert!(again);
     assert!(pool.take_existing(len, 512, REST, 9).is_none());
     assert_eq!(pool.take_existing(len, 512, REST, 10).unwrap().0, ordinary);
+}
+
+#[test]
+fn cpu_b202_large_staging_reuse_requires_exact_completed_capacity() {
+    let pool = Mutex::new(Pool::<u8>::new_staging());
+    let half = BLOCK / 2;
+    {
+        let mut p = pool.lock().unwrap();
+        p.add(7, 0);
+        p.retry_growth_at = u64::MAX;
+        let (private, _, _) = p.take_existing(half, 512, 0, 0).unwrap();
+        let (ordinary, _, _) = p.take_existing(half, 512, 0, 0).unwrap();
+        p.give_after(ordinary, 0, 7);
+        // Exact private completion does not authorize the adjacent
+        // ordinary range, even if both belong to the same backing.
+        p.give_completed_private(private);
+        assert!(p.take_existing(half + 512, 512, REST, 6).is_none());
+        assert!(p.take_existing(BLOCK, 512, REST - 1, 7).is_none());
+        let (whole, owner, again) = p.take_existing(BLOCK, 512, REST, 7).unwrap();
+        assert_eq!((whole.block, whole.start, whole.len, owner, again), (0, 0, BLOCK, 7, true));
+        assert!(p.take_existing(512, 512, REST, 7).is_none());
+        // An exact private completion permits immediate whole-block
+        // reuse with the same owner, even under native growth backoff.
+        p.give_completed_private(whole);
+        let (large, owner, again) = p.take_existing(half + 512, 512, REST, 7).unwrap();
+        assert_eq!((large.block, large.start, owner, again), (0, 0, 7, true));
+        let (tail, _, _) = p.take_existing(half - 512, 512, REST, 7).unwrap();
+        assert_eq!(tail.start, large.len);
+        p.give_completed_private(large);
+        p.give_completed_private(tail);
+        assert!(p.take_existing(BLOCK + 512, 512, REST, 7).is_none());
+        assert!(p.take_existing(BLOCK, 3, REST, 7).is_none());
+        assert_eq!(p.blocks(), 1);
+        assert_eq!(p.retry_growth_at, u64::MAX);
+    }
+    // The ordinary growable staging path still rejects oversized
+    // requests; neither path grows to satisfy a whole-block reuse.
+    assert!(take_staging(&pool, half + 512, || (REST, 7),
+        || panic!("ordinary half-block limit must remain")).is_none());
+    assert_eq!(pool.lock().unwrap().take_existing(BLOCK, 512, REST, 7).unwrap().1, 7);
+    let mut other = Pool::new(0);
+    other.add(9u8, 0);
+    assert!(other.take_existing(half + 512, 512, REST, 7).is_none());
+}
+
+#[test]
+fn cpu_b202_private_and_reuse_only_returns_preserve_idle_sweep() {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) { STAGING_SPARES.store(self.0, Ordering::Relaxed); }
+    }
+    let _restore = Restore(STAGING_SPARES.swap(0, Ordering::Relaxed));
+    let pool = Mutex::new(Pool::<u8>::new_staging());
+    let half = BLOCK / 2;
+    {
+        let mut p = pool.lock().unwrap();
+        p.add(1, 0);
+        p.add(2, 0);
+        let (a, _, _) = p.take_existing(half, 512, 0, 0).unwrap();
+        let (b, _, _) = p.take_existing(half, 512, 0, 0).unwrap();
+        let (c, _, _) = p.take_existing(half, 512, 0, 0).unwrap();
+        let (d, _, _) = p.take_existing(half, 512, 0, 0).unwrap();
+        p.give_completed_private(a);
+        assert!(!p.trim_pending, "partially live block is not idle");
+        p.give_completed_private(b);
+        assert!(p.trim_pending);
+        assert_eq!(p.blocks(), 2, "return must not retire inline");
+        p.give_after(c, 0, 8);
+        p.give_after(d, 0, 8);
+    }
+    // No ordinary completion at this watermark: the private return
+    // alone requests the normal outside-lock retirement.
+    assert_eq!(try_sweep_pool(&pool, 0, 0, None, true), 1);
+    {
+        let mut p = pool.lock().unwrap();
+        assert_eq!(p.blocks(), 1);
+        assert!(!p.trim_pending);
+        assert!(p.take_existing(half, 512, REST, 7).is_none());
+        let (piece, owner, again) = p.take_existing(half, 512, REST, 8).unwrap();
+        assert_eq!((owner, again), (2, true));
+        assert!(p.resting.is_empty());
+        assert!(p.trim_pending, "reuse-only collection preserves sweep notification");
+        assert_eq!(p.blocks(), 1);
+        // Collection did not make the newly handed-out range idle.
+        assert_eq!(p.blocks[piece.block].as_ref().unwrap().free.whole(BLOCK), false);
+        p.give_completed_private(piece);
+    }
+    assert_eq!(try_sweep_pool(&pool, REST, 8, None, true), 1);
+    assert_eq!(pool.lock().unwrap().blocks(), 0);
+    assert!(!pool.lock().unwrap().trim_pending);
 }
 
 #[test]
