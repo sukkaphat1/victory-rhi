@@ -204,6 +204,7 @@ struct Ripe {
 }
 
 impl Ripe {
+    #[cfg(test)]
     const ALL: Ripe = Ripe { started: 0, finished: 0, ahead: 0 };
 
     fn now() -> Ripe {
@@ -299,8 +300,8 @@ struct Pool<B> {
     most: usize,
     retry_growth_at: u64,
     staging: bool,
-    // A bounded staging sweep left more whole idle owners to detach.
-    staging_trim_pending: bool,
+    // A bounded sweep left more whole idle owners to detach.
+    trim_pending: bool,
 }
 
 /// A policy refusal did not ask the driver for backing. It must not
@@ -324,7 +325,7 @@ impl<B: Clone> Pool<B> {
 
     const fn with_kind(most: usize, staging: bool) -> Self {
         Pool { blocks: Vec::new(), resting: VecDeque::new(), recovery_cursor: 0,
-            spare: 0, most, retry_growth_at: 0, staging, staging_trim_pending: false }
+            spare: 0, most, retry_growth_at: 0, staging, trim_pending: false }
     }
 
     const fn new_staging() -> Self {
@@ -338,6 +339,7 @@ impl<B: Clone> Pool<B> {
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
     /// part was ever used before; `make` makes a block when none has room.
+    #[cfg(test)]
     fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
         self.take_ripe(len, align, now, Ripe::ALL, make)
     }
@@ -384,11 +386,15 @@ impl<B: Clone> Pool<B> {
         self.take_fresh_with(len, align, now, limit, || make().into())
     }
 
-    fn take_fresh_with(&mut self, len: u64, align: u64, now: u64, limit: usize, mut make: impl FnMut() -> Growth<B>) -> Option<(Piece, B, bool)> {
-        if len == 0 || len > BLOCK / 2 || !align.is_power_of_two() || align > BLOCK {
-            return None;
-        }
+    #[cfg(test)]
+    fn take_fresh_with(&mut self, len: u64, align: u64, now: u64, limit: usize, make: impl FnMut() -> Growth<B>) -> Option<(Piece, B, bool)> {
+        if !fresh_args_valid(len, align) { return None; }
         self.reclaim(now, 0, true);
+        self.take_fresh_reclaimed(len, align, now, limit, make)
+    }
+
+    fn take_fresh_reclaimed(&mut self, len: u64, align: u64, now: u64, limit: usize, mut make: impl FnMut() -> Growth<B>) -> Option<(Piece, B, bool)> {
+        if !fresh_args_valid(len, align) { return None; }
         let found = self.blocks.iter_mut().enumerate().find_map(|(i, b)| {
             let b = b.as_mut()?;
             Some((i, b.free.take_from(len, align, b.used_to)?))
@@ -409,15 +415,18 @@ impl<B: Clone> Pool<B> {
 
     /// A cheap lower-bound admission check before asking the driver for the
     /// exact footprint. Released holes cannot be used in a live native heap.
+    fn fresh_room(&self, width: u64, now: u64, limit: usize) -> bool {
+        if width == 0 || width > BLOCK / 2 { return false; }
+        self.blocks.iter().flatten().any(|b| BLOCK.saturating_sub(b.used_to) >= width)
+            || (self.blocks() < limit && now >= self.retry_growth_at)
+    }
+
+    #[cfg(test)]
     fn may_take_fresh(&mut self, width: u64, now: u64, limit: usize) -> bool {
         if width == 0 || width > BLOCK / 2 { return false; }
-        let room = |p: &Self| {
-            p.blocks.iter().flatten().any(|b| BLOCK.saturating_sub(b.used_to) >= width)
-                || (p.blocks() < limit && now >= p.retry_growth_at)
-        };
-        if room(self) { return true; }
+        if self.fresh_room(width, now, limit) { return true; }
         self.reclaim(now, 0, true);
-        room(self)
+        self.fresh_room(width, now, limit)
     }
 
     #[cfg(test)]
@@ -429,6 +438,7 @@ impl<B: Clone> Pool<B> {
 
     /// The same from a block that is ripe, if one has room; `make` makes one
     /// ahead too, when few are empty.
+    #[cfg(test)]
     fn take_ripe(
         &mut self,
         len: u64,
@@ -440,13 +450,14 @@ impl<B: Clone> Pool<B> {
         self.take_ripe_with(len, align, now, ripe, || make().into())
     }
 
+    #[cfg(test)]
     fn take_ripe_with(
         &mut self,
         len: u64,
         align: u64,
         now: u64,
         ripe: Ripe,
-        mut make: impl FnMut() -> Growth<B>,
+        make: impl FnMut() -> Growth<B>,
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
@@ -457,12 +468,28 @@ impl<B: Clone> Pool<B> {
         // to take a completed idle block rather than drop it and grow
         // a new one. Collect returns first; trim after the handout has
         // made that block live. Texture ripening keeps its old policy.
-        let matured = if self.staging {
-            self.mature_returns(now, crate::host::submissions().1)
+        if self.staging {
+            let matured = self.mature_returns(now, crate::host::submissions().1);
+            let found = self.take_ripe_reclaimed(len, align, now, ripe, make);
+            self.trim_empty(self.published_spares(), matured);
+            found
         } else {
             self.rested(now);
-            false
-        };
+            self.take_ripe_reclaimed(len, align, now, ripe, make)
+        }
+    }
+
+    fn take_ripe_reclaimed(
+        &mut self,
+        len: u64,
+        align: u64,
+        now: u64,
+        ripe: Ripe,
+        mut make: impl FnMut() -> Growth<B>,
+    ) -> Option<(Piece, B, bool)> {
+        if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
+            return None;
+        }
         let mut found = None;
         for (i, block) in self.blocks.iter_mut().enumerate() {
             if let Some(block) = block
@@ -479,9 +506,6 @@ impl<B: Clone> Pool<B> {
                 self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
-        }
-        if self.staging {
-            self.trim_empty(self.published_spares(), matured);
         }
         // A failed 64 MiB block must not trigger another driver call for each
         // small texture. Existing free ranges remain usable during backoff.
@@ -558,17 +582,19 @@ impl<B: Clone> Pool<B> {
 
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past [`SPARE`].
+    #[cfg(test)]
     fn rested(&mut self, now: u64) {
         self.reclaim(now, self.published_spares(), false);
     }
 
+    #[cfg(test)]
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
         self.reclaim_at(now, crate::host::submissions().1, limit, sweep);
     }
 
     fn completion_limit(&self, now: u64) -> Option<usize> {
         let limit = if self.staging { self.published_spares() } else { self.spare };
-        (limit < self.spare || self.staging_trim_pending
+        (limit < self.spare || self.trim_pending
             || self.resting.front().is_some_and(|&(ready, _, _)| ready <= now))
             .then_some(limit)
     }
@@ -580,58 +606,38 @@ impl<B: Clone> Pool<B> {
         }
     }
 
+    #[cfg(test)]
     fn reclaim_at(&mut self, now: u64, finished: u64, limit: usize, sweep: bool) {
         let any = self.mature_returns(now, finished);
         self.trim_empty(limit, sweep || any);
     }
 
+    #[cfg(test)]
     fn trim_empty(&mut self, limit: usize, sweep: bool) {
-        let retired = self.trim_empty_with(limit, sweep, drop);
-        if retired != 0 && self.staging { crate::residency::note_host_commit_changed(); }
-    }
-
-    fn trim_empty_with(&mut self, limit: usize, sweep: bool, mut retire: impl FnMut(B)) -> usize {
-        // (Without a piece given back too, once there is less room.)
-        let most = limit.min(self.most);
-        let previous = std::mem::replace(&mut self.spare, most);
-        if sweep || most < previous {
-            let mut spare = 0;
-            let mut retired = 0;
-            for block in &mut self.blocks {
-                if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
-                    spare += 1;
-                    if spare > most {
-                        if let Some(owner) = block.take() {
-                            retire(owner.memory);
-                            retired += 1;
-                        }
-                    }
-                }
-            }
-            retired
-        } else {
-            0
+        self.detach_excess(limit, sweep).release(self.staging);
+        while self.trim_pending {
+            self.detach_excess(limit, false).release(self.staging);
         }
     }
 
-    // Detach only whole idle staging owners. Keep the remainder in the
+    // Detach only whole idle owners. Keep the remainder in the
     // pool if the stack batch is full; the next allocation/completion/
     // budget sweep observes pending even with no newly matured returns.
-    fn detach_staging_excess(&mut self, limit: usize, sweep: bool) -> StagingRetirement<B> {
-        let mut retired = StagingRetirement::new();
+    fn detach_excess(&mut self, limit: usize, sweep: bool) -> PoolRetirement<B> {
+        let mut retired = PoolRetirement::new();
         let most = limit.min(self.most);
         let previous = std::mem::replace(&mut self.spare, most);
-        if !(sweep || most < previous || self.staging_trim_pending) {
+        if !(sweep || most < previous || self.trim_pending) {
             return retired;
         }
-        self.staging_trim_pending = false;
+        self.trim_pending = false;
         let mut spare = 0;
         for slot in &mut self.blocks {
             if !slot.as_ref().is_some_and(|b| b.free.whole(BLOCK)) { continue; }
             if spare < most {
                 spare += 1;
             } else if retired.len == retired.owners.len() {
-                self.staging_trim_pending = true;
+                self.trim_pending = true;
                 break;
             } else {
                 retired.owners[retired.len] = Some(slot.take().expect("whole idle block").memory);
@@ -702,22 +708,60 @@ impl<B: Clone> Pool<B> {
 // Only owner handles, no new backing or scratch heap allocation. The
 // detached buffers cannot be handed out by the allocator. OS commitment
 // admission is invalidated after native release, never credited by size.
-struct StagingRetirement<B> {
+struct PoolRetirement<B> {
     owners: [Option<B>; 8],
     len: usize,
 }
 
-impl<B> StagingRetirement<B> {
+impl<B> PoolRetirement<B> {
     fn new() -> Self {
         Self { owners: std::array::from_fn(|_| None), len: 0 }
     }
 
-    fn release(self) -> usize {
+    fn release(self, nonlocal: bool) -> usize {
         let removed = self.len;
         drop(self);
-        if removed != 0 { crate::residency::note_host_commit_changed(); }
+        if nonlocal && removed != 0 { crate::residency::note_host_commit_changed(); }
         removed
     }
+}
+
+fn fresh_args_valid(len: u64, align: u64) -> bool {
+    len != 0 && len <= BLOCK / 2 && align.is_power_of_two() && align <= BLOCK
+}
+
+/// Apply the ordinary return and spare policy before an allocation. If
+/// there is backing to retire, release it before this caller may grow a
+/// replacement. Reacquire the lock and let the caller inspect current
+/// ranges/capacity; no pre-unlock piece or growth decision is retained.
+fn reclaim_for_allocation<'a, B: Clone>(pool: &'a Mutex<Pool<B>>,
+    clock: impl FnOnce() -> (u64, u64), budget: Option<usize>, nonlocal: bool,
+    skip: impl FnOnce(&Pool<B>, u64) -> bool) -> std::sync::MutexGuard<'a, Pool<B>> {
+    let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
+    let (tick, finished) = clock();
+    if skip(&p, tick) { return p; }
+    let matured = p.mature_returns(tick, finished);
+    let limit = budget.unwrap_or_else(|| p.published_spares());
+    let retired = p.detach_excess(limit, budget.is_some() || matured);
+    if retired.len == 0 { return p; }
+    drop(p);
+    retired.release(nonlocal);
+    pool.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn may_take_fresh_from<B: Clone>(pool: &Mutex<Pool<B>>, width: u64, limit: usize,
+    clock: impl Fn() -> (u64, u64), nonlocal: bool) -> bool {
+    if width == 0 || width > BLOCK / 2 { return false; }
+    let p = reclaim_for_allocation(pool, &clock, Some(0), nonlocal,
+        |p, tick| p.fresh_room(width, tick, limit));
+    p.fresh_room(width, clock().0, limit)
+}
+
+fn take_fresh_from<B: Clone>(pool: &Mutex<Pool<B>>, len: u64, align: u64, limit: usize,
+    clock: impl Fn() -> (u64, u64), nonlocal: bool, make: impl FnMut() -> Growth<B>) -> Option<(Piece, B, bool)> {
+    if !fresh_args_valid(len, align) { return None; }
+    let mut p = reclaim_for_allocation(pool, &clock, Some(0), nonlocal, |_, _| false);
+    p.take_fresh_reclaimed(len, align, clock().0, limit, make)
 }
 
 /// Staging is one permanently mapped buffer per block, so its fence/age
@@ -733,10 +777,10 @@ fn take_staging<B: Clone>(pool: &Mutex<Pool<B>>, len: u64,
         let matured = p.mature_returns(tick, finished);
         let found = p.cut_existing(len, ALIGN);
         let limit = p.published_spares();
-        let retired = p.detach_staging_excess(limit, matured);
+        let retired = p.detach_excess(limit, matured);
         (found, tick < p.retry_growth_at, retired)
     };
-    retired.release();
+    retired.release(true);
     if found.is_some() { return found; }
     if backoff { return None; }
     // Actual commit reservation remains at the native allocation boundary.
@@ -762,10 +806,10 @@ fn take_staging<B: Clone>(pool: &Mutex<Pool<B>>, len: u64,
             found = Some((Piece { block: i, start, len }, block.memory.clone(), false));
         }
         let limit = p.published_spares();
-        let retired = p.detach_staging_excess(limit, matured);
+        let retired = p.detach_excess(limit, matured);
         (found, retired)
     };
-    retired.release();
+    retired.release(true);
     if let Growth::Made(memory) = growth {
         drop(memory);
         crate::residency::note_host_commit_changed();
@@ -871,10 +915,10 @@ fn cpu_b199_staging_trim_releases_outside_lock_and_resumes() {
         || panic!("live staging has room")).unwrap();
     assert_eq!((piece.block, piece.start, owner.0), (0, BLOCK / 2, 0));
     assert_eq!(released.load(Ordering::Relaxed), 0b11_1111_1100);
-    assert!(pool.lock().unwrap().staging_trim_pending);
+    assert!(pool.lock().unwrap().trim_pending);
     assert_eq!(try_sweep_pool(&pool, REST, 6, None, true), 1);
     assert_eq!(released.load(Ordering::Relaxed), 0b111_1111_1100);
-    assert!(!pool.lock().unwrap().staging_trim_pending);
+    assert!(!pool.lock().unwrap().trim_pending);
     assert_eq!(try_sweep_pool(&pool, REST, 7, None, true), 1);
     assert_eq!(released.load(Ordering::Relaxed), 0b111_1111_1110);
     assert_eq!(pool.lock().unwrap().blocks(), 1);
@@ -914,32 +958,16 @@ const NATIVE_BUFFER_BLOCKS: usize = 2;
 /// Detach only complete idle owners under the pool lock. Normal driver
 /// destruction happens after unlock, so an allocator can proceed even
 /// when heap teardown stalls. No asynchronous backlog or credit is
-/// created. Staging uses a bounded stack batch; other pool classes retain
-/// their existing inline fallback if scratch reservation fails.
+/// created. Every pool uses the same bounded stack batch.
 fn try_sweep_pool<B: Clone>(pool: &Mutex<Pool<B>>, now: u64, finished: u64,
     budget: Option<usize>, nonlocal: bool) -> usize {
-    let mut retired = Vec::new();
-    let removed = {
+    let retired = {
         let Ok(mut pool) = pool.try_lock() else { return 0; };
         let Some(limit) = budget.or_else(|| pool.completion_limit(now)) else { return 0; };
         let matured = pool.mature_returns(now, finished);
-        if pool.staging {
-            let retired = pool.detach_staging_excess(limit, budget.is_some() || matured);
-            drop(pool);
-            return retired.release();
-        }
-        pool.trim_empty_with(limit, budget.is_some() || matured, |owner| {
-            if retired.try_reserve(1).is_ok() {
-                retired.push(owner);
-            } else {
-                // An exhausted process heap cannot prevent reclamation.
-                drop(owner);
-            }
-        })
+        pool.detach_excess(limit, budget.is_some() || matured)
     };
-    drop(retired);
-    if nonlocal && removed != 0 { crate::residency::note_host_commit_changed(); }
-    removed
+    retired.release(nonlocal)
 }
 
 #[test]
@@ -974,6 +1002,117 @@ fn cpu_b159_budget_sweep_drops_exact_idle_owner_outside_pool_lock() {
     assert_eq!(try_sweep_pool(&pool, REST, 7, None, false), 1);
     assert_eq!(drops.load(Ordering::Relaxed), 2);
     assert_eq!(pool.lock().unwrap().blocks(), 0);
+}
+
+#[test]
+fn cpu_b200_native_retirement_rechecks_capacity_and_releases_before_growth() {
+    use std::sync::Arc;
+    struct Backing {
+        id: usize,
+        on_release: Option<Box<dyn Fn()>>,
+    }
+    impl Drop for Backing {
+        fn drop(&mut self) {
+            if let Some(release) = &self.on_release { release(); }
+        }
+    }
+    let pool = Arc::new(Mutex::new(Pool::<Arc<Backing>>::new(0)));
+    let released = Arc::new(AtomicUsize::new(0));
+    let weak = Arc::downgrade(&pool);
+    let releases = released.clone();
+    let first = Arc::new(Backing { id: 1, on_release: Some(Box::new(move || {
+        let p = weak.upgrade().unwrap();
+        let mut p = p.try_lock().expect("preflight release must not own the pool lock");
+        assert_eq!(p.blocks(), 0);
+        releases.fetch_or(1, Ordering::Relaxed);
+        // Model another allocation consuming the vacated logical slot
+        // during release; preflight must not reuse its earlier decision.
+        let weak = weak.clone();
+        let releases = releases.clone();
+        let i = p.add(Arc::new(Backing { id: 2, on_release: Some(Box::new(move || {
+            let p = weak.upgrade().unwrap();
+            let p = p.try_lock().expect("allocation release must not own the pool lock");
+            assert_eq!(p.blocks(), 0);
+            releases.fetch_or(2, Ordering::Relaxed);
+        })) }), 0);
+        let b = p.blocks[i].as_mut().unwrap();
+        assert_eq!(b.free.take(BLOCK, 512), Some(0));
+        b.used_to = BLOCK;
+        p.give_after(Piece { block: i, start: 0, len: BLOCK }, REST, 8);
+    })) });
+    {
+        let mut p = pool.lock().unwrap();
+        let i = p.add(first, 0);
+        let b = p.blocks[i].as_mut().unwrap();
+        assert_eq!(b.free.take(BLOCK, 512), Some(0));
+        b.used_to = BLOCK;
+        p.give_after(Piece { block: i, start: 0, len: BLOCK / 2 }, 0, 6);
+        p.give_after(Piece { block: i, start: BLOCK / 2, len: BLOCK / 2 }, 0, 7);
+    }
+    let len = 65536;
+    assert!(!may_take_fresh_from(&pool, len, 1, || (REST - 1, 7), true));
+    assert!(!may_take_fresh_from(&pool, len, 1, || (REST, 6), true));
+    assert_eq!(released.load(Ordering::Relaxed), 0);
+    assert!(take_fresh_from(&pool, len, len, 1, || (REST, 6), true,
+        || panic!("completed hole in live heap cannot be reused")).is_none());
+    assert!(!may_take_fresh_from(&pool, len, 1, || (REST, 7), true));
+    assert_eq!(released.load(Ordering::Relaxed), 1);
+    assert!(take_fresh_from(&pool, len, len, 1, || (REST * 2, 7), true,
+        || panic!("second heap still has an unfinished return")).is_none());
+    let (piece, owner, again) = take_fresh_from(&pool, len, len, 1, || (REST * 2, 8), true, || {
+        assert_eq!(released.load(Ordering::Relaxed), 3, "old owner must be released before growth");
+        Growth::Made(Arc::new(Backing { id: 3, on_release: None }))
+    }).unwrap();
+    assert_eq!((piece.block, piece.start, owner.id, again), (0, 0, 3, false));
+}
+
+#[test]
+fn cpu_b200_texture_retirement_preserves_ripe_selection_and_resumes_sweep() {
+    use std::sync::Arc;
+    struct Backing(usize, Option<Box<dyn Fn()>>);
+    impl Drop for Backing {
+        fn drop(&mut self) {
+            if let Some(release) = &self.1 { release(); }
+        }
+    }
+    let pool = Arc::new(Mutex::new(Pool::<Arc<Backing>>::new(1)));
+    let released = Arc::new(AtomicUsize::new(0));
+    {
+        let mut p = pool.lock().unwrap();
+        p.spare = 1;
+        // First heap is retained as the spare but is not ripe; the live
+        // second heap is ripe and has half its range still available.
+        p.add(Arc::new(Backing(0, None)), 10);
+        let i = p.add(Arc::new(Backing(1, None)), 1);
+        let b = p.blocks[i].as_mut().unwrap();
+        assert_eq!(b.free.take(BLOCK / 2, 512), Some(0));
+        b.used_to = BLOCK / 2;
+        for id in 2..=10 {
+            let weak = Arc::downgrade(&pool);
+            let released = released.clone();
+            p.add(Arc::new(Backing(id, Some(Box::new(move || {
+                let p = weak.upgrade().unwrap();
+                let p = p.try_lock().expect("texture retirement must release outside mutex");
+                assert!(!p.blocks.iter().flatten().any(|b| b.memory.0 == id));
+                assert_eq!(released.fetch_or(1 << id, Ordering::Relaxed) & (1 << id), 0);
+            })))), 1);
+        }
+    }
+    // First exercise the budget path, which must leave a bounded remainder.
+    assert_eq!(try_sweep_pool(&pool, 0, 5, Some(1), false), 8);
+    assert_eq!(released.load(Ordering::Relaxed), 0b11_1111_1100);
+    assert!(pool.lock().unwrap().trim_pending);
+    // The actual texture allocation's pre-reclaim must continue pending
+    // retirement even without another completion or budget tick.
+    let (piece, owner, again) = {
+        let mut p = reclaim_for_allocation(&pool, || (0, 5), None, false, |_, _| false);
+        p.take_ripe_reclaimed(BLOCK / 2, 512, 0, Ripe { started: 10, finished: 5, ahead: 1 },
+            || panic!("ripe existing range and retained spare suffice")).unwrap()
+    };
+    assert_eq!((piece.block, piece.start, owner.0, again), (1, BLOCK / 2, 1, false));
+    assert_eq!(released.load(Ordering::Relaxed), 0b111_1111_1100);
+    assert!(!pool.lock().unwrap().trim_pending);
+    assert_eq!(pool.lock().unwrap().blocks(), 2);
 }
 
 fn try_retire_idle_backing<B: Clone>(pool: &Mutex<Pool<B>>, tick: u64, finished: u64) -> u64 {
@@ -1949,7 +2088,9 @@ fn native_placed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, kind: Native
     policy: crate::residency::UploadGrowth) -> Option<ID3D12Resource> {
     // Do not hold the pool lock across the driver query. The actual take
     // rechecks capacity and exact size/alignment after a racing allocation.
-    if !lock(kind.pool()).may_take_fresh(desc.Width, now(), NATIVE_BUFFER_BLOCKS) {
+    let clock = || (now(), crate::host::submissions().1);
+    let nonlocal = !matches!(kind, NativeKind::Local);
+    if !may_take_fresh_from(kind.pool(), desc.Width, NATIVE_BUFFER_BLOCKS, clock, nonlocal) {
         kind.count(SKIPPED, 1);
         return None;
     }
@@ -1960,7 +2101,8 @@ fn native_placed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, kind: Native
     if info.SizeInBytes == u64::MAX || info.SizeInBytes < desc.Width {
         return None;
     }
-    let (piece, heap, _) = lock(kind.pool()).take_fresh_with(info.SizeInBytes, info.Alignment, now(), NATIVE_BUFFER_BLOCKS, || {
+    let mut failed_heap = None;
+    let taken = take_fresh_from(kind.pool(), info.SizeInBytes, info.Alignment, NATIVE_BUFFER_BLOCKS, clock, nonlocal, || {
         // Account for fresh CPU-mapped backing, not every placed
         // suballocation. The actual upload allocation may be a whole
         // 64 MiB block, even when the requested resource is small.
@@ -1980,16 +2122,23 @@ fn native_placed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, kind: Native
         let mut heap: Option<ID3D12Heap> = None;
         if let Err(error) = unsafe { device.CreateHeap(&heap_desc, &mut heap) } {
             crate::residency::allocation_error(&error);
+            failed_heap = heap;
             return Growth::Failed;
         }
         let Some(heap) = heap else { return Growth::Failed; };
         kind.count(HEAPS, 1);
         if let Err(error) = crate::host::resident(device, &heap) {
             crate::residency::allocation_error(&error);
+            failed_heap = Some(heap);
             return Growth::Failed;
         }
         Growth::Made(heap)
-    })?;
+    });
+    if let Some(heap) = failed_heap {
+        drop(heap);
+        if nonlocal { crate::residency::note_host_commit_changed(); }
+    }
+    let (piece, heap, _) = taken?;
     let mut buffer: Option<ID3D12Resource> = None;
     let made = unsafe {
         device.CreatePlacedResource(&heap, piece.start, desc, kind.state(), None, &mut buffer)
@@ -2041,28 +2190,40 @@ pub(crate) unsafe fn texture(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
+    let ripe = Ripe::now();
+    if info.SizeInBytes == 0 || info.SizeInBytes > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
+        return None;
+    }
+    let mut failed_heap = None;
+    let taken = {
+        let mut p = reclaim_for_allocation(&TEXTURES, || (now(), crate::host::submissions().1),
+            None, false, |_, _| false);
+        p.take_ripe_reclaimed(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: BLOCK,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation.
+            if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+                crate::residency::allocation_error(&e);
+                tracing::warn!(error = %e, "no block of texture memory");
+            }
+            if let Some(h) = &heap
+                && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+            {
+                tracing::warn!(error = %e, "a block of texture memory is not resident");
+                failed_heap = heap;
+                return Growth::Failed;
+            }
+            heap.into()
+        })
+    };
+    drop(failed_heap);
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-            crate::residency::allocation_error(&e);
-            tracing::warn!(error = %e, "no block of texture memory");
-        }
-        if let Some(h) = &heap
-            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
-        {
-            tracing::warn!(error = %e, "a block of texture memory is not resident");
-            return None;
-        }
-        heap
-    })?;
+    let (piece, heap, again) = taken?;
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
