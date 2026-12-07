@@ -787,6 +787,7 @@
                       "tracker_resolve::tests::b194_state_leaf_reprobes_live_column_and_publishes_after_native_emit_and_store",
                       "tracker_resolve::tests::b194_state_leaf_exact_concrete_range_and_pre_mutation_refusals",
                       "tracker_resolve::tests::b201_state_leaf_refuses_rebound_column_after_emit_before_store",
+                      "tracker_resolve::tests::b202_resolver_stops_after_rebound_callback_before_next_entry",
                       "tracker_model::tests::b194_resolver_state_leaf_matches_existing_tracker_core_on_single_entries",
                       "tracker_model::tests::b195_resolver_emit_matches_model_buffer_texture_and_plane_appends",
                       "tracker_model::tests::b195_resolver_emit_refuses_pressure_before_either_plane_and_accepts_exact_capacity",

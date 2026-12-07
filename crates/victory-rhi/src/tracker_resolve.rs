@@ -232,18 +232,24 @@ trait Fixup {
     fn pending(&mut self) -> bool;
     fn track(&mut self, usage: u16, flag: u32, range: Range, probe: bool) -> bool;
     fn begin(&mut self);
+    fn entry_current(&self) -> bool { true }
 }
-fn resolve_entries(shape: NodeRange, mut entry: impl FnMut(usize) -> (u16, u32), host: &mut impl Fixup) {
+fn resolve_entries(shape: NodeRange, mut entry: impl FnMut(usize) -> (u16, u32), host: &mut impl Fixup) -> bool {
     for i in 0..shape.count() {
         let (usage, flag) = entry(i);
         if usage == 0 && !matches!(shape, NodeRange::Single) { continue; }
         let range = shape.range(i);
         if !host.pending() {
-            if !host.track(usage, flag, range, true) { continue; }
+            let needed=host.track(usage, flag, range, true);
+            if !host.entry_current() {return false;}
+            if !needed { continue; }
             host.begin();
+            if !host.entry_current() {return false;}
         }
         host.track(usage, flag, range, false);
+        if !host.entry_current() {return false;}
     }
+    true
 }
 
 struct NodePlan {
@@ -251,6 +257,10 @@ struct NodePlan {
     payload: usize,
     context: usize,
     shape: NodeRange,
+    geometry: Option<[u8;5]>,
+}
+fn geometry_fields([lo,hi,dim,format,_,_,levels]:[u8;7])->[u8;5] {
+    [lo,hi,dim,format,levels]
 }
 fn plan_node(base: usize, node: usize) -> Option<NodePlan> {
     let count = read::<usize>(base.checked_add(RECORD_COUNT)?)?;
@@ -269,15 +279,16 @@ fn plan_layout(node: usize, table: usize, count: usize, context: usize) -> Optio
     if record == 0 { return None; }
     let nsub = usize::from(read::<u16>(record.checked_add(0x80)?)?);
     if nsub == 0 || nsub > MAX_SUBRESOURCES { return None; }
-    let shape = if nsub == 1 { NodeRange::Single } else {
-        let [lo, hi, dim, format, _, _, levels] = read::<[u8; 7]>(texture.checked_add(0x3c)?)?;
-        NodeRange::checked(nsub, RangeTex { array: u16::from_le_bytes([lo, hi]), dim, format, levels })?
+    let (shape,geometry) = if nsub == 1 { (NodeRange::Single,None) } else {
+        let geometry=read::<[u8; 7]>(texture.checked_add(0x3c)?)?;
+        let [lo, hi, dim, format, _, _, levels] = geometry;
+        (NodeRange::checked(nsub, RangeTex { array: u16::from_le_bytes([lo, hi]), dim, format, levels })?,Some(geometry_fields(geometry)))
     };
     let payload = node.checked_add(0x10)?;
     // The original caller owns this writable arena until resolution
     // returns. Verify the entire packed extent before any tracker call.
     if !writable(payload, (nsub * 10).div_ceil(8)) { return None; }
-    Some(NodePlan { texture, payload, context, shape })
+    Some(NodePlan { texture, payload, context, shape, geometry })
 }
 
 // The ordinary tracker core emits before writing the state word, then
@@ -428,7 +439,7 @@ impl StateEffects for NativeStateEffects {
     }
 }
 
-struct LiveFixup { base: usize, context: usize, texture: usize, node:usize }
+struct LiveFixup { base: usize, context: usize, texture: usize, node:usize, geometry:Option<[u8;5]> }
 impl Fixup for LiveFixup {
     fn pending(&mut self) -> bool {
         // Re-read after each callback. Begin or recursive fix-up activity
@@ -451,6 +462,16 @@ impl Fixup for LiveFixup {
         f(self.context, flag, self.texture, bytes.as_ptr(), usize::from(usage), usize::from(probe)) as u8 != 0
     }
     fn begin(&mut self) { child(self.base, BEGIN_FIXUP)(self.context); }
+    fn entry_current(&self)->bool {
+        // Standalone compatibility hook retains original ownership
+        // assumptions. A sealed dispatch must not keep using its old
+        // packed range shape after any recursive child returns.
+        if !super::tracker_dispatch::resolver_scoped() {return true;}
+        super::tracker_dispatch::resolver_after(self.base,super::tracker_dispatch::Phase::Resolve,self.node)
+            && read::<usize>(self.base+DEFAULT_CONTEXT)==Some(self.context)
+            && self.geometry.is_none_or(|geometry|
+                self.texture.checked_add(0x3c).and_then(read::<[u8;7]>).map(geometry_fields)==Some(geometry))
+    }
 }
 fn resolve_node(base: usize, node: usize) {
     let plan = NODE_SUPPORTED.load(Relaxed).then(|| plan_node(base, node)).flatten();
@@ -459,14 +480,14 @@ fn resolve_node(base: usize, node: usize) {
         child(base, RESOLVE_NODE)(node);
         return;
     };
-    let mut host = LiveFixup { base, context: plan.context, texture: plan.texture, node };
-    resolve_entries(plan.shape, |i| {
+    let mut host = LiveFixup { base, context: plan.context, texture: plan.texture, node, geometry:plan.geometry };
+    if !resolve_entries(plan.shape, |i| {
         // Keep the original live read order under the caller's arena
         // ownership, without retaining a Rust reference across callbacks.
         let at = plan.payload + i * 10 / 8;
         let bytes = unsafe { (at as *const [u8; 2]).read_unaligned() };
         packed_a(bytes, i)
-    }, &mut host);
+    }, &mut host) {stop_rebound_chain();}
     NODES_REPLACED.fetch_add(1, Relaxed);
 }
 
@@ -656,6 +677,30 @@ mod tests {
         host.events.clear();
         resolve_entries(NodeRange::Single, |_| (0,1), &mut host);
         assert_eq!(host.events, vec![Pending, Probe(0,1,model::FULL)]);
+    }
+
+    #[test]
+    fn b202_resolver_stops_after_rebound_callback_before_next_entry() {
+        struct Rebound { phase:usize, calls:usize, pending:bool }
+        impl Fixup for Rebound {
+            fn pending(&mut self)->bool {self.pending}
+            fn track(&mut self,_:u16,_:u32,_:Range,_:bool)->bool {
+                self.calls+=1; true
+            }
+            fn begin(&mut self) {self.calls+=1;self.pending=true;}
+            fn entry_current(&self)->bool {self.calls!=self.phase}
+        }
+        let shape=NodeRange::checked(4,RangeTex {array:2,dim:2,levels:2,format:1}).unwrap();
+        for phase in 1..=3 {
+            let mut host=Rebound {phase,calls:0,pending:false};
+            let mut reads=0;
+            assert!(!resolve_entries(shape,|_|{reads+=1;(2,0)},&mut host));
+            assert_eq!(reads,1);
+            assert_eq!(host.calls,phase);
+        }
+        let mut host=Rebound {phase:0,calls:0,pending:false};
+        assert!(resolve_entries(shape,|_|(2,0),&mut host));
+        assert_eq!(host.calls,6);
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -877,6 +922,7 @@ mod tests {
         assert_eq!(plan.shape.count(), 4);
         assert_eq!(plan.payload, at + 16);
         assert_eq!(plan.texture, texture.as_ptr() as usize);
+        assert_eq!(plan.geometry,Some([2,0,2,0,2]));
         let before = node;
         assert!(plan_layout(at, tab, 0, 42).is_none());
         assert!(plan_layout(at, tab, 1, 0).is_none());
