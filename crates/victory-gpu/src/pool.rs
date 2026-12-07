@@ -607,6 +607,7 @@ impl<B: Clone> Pool<B> {
         i
     }
 
+    #[cfg(test)]
     fn give(&mut self, piece: Piece, now: u64) {
         self.give_after(piece, now, 0);
     }
@@ -2409,19 +2410,158 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
     unseen.get(&raw).copied().filter(|&begun| begun > finished)
 }
 
-/// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
-    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, native: None }));
-    // SAFETY: a COM object of ours with one reference, which this takes and
-    // drops at the end; the texture takes its own.
-    unsafe {
-        let object = IUnknown::from_raw(made.cast());
-        if texture.SetPrivateDataInterface(&KEY, &object).is_err() {
-            // Never given back: the piece stays taken, nothing is reused
-            // under a texture that may be alive.
-            std::mem::forget(object);
+/// Complete an unpublished placed allocation. On failure keep its piece
+/// unavailable until both local native references have been released.
+/// After notice creation only the notice owns the return obligation;
+/// even a failed attachment might have retained a reference to it.
+fn finish_placement<B, R, N>(heap: B, created: bool, buffer: Option<R>,
+    notice: impl FnOnce() -> N, attach: impl FnOnce(&R, &N) -> bool,
+    return_failed: impl FnOnce()) -> Option<(B, R)> {
+    let buffer = match (created, buffer) {
+        (true, Some(buffer)) => buffer,
+        (_, partial) => {
+            drop(partial);
+            drop(heap);
+            return_failed();
+            return None;
         }
+    };
+    let notice = notice();
+    if !attach(&buffer, &notice) {
+        // No recording has seen this resource. Do not publish a resource
+        // without a return hook or release our notice before native
+        // teardown. A retained notice may delay the return further.
+        drop(buffer);
+        drop(heap);
+        drop(notice);
+        return None;
+    }
+    drop(notice);
+    Some((heap, buffer))
+}
+
+fn placed_reclaim_notice(piece: Piece, native: Option<NativeKind>) -> IUnknown {
+    if native.is_none() {
+        HELD.fetch_add(piece.len, Ordering::Relaxed);
+    }
+    let raw = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, native }));
+    // SAFETY: our COM notice starts with exactly one owned reference.
+    unsafe { IUnknown::from_raw(raw.cast()) }
+}
+
+fn return_failed_placement(piece: Piece, native: Option<NativeKind>) {
+    // Failed creation is not proof that the driver never touched these
+    // bytes. Preserve the ordinary age/fence boundary and used_to.
+    let after = return_after();
+    let pool = native.map_or(&TEXTURES, NativeKind::pool);
+    lock(pool).give_after(piece, now(), after);
+}
+
+#[test]
+fn cpu_b205_placement_failure_retains_piece_until_native_teardown() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    type Events = RefCell<Vec<&'static str>>;
+    struct Probe<'a> {
+        name: &'static str,
+        events: &'a Events,
+        pool: &'a Mutex<Pool<u8>>,
+    }
+    impl Drop for Probe<'_> {
+        fn drop(&mut self) {
+            let pool = self.pool.try_lock().expect("native teardown is unlocked");
+            assert!(pool.resting.is_empty(), "piece returned before native teardown");
+            assert!(pool.blocks[0].as_ref().unwrap().free.0.is_empty());
+            self.events.borrow_mut().push(self.name);
+        }
+    }
+    struct Notice<'a> {
+        events: &'a Events,
+        pool: &'a Mutex<Pool<u8>>,
+        piece: Piece,
+        held: &'a Cell<u64>,
+    }
+    impl Drop for Notice<'_> {
+        fn drop(&mut self) {
+            self.events.borrow_mut().push("notice");
+            self.held.set(self.held.get() - self.piece.len);
+            self.pool.lock().unwrap().give_after(self.piece, 0, 7);
+        }
+    }
+    struct Resource<'a> {
+        _probe: Probe<'a>,
+        notice: RefCell<Option<Rc<Notice<'a>>>>,
+    }
+
+    // Partial failed output, successful HRESULT without output, failed
+    // attachment with and without retained refs, and actual publication.
+    for mode in 0..5 {
+        let pool = Mutex::new(Pool::new(0));
+        let (piece, other) = {
+            let mut p = pool.lock().unwrap();
+            p.add(1u8, 0);
+            let piece = p.cut_fresh(BLOCK / 2, 512).unwrap().0;
+            let other = p.cut_fresh(BLOCK / 2, 512).unwrap().0;
+            (piece, other)
+        };
+        let events = Events::new(Vec::new());
+        let held = Cell::new(0);
+        let external = RefCell::new(None);
+        let probe = |name| Probe { name, events: &events, pool: &pool };
+        let buffer = (mode != 1).then(|| Resource {
+            _probe: probe("resource"), notice: RefCell::new(None),
+        });
+        let published = finish_placement(probe("heap"), mode != 0, buffer, || {
+            assert!(mode >= 2);
+            held.set(piece.len);
+            Rc::new(Notice { events: &events, pool: &pool, piece, held: &held })
+        }, |resource, notice| {
+            if mode >= 3 {
+                *resource.notice.borrow_mut() = Some(notice.clone());
+            }
+            if mode == 3 {
+                *external.borrow_mut() = Some(notice.clone());
+            }
+            mode == 4
+        }, || {
+            events.borrow_mut().push("return");
+            pool.lock().unwrap().give_after(piece, 0, 7);
+        });
+        if mode == 4 {
+            let (heap, buffer) = published.expect("successful attachment publishes");
+            assert!(pool.lock().unwrap().resting.is_empty());
+            assert_eq!(held.get(), piece.len);
+            drop(heap);
+            drop(buffer);
+            assert_eq!(*events.borrow(), ["heap", "resource", "notice"]);
+        } else {
+            assert!(published.is_none());
+            if mode == 3 {
+                assert_eq!(*events.borrow(), ["resource", "heap"]);
+                assert!(pool.lock().unwrap().resting.is_empty());
+                assert_eq!(held.get(), piece.len);
+                drop(external.borrow_mut().take());
+            }
+            let expected: &[&str] = match mode {
+                0 => &["resource", "heap", "return"],
+                1 => &["heap", "return"],
+                _ => &["resource", "heap", "notice"],
+            };
+            assert_eq!(&*events.borrow(), expected);
+        }
+        assert_eq!(held.get(), 0);
+        let mut p = pool.lock().unwrap();
+        assert_eq!(p.resting.len(), 1, "one exact return obligation");
+        assert_eq!(p.resting.front(), Some(&(REST, 7, piece)));
+        assert!(!p.mature_returns(REST - 1, 7));
+        assert!(!p.mature_returns(REST, 6));
+        assert_eq!(p.resting.len(), 1);
+        p.mature_returns(REST, 7);
+        assert!(p.resting.is_empty());
+        assert!(p.cut_fresh(512, 512).is_none(), "failed placed range is not a fresh tail");
+        p.give_after(other, 0, 8);
+        assert!(p.mature_returns(REST, 8));
+        assert_eq!(p.detach_excess(0, true).release(false), 1);
     }
 }
 
@@ -2583,22 +2723,15 @@ fn native_placed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, kind: Native
     let made = unsafe {
         device.CreatePlacedResource(&heap, piece.start, desc, kind.state(), None, &mut buffer)
     };
-    if made.is_err() || buffer.is_none() {
-        drop(buffer);
-        let after = return_after();
-        lock(kind.pool()).give_after(piece, now(), after);
-        return None;
+    if let Err(error) = &made {
+        crate::residency::allocation_error(error);
     }
-    let buffer = buffer.unwrap();
     const KEY: GUID = GUID::from_u128(0x4ad534bf_99c0_4f5b_8e77_77b2100976ae);
-    let raw = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, native: Some(kind) }));
-    let notice = unsafe { IUnknown::from_raw(raw.cast()) };
-    if unsafe { buffer.SetPrivateDataInterface(&KEY, &notice) }.is_err() {
-        // No resource was published. Drop it before releasing the notice.
-        drop(buffer);
-        drop(notice);
-        return None;
-    }
+    let (heap, buffer) = finish_placement(heap, made.is_ok(), buffer,
+        || placed_reclaim_notice(piece, Some(kind)),
+        |buffer, notice| unsafe { buffer.SetPrivateDataInterface(&KEY, notice) }.is_ok(),
+        || return_failed_placement(piece, Some(kind)))?;
+    drop(heap);
     Some(buffer)
 }
 
@@ -2650,6 +2783,8 @@ pub(crate) unsafe fn texture(
             if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
                 crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, "no block of texture memory");
+                failed_heap = heap;
+                return Growth::Failed;
             }
             if let Some(h) = &heap
                 && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
@@ -2668,37 +2803,36 @@ pub(crate) unsafe fn texture(
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
     let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
-    match (result, made) {
-        (Ok(()), Some(made)) => {
-            HELD.fetch_add(piece.len, Ordering::Relaxed);
-            give_back_with(&made, piece);
-            made_now(&made);
-            #[cfg(feature = "diagnostics")]
-            {
-                crate::book::made(&made, || "a texture in a block".into());
-                where_the_card_reads(&heap, &made, piece);
-                crate::book::block(&heap, &made, piece.start, BLOCK);
-                crate::book::note(made.as_raw() as usize, || {
-                    let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
-                    let (submission, since) = block.unwrap_or_default();
-                    format!(
-                        "; piece {:#x}+{:#x} of block {} {:#x} made {:.1} s before it at submission {submission}, used before: {again}, made at submissions {:?}",
-                        piece.start,
-                        piece.len,
-                        piece.block,
-                        heap.as_raw() as usize,
-                        now().saturating_sub(since) as f64 / 1e3,
-                        crate::host::submissions()
-                    )
-                });
-            }
-            Some(made)
-        }
-        _ => {
-            lock(&TEXTURES).give(piece, now());
-            None
-        }
+    if let Err(error) = &result {
+        crate::residency::allocation_error(error);
     }
+    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    let (heap, made) = finish_placement(heap, result.is_ok(), made,
+        || placed_reclaim_notice(piece, None),
+        |buffer, notice| unsafe { buffer.SetPrivateDataInterface(&KEY, notice) }.is_ok(),
+        || return_failed_placement(piece, None))?;
+    made_now(&made);
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::book::made(&made, || "a texture in a block".into());
+        where_the_card_reads(&heap, &made, piece);
+        crate::book::block(&heap, &made, piece.start, BLOCK);
+        crate::book::note(made.as_raw() as usize, || {
+            let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
+            let (submission, since) = block.unwrap_or_default();
+            format!(
+                "; piece {:#x}+{:#x} of block {} {:#x} made {:.1} s before it at submission {submission}, used before: {again}, made at submissions {:?}",
+                piece.start,
+                piece.len,
+                piece.block,
+                heap.as_raw() as usize,
+                now().saturating_sub(since) as f64 / 1e3,
+                crate::host::submissions()
+            )
+        });
+    }
+    Some(made)
 }
 
 #[cfg(test)]
