@@ -5046,6 +5046,65 @@ impl HostHeap {
         Ok(serial)
     }
 
+    /// Build and retain the exact buffer that the private slot actually
+    /// names. Never refresh or publish via a second address lookup.
+    pub(crate) fn make_ordered_buffer_at(
+        &self, index: u32, view: &View, words: [u32; 3],
+        expected: Option<&std::sync::Arc<crate::resource::NativeTitleBuffer>>,
+    ) -> Option<std::sync::Arc<OrderedBufferBinding>> {
+        if !self.writable_slot(index) { return None; }
+        let (base, width) = ordered_buffer_extent(view)?;
+        let explicit = match view {
+            View::Shader(resource, _) | View::Unordered(resource, _, _) => Some(*resource),
+            _ => None,
+        };
+        let (shadow, owner) = if let Some(resource) = explicit {
+            let shadow = explicit_buffer_shadow(resource, base, width)?;
+            if !crate::shadow::pin_copy_endpoint(resource, base, base, width, &shadow) { return None; }
+            (shadow, BufferResourceOwner(resource))
+        } else {
+            let (key, owner) = pin_placed_buffer_owner(base, width)?;
+            let shadow = crate::shadow::find_bound(Some(key), base, width, false)?;
+            (shadow, owner)
+        };
+        // Taking the reference must not silently acquire a replacement
+        // Resource at the old pointer, or a newer direct allocation.
+        if !ordered_buffer_record_current(view, words, expected)
+            || expected.is_some_and(|expected| !shadow.native_owner_matches(expected))
+            || explicit.is_none() && expected.is_none() && shadow.direct_title()
+        {
+            return None;
+        }
+        match crate::resource::native_title_lease(base, width) {
+            crate::resource::NativeRange::Owned(owner, _) if shadow.native_owner_matches(&owner) => (),
+            crate::resource::NativeRange::Unknown if !shadow.direct_title() => (),
+            _ => return None,
+        }
+        if shadow.in_place() && !shadow.ordered_shared() { return None; }
+        let at = self.at(index);
+        let twin = self.twin(index);
+        let binding = match view {
+            View::Shader(_, Some(desc)) =>
+                buffer_srv_bound(base, width, srv_desc(desc), at, twin, shadow, true, true)?,
+            View::Unordered(_, 0, Some(desc)) =>
+                buffer_uav_bound(base, width, uav_desc(desc), at, twin, shadow, true, true)?,
+            View::Placed(unordered, _, desc) => {
+                let desc = desc[..10].try_into().ok()?;
+                if *unordered {
+                    buffer_uav_bound(base, width, uav_desc(desc), at, twin, shadow, true, true)?
+                } else {
+                    buffer_srv_bound(base, width, srv_desc(desc), at, twin, shadow, true, true)?
+                }
+            }
+            _ => return None,
+        };
+        self.put(index);
+        self.twin_made(index, twinned(view));
+        self.write_stride(index, view_stride_word(view));
+        self.keep_texture(index, Some(binding.shadow.buffer.clone()), None);
+        Some(std::sync::Arc::new(OrderedBufferBinding { binding, _owner: owner }))
+    }
+
     /// Inspect and validate every replacement before touching any slot.
     /// The already-paired ordinary generation is sufficient; do not invoke
     /// generic host_copy admission or drop sparse ownership to request it.
@@ -6351,8 +6410,8 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { desc.Anonymous.Buffer };
     Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
+        base.checked_add(buffer.FirstElement.checked_mul(element)?)?,
+        u64::from(buffer.NumElements).checked_mul(element)?,
     ))
 }
 
@@ -6398,6 +6457,120 @@ fn explicit_buffer_extent(resource: usize) -> Option<(u64, u64)> {
 
 fn explicit_buffer_shadow(resource: usize, base: u64, width: u64) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
     crate::shadow::explicit_copy_shadow(resource, base, base, width, false)
+}
+
+pub(crate) fn ordered_buffer_view(view: &View) -> bool {
+    match view {
+        View::Shader(r, Some(desc)) | View::Unordered(r, _, Some(desc)) => *r != 0 && desc[1] == 1,
+        View::Placed(_, resource, desc) => resource[0] == 1 && (desc[10] != 0 || desc[11] != 0),
+        _ => false,
+    }
+}
+
+fn ordered_buffer_extent(view: &View) -> Option<(u64, u64)> {
+    if !ordered_buffer_view(view) || matches!(view, View::Unordered(_, counter, _) if *counter != 0) {
+        return None;
+    }
+    let (base, width) = match view {
+        View::Shader(resource, _) | View::Unordered(resource, _, _) => crate::shadow::registered_buffer_extent(*resource)?,
+        View::Placed(_, _, desc) if desc[1] != 1 => return None,
+        _ => buffer_extent(view)?,
+    };
+    (base != 0 && width != 0 && base.checked_add(width).is_some()).then_some((base, width))
+}
+
+fn ordered_buffer_record_current(
+    view: &View, words: [u32; 3],
+    expected: Option<&std::sync::Arc<crate::resource::NativeTitleBuffer>>,
+) -> bool {
+    super::view_record_pinned(words).is_some_and(|(current, native)|
+        &current == view && same_native_owner(expected, native.as_ref()))
+}
+
+fn pin_placed_buffer_owner(base: u64, width: u64) -> Option<(crate::shadow::BufferKey, BufferResourceOwner)> {
+    let key = crate::shadow::pin_buffer(base, Some(width))?;
+    Some((key, BufferResourceOwner(key.resource)))
+}
+
+fn same_native_owner(
+    a: Option<&std::sync::Arc<crate::resource::NativeTitleBuffer>>,
+    b: Option<&std::sync::Arc<crate::resource::NativeTitleBuffer>>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+struct BufferResourceOwner(usize);
+impl Drop for BufferResourceOwner {
+    fn drop(&mut self) {
+        crate::resource::resource_release(self.0 as crate::object::This);
+    }
+}
+
+struct BufferBinding {
+    shadow: std::sync::Arc<crate::shadow::Shadow>,
+    address: u64,
+    len: u64,
+}
+
+pub(crate) struct OrderedBufferBinding {
+    binding: BufferBinding,
+    _owner: BufferResourceOwner,
+}
+
+impl OrderedBufferBinding {
+    pub(crate) fn range(&self) -> (&std::sync::Arc<crate::shadow::Shadow>, u64, u64) {
+        (&self.binding.shadow, self.binding.address, self.binding.len)
+    }
+}
+
+#[test]
+fn cpu_b186_ordered_buffer_record_keeps_exact_resource_and_rejects_stale_record() {
+    let resource = crate::resource::test_buffer(256);
+    let (data, width) = crate::resource::buffer_bytes(resource).unwrap();
+    let base = data as u64;
+    let mut desc = [0u32; 10];
+    desc[1] = 1;
+    let view = View::Shader(resource as usize, Some(desc));
+    let mut slot = [0u32; 8];
+    super::create_srv(std::ptr::null(), resource, &desc, slot.as_mut_ptr() as u64);
+    let words = [slot[0], slot[1], slot[2]];
+    assert!(ordered_buffer_view(&view));
+    assert_eq!(ordered_buffer_extent(&view), Some((base, width)));
+    assert!(ordered_buffer_record_current(&view, words, None));
+    let (key, owner) = pin_placed_buffer_owner(base, width).unwrap();
+    assert_eq!(key.resource, resource as usize);
+    assert!(pin_placed_buffer_owner(base, width + 1).is_none());
+    assert_eq!(crate::resource::resource_release(resource), 1);
+    assert!(ordered_buffer_record_current(&view, words, None));
+    assert!(!ordered_buffer_record_current(&View::Shader(0, Some(desc)), words, None));
+    drop(owner);
+    assert!(!ordered_buffer_record_current(&view, words, None));
+    assert!(ordered_buffer_extent(&view).is_none());
+    assert!(pin_placed_buffer_owner(base, width).is_none());
+}
+
+#[test]
+fn cpu_b186_ordered_buffer_extent_refuses_malformed_placed_and_counter_views() {
+    let mut resource = [0u32; 14];
+    resource[0] = 1;
+    resource[4] = 256;
+    let mut desc = [0u32; 16];
+    desc[1] = 1;
+    desc[10] = 0x1000;
+    assert_eq!(ordered_buffer_extent(&View::Placed(false, resource, desc)), Some((0x1000, 256)));
+    desc[1] = 2;
+    assert!(ordered_buffer_extent(&View::Placed(false, resource, desc)).is_none());
+    desc[1] = 1;
+    resource[4] = u32::MAX;
+    resource[5] = u32::MAX;
+    assert!(ordered_buffer_extent(&View::Placed(false, resource, desc)).is_none());
+    let mut uav = [0u32; 10];
+    uav[1] = 1;
+    assert!(ordered_buffer_extent(&View::Unordered(1, 2, Some(uav))).is_none());
 }
 
 /// Whether a buffer view is brought up to date in the host copy its slot
@@ -6458,8 +6631,8 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
         crate::resource::element(desc.Format.0 as u32)?.0
     };
     Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
+        base.checked_add(buffer.FirstElement.checked_mul(element)?)?,
+        u64::from(buffer.NumElements).checked_mul(element)?,
     ))
 }
 
@@ -6604,35 +6777,51 @@ fn exact_shared_twin(start: u64, len: u64) -> bool {
         && start.checked_add(len).is_some()
 }
 
+fn exact_buffer_geometry(first: u64, count: u32, unit: u64, offset: u64, len: u64) -> bool {
+    unit != 0 && len != 0
+        && first.checked_mul(unit) == Some(offset)
+        && u64::from(count).checked_mul(unit) == Some(len)
+}
+
 fn buffer_srv(
     address: u64,
     len: u64,
-    mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+    desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
     explicit: Option<usize>,
 ) -> Option<Kept> {
-    let mut shadow = match explicit {
+    let shadow = match explicit {
         Some(resource) => explicit_buffer_shadow(resource, address, len)?,
         None => crate::shadow::find(address, len)?,
     };
+    let binding = buffer_srv_bound(address, len, desc, at, twin, shadow, explicit.is_some(), false)?;
+    Some(Some(binding.shadow.buffer.clone()))
+}
+
+fn buffer_srv_bound(
+    address: u64, len: u64, mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE, twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    mut shadow: std::sync::Arc<crate::shadow::Shadow>, strict: bool, exact_owner: bool,
+) -> Option<BufferBinding> {
     let mut offset = shadow.offset(address);
     let unit = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
-    let (logical_start, logical_len) = if shadow.ordered_shared() || explicit.is_some() {
+    let (logical_start, logical_len) = if shadow.ordered_shared() || strict {
         logical_view_bytes(own.FirstElement, own.NumElements, unit, len)?
     } else {
         (own.FirstElement.checked_mul(unit)?, u64::from(own.NumElements).checked_mul(unit)?)
     };
     let start = address.checked_add(logical_start)?;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, logical_len, kind);
+    let home = if exact_owner { shadow.clone() } else { view_home(shadow.clone(), start, logical_len, kind) };
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
         (shadow, offset) = (home, 0);
         own.FirstElement = 0;
     }
+    if exact_owner && (shadow.offset_in(start).is_none() || shadow.left(start) < logical_len) { return None; }
     // A structured view as a raw view of the same bytes (see `raw_window`).
     // SAFETY: a buffer view's union member.
     let structured = unsafe { desc.Anonymous.Buffer };
@@ -6660,7 +6849,7 @@ fn buffer_srv(
             );
             return None;
         }
-        buffer.FirstElement += offset / element;
+        buffer.FirstElement = buffer.FirstElement.checked_add(offset / element)?;
     }
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
@@ -6678,6 +6867,8 @@ fn buffer_srv(
         );
         return None;
     }
+    if exact_owner && (!exact_buffer_geometry(first, count, element, shadow.offset(start), logical_len)
+        || twin.is_some() && !exact_shared_twin(shadow.offset(start), logical_len)) { return None; }
     // The console has no component mapping; one the host does not know is the default's.
     if desc.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING {
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
@@ -6689,7 +6880,7 @@ fn buffer_srv(
             .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
     };
     if let Some(twin) = twin {
-        let window = if shadow.ordered_shared() && !exact_shared_twin(shadow.offset(start), logical_len) {
+        let window = if (shadow.ordered_shared() || exact_owner) && !exact_shared_twin(shadow.offset(start), logical_len) {
             None
         } else { twin_window(desc.Format, first, count, stride, raw, width) };
         if let Some((first, count, by)) = window {
@@ -6714,7 +6905,7 @@ fn buffer_srv(
             null_buffer_view(twin);
         }
     }
-    Some(Some(shadow.buffer.clone()))
+    Some(BufferBinding { shadow, address: start, len: logical_len })
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -6725,15 +6916,25 @@ fn buffer_srv(
 fn buffer_uav(
     address: u64,
     len: u64,
-    mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
     explicit: Option<usize>,
 ) -> Option<Kept> {
-    let mut shadow = match explicit {
+    let shadow = match explicit {
         Some(resource) => explicit_buffer_shadow(resource, address, len)?,
         None => crate::shadow::find(address, len)?,
     };
+    let binding = buffer_uav_bound(address, len, desc, at, twin, shadow, explicit.is_some(), false)?;
+    Some(Some(binding.shadow.buffer.clone()))
+}
+
+fn buffer_uav_bound(
+    address: u64, len: u64, mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE, twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    mut shadow: std::sync::Arc<crate::shadow::Shadow>, strict: bool, exact_owner: bool,
+) -> Option<BufferBinding> {
+    if exact_owner && !shadow.ordered_copy_writable() { return None; }
     let unit = {
         // SAFETY: a buffer view's union member.
         let b = unsafe { desc.Anonymous.Buffer };
@@ -6747,20 +6948,21 @@ fn buffer_uav(
     };
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
-    let (logical_start, logical_len) = if shadow.ordered_shared() || explicit.is_some() {
+    let (logical_start, logical_len) = if shadow.ordered_shared() || strict {
         logical_view_bytes(own.FirstElement, own.NumElements, unit, len)?
     } else {
         (own.FirstElement.checked_mul(unit)?, u64::from(own.NumElements).checked_mul(unit)?)
     };
     let start = address.checked_add(logical_start)?;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, logical_len, kind);
+    let home = if exact_owner { shadow.clone() } else { view_home(shadow.clone(), start, logical_len, kind) };
     let mut address = address;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
         (shadow, address) = (home, start);
         own.FirstElement = 0;
     }
+    if exact_owner && (shadow.offset_in(start).is_none() || shadow.left(start) < logical_len) { return None; }
     // SAFETY: a live buffer.
     let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
     if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
@@ -6791,7 +6993,7 @@ fn buffer_uav(
             once!(offset, element, "unordered buffer view not on an element of its host copy");
             return None;
         }
-        buffer.FirstElement += offset / element;
+        buffer.FirstElement = buffer.FirstElement.checked_add(offset / element)?;
     }
     buffer.CounterOffsetInBytes = 0;
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
@@ -6816,6 +7018,9 @@ fn buffer_uav(
         );
         return None;
     }
+    let final_unit = if raw { 4 } else { element };
+    if exact_owner && (!exact_buffer_geometry(first, count, final_unit, shadow.offset(start), logical_len)
+        || twin.is_some() && !exact_shared_twin(shadow.offset(start), logical_len)) { return None; }
     let host = host()?;
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
@@ -6823,7 +7028,7 @@ fn buffer_uav(
             .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
     };
     if let Some(twin) = twin {
-        let window = if shadow.ordered_shared() && !exact_shared_twin(shadow.offset(start), logical_len) {
+        let window = if (shadow.ordered_shared() || exact_owner) && !exact_shared_twin(shadow.offset(start), logical_len) {
             None
         } else { twin_window(desc.Format, first, count, stride, raw, width) };
         if let Some((first, count, by)) = window {
@@ -6849,7 +7054,7 @@ fn buffer_uav(
             null_buffer_view(twin);
         }
     }
-    Some(Some(shadow.buffer.clone()))
+    Some(BufferBinding { shadow, address: start, len: logical_len })
 }
 
 #[test]
@@ -6863,6 +7068,10 @@ fn b151_shared_descriptor_logical_extent_and_raw_twin_are_exact() {
     assert!(!exact_shared_twin(68, 32));
     assert!(!exact_shared_twin(64, 30));
     assert!(!exact_shared_twin(u64::MAX - 15, 16));
+    assert!(exact_buffer_geometry(8, 4, 4, 32, 16));
+    assert!(!exact_buffer_geometry(7, 4, 4, 32, 16));
+    assert!(!exact_buffer_geometry(8, 5, 4, 32, 16));
+    assert!(!exact_buffer_geometry(u64::MAX, 1, 4, 32, 16));
 }
 
 /// Whether the host can make a shader (or unordered access) view of

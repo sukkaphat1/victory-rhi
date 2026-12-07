@@ -5355,6 +5355,8 @@ impl State {
         sparse_draw_safe: bool,
         private_draw: bool,
     ) -> Few<(u8, u32), 16> {
+        let ordered_buffers = crate::resource::native_title_used()
+            || crate::port::ordering() || crate::port::ordering_used();
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
@@ -5364,6 +5366,9 @@ impl State {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
                             .is_some_and(|host| group.needs_snapshot(heap, host.count(), table)
+                                || ordered_buffers && !heap.samplers()
+                                    && (group.entries.iter().any(|u| matches!(u.kind, ResourceType::Srv | ResourceType::Uav))
+                                        || !group.indexed.is_empty())
                                 || group.entries.iter().any(|u| {
                                     table.checked_add(u64::from(u.table_offset_dwords) * 4)
                                         .and_then(crate::descriptor::view)
@@ -5457,7 +5462,7 @@ impl State {
             // before the copy; never overwrite the old table's live slots.
             // Capture the address-only records once in native mode; do
             // not classify one descriptor then build from a changed one.
-            let native_views = (crate::resource::native_title_used() || crate::port::ordering()).then(|| {
+            let native_views = ordered_buffers.then(|| {
                 (0..n).map(|k| {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: the table's complete span was checked above.
@@ -5473,8 +5478,8 @@ impl State {
                         || match view {
                             Some((View::Constant(at, len), _)) => list.native_constant_sensitive(*at, u64::from(*len)),
                             Some((_, Some(_))) => true,
+                            Some((view, _)) => crate::descriptor::host::ordered_buffer_view(view),
                             None => words[0] != 0,
-                            _ => false,
                         }
                 }));
             let sparse_table = sparse_draw_safe
@@ -5819,6 +5824,24 @@ impl State {
                         let requested_kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
+                        if ordered_buffers && crate::descriptor::host::ordered_buffer_view(&view) {
+                            // A dynamic table can address slots between its
+                            // declared entries. Retain the actual buffer even
+                            // there; conservatively track the view's access.
+                            let kind = view_kind(&view);
+                            if !native_snapshot || requested_kind.is_some_and(|requested| Some(requested) != kind) {
+                                complete = false;
+                                break;
+                            }
+                            let Some(binding) = host.make_ordered_buffer_at(index, &view, records[k as usize], expected_native) else {
+                                complete = false;
+                                break;
+                            };
+                            let (shadow, address, len) = binding.range();
+                            prepare_buffer_access(list, kind == Some(ResourceType::Uav), shadow, address, len);
+                            list.keep_descriptor_pin(binding);
+                            continue;
+                        }
                         // Construction alone is not proof that the sparse
                         // descriptor can be recorded. A stale source, lost
                         // pin or incompatible ordinary fallback state must
@@ -5898,7 +5921,7 @@ impl State {
                     None => {
                         host.make_null(index);
                         if native_views.as_ref().is_some_and(|views|
-                            crate::descriptor::native_record_words(views[k as usize].0)) {
+                            views[k as usize].0[0] != 0) {
                             complete = false;
                         }
                         if used.is_some() {
@@ -7056,6 +7079,27 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     readable_with_copy(list, kind, view, None);
 }
 
+fn prepare_buffer_access(
+    list: &HostList, writable: bool, shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    address: u64, len: u64,
+) {
+    shadow.refresh(list, address, len);
+    if writable {
+        // A shader that cannot store to buffers leaves the range intact.
+        if STORES.get() || !write_skip() {
+            #[cfg(feature = "diagnostics")]
+            crate::host::wide_write(address, len, 0);
+            shadow.gpu_writes(list, address, len);
+        } else {
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
+                crate::copystat::add(crate::copystat::C::GpuWritesLeftOutBytes, len);
+            }
+        }
+    }
+}
+
 fn readable_with_copy(
     list: &HostList, kind: ResourceType, view: &View,
     bound: Option<std::sync::Arc<crate::resource::HostTexture>>,
@@ -7066,22 +7110,7 @@ fn readable_with_copy(
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
-        shadow.refresh(list, address, len);
-        if kind == ResourceType::Uav {
-            // A shader that cannot store to buffers leaves the range as
-            // the title has it: nothing to find afterwards.
-            if STORES.get() || !write_skip() {
-                #[cfg(feature = "diagnostics")]
-                crate::host::wide_write(address, len, 0);
-                shadow.gpu_writes(list, address, len);
-            } else {
-                #[cfg(feature = "diagnostics")]
-                {
-                    crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
-                    crate::copystat::add(crate::copystat::C::GpuWritesLeftOutBytes, len);
-                }
-            }
-        }
+        prepare_buffer_access(list, kind == ResourceType::Uav, &shadow, address, len);
     }
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv)
