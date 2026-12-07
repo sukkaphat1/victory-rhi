@@ -1582,9 +1582,10 @@ impl InitialSparse {
         let limit = INITIAL_LIMIT.min(crate::tiles::private_candidate_limit());
         if !charge_bytes(&INITIAL_BYTES, bytes, limit) { return None; }
         let mut charge = InitialCharge(bytes, &INITIAL_BYTES);
-        let ((source_piece, source, source_base), digest, levels, raw_digest) = staging.capture_replacement(all, ordinary, |read, digest, raw_digest| {
+        let (upload, digest, levels, raw_digest) = staging.capture_replacement(all, ordinary, |read, digest, raw_digest| {
             let (piece, buffer, base, data) = private_upload_source(host, upload_bytes)?;
-            if data.is_null() || !private_source_bounds(base, upload_bytes, unsafe { buffer.GetDesc() }.Width) { return None; }
+            let upload = UnissuedRestoreUpload::new(buffer, piece, charge.split(upload_bytes), upload_bytes, base, data);
+            if data.is_null() || !private_source_bounds(base, upload_bytes, unsafe { upload.resource().GetDesc() }.Width) { return None; }
             // SAFETY: the exclusive upload slice covers the whole
             // validated footprint, and no GPU command has been issued.
             let dest = unsafe { std::slice::from_raw_parts_mut(data, usize::try_from(upload_bytes).ok()?) };
@@ -1596,8 +1597,10 @@ impl InitialSparse {
                 if initialized != all { return None; }
             }
             let levels = (!ordinary).then(|| private_source_levels(&staging.layout, read)).flatten();
-            Some(((piece, buffer, base), digest, levels, raw_digest))
+            Some((upload, digest, levels, raw_digest))
         })?;
+        let source = upload.resource();
+        let source_base = upload.base;
         struct Queue(Mutex<ID3D12CommandQueue>);
         // SAFETY: the queue is free-threaded; lock serializes entire
         // private mapping/copy/signal occurrences.
@@ -1679,12 +1682,6 @@ impl InitialSparse {
             failed_handoff, handoff, final_fence, phase: RestoreIssuePhase::new(),
             observation: Mutex::default(),
         });
-        let source = Arc::new(PrivateUploadOwner {
-            receipt: PrivateUploadReceipt::Initial(receipt.clone()),
-            source: Mutex::new(Some(PrivateUploadSource {
-                _resource: source, _piece: source_piece, _charge: charge.split(upload_bytes),
-            })),
-        });
         let quarantine = QuarantineSlot::reserve(&INITIAL_QUARANTINE)?;
         if INITIAL_DISABLED.load(Acquire) || !crate::tiles::private_candidate_room()
             || copy.state.load(Acquire) != 0 || copy.host_written.load(Acquire)
@@ -1708,6 +1705,13 @@ impl InitialSparse {
         }
         // All owners exist before execution; retain them even if Signal
         // fails, because ExecuteCommandLists does not return a result.
+        // Before this point mapping can own only the destination. No
+        // copy has been sent, so a refused candidate returns its exact
+        // private staging slice without an unrelated ordinary fence.
+        let source = Arc::new(PrivateUploadOwner {
+            receipt: PrivateUploadReceipt::Initial(receipt.clone()),
+            source: Mutex::new(Some(upload.take_for_issue())),
+        });
         LIVE_PRIVATE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).register(&source);
         let flight = InitialFlight { copy, staging, coverage, mip_upload, upload_bytes,
             digest, levels, raw_digest, origin, resource: resource as usize, _charge: charge,
@@ -2450,20 +2454,52 @@ struct PrivateUploadSource {
 unsafe impl Send for PrivateUploadSource {}
 
 impl PrivateUploadSource {
-    fn release_landed(mut self) {
+    fn release_landed(self) {
         // SAFETY: the source is either extracted using its exact successful
         // private transfer receipt or held by an exclusively unissued owner.
         // No ordinary list owns this slice.
-        if let Some(piece) = self._piece.take() {
-            unsafe { piece.return_private_completed(); }
+        let Self { _resource, _piece, _charge } = self;
+        release_private_upload_parts(_resource, _piece, _charge,
+            |piece| unsafe { piece.return_private_completed() });
+    }
+}
+
+fn release_private_upload_parts<R, P, C>(resource: R, piece: Option<P>, charge: C,
+    return_piece: impl FnOnce(P)) {
+    // A completed pool slice can become wholly idle immediately. Drop
+    // our native reference before publishing its free range, so the
+    // pool's subsequent backing release does not race this last owner.
+    drop(resource);
+    if let Some(piece) = piece { return_piece(piece); }
+    drop(charge);
+}
+
+#[test]
+fn cpu_b207_private_upload_releases_reference_before_pool_return() {
+    use std::cell::Cell;
+    struct DropOrder<'a>(&'a Cell<u8>, u8, u8);
+    impl Drop for DropOrder<'_> {
+        fn drop(&mut self) {
+            assert_eq!(self.0.get(), self.1);
+            self.0.set(self.2);
         }
+    }
+    for pooled in [false, true] {
+        let order = Cell::new(0);
+        release_private_upload_parts(DropOrder(&order, 0, 1), pooled.then_some(7),
+            DropOrder(&order, if pooled { 2 } else { 1 }, 3), |piece| {
+                assert_eq!(piece, 7);
+                assert_eq!(order.get(), 1);
+                order.set(2);
+            });
+        assert_eq!(order.get(), 3);
     }
 }
 
 /// CPU-writable exclusive staging that has never been submitted to a
-/// native copy list. Keep the exact resource, pool slice and source charge
-/// across a single pre-issue tile-relief retry. Its bytes are not proof:
-/// the next attempt must capture and detile again.
+/// native copy list. Initial candidates and restores both retain it
+/// locally through pre-issue validation. A restore may also keep it
+/// across a single tile-relief retry; the next attempt must detile again.
 struct UnissuedRestoreUpload {
     source: Option<PrivateUploadSource>,
     bytes: u64,

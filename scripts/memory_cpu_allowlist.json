@@ -407,6 +407,7 @@
                       "texture::ahead::cpu_b176_restore_receipt_binds_native_mapping_and_copy",
                       "texture::ahead::cpu_b176_restore_copy_source_can_retire_independently",
                       "texture::ahead::cpu_b178_live_restore_source_retirement_preserves_pending_flight",
+                      "texture::ahead::cpu_b207_private_upload_releases_reference_before_pool_return",
                       "texture::ahead::cpu_b178_live_restore_index_is_bounded_and_weak",
                       "texture::ahead::cpu_b179_initial_upload_recycles_before_publication_without_releasing_destination",
                       "texture::ahead::cpu_b179_reserved_copy_cannot_issue_before_exact_mapping_or_reissue",
