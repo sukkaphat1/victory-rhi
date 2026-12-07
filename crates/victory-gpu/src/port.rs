@@ -130,7 +130,7 @@ struct RingRegistration {
 /// renderer can reset and publish the same section at the same VA.
 /// This stamp names a renderer publication, not a physical byte range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RingOccurrence(u64);
+pub struct RingOccurrence(u64);
 
 /// Immutable source identity of a deferred CPU fill. A raw address
 /// (including a same-section alias) is not a renderer publication.
@@ -160,12 +160,17 @@ fn next_ring_registration(old:Option<RingRegistration>,section:crate::inplace::R
 /// Publish only after the complete original renderer initialization.
 /// No native allocation or guest pointer rewrite occurs here.
 pub fn register_ring_section(section:crate::inplace::RingSection)->bool {
-    if !ordering() {return false;}
-    let Some(_mapping)=crate::watch::title_memory_reading_now() else {return false;};
-    if !crate::inplace::ring_section_current(section) {return false;}
-    let Ok(issue)=RING_ISSUE.try_write() else {return false;};
-    let Ok(mut registered)=RING_REGISTRATION.try_lock() else {return false;};
-    let Some(next)=next_ring_registration(*registered,section) else {return false;};
+    register_ring_section_occurrence(section).is_some()
+}
+
+/// Return the exact occurrence assigned by this publication, not a later lookup.
+pub fn register_ring_section_occurrence(section:crate::inplace::RingSection)->Option<RingOccurrence> {
+    if !ordering() {return None;}
+    let Some(_mapping)=crate::watch::title_memory_reading_now() else {return None;};
+    if !crate::inplace::ring_section_current(section) {return None;}
+    let Ok(issue)=RING_ISSUE.try_write() else {return None;};
+    let Ok(mut registered)=RING_REGISTRATION.try_lock() else {return None;};
+    let Some(next)=next_ring_registration(*registered,section) else {return None;};
     let changed=registered.is_none_or(|r|r.occurrence!=next.occurrence);
     *registered=Some(next);
     RING_REGISTERED.store(true,Ordering::Release);
@@ -177,7 +182,7 @@ pub fn register_ring_section(section:crate::inplace::RingSection)->bool {
         // and descriptors retain their immutable old occurrence stamps.
         crate::shadow::invalidate_ring_placements(section,next.occurrence);
     }
-    true
+    Some(next.occurrence)
 }
 
 /// Called before the native renderer resets or tears down its ring.
@@ -204,6 +209,21 @@ pub fn registered_ring_section_live(section:crate::inplace::RingSection)->bool {
     let Ok(registered)=RING_REGISTRATION.try_lock() else {return false;};
     registered.is_some_and(|r|r.live && r.section==section)
         && crate::inplace::ring_section_current(section)
+}
+
+/// Hold the real mapping and publication readers through a short, finite
+/// CPU ownership transaction. Never call native code, wait, acquire a
+/// blocking lock, or reenter the mapping/registration API in `commit`.
+/// The caller still owns its original context/node lifetime. These try
+/// locks may refuse under contention before any transaction mutation.
+pub fn with_ring_section_occurrence<T>(section:crate::inplace::RingSection,
+    occurrence:RingOccurrence,commit:impl FnOnce()->T)->Option<T> {
+    let _mapping=crate::watch::title_memory_reading_now()?;
+    let _issue=RING_ISSUE.try_read().ok()?;
+    let registered=(*RING_REGISTRATION.try_lock().ok()?)?;
+    if !registered.live || registered.section!=section || registered.occurrence!=occurrence
+        || !crate::inplace::ring_section_current(section) {return None;}
+    Some(commit())
 }
 
 /// The host already owns its existing mapping lease. No extra lock if
@@ -1679,6 +1699,12 @@ mod tests {
                 occurrence:RingOccurrence(u64::MAX),..registration}),section).is_none());
             assert!(register_ring_section(section));
             assert_eq!(receipt(),Some(old),"idempotent live publication");
+            assert_eq!(register_ring_section_occurrence(section),Some(old));
+            assert_eq!(with_ring_section_occurrence(section,old,|| {
+                assert!(RING_ISSUE.try_write().is_err());
+                // Registration publication also needs the issue writer.
+                17
+            }),Some(17));
             assert!(ring_shadow_current(ring as u64,k as u64,bytes,Some(old)));
             assert!(ring_shadow_current((start+5*k) as u64,k as u64,bytes,Some(old)));
             assert!(!ring_shadow_current(ring as u64,k as u64,bytes,None),"startup shadow cannot be restamped");
@@ -1705,6 +1731,16 @@ mod tests {
             assert!(register_ring_section(section));
             let fresh=receipt().unwrap();
             assert_ne!(fresh,old);
+            assert_eq!(with_ring_section_occurrence(section,old,||panic!("stale commit")),None::<()>);
+            assert_eq!(with_ring_section_occurrence(section,fresh,||42),Some(42));
+            {
+                let _writer=RING_ISSUE.write().unwrap();
+                assert_eq!(with_ring_section_occurrence(section,fresh,||panic!("busy commit")),None::<()>);
+            }
+            {
+                let _mapping=crate::watch::title_memory_remapping();
+                assert_eq!(with_ring_section_occurrence(section,fresh,||panic!("mapping commit")),None::<()>);
+            }
             assert!(!canonical_recording_matches(Some(bytes),owner,Some(fresh),bytes,owner,Some(old)));
             assert!(!canonical_recording_matches(Some(bytes),owner,Some(fresh),bytes,owner,None));
             assert!(canonical_recording_matches(Some(bytes),owner,Some(fresh),bytes,owner,Some(fresh)));

@@ -151,7 +151,7 @@ pub use inplace::{begin_physical_section_write, begin_source_protection_change,
 #[cfg(windows)]
 pub use port::retire_section_view;
 #[cfg(windows)]
-pub use port::{register_ring_section, retire_ring_section, registered_ring_section_live};
+pub use port::{register_ring_section, retire_ring_section, registered_ring_section_live, RingOccurrence, register_ring_section_occurrence, with_ring_section_occurrence};
 #[cfg(windows)]
 pub use shadow::title_memory_write_combined;
 #[cfg(windows)]

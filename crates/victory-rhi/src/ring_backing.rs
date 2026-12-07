@@ -106,6 +106,7 @@ struct Published {
     base:usize,
     geometry:Geometry,
     section:RingSection,
+    occurrence:victory_gpu::RingOccurrence,
 }
 
 /// An exact original initializer occurrence, not merely equal base
@@ -130,10 +131,11 @@ impl ContextBacking {
             && context_copies_match(self.published.geometry,self.ctx)
     }
 
-    /// CPU ownership commit only: no mapping/fence lock or callback.
-    /// The full physical receipt was proved at the recording preflight.
+    /// Recheck both the local and physical publication; this is only a
+    /// preflight. Actual finite commits use the lease-through API.
     pub(super) fn current_at_commit(self)->bool {
-        LIFE.try_read().is_ok_and(|life|self.local_current(&life))
+        LIFE.try_read().is_ok_and(|life|self.local_current(&life)
+            && victory_gpu::with_ring_section_occurrence(self.published.section,self.published.occurrence,||()).is_some())
     }
 
     /// Hold only across the finite original ownership CAS, never the
@@ -141,8 +143,7 @@ impl ContextBacking {
     pub(super) fn with_commit(self,commit:impl FnOnce()->bool)->bool {
         let Ok(life)=LIFE.try_read() else {return false;};
         self.local_current(&life)
-            && victory_gpu::registered_ring_section_live(self.published.section)
-            && commit()
+            && victory_gpu::with_ring_section_occurrence(self.published.section,self.published.occurrence,commit)==Some(true)
     }
 
     pub(super) fn node_matches(self,at:usize,start:usize,size:usize)->bool {
@@ -349,11 +350,12 @@ pub(super) fn publish(scope:&InitScope,base:usize)->bool {
     let mut life=LIFE.write().unwrap_or_else(|e|e.into_inner());
     if !life.admits(token,geometry) || snapshot(base)!=Some(geometry)
         || !victory_gpu::descriptor::split_main_heap_exact(geometry.start as u64,
-            geometry.ab as u64,geometry.bytes as u64)
-        || !victory_gpu::register_ring_section(section) {
+            geometry.ab as u64,geometry.bytes as u64) {
         return false;
     }
-    life.publish(token.epoch,Published {base,geometry,section})
+    let Some(occurrence)=victory_gpu::register_ring_section_occurrence(section) else {return false;};
+    victory_gpu::with_ring_section_occurrence(section,occurrence,||
+        life.publish(token.epoch,Published {base,geometry,section,occurrence}))==Some(true)
 }
 
 /// The opt-in replacement must name the same live initialized backing,
@@ -365,7 +367,7 @@ fn current(base:usize)->Option<(u64,Published)> {
     if life.active!=0 {return None;}
     let (epoch,p)=(life.epoch,life.published?);
     if p.base!=base || snapshot(base)!=Some(p.geometry)
-        || !victory_gpu::registered_ring_section_live(p.section)
+        || victory_gpu::with_ring_section_occurrence(p.section,p.occurrence,||()).is_none()
         || !unsafe {p.section.buffer_matches(p.geometry.resource,p.geometry.gpu)} {return None;}
     Some((epoch,p))
 }
@@ -402,8 +404,7 @@ pub(super) fn with_node_epoch(base:usize,at:usize,start:usize,size:usize,epoch:O
     life.active==0 && life.epoch==epoch && p.base==base
         && p.geometry.node_start(at)==Some(start) && p.geometry.size as usize==size
         && snapshot(base)==Some(p.geometry)
-        && victory_gpu::registered_ring_section_live(p.section)
-        && commit()
+        && victory_gpu::with_ring_section_occurrence(p.section,p.occurrence,commit)==Some(true)
 }
 
 /// The default-disabled path keeps the original consumer contract.
@@ -477,8 +478,8 @@ pub(super) fn context_bump(base:usize,ctx:usize,l:usize,size:u32,align:u32)->Opt
     let g=receipt.published.geometry;
     let old=Cursor::capture(g,ctx,l)?;
     let life=LIFE.try_read().ok()?;
-    commit_cursor(g,ctx,l,old,size,align,||receipt.local_current(&life)
-        && victory_gpu::registered_ring_section_live(receipt.published.section))
+    victory_gpu::with_ring_section_occurrence(receipt.published.section,receipt.published.occurrence,||
+        commit_cursor(g,ctx,l,old,size,align,||receipt.local_current(&life))).flatten()
 }
 
 #[cfg(test)]
