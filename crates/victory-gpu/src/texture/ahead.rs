@@ -1721,7 +1721,7 @@ impl InitialSparse {
             || !staging.initial_source_current(resource) { return None; }
         use crate::tiles::RequiredMapping;
         if let Some(tiled) = tiled { match tiled.map_initial_receipt(&receipt,
-            crate::resource::room(host.video_memory())) {
+            crate::resource::room(crate::pool::sample_texture_budget(|| host.video_memory()))) {
             RequiredMapping::Ready { mapped, .. } if mapped == coverage => {}
             RequiredMapping::Refused => return None,
             _ => {

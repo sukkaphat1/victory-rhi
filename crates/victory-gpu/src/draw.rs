@@ -4124,7 +4124,7 @@ impl State {
         }
         let _in_pass = InPass(crate::descriptor::IN_TEXTURE_PASS.replace(true));
         let entered = std::time::Instant::now();
-        let memory = crate::host::host().and_then(|h| h.video_memory());
+        let memory = crate::pool::sample_texture_budget(|| crate::host::host().and_then(|h| h.video_memory()));
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
         static PER_FRAME_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -4134,7 +4134,7 @@ impl State {
         let per_frame = match asked {
             Some(mb) => mb << 20,
             None => {
-                let base = staging_budget_per_frame(memory.map(|[budget, ..]| budget));
+                let base = staging_budget_per_frame(memory.map(|sample| sample.memory[0]));
                 if crate::residency::limited_host_ram() {
                     base.min(128 << 20)
                 } else {
@@ -4739,7 +4739,7 @@ impl State {
             since_asked += bytes;
             if room && since_asked >= 32 << 20 {
                 since_asked = 0;
-                room = rest(6, || crate::resource::room(crate::host::host().and_then(|h| h.video_memory())));
+                room = rest(6, || crate::resource::room(crate::pool::sample_texture_budget(|| crate::host::host().and_then(|h| h.video_memory()))));
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
@@ -4842,7 +4842,7 @@ impl State {
         // smaller title swizzled bytes. Reserve before starting the job;
         // even a rejected attempt is charged conservatively for this frame.
         let Some(charge) = predictive_charge(bytes, footprint, copy.ahead_bytes()) else { return };
-        if !room() || !crate::resource::room(renderer.video_memory())
+        if !room() || !crate::resource::room(crate::pool::sample_texture_budget(|| renderer.video_memory()))
             || host.predicted_texture(frame) != Some(candidate)
             || !host.slot_still_at(handle, key)
             || !room()

@@ -3779,7 +3779,7 @@ impl Staging {
             let mapping = if decision == ReservedSourceDecision::CopyOrdered {
                 FrozenMapping::Ordered
             } else { match tiled.reserve_upload(&copy.texture, held,
-                crate::resource::room(host.video_memory())) {
+                crate::resource::room(crate::pool::sample_texture_budget(|| host.video_memory()))) {
                 Ok(mapping) => FrozenMapping::New(mapping),
                 Err(crate::tiles::RequiredMapping::Refused) => {
                     crate::tiles::STATS[9].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

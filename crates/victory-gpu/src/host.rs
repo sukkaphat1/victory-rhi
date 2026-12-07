@@ -12566,7 +12566,7 @@ impl Meter {
                 );
                 // What the queue's room test (`crate::resource::room`) weighs.
                 if let Some([budget, used, blocks, buffers, targets, line]) =
-                    crate::resource::room_terms(host().and_then(|h| h.video_memory()))
+                    crate::resource::room_terms(crate::pool::sample_texture_budget(|| host().and_then(|h| h.video_memory())))
                 {
                     let weighed = used.saturating_sub(blocks) + buffers + targets;
                     tracing::info!(

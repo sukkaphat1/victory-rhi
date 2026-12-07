@@ -305,6 +305,9 @@ struct Block<B> {
 struct Pool<B> {
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
+    // Changes whenever a backing enters or leaves the pool. A free-byte
+    // observation from an earlier topology cannot credit a later one.
+    backing_revision: u64,
     /// Pieces given back, and when each may be used again.
     resting: VecDeque<(u64, u64, Piece)>,
     /// Next return to inspect during a bounded commitment recovery scan.
@@ -343,7 +346,7 @@ impl<B: Clone> Pool<B> {
     }
 
     const fn with_kind(most: usize, staging: bool) -> Self {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), recovery_cursor: 0,
+        Pool { blocks: Vec::new(), backing_revision: 0, resting: VecDeque::new(), recovery_cursor: 0,
             spare: 0, most, retry_growth_at: 0, staging, trim_pending: false, retiring: None }
     }
 
@@ -617,6 +620,7 @@ impl<B: Clone> Pool<B> {
             }
         };
         self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
+        self.backing_revision = self.backing_revision.wrapping_add(1);
         i
     }
 
@@ -706,6 +710,9 @@ impl<B: Clone> Pool<B> {
                 retired.len += 1;
             }
         }
+        if retired.len != 0 {
+            self.backing_revision = self.backing_revision.wrapping_add(1);
+        }
         retired.charge(self.retiring);
         retired
     }
@@ -765,7 +772,9 @@ impl<B: Clone> Pool<B> {
         }
         self.recovery_cursor = if index < self.resting.len() { index } else { 0 };
         let slot = self.blocks.iter_mut().find(|b| b.as_ref().is_some_and(|b| b.free.whole(BLOCK)))?;
-        Some(slot.take()?.memory)
+        let owner = slot.take()?.memory;
+        self.backing_revision = self.backing_revision.wrapping_add(1);
+        Some(owner)
     }
 
     fn blocks(&self) -> usize {
@@ -774,6 +783,19 @@ impl<B: Clone> Pool<B> {
 
     fn reusable_bytes(&self) -> u64 {
         self.blocks.iter().flatten().map(|b| b.free.bytes).sum()
+    }
+
+    fn budget_credit_before_sample(&self) -> TextureCredit {
+        TextureCredit { backing_revision: self.backing_revision, bytes: self.reusable_bytes() }
+    }
+
+    fn budget_credit_after_sample(&self, before: TextureCredit) -> u64 {
+        // No new backing can be credited against a pre-growth DXGI
+        // sample; equal counts of blocks do not prove equal identities.
+        if before.backing_revision != self.backing_revision { return 0; }
+        // Also exclude any free bytes consumed since the sample began.
+        // A newly returned range can be counted in the next observation.
+        before.bytes.min(self.reusable_bytes())
     }
 
     fn charged_blocks(&self) -> usize {
@@ -1828,6 +1850,62 @@ fn cpu_b208_texture_budget_counts_only_reusable_ranges() {
 }
 
 #[test]
+fn cpu_b209_texture_budget_sample_rejects_new_and_replaced_backing() {
+    let pool = Mutex::new(Pool::new(2));
+    let quarter = BLOCK / 4;
+    {
+        let mut p = pool.lock().unwrap();
+        p.add(1u8, 0);
+        for _ in 0..2 {
+            p.cut_existing(BLOCK / 2, 512).unwrap();
+        }
+    }
+    let memory = [4 * BLOCK, 3 * BLOCK, 0, 0];
+    // The real call order is pool stamp, DXGI query, then room/eviction
+    // credit. Simulate a worker growing after DXGI read CurrentUsage.
+    let sample = sample_texture_budget_from(&pool, || {
+        let mut p = pool.try_lock().expect("DXGI query must run unlocked");
+        p.add(2, 0);
+        p.cut_existing(quarter, 512).unwrap();
+        Some(memory)
+    }).unwrap();
+    assert_eq!(sample.memory, memory);
+    let raw = pool.lock().unwrap().reusable_bytes();
+    assert_eq!(raw, 3 * quarter);
+    assert!(memory[1].saturating_sub(raw) < 3 * BLOCK);
+    assert_eq!(sample.free_credit_from(&pool), 0);
+    assert_eq!(memory[1].saturating_sub(sample.free_credit_from(&pool)), 3 * BLOCK);
+
+    // A stable sample can credit existing bytes, but a subsequent
+    // reservation must reduce the credit and a later return must not
+    // grow it above the pre-query amount.
+    let stable = sample_texture_budget_from(&pool, || Some(memory)).unwrap();
+    let piece = pool.lock().unwrap().cut_existing(quarter, 512).unwrap().0;
+    assert_eq!(stable.free_credit_from(&pool), 2 * quarter);
+    pool.lock().unwrap().give_after(piece, 0, 7);
+    let waiting = sample_texture_budget_from(&pool, || Some(memory)).unwrap();
+    assert_eq!(try_sweep_pool(&pool, REST, 7, Some(2), false), 0);
+    assert_eq!(waiting.free_credit_from(&pool), 2 * quarter);
+    assert_eq!(stable.free_credit_from(&pool), 3 * quarter);
+
+    // Replacing a detached block in the very same logical slot does
+    // not preserve the identity of the backing covered by the sample.
+    let other = Mutex::new(Pool::new(2));
+    other.lock().unwrap().add(3u8, 0);
+    let retired = sample_texture_budget_from(&other, || Some(memory)).unwrap();
+    assert_eq!(retired.free_credit_from(&other), BLOCK);
+    assert_eq!(try_sweep_pool(&other, REST, 7, Some(0), false), 1);
+    assert_eq!(retired.free_credit_from(&other), 0);
+    assert_eq!(other.lock().unwrap().add(4, 0), 0);
+    assert_eq!(retired.free_credit_from(&other), 0);
+    let recovery = sample_texture_budget_from(&other, || Some(memory)).unwrap();
+    assert_eq!(other.lock().unwrap().take_idle_for_recovery(REST, 7), Some(4));
+    assert_eq!(other.lock().unwrap().add(5, 0), 0);
+    assert_eq!(recovery.free_credit_from(&other), 0);
+    assert!(sample_texture_budget_from(&other, || None).is_none());
+}
+
+#[test]
 fn cpu_b123_return_collection_preserves_pending_order_and_age() {
     let mut pool = Pool::new(1);
     pool.add(3u8, 0);
@@ -2190,6 +2268,43 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 /// Keep the range totals under the same lock as the allocator.
 pub(crate) fn texture_room() -> u64 {
     lock(&TEXTURES).reusable_bytes()
+}
+
+#[derive(Clone, Copy)]
+struct TextureCredit {
+    backing_revision: u64,
+    bytes: u64,
+}
+
+/// A DXGI budget observation paired with pool credit from before the
+/// query. Keep the two together until a budget decision actually uses it.
+#[derive(Clone, Copy)]
+pub(crate) struct TextureBudgetSample {
+    pub(crate) memory: [u64; 4],
+    before: TextureCredit,
+}
+
+impl TextureBudgetSample {
+    pub(crate) fn free_credit(self) -> u64 {
+        self.free_credit_from(&TEXTURES)
+    }
+
+    fn free_credit_from<B: Clone>(self, pool: &Mutex<Pool<B>>) -> u64 {
+        pool.lock().unwrap_or_else(|e| e.into_inner()).budget_credit_after_sample(self.before)
+    }
+}
+
+/// The driver query runs without the pool mutex. A topology mutation
+/// during the query or before its consumer evaluates room invalidates
+/// the credit, without inventing additional DXGI usage or capacity.
+pub(crate) fn sample_texture_budget(query: impl FnOnce() -> Option<[u64; 4]>) -> Option<TextureBudgetSample> {
+    sample_texture_budget_from(&TEXTURES, query)
+}
+
+fn sample_texture_budget_from<B: Clone>(pool: &Mutex<Pool<B>>, query: impl FnOnce() -> Option<[u64; 4]>) -> Option<TextureBudgetSample> {
+    let before = pool.lock().unwrap_or_else(|e| e.into_inner()).budget_credit_before_sample();
+    let memory = query()?;
+    Some(TextureBudgetSample { memory, before })
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.

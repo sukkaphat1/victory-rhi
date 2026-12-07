@@ -5019,7 +5019,7 @@ pub(crate) fn texture_budget_limit() -> Option<u64> {
 }
 
 #[cfg(windows)]
-pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+pub(crate) fn room(memory: Option<crate::pool::TextureBudgetSample>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
     // (With the tiles of the copies made level by level, whose own bytes
@@ -5028,7 +5028,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     if let Some(limit) = texture_budget_limit() {
         return filled < limit;
     }
-    let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
+    let floor = texture_floor_bytes(memory.map(|sample| sample.memory[0]));
     if filled < floor {
         return true;
     }
@@ -5037,8 +5037,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
-        Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept(budget)
+        Some(sample) => {
+            let [budget, used, ..] = sample.memory;
+            used.saturating_sub(sample.free_credit()) + crate::shadow::card_room_kept() + targets_room_kept(budget)
                 < room_line(budget)
         }
         None => filled < WITHOUT_BUDGET,
@@ -5155,16 +5156,17 @@ fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
 /// the system's numbers, or under `VICTORY_TEXTURE_BUDGET_MB` (which
 /// weighs the textures' own bytes instead).
 #[cfg(windows)]
-pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 6]> {
+pub(crate) fn room_terms(memory: Option<crate::pool::TextureBudgetSample>) -> Option<[u64; 6]> {
     if std::env::var_os("VICTORY_TEXTURE_BUDGET_MB").is_some() {
         return None;
     }
-    let [budget, used, ..] = memory?;
+    let sample = memory?;
+    let [budget, used, ..] = sample.memory;
     Some(
         [
             budget,
             used,
-            crate::pool::texture_room(),
+            sample.free_credit(),
             crate::shadow::card_room_kept(),
             targets_room_kept(budget),
             room_line(budget),
@@ -5186,7 +5188,7 @@ pub(crate) fn room_lately() -> bool {
     if last >> 1 == tenth {
         return last & 1 != 0;
     }
-    let room = room(crate::host::host().and_then(|h| h.video_memory()));
+    let room = room(crate::pool::sample_texture_budget(|| crate::host::host().and_then(|h| h.video_memory())));
     LAST.store((tenth << 1) | u64::from(room), Relaxed);
     room
 }
@@ -5508,18 +5510,19 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(made);
         }
     }
-    let memory = crate::host::host().and_then(|h| h.video_memory());
+    let memory = crate::pool::sample_texture_budget(|| crate::host::host().and_then(|h| h.video_memory()));
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
-        Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
+        Some(sample) if keep => {
+            let [budget, used, ..] = sample.memory;
+            let used = used.saturating_sub(sample.free_credit())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept(budget);
             crate::host::vram_keep_below(budget, used, room_line(budget))
         }
-        _ => (crate::host::vram_idle_ms(memory), u64::MAX),
+        _ => (crate::host::vram_idle_ms(memory.map(|sample| sample.memory)), u64::MAX),
     };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
@@ -6950,7 +6953,7 @@ impl OnDemand {
         use crate::tiles::RequiredMapping;
         let Some(tiled) = &self.0.tiled else { return RequiredMapping::Refused; };
         let result = tiled.uploaded_checked(&self.0.texture, held,
-            room(crate::host::host_made().and_then(|h| h.video_memory())));
+            room(crate::pool::sample_texture_budget(|| crate::host::host_made().and_then(|h| h.video_memory()))));
         match result {
             RequiredMapping::Ready { changed: true, .. } =>
                 crate::descriptor::host::levels_changed_after(memory),
@@ -6973,7 +6976,7 @@ impl OnDemand {
         let Some(tiled) = &self.0.tiled else {
             return false;
         };
-        let (changed, waiting) = tiled.uploaded(&self.0.texture, held, room(crate::host::host().and_then(|h| h.video_memory())));
+        let (changed, waiting) = tiled.uploaded(&self.0.texture, held, room(crate::pool::sample_texture_budget(|| crate::host::host().and_then(|h| h.video_memory()))));
         if changed {
             if crate::tiles::virtual_streaming() {
                 crate::descriptor::host::levels_changed_after(memory);
