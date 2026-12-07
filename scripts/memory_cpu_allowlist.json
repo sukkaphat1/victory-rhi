@@ -421,6 +421,7 @@
                       "texture::cpu_b201_required_geometry_origin_preserves_mirrorless_policy",
                       "texture::ahead_staging_reuse_tests::cpu_b202_reserved_source_is_pinned_only_for_accepted_recording",
                       "texture::ahead::cpu_b203_reserved_direct_source_needs_healthy_monotonic_accepted_fence",
+                      "texture::ahead::cpu_b204_strict_direct_retirement_releases_exact_payload_once",
                       "texture::ahead::cpu_sparse_initial_publication_requires_completed_exact_current_source",
                       "texture::ahead::tests::cpu_b78_predictive_array_worker_requires_opt_in_and_supported_shape",
                       "texture::ahead::tests::cpu_b196_ahead_dequeue_observes_live_promotion_and_keeps_priority_batches_separate",
