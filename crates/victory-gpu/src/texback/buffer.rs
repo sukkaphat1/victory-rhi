@@ -22,9 +22,13 @@ struct Rows {
 impl Rows {
     fn new([row, rows, pitch]: [usize; 3]) -> Option<Self> {
         if row == 0 || rows == 0 || pitch < row { return None; }
+        Self::legacy([row, rows, pitch])
+    }
+
+    fn legacy([row, rows, pitch]: [usize; 3]) -> Option<Self> {
         let source_pitch = row.checked_next_multiple_of(256)?;
-        let extent = (rows - 1).checked_mul(pitch)?.checked_add(row)?;
-        let source_extent = (rows - 1).checked_mul(source_pitch)?.checked_add(row)?;
+        let extent = rows.checked_sub(1)?.checked_mul(pitch)?.checked_add(row)?;
+        let source_extent = rows.checked_sub(1)?.checked_mul(source_pitch)?.checked_add(row)?;
         (source_extent <= isize::MAX as usize).then_some(Self {
             row, rows, pitch, source_pitch, extent, source_extent
         })
@@ -33,7 +37,7 @@ impl Rows {
 
 /// A recorded destination, independent of the title's reference. The
 /// ticket covers the exact envelope (not a new lookup by address at land).
-pub(crate) struct BufferTarget {
+struct BufferTarget {
     _owner: ResourceOwner,
     ticket: Arc<Ticket>,
     epoch: u64,
@@ -41,7 +45,7 @@ pub(crate) struct BufferTarget {
 }
 
 impl BufferTarget {
-    pub(crate) fn new(resource: This, offset: u64, shape: [usize; 3]) -> Option<Self> {
+    fn new(resource: This, offset: u64, shape: [usize; 3]) -> Option<Self> {
         let rows = Rows::new(shape)?;
         // The command caller supplies a live explicit Resource, not a VA
         // binding or an unowned address from a descriptor.
@@ -62,9 +66,9 @@ impl BufferTarget {
         Some(Self { _owner: owner, ticket, epoch, rows })
     }
 
-    pub(crate) fn range(&self) -> (usize, usize) { (self.ticket.at, self.ticket.end) }
+    fn range(&self) -> (usize, usize) { (self.ticket.at, self.ticket.end) }
 
-    pub(crate) fn fits_source(&self, size: u64) -> bool { self.rows.source_extent as u64 <= size }
+    fn fits_source(&self, size: u64) -> bool { self.rows.source_extent as u64 <= size }
 
     fn current(&self) -> bool {
         self.ticket.valid.load(Ordering::Acquire)
@@ -125,36 +129,114 @@ fn native_destination(at: usize, len: usize) -> bool {
     true
 }
 
+/// Selection is made once, at recording, never after a failed proof or
+/// landing. Keep the ordinary compatibility route when ordered memory
+/// is disabled; a failed exact ticket cannot turn into a raw address.
+pub(crate) struct BufferDestination(Destination);
+
+enum Destination {
+    Legacy { at: usize, rows: Rows },
+    Exact(BufferTarget),
+}
+
+impl BufferDestination {
+    pub(crate) fn for_recording(resource: This, offset: u64, shape: [usize; 3]) -> Option<Self> {
+        Self::select(resource, offset, shape, crate::resource::native_title_used()
+            || crate::port::ordering() || crate::port::ordering_used())
+    }
+
+    fn select(resource: This, offset: u64, shape: [usize; 3], ordered: bool) -> Option<Self> {
+        if ordered {
+            return BufferTarget::new(resource, offset, shape).map(|target| Self(Destination::Exact(target)));
+        }
+        // Original ordinary destination: no mapping lease, ticket, or
+        // extra resource reference. Checked extent as in the old recorder.
+        let rows = Rows::legacy(shape)?;
+        let (data, size) = crate::resource::buffer_bytes(resource)?;
+        if offset.checked_add(rows.extent as u64)? > size { return None; }
+        let at = (data as usize).checked_add(usize::try_from(offset).ok()?)?;
+        at.checked_add(rows.extent)?;
+        Some(Self(Destination::Legacy { at, rows }))
+    }
+
+    fn exact(&self) -> bool { matches!(&self.0, Destination::Exact(_)) }
+
+    pub(crate) fn range(&self) -> (usize, usize) {
+        match &self.0 {
+            Destination::Legacy { at, rows } => (*at, *at + rows.extent),
+            Destination::Exact(target) => target.range(),
+        }
+    }
+
+    fn rows(&self) -> Rows {
+        match &self.0 {
+            Destination::Legacy { rows, .. } => *rows,
+            Destination::Exact(target) => target.rows,
+        }
+    }
+
+    pub(crate) fn fits_source(&self, size: u64) -> bool {
+        match &self.0 {
+            Destination::Legacy { .. } => true,
+            Destination::Exact(target) => target.fits_source(size),
+        }
+    }
+
+    fn publish(&self, source: &[u8]) -> bool {
+        match &self.0 {
+            Destination::Exact(target) => target.publish(source, crate::watch::kernel_writing),
+            Destination::Legacy { at, rows } => {
+                if source.len() < rows.source_extent { return false; }
+                // SAFETY: unchanged compatibility contract: the title
+                // owns a writable buffer through execution and the original
+                // recorder checked its full pitched extent. No lease or
+                // materialization is imposed on ordinary title memory.
+                unsafe {
+                    for line in 0..rows.rows {
+                        std::ptr::copy_nonoverlapping(source.as_ptr().add(line * rows.source_pitch),
+                            (*at as *mut u8).add(line * rows.pitch), rows.row);
+                    }
+                }
+                true
+            }
+        }
+    }
+}
+
 pub(crate) struct BufferBack {
     buffer: ID3D12Resource,
-    target: BufferTarget,
+    target: BufferDestination,
 }
 
 impl BufferBack {
-    pub(crate) fn new(buffer: ID3D12Resource, target: BufferTarget) -> Self {
+    pub(crate) fn new(buffer: ID3D12Resource, target: BufferDestination) -> Self {
         Self { buffer, target }
     }
 
     pub(crate) fn range(&self) -> (usize, usize) { self.target.range() }
 
     pub(crate) fn land(&self) -> bool {
-        let Ok(capacity) = usize::try_from(unsafe { self.buffer.GetDesc() }.Width) else { return false; };
-        if capacity < self.target.rows.source_extent { return false; }
+        let rows = self.target.rows();
+        // The old ordinary callback skipped an unavailable Map. Never
+        // introduce a fatal strict-publication failure into that route.
+        let optional = !self.target.exact();
+        let Ok(capacity) = usize::try_from(unsafe { self.buffer.GetDesc() }.Width) else { return optional; };
+        if capacity < rows.source_extent { return optional; }
         let mut data = std::ptr::null_mut();
-        if unsafe { self.buffer.Map(0, None, Some(&mut data)) }.is_err() { return false; }
+        if unsafe { self.buffer.Map(0, None, Some(&mut data)) }.is_err() { return optional; }
         let mapped = ReadbackMap { buffer: &self.buffer, data, capacity };
-        if data.is_null() || data.addr().checked_add(self.target.rows.source_extent).is_none() { return false; }
-        let source = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), self.target.rows.source_extent) };
-        let landed = self.target.publish(source, crate::watch::kernel_writing);
-        if landed && crate::host::walls_trace() && self.target.rows.rows == 1 && self.target.rows.row <= 96 {
-            let values: Vec<_> = source[..self.target.rows.row].chunks_exact(4)
+        if data.is_null() || data.addr().checked_add(rows.source_extent).is_none() { return optional; }
+        let source = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), rows.source_extent) };
+        let landed = self.target.publish(source);
+        if landed && crate::host::walls_trace() && rows.rows == 1 && rows.row <= 96 {
+            let values: Vec<_> = source[..rows.row].chunks_exact(4)
                 .map(|word| f32::from_le_bytes(word.try_into().unwrap())).collect();
             tracing::info!(frame = crate::frame::current(),
-                to = format_args!("{:#x}", self.target.ticket.at),
-                bytes = self.target.rows.row, ?values, "walls trace: a read-back lands in title memory");
+                to = format_args!("{:#x}", self.target.range().0),
+                bytes = rows.row, ?values, "walls trace: a read-back lands in title memory");
         }
         drop(mapped);
-        landed
+        landed || optional
     }
 }
 
@@ -218,4 +300,42 @@ fn cpu_b185_buffer_readback_refuses_recommitted_destination_after_prepare() {
     let free = crate::watch::title_memory_preparing_free(at, 0, MEM_RELEASE);
     assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
     drop(free);
+}
+
+#[test]
+fn cpu_b185_buffer_readback_compatibility_is_selected_before_proof() {
+    let resource = crate::resource::test_buffer(1024);
+    let (data, _) = crate::resource::buffer_bytes(resource).unwrap();
+    let at = data as usize;
+    let shape = [4, 2, 8];
+    let mut source = vec![0xff; 260];
+    source[..4].fill(0x42);
+    source[256..].fill(0x43);
+    unsafe { data.write_bytes(0x91, 64); }
+    // Actual mapping writer contention prevents the ordered proof, but
+    // never changes the ordinary callback's recording or publication.
+    {
+        let _change = crate::watch::title_memory_remapping();
+        let legacy = BufferDestination::select(resource, 16, shape, false).unwrap();
+        assert!(!legacy.exact());
+        assert!(BufferDestination::select(resource, 16, shape, true).is_none());
+        assert_eq!(legacy.range(), (at + 16, at + 28));
+        assert!(legacy.publish(&source));
+    }
+    let actual = unsafe { std::slice::from_raw_parts(data, 64) };
+    let mut expected = [0x91; 64];
+    expected[16..20].fill(0x42);
+    expected[24..28].fill(0x43);
+    assert_eq!(actual, &expected);
+    let exact = BufferDestination::select(resource, 16, shape, true).unwrap();
+    assert!(exact.exact());
+    super::replaced(at);
+    source.fill(0x77);
+    assert!(!exact.publish(&source));
+    assert_eq!(unsafe { std::slice::from_raw_parts(data, 64) }, &expected);
+    // No compatibility path is inferred from exact ticket invalidation.
+    assert!(exact.exact());
+    assert_eq!(crate::resource::resource_release(resource), 1);
+    drop(exact);
+    assert!(crate::shadow::registered_buffer_extent(resource as usize).is_none());
 }

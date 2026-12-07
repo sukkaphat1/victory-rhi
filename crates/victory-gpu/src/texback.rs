@@ -117,7 +117,7 @@ pub(crate) fn remapped(at: usize, len: usize) {
 }
 
 mod buffer;
-pub(crate) use buffer::{BufferBack, BufferTarget};
+pub(crate) use buffer::{BufferBack, BufferDestination};
 
 pub(crate) struct Target {
     pub(crate) copy: Arc<crate::resource::HostTexture>,

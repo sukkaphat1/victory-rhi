@@ -9419,7 +9419,7 @@ impl HostList {
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
-    pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, target: crate::texback::BufferTarget) {
+    pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, target: crate::texback::BufferDestination) {
         let (from, to) = target.range();
         let mut deferred = self.deferred();
         deferred.hold_native_range(from, to - from);

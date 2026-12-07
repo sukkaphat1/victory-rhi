@@ -383,6 +383,7 @@
                       "texback::tests::cpu_b172_dense_publish_rechecks_ticket_after_guard_publication",
                       "texback::buffer::cpu_b185_buffer_readback_retains_owner_and_publishes_exact_rows",
                       "texback::buffer::cpu_b185_buffer_readback_refuses_recommitted_destination_after_prepare",
+                      "texback::buffer::cpu_b185_buffer_readback_compatibility_is_selected_before_proof",
                       "texture::cpu_reserved_transfer_array_shape_requires_every_slice_and_mip",
                       "texture::prelude_upload_tests::first_upload_clean_skip_and_immediate_same_frame_reupload",
                       "texture::prelude_upload_tests::three_buffer_ring_never_displays_stale_frame",
