@@ -935,9 +935,64 @@ struct MappingFlight {
 struct MappingQueue {
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
-    next: u64,
-    failed: bool,
+    timeline: MappingTimeline,
     flights: Vec<MappingFlight>,
+}
+
+/// Only successfully accepted queue signals establish the retirement
+/// prefix. A later failed signal closes issuance without poisoning earlier
+/// accepted flights. A contradictory observation invalidates the whole
+/// remaining timeline; never recycle owners from it.
+#[derive(Default)]
+struct MappingTimeline {
+    accepted: u64,
+    seen: u64,
+    closed: bool,
+    invalid: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MappingProgress {
+    Pending,
+    Landed,
+    Uncertain,
+}
+
+impl MappingTimeline {
+    fn next(&self) -> Option<u64> {
+        if self.closed || self.invalid { return None; }
+        self.accepted.checked_add(1).filter(|&after| after != u64::MAX)
+    }
+
+    fn signal(&mut self, after: u64, accepted: bool) {
+        assert_eq!(self.next(), Some(after));
+        if accepted { self.accepted = after; } else { self.closed = true; }
+    }
+
+    fn observe(&mut self, seen: u64) {
+        if seen == u64::MAX || seen > self.accepted || seen < self.seen {
+            self.invalid = true;
+        } else {
+            self.seen = seen;
+        }
+    }
+
+    fn progress(&self, after: u64) -> MappingProgress {
+        if self.invalid || after == 0 || after > self.accepted {
+            MappingProgress::Uncertain
+        } else if mapping_landed(self.seen, after) {
+            MappingProgress::Landed
+        } else {
+            MappingProgress::Pending
+        }
+    }
+
+    fn predecessor(&self, after: u64, same_queue: bool) -> MappingProgress {
+        match self.progress(after) {
+            MappingProgress::Pending if same_queue => MappingProgress::Landed,
+            other => other,
+        }
+    }
 }
 
 // SAFETY: these D3D12 interfaces support free-threaded calls; the mapping
@@ -1139,42 +1194,45 @@ fn mapping_landed(seen: u64, wanted: u64) -> bool {
 // Queue order only covers operations submitted to that very queue.
 // A different queue must observe physical completion of every earlier
 // mapping of this exact native resource before issuing another one.
-fn mapping_predecessors_ready(native: usize, queue: Option<usize>,
-    pending: impl IntoIterator<Item = (usize, usize, u64, u64, bool)>) -> bool {
-    pending.into_iter().all(|(texture, owner, seen, after, failed)|
-        texture != native || (!failed && seen != u64::MAX
-            && (queue == Some(owner) || mapping_landed(seen, after))))
-}
-
-fn mapping_predecessors_locked(queues: &[MappingQueue], native: usize, queue: Option<usize>) -> bool {
+fn mapping_predecessors_locked(queues: &mut [MappingQueue], native: usize, queue: Option<usize>) -> MappingProgress {
     // Query a fence only when this resource has an outstanding operation
     // on that queue; unrelated flights must not impose an extra driver call.
-    mapping_predecessors_ready(native, queue, queues.iter().filter_map(|owner| {
-        let after = owner.flights.iter().filter(|flight|
-            flight._texture.as_raw() as usize == native).map(|flight| flight.after).max()?;
-        let seen = unsafe { owner.fence.GetCompletedValue() };
-        let address = owner.queue.as_raw() as usize;
-        Some((native, address, seen, after, owner.failed))
-    }))
+    let mut progress = MappingProgress::Landed;
+    for owner in queues {
+        let Some(after) = owner.flights.iter().filter(|flight|
+            flight._texture.as_raw() as usize == native).map(|flight| flight.after).max() else { continue; };
+        owner.timeline.observe(unsafe { owner.fence.GetCompletedValue() });
+        match owner.timeline.predecessor(after, queue == Some(owner.queue.as_raw() as usize)) {
+            MappingProgress::Uncertain => return MappingProgress::Uncertain,
+            MappingProgress::Pending => progress = MappingProgress::Pending,
+            _ => {}
+        }
+    }
+    progress
 }
 
 fn native_mapping_idle(native: usize) -> bool {
-    let queues = MAPPING_QUEUES.lock().unwrap_or_else(|e| e.into_inner());
-    mapping_predecessors_locked(&queues, native, None)
+    let mut queues = MAPPING_QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+    mapping_predecessors_locked(&mut queues, native, None) == MappingProgress::Landed
 }
 
 #[test]
 fn cpu_b88_cross_queue_mapping_requires_exact_native_predecessor_completion() {
-    let pending = [(7, 1, 3, 4, false), (8, 2, 0, 9, false)];
-    assert!(mapping_predecessors_ready(7, Some(1), pending));
-    assert!(!mapping_predecessors_ready(7, Some(2), pending));
-    assert!(!mapping_predecessors_ready(7, None, pending));
-    assert!(mapping_predecessors_ready(9, None, pending));
-    assert!(mapping_predecessors_ready(7, Some(2), [(7, 1, 4, 4, false)]));
-    assert!(mapping_predecessors_ready(7, None, [(7, 1, 4, 4, false)]));
-    assert!(!mapping_predecessors_ready(7, Some(1), [(7, 1, 4, 4, true)]));
-    assert!(!mapping_predecessors_ready(7, Some(2), [(7, 1, u64::MAX, 4, false)]));
-    assert!(!mapping_predecessors_ready(7, Some(1), [(7, 1, u64::MAX, 4, false)]));
+    use MappingProgress::*;
+    let mut timeline = MappingTimeline::default();
+    for after in 1..=4 { timeline.signal(after, true); }
+    timeline.observe(3);
+    assert_eq!(timeline.predecessor(4, true), Landed);
+    assert_eq!(timeline.predecessor(4, false), Pending);
+    timeline.observe(4);
+    assert_eq!(timeline.predecessor(4, false), Landed);
+    timeline.signal(5, false);
+    assert_eq!(timeline.predecessor(5, true), Uncertain);
+    assert_eq!(timeline.predecessor(5, false), Uncertain);
+    assert_eq!(timeline.predecessor(4, false), Landed);
+    timeline.observe(u64::MAX);
+    assert_eq!(timeline.predecessor(4, false), Uncertain);
+    assert_eq!(timeline.predecessor(4, true), Uncertain);
 }
 
 fn queue_mapping(
@@ -1186,7 +1244,7 @@ fn queue_mapping(
     record: impl FnOnce(),
 ) -> MappingResult {
     let mut queues = MAPPING_QUEUES.lock().unwrap_or_else(|e| e.into_inner());
-    if !mapping_predecessors_locked(&queues, texture.as_raw() as usize, Some(queue.as_raw() as usize)) {
+    if mapping_predecessors_locked(&mut queues, texture.as_raw() as usize, Some(queue.as_raw() as usize)) != MappingProgress::Landed {
         return MappingResult::NotSubmitted;
     }
     let index = match queues.iter().position(|owner| owner.queue.as_raw() == queue.as_raw()) {
@@ -1201,21 +1259,20 @@ fn queue_mapping(
             let Ok(fence) = (unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }) else {
                 return MappingResult::NotSubmitted;
             };
-            queues.push(MappingQueue { queue: queue.clone(), fence, next: 1, failed: false, flights: Vec::new() });
+            queues.push(MappingQueue { queue: queue.clone(), fence, timeline: MappingTimeline::default(), flights: Vec::new() });
             queues.len() - 1
         }
     };
     let owner = &mut queues[index];
-    if owner.failed || owner.next == u64::MAX {
-        return MappingResult::NotSubmitted;
-    }
+    // A queue may have outstanding flights for unrelated native owners.
+    // Check its own timeline before another mapping can touch the queue.
+    owner.timeline.observe(unsafe { owner.fence.GetCompletedValue() });
+    let Some(after) = owner.timeline.next() else { return MappingResult::NotSubmitted; };
     if owner.flights.try_reserve(1).is_err() {
         return MappingResult::NotSubmitted;
     }
     // Keep the native resource (and thus its COM tile lease notice) before
     // sending mappings. Even an uncertain signal retains that owner.
-    let after = owner.next;
-    owner.next += 1;
     owner.flights.push(MappingFlight { after, _texture: texture.clone(),
         retired: take_retired(), retirement });
     MAPPING_ISSUED.fetch_add(1, Ordering::Relaxed);
@@ -1224,9 +1281,12 @@ fn queue_mapping(
     // SAFETY: this signal follows the mappings on the exact same queue.
     // A later, unrelated submission number cannot release this flight.
     match unsafe { queue.Signal(&owner.fence, after) } {
-        Ok(()) => MappingResult::Queued,
+        Ok(()) => {
+            owner.timeline.signal(after, true);
+            MappingResult::Queued
+        }
         Err(error) => {
-            owner.failed = true;
+            owner.timeline.signal(after, false);
             if let Some(receipt) = owner.flights.last().and_then(|flight| flight.retirement.as_ref()) {
                 receipt.fail();
             }
@@ -1283,6 +1343,77 @@ fn cpu_b131_mapping_collection_keeps_pending_and_overflow_owners() {
     assert!(flights.contains(&5) && flights.contains(&7));
 }
 
+#[test]
+fn cpu_b184_failed_mapping_signal_preserves_accepted_retirement_prefix() {
+    use MappingProgress::*;
+    use RequiredPressureRelief::*;
+    static SLOTS: [ReceiptSlot; 3] = [const { ReceiptSlot::empty() }; 3];
+    let first = RetirementReceipt::acquire_from(&SLOTS, 1, TILE).unwrap();
+    let second = RetirementReceipt::acquire_from(&SLOTS, 2, 2*TILE).unwrap();
+    let failed = RetirementReceipt::acquire_from(&SLOTS, 3, 3*TILE).unwrap();
+    let mut timeline = MappingTimeline::default();
+    timeline.signal(1, true);
+    timeline.signal(2, true);
+    timeline.signal(3, false);
+    assert_eq!(timeline.next(), None);
+    let mut flights = vec![(1, first.clone(), TILE), (2, second.clone(), 2*TILE),
+        (3, failed.clone(), 3*TILE)];
+    let mut sweep = |timeline: &MappingTimeline| {
+        let mut slots = [None; 1];
+        let mut count = 0;
+        take_landed_flights(&mut flights, &mut slots, &mut count,
+            |(after, _, _)| timeline.progress(*after) == Landed,
+            |(after, receipt, _)| {
+                if timeline.progress(*after) == MappingProgress::Uncertain {
+                    receipt.fail();
+                }
+            });
+        for (_, receipt, bytes) in slots.into_iter().flatten() { receipt.finish(bytes); }
+        count
+    };
+    timeline.observe(0);
+    assert_eq!(sweep(&timeline), 0);
+    assert_eq!(first.status(), Refused);
+    assert_eq!(second.status(), Refused);
+    assert_eq!(failed.status(), RequiredPressureRelief::Uncertain);
+    timeline.observe(2);
+    assert_eq!(sweep(&timeline), 1);
+    assert_eq!(sweep(&timeline), 1);
+    assert_eq!(first.status(), Reclaimed);
+    assert_eq!(second.status(), Reclaimed);
+    // Even an apparent completion of the rejected signal cannot
+    // certify its native mapping or donate physical retirement credit.
+    timeline.observe(3);
+    assert_eq!(sweep(&timeline), 0);
+    assert_eq!(failed.status(), RequiredPressureRelief::Uncertain);
+    assert_eq!(flights.len(), 1);
+    assert_eq!(flights[0].0, 3);
+}
+
+#[test]
+fn cpu_b184_mapping_timeline_rejects_impossible_or_regressed_completion() {
+    use MappingProgress::*;
+    for invalid in [0, 3, u64::MAX] {
+        let mut timeline = MappingTimeline::default();
+        timeline.signal(1, true);
+        timeline.signal(2, true);
+        timeline.observe(1);
+        assert_eq!(timeline.progress(1), Landed);
+        assert_eq!(timeline.progress(2), Pending);
+        timeline.observe(invalid);
+        assert_eq!(timeline.progress(1), Uncertain);
+        assert_eq!(timeline.progress(2), Uncertain);
+        assert_eq!(timeline.next(), None);
+        timeline.observe(2);
+        assert_eq!(timeline.progress(2), Uncertain);
+    }
+    let timeline = MappingTimeline { accepted: u64::MAX-1, seen: u64::MAX-1,
+        ..Default::default() };
+    assert_eq!(timeline.next(), None);
+    assert_eq!(timeline.progress(u64::MAX-1), Landed);
+    assert_eq!(timeline.progress(u64::MAX), Uncertain);
+}
+
 fn collect_mapping_flights() {
     if !MAPPING_PENDING.load(Ordering::Acquire) { return; }
     let Ok(mut queues) = MAPPING_QUEUES.try_lock() else { return; };
@@ -1290,14 +1421,15 @@ fn collect_mapping_flights() {
     let mut landed: [Option<MappingFlight>; BATCH] = std::array::from_fn(|_| None);
     let mut count = 0;
     for owner in queues.iter_mut() {
+        if owner.flights.is_empty() { continue; }
         // SAFETY: live fence belonging to the mapping queue.
         let seen = unsafe { owner.fence.GetCompletedValue() };
-        if seen == u64::MAX { owner.failed = true; }
-        let failed = owner.failed;
+        owner.timeline.observe(seen);
+        let timeline = &owner.timeline;
         take_landed_flights(&mut owner.flights, &mut landed, &mut count,
-            |flight| mapping_landed(seen, flight.after),
+            |flight| timeline.progress(flight.after) == MappingProgress::Landed,
             |flight| {
-                if failed {
+                if timeline.progress(flight.after) == MappingProgress::Uncertain {
                     if let Some(receipt) = &flight.retirement { receipt.fail(); }
                 }
             });
@@ -4759,17 +4891,14 @@ impl Tiled {
         loop {
             collect_mapping_flights();
             if self.restore_uncertain() { return RequiredPressureRelief::Uncertain; }
-            let (idle, uncertain) = {
-                let queues = MAPPING_QUEUES.lock().unwrap_or_else(|e| e.into_inner());
-                let uncertain = queues.iter().any(|owner| owner.flights.iter().any(|flight|
-                    flight._texture.as_raw() as usize == self.native)
-                    && (owner.failed || unsafe { owner.fence.GetCompletedValue() } == u64::MAX));
-                (mapping_predecessors_locked(&queues, self.native, None), uncertain)
+            let progress = {
+                let mut queues = MAPPING_QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+                mapping_predecessors_locked(&mut queues, self.native, None)
             };
-            if uncertain { return RequiredPressureRelief::Uncertain; }
+            if progress == MappingProgress::Uncertain { return RequiredPressureRelief::Uncertain; }
             let status = receipt.status();
             if status == RequiredPressureRelief::Uncertain { return status; }
-            if idle && status == RequiredPressureRelief::Reclaimed {
+            if progress == MappingProgress::Landed && status == RequiredPressureRelief::Reclaimed {
                 return RequiredPressureRelief::Reclaimed;
             }
             if start.elapsed() >= wait { return RequiredPressureRelief::Refused; }
