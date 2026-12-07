@@ -2472,8 +2472,15 @@ struct UnissuedRestoreUpload {
 }
 
 fn restore_retry_charge<T>(retry: &mut Option<T>, required: bool,
-    upload: u64, extra: u64, size: impl FnOnce(&T) -> u64) -> Option<(Option<T>, u64)> {
-    let reused = retry.take().filter(|source| required && size(source) == upload);
+    upload: u64, extra: u64, limit: u64, size: impl FnOnce(&T) -> u64) -> Option<(Option<T>, u64)> {
+    let reused = retry.take().filter(|source| {
+        // Target-local relief can shrink the mapped union. Retain its
+        // exclusive, never-issued allocation if the new footprint fits.
+        // Charge its entire original capacity, not the smaller payload.
+        if !required || upload == 0 { return false; }
+        let capacity = size(source);
+        upload <= capacity && capacity.checked_add(extra).is_some_and(|sum| sum <= limit)
+    });
     let charge = extra.checked_add(if reused.is_some() { 0 } else { upload })?;
     Some((reused, charge))
 }
@@ -3185,7 +3192,7 @@ fn cpu_b183_tile_retry_preserves_exact_source_charge_and_growth_allowance() {
     drop(first);
     assert_eq!(LEDGER.load(Acquire), upload);
     let (source, retry_bytes) = restore_retry_charge(&mut retained, true,
-        upload, tiles, |source| source.0).unwrap();
+        upload, tiles, INITIAL_LIMIT, |source| source.0).unwrap();
     assert!(retained.is_none());
     assert_eq!(retry_bytes, tiles);
     assert!(charge_bytes(&LEDGER, retry_bytes, INITIAL_LIMIT));
@@ -3193,16 +3200,82 @@ fn cpu_b183_tile_retry_preserves_exact_source_charge_and_growth_allowance() {
     assert_eq!(LEDGER.load(Acquire), INITIAL_LIMIT);
     assert!(!charge_bytes(&LEDGER, 1, INITIAL_LIMIT));
     drop(retry);
-    // A different size must release the old allocation charge before
+    // A larger footprint must release the old allocation charge before
     // a fresh budgeted allocation; never pretend it has new capacity.
     let mut retained = source;
     let (reuse, bytes) = restore_retry_charge(&mut retained, true,
-        upload + 512, tiles - 512, |source| source.0).unwrap();
+        upload + 512, tiles - 512, INITIAL_LIMIT, |source| source.0).unwrap();
     assert!(reuse.is_none() && retained.is_none());
     assert_eq!(bytes, INITIAL_LIMIT);
     assert_eq!(LEDGER.load(Acquire), 0);
     assert!(charge_bytes(&LEDGER, bytes, INITIAL_LIMIT));
     drop(InitialCharge(bytes, &LEDGER));
+}
+
+#[test]
+fn cpu_b205_self_relief_retry_retains_larger_unissued_source_capacity() {
+    use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    let layout = Layout::new(&Desc { dimension: Dimension::Tex2d,
+        width: 512, height: 512, depth: 2, mips: 9, element_bytes: 16,
+        block: 4, samples: 1, swizzle: Swizzle::SW_64KB_S }).unwrap();
+    let all = super::mip_mask(layout.mips.len()).unwrap();
+    let tail = layout.first_tail_mip as usize;
+    assert!(tail > 1 && tail < 9);
+    let packed = all & !((1u32 << tail) - 1);
+    let first_union = packed | 1 | (1 << 1);
+    let retry_union = first_union & !1;
+    let mut footprints = Vec::new();
+    let mut rows = Vec::new();
+    let mut row_bytes = Vec::new();
+    for shape in layout.mips.iter().cycle().take(18) {
+        let row = shape.width as usize * 16;
+        footprints.push(D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Width: shape.width, Height: shape.height, Depth: 1,
+                RowPitch: row.next_multiple_of(256) as u32, ..Default::default()
+            },
+        });
+        rows.push(shape.height);
+        row_bytes.push(row as u64);
+    }
+    let first = super::PrivateMipUpload::new(9, 2, first_union, &footprints, &rows, &row_bytes).unwrap();
+    let retry = super::PrivateMipUpload::new(9, 2, retry_union, &footprints, &rows, &row_bytes).unwrap();
+    assert!(retry.bytes < first.bytes);
+    static LEDGER: AtomicU64 = AtomicU64::new(0);
+    let extra = 65536;
+    let limit = first.bytes + extra;
+    assert!(charge_bytes(&LEDGER, first.bytes, limit));
+    let mut retained = Some(InitialCharge(first.bytes, &LEDGER));
+    let (source, charge) = restore_retry_charge(&mut retained, true,
+        retry.bytes, extra, limit, |source| source.0).unwrap();
+    assert_eq!(source.as_ref().unwrap().0, first.bytes);
+    assert_eq!(charge, extra);
+    assert!(charge_bytes(&LEDGER, charge, limit));
+    let tile_charge = InitialCharge(charge, &LEDGER);
+    assert_eq!(LEDGER.load(Acquire), limit);
+
+    // Fresh capture/detile uses only the new relative footprint, not
+    // the previous contents or the unused suffix of the retained slice.
+    let canonical = vec![0x42; layout.size as usize];
+    let mut reused = vec![0xa5; first.bytes as usize];
+    let mut fresh = vec![0; retry.bytes as usize];
+    retry.detile(&layout, &canonical, &mut reused[..retry.bytes as usize]).unwrap();
+    retry.detile(&layout, &canonical, &mut fresh).unwrap();
+    assert_eq!(&reused[..retry.bytes as usize], fresh.as_slice());
+    assert!(reused[retry.bytes as usize..].iter().all(|&b| b == 0xa5));
+    drop(tile_charge);
+
+    // If the full original allocation no longer fits the retry's
+    // charge bound, drop it before admitting a smaller fresh source.
+    let mut retained = source;
+    let (source, charge) = restore_retry_charge(&mut retained, true,
+        retry.bytes, extra + 1, limit, |source| source.0).unwrap();
+    assert!(source.is_none() && retained.is_none());
+    assert_eq!(charge, retry.bytes + extra + 1);
+    assert_eq!(LEDGER.load(Acquire), 0);
+    assert!(charge_bytes(&LEDGER, charge, limit));
+    drop(InitialCharge(charge, &LEDGER));
+    assert_eq!(LEDGER.load(Acquire), 0);
 }
 
 impl InPlaceRestore {
@@ -3261,9 +3334,10 @@ impl InPlaceRestore {
             // An exact, never-issued allocation is already charged.
             // Drop an incompatible allocation before checking the new
             // charge; never refund the native growth-attempt allowance.
+            let limit = restore_charge_limit(required);
             let (reused, bytes) = restore_retry_charge(retry_upload, required,
-                plan.bytes, permit.extra_bytes(), |source| source.bytes)?;
-            if !charge_bytes(ledger, bytes, restore_charge_limit(required)) {
+                plan.bytes, permit.extra_bytes(), limit, |source| source.bytes)?;
+            if !charge_bytes(ledger, bytes, limit) {
                 *charge_refused = true;
                 return None;
             }
@@ -3294,7 +3368,8 @@ impl InPlaceRestore {
             // Exact resource-relative footprint bounds, before mapping
             // or executing either queue. The slice pointer is already
             // biased to base, whereas copy locations must be rebased.
-            if upload.data == 0 || !plan.source_base_valid(upload.base, unsafe { upload.resource().GetDesc() }.Width) { return None; }
+            if upload.data == 0 || plan.bytes > upload.bytes
+                || !plan.source_base_valid(upload.base, unsafe { upload.resource().GetDesc() }.Width) { return None; }
             let dest = unsafe { std::slice::from_raw_parts_mut(upload.data as *mut u8, usize::try_from(plan.bytes).ok()?) };
             // The fresh detile zeroes the entire compact plan before
             // writing its rows, including when retry geometry changes.
