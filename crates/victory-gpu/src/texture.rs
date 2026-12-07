@@ -2103,6 +2103,18 @@ fn snapshot_decision(prior: SnapshotProof, current: SnapshotProof) -> SnapshotDe
     }
 }
 
+/// Freeze only changed or partially readable bytes. A reused native
+/// digest needs no upload allocation; a failed freeze supplies no proof.
+fn freeze_snapshot_payload<T>(prior: SnapshotProof, first: u32, read: &[u8], got: usize,
+    freeze: impl FnOnce(&[u8]) -> Option<T>) -> Option<(SnapshotDecision, Option<T>)> {
+    let current = (got == read.len()).then(|| (first, digest(read)));
+    let decision = snapshot_decision(prior, current);
+    match decision {
+        SnapshotDecision::Reuse(_) => Some((decision, None)),
+        SnapshotDecision::Copy(_) => Some((decision, Some(freeze(read)?))),
+    }
+}
+
 /// Assembly is serialized under the host submission lock. The prior
 /// submission's proof is committed only after its signal; within a batch
 /// earlier planned copies/writes override it in actual list order.
@@ -2678,7 +2690,11 @@ impl PreludeUpload {
             }
             let submitted = *self.copy.holds.lock().unwrap_or_else(|e| e.into_inner());
             let prior = snapshots.prior(self.copy.serial, submitted);
-            let direct = self.staging.strict_snapshot && self.staging.buffer.is_none();
+            // A required ordinary fallback already proves the full
+            // snapshot geometry and current source on every replay.
+            // Its mirror need not be rewritten and then copied again.
+            let direct = self.staging.strict_snapshot
+                && (self.required_fallback || self.staging.buffer.is_none());
             let (decision, direct_frozen) = if direct {
                 let current = || self._identity.as_ref().is_some_and(|identity| {
                     let resource = identity.resource();
@@ -2686,11 +2702,11 @@ impl PreludeUpload {
                         && self.staging.initial_source_current(resource)
                         && ahead_snapshot_covers(resource, &self.copy, &self.staging, 0)
                 });
-                if !current() { return PreludeRefresh::Refused; }
+                if !self.required_fallback && !current() { return PreludeRefresh::Refused; }
                 let Some((decision, frozen)) = self.staging.freeze_strict_direct(list, prior,receipt) else {
                     return PreludeRefresh::Refused;
                 };
-                if !current() { return PreludeRefresh::Refused; }
+                if !self.required_fallback && !current() { return PreludeRefresh::Refused; }
                 (decision, frozen)
             } else {
                 let Some(decision)=self.staging.refresh_ahead_for_list(prior,receipt) else {
@@ -3717,39 +3733,45 @@ impl Staging {
     /// straight into the immutable list-owned upload only if required.
     /// Partial reads keep the existing zero-fill policy but never prove
     /// digest reuse. No source mapping lock spans GPU allocation.
+    /// For a required fallback, leave any retained mirror and its Last
+    /// metadata untouched; strict replays use native proof and fresh reads.
     fn freeze_strict_direct(&self, list: &HostList, prior: SnapshotProof,receipt:Option<crate::port::RingFillSource>)
         -> Option<(SnapshotDecision, Option<crate::host::FrozenCopySource>)> {
-        if !self.strict_snapshot || self.on_demand || self.buffer.is_some() { return None; }
+        if !self.strict_snapshot || self.on_demand { return None; }
+        let bounded = self.buffer.is_none();
         let bytes = usize::try_from(self.bytes).ok()?;
-        with_reserved_read(self.read, |read| {
-            let finish=|read:&[u8],got:usize| {
-            let hash = digest(read);
-            let current = (got == read.len()).then_some((self.first, hash));
-            let decision = snapshot_decision(prior, current);
-            if matches!(decision, SnapshotDecision::Reuse(_)) {
-                return Some((decision, None));
-            }
-            let (source, data) = list.copy_upload_strict(host()?, self.bytes)?;
-            if data.is_null() || !ahead::immutable_copy_source(&source.buffer, source.base, self.bytes)
-                || !source.matches(self.bytes) { return None; }
-            // SAFETY: the frozen owner retains an exclusive mapped range.
-            let dest = unsafe { std::slice::from_raw_parts_mut(data, bytes) };
-            dest.fill(0);
-            if !self.detile_into(read, dest) { return None; }
-            MIRRORLESS[2].fetch_add(self.bytes, std::sync::atomic::Ordering::Relaxed);
-            Some((decision, Some(source)))
-            };
+        let capture = |read: &mut [u8]| {
+            let finish=|read:&[u8],got:usize| freeze_snapshot_payload(prior, self.first, read, got, |read| {
+                let (source, data) = list.copy_upload_strict(host()?, self.bytes, bounded)?;
+                if data.is_null() || !source.matches(self.bytes)
+                    || if bounded { !ahead::immutable_copy_source(&source.buffer, source.base, self.bytes) }
+                        else { !ahead::private_source_bounds(source.base, self.bytes,
+                            unsafe { source.buffer.GetDesc() }.Width) } { return None; }
+                // SAFETY: the frozen owner retains an exclusive mapped range.
+                let dest = unsafe { std::slice::from_raw_parts_mut(data, bytes) };
+                dest.fill(0);
+                if !self.detile_into(read, dest) { return None; }
+                if bounded {
+                    MIRRORLESS[2].fetch_add(self.bytes, std::sync::atomic::Ordering::Relaxed);
+                }
+                Some(source)
+            });
             if let Some(source)=receipt {
                 source.with_host_scratch(read,|read|finish(read,read.len()))?
             } else {
                 let got={
                     let _mapped=crate::watch::title_memory_reading();
-                    read.fill(0);
+                    // read_there initializes the whole capture, including
+                    // absent pages and failed partial kernel reads.
                     crate::host::read_there(self.memory,read)
                 };
                 finish(read,got)
             }
-        })
+        };
+        // Keep the buffered fallback's existing capture allocation
+        // semantics (including sizes beyond the mirrorless limit).
+        if bounded { with_reserved_read(self.read, capture) }
+        else { with_read(self.read, capture) }
     }
 
     fn movie_plane(&self) -> bool {
@@ -5536,6 +5558,36 @@ mod ahead_staging_reuse_tests {
             assert!(!detile_into_footprints(&layout, 0, 10, &footprints, &rows[..rows.len()-1], &source, &mut changed));
             assert!(!detile_into_footprints(&layout, 0, 10, &footprints, &rows, &source, &mut changed[..total-1]));
         }
+    }
+
+    #[test]
+    fn cpu_b200_required_freeze_retains_distinct_payloads_and_refuses_failed_capture() {
+        use super::{detile_into_footprints, digest, freeze_snapshot_payload, SnapshotDecision};
+        let (layout, mut source, footprints, rows, total) = reserved_array_fixture(4, 4, 16);
+        let mut mirror = vec![0; total];
+        assert!(detile_into_footprints(&layout, 0, 10, &footprints, &rows, &source, &mut mirror));
+        let original = mirror.clone();
+        let original_source = source.clone();
+        let prior = Some((0, digest(&source)));
+        assert_eq!(freeze_snapshot_payload(prior, 0, &source, source.len(),
+            |_| panic!("equal complete proof must not allocate")), Some((SnapshotDecision::Reuse(prior.unwrap()), None::<Vec<u8>>)));
+        source.fill(0);
+        let freeze = |read: &[u8]| {
+            let mut dest = vec![0; total];
+            detile_into_footprints(&layout, 0, 10, &footprints, &rows, read, &mut dest).then_some(dest)
+        };
+        let (decision, frozen) = freeze_snapshot_payload(prior, 0, &source, source.len(), freeze).unwrap();
+        assert_eq!(decision, SnapshotDecision::Copy(Some((0, digest(&source)))));
+        let frozen = frozen.unwrap();
+        assert!(frozen.iter().all(|&b| b == 0));
+        source.copy_from_slice(&original_source);
+        let (partial, second) = freeze_snapshot_payload(prior, 0, &source, source.len()-1, freeze).unwrap();
+        assert_eq!(partial, SnapshotDecision::Copy(None));
+        assert_eq!(second.unwrap(), original);
+        assert!(frozen.iter().all(|&b| b == 0));
+        assert_eq!(mirror, original);
+        assert_ne!(mirror, frozen);
+        assert!(freeze_snapshot_payload(prior, 0, &source, source.len()-1, |_| None::<Vec<u8>>).is_none());
     }
 
     fn reserved_array_fixture(layers: u32, block: u32, element_bytes: u32)
