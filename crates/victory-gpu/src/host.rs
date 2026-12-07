@@ -6947,11 +6947,8 @@ impl Host {
                 &mut prelude_mutations) {
                 lists.push(Some(prelude));
             }
-            let mut traffic = list.deferred().direct_texture_upload;
-            for (upload, _) in &uploads {
-                traffic.add(upload.ordinary_traffic());
-            }
-            ordinary_uploads.push(traffic);
+            let traffic = list.deferred().direct_texture_upload;
+            ordinary_uploads.push(crate::texture::OrdinaryUploads::new(traffic, &uploads));
             let reserved: Vec<_> = uploads.into_iter().filter_map(|(upload, _)|
                 upload.is_reserved().then_some(upload)).collect();
             if !reserved.is_empty() || !writes.is_empty() {
@@ -7149,8 +7146,8 @@ impl Host {
                 maps.iter().for_each(|upload| upload.note_reserved_submitted(&self.fence, *submitted));
                 writes.iter().for_each(|write| write.submitted(&self.fence, *submitted));
             }
-            for traffic in ordinary_uploads {
-                crate::texture::note_ordinary_submitted(traffic);
+            for mut uploads in ordinary_uploads {
+                uploads.submitted(&self.fence, *submitted);
             }
             // ExecuteCommandLists and its following signal succeeded. Only
             // now may later recordings skip title uploads for these serials.
@@ -7278,9 +7275,9 @@ impl Host {
                         writes.iter().for_each(|write| write.submitted(&self.fence, *submitted));
                     }
                 }
-                for (run, traffic) in ordinary_uploads.iter().enumerate() {
+                for (run, uploads) in ordinary_uploads.iter_mut().enumerate() {
                     if group.contains(&firsts[run]) {
-                        crate::texture::note_ordinary_submitted(*traffic);
+                        uploads.submitted(&self.fence, *submitted);
                     }
                 }
                 let range = if groups.len() == runs.len() { i..i + 1 } else { 0..runs.len() };
@@ -9030,7 +9027,7 @@ impl HostList {
         let fresh_required = {
             let deferred = self.deferred();
             !writes.is_empty()
-                || uploads.iter().any(|(upload, _)| upload.is_reserved())
+                || uploads.iter().any(|(upload, _)| upload.needs_fresh_prelude())
                 || deferred.prelude_uploads.iter().any(|upload| upload.is_reserved())
                 || !deferred.private_spans.is_empty()
         };

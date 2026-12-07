@@ -2231,7 +2231,7 @@ pub(crate) struct PreludeUpload {
     // Only sealed sparse-to-ordinary recovery requires this additional
     // replay proof. Normal ahead uploads also retain an identity pin.
     required_fallback: bool,
-    strict_source: Option<(ID3D12Resource, u64)>,
+    strict_source: Option<StrictPreludeSource>,
     // One shared source slot per fresh reserved occurrence. Only an
     // accepted native recording pins it to the list. A COPY-only transfer
     // retains its own clone and can clear it after its exact fence lands.
@@ -2245,11 +2245,11 @@ pub(crate) struct PreludeUpload {
 /// The direct prelude is the first native recording to name this source.
 /// Retain its exact owner before recording, not during fallible preparation.
 fn record_reserved_direct_source<T>(source: &Arc<Mutex<Option<T>>>,
-    retain: impl FnOnce(Arc<Mutex<Option<T>>>), record: impl FnOnce(&T)) -> Option<()> {
+    retain: impl FnOnce(Arc<Mutex<Option<T>>>), record: impl FnOnce(&mut T)) -> Option<()> {
     // Do not nest the source lock with the recording's deferred lock.
     retain(source.clone());
-    let source = source.lock().unwrap_or_else(|e| e.into_inner());
-    record(source.as_ref()?);
+    let mut source = source.lock().unwrap_or_else(|e| e.into_inner());
+    record(source.as_mut()?);
     Some(())
 }
 
@@ -2263,6 +2263,12 @@ pub(crate) struct StrictCopySource {
     owner: StrictCopyOwner,
 }
 
+#[derive(Clone)]
+enum StrictPreludeSource {
+    Legacy(ID3D12Resource, u64),
+    Pooled(Arc<Mutex<Option<StrictPooledSource>>>),
+}
+
 enum StrictCopyOwner {
     Frozen(crate::host::FrozenCopySource),
     Pooled(StrictStagingOwner),
@@ -2271,6 +2277,31 @@ enum StrictCopyOwner {
 struct StrictStagingOwner {
     piece: Option<crate::pool::StagingPiece>,
     published: bool,
+}
+
+/// A prepared strict pool slice, distinct from ring and dedicated sources.
+/// Moving it into a receipt cannot accidentally retire a legacy source.
+struct StrictPooledSource {
+    buffer: ID3D12Resource,
+    base: u64,
+    owner: StrictStagingOwner,
+}
+
+impl StrictPooledSource {
+    fn mark_recorded(&mut self) {
+        assert!(!self.owner.published && self.owner.piece.is_some(), "strict pooled source recorded twice");
+        self.owner.published = true;
+    }
+
+    /// Only the exact accepted native DIRECT fence may invoke this.
+    fn release_completed(mut self) {
+        assert!(self.owner.published, "strict pooled source was not recorded");
+        let piece = self.owner.piece.take().expect("strict pooled receipt consumed twice");
+        drop(self);
+        // SAFETY: the only native reader was the occurrence's prelude;
+        // its successful queue signal has completed. No replay uses it.
+        unsafe { piece.return_private_completed(); }
+    }
 }
 
 impl Drop for StrictStagingOwner {
@@ -2315,13 +2346,21 @@ impl StrictCopySource {
         }
     }
 
-    fn retain(mut self, list: &HostList) -> (ID3D12Resource, u64) {
-        if let StrictCopyOwner::Pooled(owner) = &mut self.owner {
-            owner.published = true;
+    fn retain(self, list: &HostList) -> StrictPreludeSource {
+        let Self { buffer, base, bytes, owner } = self;
+        match owner {
+            StrictCopyOwner::Pooled(owner) => {
+                // Only the prepared occurrence owns this unissued piece.
+                // Recording, not preparation, establishes its list pin.
+                StrictPreludeSource::Pooled(Arc::new(Mutex::new(Some(
+                    StrictPooledSource { buffer, base, owner }))))
+            }
+            owner => {
+                let region = StrictPreludeSource::Legacy(buffer.clone(), base);
+                list.keep_descriptor_pin(Arc::new(Self { buffer, base, bytes, owner }));
+                region
+            }
         }
-        let region = (self.buffer.clone(), self.base);
-        list.keep_descriptor_pin(Arc::new(self));
-        region
     }
 }
 
@@ -2444,6 +2483,33 @@ pub(crate) fn reserved_submitted_upload_payload() -> [u64; 2] {
 
 pub(crate) fn note_ordinary_submitted(traffic: UploadTraffic) {
     traffic.publish(&ORDINARY_LOGICAL_UPLOAD);
+}
+
+/// One submission run's ordinary upload traffic and exact pooled prelude
+/// sources. Only the host's successful native signal consumes these receipts.
+pub(crate) struct OrdinaryUploads {
+    traffic: UploadTraffic,
+    pooled: Vec<Arc<Mutex<Option<StrictPooledSource>>>>,
+}
+
+impl OrdinaryUploads {
+    pub(crate) fn new(mut traffic: UploadTraffic, uploads: &[(PreludeUpload, bool)]) -> Self {
+        let mut pooled = Vec::new();
+        for (upload, _) in uploads {
+            traffic.add(upload.ordinary_traffic());
+            if let Some(StrictPreludeSource::Pooled(source)) = &upload.strict_source {
+                pooled.push(source.clone());
+            }
+        }
+        Self { traffic, pooled }
+    }
+
+    pub(crate) fn submitted(&mut self, fence: &ID3D12Fence, after: u64) {
+        note_ordinary_submitted(std::mem::take(&mut self.traffic));
+        for source in self.pooled.drain(..) {
+            ahead::register_strict_direct_source(&source, fence, after);
+        }
+    }
 }
 
 /// Sum of immutable copy footprint spans whose ordinary queue submission
@@ -2633,6 +2699,10 @@ impl PreludeUpload {
         } else {
             self.staging.full_upload_traffic()
         }
+    }
+
+    pub(crate) fn needs_fresh_prelude(&self) -> bool {
+        self.is_reserved() || matches!(&self.strict_source, Some(StrictPreludeSource::Pooled(_)))
     }
 
     /// Called only after the prelude has closed, immediately before its
@@ -2848,7 +2918,7 @@ impl PreludeUpload {
                             .unwrap_or_else(|| crate::host::fail(format_args!("no immutable texture recovery upload")));
                         // SAFETY: the retained immutable allocation is distinct.
                         unsafe { std::ptr::copy_nonoverlapping(self.staging.data, data, self.staging.bytes as usize) };
-                        self.strict_source = Some((buffer, base));
+                        self.strict_source = Some(StrictPreludeSource::Legacy(buffer, base));
                     }
                     if !self.fallback_replay_current() { return PreludeRefresh::Refused; }
                     if let Some(source) = direct_frozen {
@@ -2906,9 +2976,16 @@ impl PreludeUpload {
             return;
         }
         let (buffer, base) = if self.strict {
-            let (buffer, base) = self.strict_source.as_ref()
-                .expect("strict upload must retain its frozen source");
-            (buffer.clone(), *base)
+            match self.strict_source.as_ref().expect("strict upload must retain its frozen source") {
+                StrictPreludeSource::Legacy(buffer, base) => (buffer.clone(), *base),
+                StrictPreludeSource::Pooled(source) => {
+                    record_reserved_direct_source(source, |pin| owner.keep_descriptor_pin(pin), |source| {
+                        source.mark_recorded();
+                        self.staging.record_full(list, texture, &source.buffer, source.base);
+                    }).expect("strict pooled occurrence must retain its frozen source");
+                    return;
+                }
+            }
         } else {
             (self.staging.normal_buffer().clone(), self.staging.base)
         };

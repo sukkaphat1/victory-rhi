@@ -3794,8 +3794,22 @@ static LIVE_RESERVED_COPIES: Mutex<LiveRestoreSources<ReservedTransfer>> =
 /// An accepted ordinary DIRECT prelude reads the immutable source only
 /// once. Its exact host queue signal covers that read, independently of
 /// the lifetime of the replayable main recording and destination.
+enum DirectSource {
+    Reserved(Weak<Mutex<Option<crate::host::FrozenCopySource>>>),
+    StrictPooled(Weak<Mutex<Option<super::StrictPooledSource>>>),
+}
+
+impl DirectSource {
+    fn expired(&self) -> bool {
+        match self {
+            Self::Reserved(source) => source.strong_count() == 0,
+            Self::StrictPooled(source) => source.strong_count() == 0,
+        }
+    }
+}
+
 struct ReservedDirectReceipt {
-    source: Weak<Mutex<Option<crate::host::FrozenCopySource>>>,
+    source: DirectSource,
     device: ID3D12Device,
     fence: ID3D12Fence,
     after: u64,
@@ -3805,8 +3819,8 @@ struct ReservedDirectReceipt {
 // Unlike private one-shot fences, the ordinary fence may advance beyond
 // the accepted value. A removed device or observed regression poisons
 // this receipt: keep the payload under its original list owner.
-fn poll_reserved_direct_source<T>(source: &Mutex<Option<T>>, after: u64,
-    seen: &AtomicU64, sample: impl FnOnce() -> (u64, bool)) -> bool {
+fn poll_direct_source<T>(source: &Mutex<Option<T>>, after: u64,
+    seen: &AtomicU64, sample: impl FnOnce() -> (u64, bool), release: impl FnOnce(T)) -> bool {
     let Ok(mut slot) = source.try_lock() else { return false; };
     if slot.is_none() { return true; }
     let last = seen.load(Relaxed);
@@ -3820,19 +3834,25 @@ fn poll_reserved_direct_source<T>(source: &Mutex<Option<T>>, after: u64,
     if now < after { return false; }
     let landed = slot.take();
     drop(slot);
-    drop(landed);
+    if let Some(landed) = landed { release(landed); }
     true
 }
 
 impl ReservedDirectReceipt {
     fn poll(&self) -> bool {
-        let Some(source) = self.source.upgrade() else { return true; };
         // Both the native observation and the one-way extraction are
         // serialized by the exact source slot, not the registry lock.
-        poll_reserved_direct_source(&source, self.after, &self.seen, || unsafe {
+        let sample = || unsafe {
             let now = self.fence.GetCompletedValue();
             (now, self.device.GetDeviceRemovedReason().is_ok())
-        })
+        };
+        match &self.source {
+            DirectSource::Reserved(source) => source.upgrade().is_none_or(|source|
+                poll_direct_source(&source, self.after, &self.seen, sample, drop)),
+            DirectSource::StrictPooled(source) => source.upgrade().is_none_or(|source|
+                poll_direct_source(&source, self.after, &self.seen, sample,
+                    super::StrictPooledSource::release_completed)),
+        }
     }
 }
 
@@ -3843,14 +3863,23 @@ static LIVE_RESERVED_DIRECT: Mutex<[Option<Arc<ReservedDirectReceipt>>; LIVE_RES
 
 pub(super) fn register_reserved_direct_source(source: &Arc<Mutex<Option<crate::host::FrozenCopySource>>>,
     fence: &ID3D12Fence, after: u64) {
+    register_direct_source(DirectSource::Reserved(Arc::downgrade(source)), fence, after);
+}
+
+pub(super) fn register_strict_direct_source(source: &Arc<Mutex<Option<super::StrictPooledSource>>>,
+    fence: &ID3D12Fence, after: u64) {
+    register_direct_source(DirectSource::StrictPooled(Arc::downgrade(source)), fence, after);
+}
+
+fn register_direct_source(source: DirectSource, fence: &ID3D12Fence, after: u64) {
     let Some(host) = crate::host::host_made() else { return; };
     if after == 0 || after == u64::MAX || !host.owns_submission_fence(fence) { return; }
-    let receipt = Arc::new(ReservedDirectReceipt { source: Arc::downgrade(source),
+    let receipt = Arc::new(ReservedDirectReceipt { source,
         device: host.device.clone(), fence: fence.clone(), after, seen: AtomicU64::new(0) });
     if receipt.poll() { return; }
     let mut entries = LIVE_RESERVED_DIRECT.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = entries.iter_mut().find(|entry|
-        entry.as_ref().is_none_or(|old| old.source.strong_count() == 0)) {
+        entry.as_ref().is_none_or(|old| old.source.expired())) {
         *entry = Some(receipt);
     }
 }
@@ -3884,15 +3913,15 @@ pub(crate) fn collect_reserved_copy_sources() {
 fn cpu_b203_reserved_direct_source_needs_healthy_monotonic_accepted_fence() {
     let slot = Mutex::new(Some(7u64));
     let seen = AtomicU64::new(0);
-    let poll = |now, healthy| poll_reserved_direct_source(&slot, 5, &seen, || (now, healthy));
+    let poll = |now, healthy| poll_direct_source(&slot, 5, &seen, || (now, healthy), drop);
     assert!(!poll(4, true));
     assert_eq!(*slot.lock().unwrap(), Some(7));
     let guard = slot.lock().unwrap();
-    assert!(!poll_reserved_direct_source(&slot, 5, &seen, || panic!("busy slot")));
+    assert!(!poll_direct_source(&slot, 5, &seen, || panic!("busy slot"), drop));
     drop(guard);
     assert!(poll(6, true));
     assert_eq!(*slot.lock().unwrap(), None);
-    assert!(poll_reserved_direct_source(&slot, 5, &seen, || panic!("already retired")));
+    assert!(poll_direct_source(&slot, 5, &seen, || panic!("already retired"), drop));
 
     for (after, first, second, healthy) in [
         (5, 4, 3, true), (5, 4, 5, false), (5, 4, u64::MAX, true),
@@ -3900,11 +3929,38 @@ fn cpu_b203_reserved_direct_source_needs_healthy_monotonic_accepted_fence() {
     ] {
         let slot = Mutex::new(Some(9u64));
         let seen = AtomicU64::new(first);
-        assert!(poll_reserved_direct_source(&slot, after, &seen, || (second, healthy)));
+        assert!(poll_direct_source(&slot, after, &seen, || (second, healthy), drop));
         assert_eq!(*slot.lock().unwrap(), Some(9));
-        assert!(poll_reserved_direct_source(&slot, after, &seen, || panic!("poisoned receipt")));
+        assert!(poll_direct_source(&slot, after, &seen, || panic!("poisoned receipt"), drop));
         assert_eq!(*slot.lock().unwrap(), Some(9));
     }
+}
+
+#[test]
+fn cpu_b204_strict_direct_retirement_releases_exact_payload_once() {
+    let slot = Arc::new(Mutex::new(Some(17u64)));
+    let list_pin = slot.clone();
+    let seen = AtomicU64::new(0);
+    let released = std::cell::Cell::new(0);
+    let release = |payload| {
+        // The exact source lock must be free before returning to a pool.
+        assert!(slot.try_lock().unwrap().is_none());
+        assert_eq!(payload, 17);
+        released.set(released.get() + 1);
+    };
+    assert!(!poll_direct_source(&slot, 8, &seen, || (7, true), release));
+    assert_eq!(released.get(), 0);
+    assert_eq!(*list_pin.lock().unwrap(), Some(17));
+    assert!(poll_direct_source(&slot, 8, &seen, || (8, true), release));
+    assert!(poll_direct_source(&slot, 8, &seen, || panic!("already consumed"), release));
+    assert_eq!(released.get(), 1);
+    assert!(list_pin.lock().unwrap().is_none());
+
+    let uncertain = Mutex::new(Some(23u64));
+    let seen = AtomicU64::new(0);
+    assert!(poll_direct_source(&uncertain, 9, &seen, || (9, false),
+        |_| panic!("unhealthy receipt must not return a pooled piece")));
+    assert_eq!(*uncertain.lock().unwrap(), Some(23));
 }
 
 pub(crate) fn take_reserved_copy_source<T>(slot: &Mutex<Option<T>>, signalled: bool,
