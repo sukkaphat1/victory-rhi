@@ -114,7 +114,9 @@ trait Receiver: Memory {
     fn slot(&self, index: u32) -> Submission;
     fn credit(&mut self, address: usize, count: u32);
     fn execute(&mut self, queue: usize, lists: &[usize]);
-    fn retire(&mut self, owner: usize, argument: usize);
+    fn entry_list(&self, entry: usize) -> Option<usize>;
+    fn cache_return(&self, owner: usize) -> Option<usize>;
+    fn retire(&mut self, callback: usize, owner: usize, argument: usize);
     fn marker(&mut self, queue: usize, kind: u8);
     fn special(&mut self, queue: usize, kind: u8, packet: usize);
     fn signal_fence(&mut self, queue: usize, fence: usize, serial: u64);
@@ -124,21 +126,79 @@ trait Receiver: Memory {
 // Admission is made while the record still owns its ready slot. On a
 // refusal restore that same ready credit and transfer the thread to the
 // original loop at a clean record boundary. Never replay a popped record.
-fn supported_packets(host: &impl Receiver, args: Submission, base: usize) -> bool {
-    let direct=if args.queue==0 || args.capacity==1 {host.direct()} else {Direct::default()};
-    if !args.consumer_supported(base,host.close_ring(args.kind),direct) { return false; }
-    if args.queue == 0 { return true; }
-    let mut pending = 0;
-    for i in 0..args.count {
-        let Some(at) = args.packet(i) else { return false; };
+/// Identity of one still-owned packet occurrence. The stamp is deliberately
+/// not captured: the original retry reads it again after cache callbacks.
+/// A changed list, owner, argument or class serial is not such a retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Occurrence {
+    at: usize,
+    kind: u8,
+    list: usize,
+    owner: usize,
+    argument: usize,
+    serial: u64,
+    callback: usize,
+}
+
+impl Occurrence {
+    fn read(host: &impl Receiver, at: usize) -> Option<Self> {
         let kind = host.byte(at);
-        if args.packets == base+PRESENT_PACKET && kind != 2 { return false; }
-        if args.packets == base+FRAME_PACKET && kind != 3 { return false; }
-        match kind {
-            0 => {
-                if host.word(at+8)==0 || host.word(at+0x18)==0 || host.word(at+0x10)==0 {
-                    return false;
+        if kind <= 1 {
+            let list = host.word(at+8) as usize;
+            let owner = host.word(at+0x18) as usize;
+            let argument = host.word(at+0x10) as usize;
+            let callback = if list != 0 {
+                // The original cache entry names the actual COM list;
+                // a nonzero argument alone is not this occurrence's owner.
+                if argument == 0 || owner == 0 || host.entry_list(argument) != Some(list) {
+                    return None;
                 }
+                host.cache_return(owner).filter(|&callback| callback != 0)?
+            } else { 0 };
+            Some(Self { at, kind, list, owner, argument,
+                serial: host.word(at+0x20), callback })
+        } else {
+            Some(Self { at, kind, list: 0, owner: 0, argument: 0, serial: 0, callback: 0 })
+        }
+    }
+    fn current(self, host: &impl Receiver) -> bool {
+        Self::read(host, self.at) == Some(self)
+    }
+    fn require_current(self, host: &impl Receiver) -> Result<(), &'static str> {
+        self.current(host).then_some(()).ok_or("admitted packet occurrence changed before issue or callback")
+    }
+}
+
+struct Admitted {
+    args: Submission,
+    occurrences: Vec<Occurrence>,
+}
+
+fn admit_packets(host: &impl Receiver, args: Submission, base: usize) -> Option<Admitted> {
+    let direct=if args.queue==0 || args.capacity==1 {host.direct()} else {Direct::default()};
+    if !args.consumer_supported(base,host.close_ring(args.kind),direct) { return None; }
+    let mut occurrences = Vec::with_capacity(args.count as usize);
+    if args.queue == 0 { return Some(Admitted { args, occurrences }); }
+    let mut pending = 0;
+    let mut list_serial = None;
+    for i in 0..args.count {
+        let at = args.packet(i)?;
+        let occurrence = Occurrence::read(host, at)?;
+        if args.packets == base+PRESENT_PACKET && occurrence.kind != 2 { return None; }
+        if args.packets == base+FRAME_PACKET && occurrence.kind != 3 { return None; }
+        match occurrence.kind {
+            0 => {
+                // The selected close ring writes its class in the high
+                // byte; the drain carries the corresponding low 56 bits.
+                // Neither a different class nor a stale fence serial is
+                // a valid occurrence of this published range.
+                if occurrence.list==0 || occurrence.owner==0 || occurrence.argument==0
+                    || occurrence.serial >> 56 != u64::from(args.kind)
+                    || (args.fence != 0 && occurrence.serial & MASK != args.serial) {
+                    return None;
+                }
+                if list_serial.is_some_and(|prior| prior != occurrence.serial) { return None; }
+                list_serial = Some(occurrence.serial);
                 if host.byte(at+0x28)&1 != 0 { pending = 0; }
                 pending += 1;
                 if pending == MAX_LISTS { pending = 0; }
@@ -150,22 +210,37 @@ fn supported_packets(host: &impl Receiver, args: Submission, base: usize) -> boo
             // other implementation remains on the original failure path
             // if the stamped retry would invoke its callback twice.
             1 => {
-                if host.word(at+8)!=0 && (host.word(at+0x20)!=u64::MAX
-                    || host.word(at+0x18)==0 || host.word(at+0x10)==0) { return false; }
+                if occurrence.list!=0 && (occurrence.serial!=u64::MAX
+                    || occurrence.owner==0 || occurrence.argument==0) { return None; }
                 if host.byte(at+0x28)&1 != 0 {
-                    if pending != 0 && host.word(at+8)!=0 { return false; }
+                    if pending != 0 && occurrence.list!=0 { return None; }
                     pending = 0;
                 }
             }
             2 if host.dword(at+0x38) <= 2 => { pending = 0; }
             3 => { pending = 0; }
-            _ => return false,
+            _ => return None,
         }
+        // A still-owned range cannot return the same list or exact
+        // cache-return argument twice. The original reuse path is not
+        // inferred from a repeated address within one admitted range.
+        if occurrence.kind <= 1 && occurrence.list != 0
+            && occurrences.iter().any(|prior: &Occurrence| prior.kind <= 1 && prior.list != 0
+                && (prior.list == occurrence.list ||
+                    (prior.owner, prior.argument) == (occurrence.owner, occurrence.argument))) {
+            return None;
+        }
+        occurrences.push(occurrence);
     }
-    true
+    Some(Admitted { args, occurrences })
 }
 
-enum Receive { Record(Submission), Original, Invalid }
+#[cfg(test)]
+fn supported_packets(host: &impl Receiver, args: Submission, base: usize) -> bool {
+    admit_packets(host, args, base).is_some()
+}
+
+enum Receive { Record(Admitted), Original, Invalid }
 fn receive(host: &mut impl Receiver, base: usize) -> Receive {
     host.claim_ready();
     host.lock();
@@ -185,7 +260,7 @@ fn receive(host: &mut impl Receiver, base: usize) -> Receive {
     // separate range credits protect its packet bytes. The single consumer
     // can validate up to 255 packets without holding the producer lock.
     host.unlock();
-    if !supported_packets(host,args,base) {
+    let Some(admitted) = admit_packets(host,args,base) else {
         // Serialize the ownership withdrawal with optional early
         // publishers. The checked consumer owns no packet callback
         // or outer graphics lock at this record boundary.
@@ -196,10 +271,16 @@ fn receive(host: &mut impl Receiver, base: usize) -> Receive {
         }
         host.credit(base+READY,1);
         return Receive::Original;
-    }
+    };
     host.lock();
     let count=host.dword(base+COUNT);
     if count==0 || count>SLOTS || host.dword(base+HEAD)!=head || host.slot(next)!=args {
+        host.unlock();
+        return Receive::Invalid;
+    }
+    // Packet credits protect the range. If its identity nevertheless
+    // changes before dequeue, no valid admitted ownership remains.
+    if !admitted.occurrences.iter().all(|occurrence| occurrence.current(host)) {
         host.unlock();
         return Receive::Invalid;
     }
@@ -210,37 +291,46 @@ fn receive(host: &mut impl Receiver, base: usize) -> Receive {
     host.put_dword(base+COUNT,count-1);
     host.unlock();
     host.credit(base+FREE,1);
-    Receive::Record(args)
+    Receive::Record(admitted)
 }
 
 struct Batch {
     lists: [usize; MAX_LISTS],
-    owners: [(usize,usize); MAX_LISTS],
+    owners: Vec<Occurrence>,
     len: usize,
 }
 impl Batch {
     fn new() -> Self {
-        Self { lists:[0;MAX_LISTS], owners:[(0,0);MAX_LISTS], len:0 }
+        Self { lists:[0;MAX_LISTS], owners:Vec::with_capacity(MAX_LISTS), len:0 }
     }
-    fn push(&mut self, list: usize, owner: usize, arg: usize) {
-        self.lists[self.len]=list;
-        self.owners[self.len]=(owner,arg);
+    fn push(&mut self, occurrence: Occurrence) {
+        self.lists[self.len]=occurrence.list;
+        self.owners.push(occurrence);
         self.len+=1;
     }
-    fn flush(&mut self, host: &mut impl Receiver, queue: usize) {
-        if self.len==0 { return; }
+    fn flush(&mut self, host: &mut impl Receiver, queue: usize) -> Result<(), &'static str> {
+        if self.len==0 { return Ok(()); }
+        for &occurrence in &self.owners { occurrence.require_current(host)?; }
         host.execute(queue,&self.lists[..self.len]);
-        for &(owner,arg) in &self.owners[..self.len] { host.retire(owner,arg); }
+        for &occurrence in &self.owners {
+            occurrence.require_current(host)?;
+            host.retire(occurrence.callback,occurrence.owner,occurrence.argument);
+        }
+        self.owners.clear();
         self.len=0;
+        Ok(())
     }
 }
 
-fn consume(host: &mut impl Receiver, args: Submission) {
+fn consume_admitted(host: &mut impl Receiver, admitted: Admitted) -> Result<(), &'static str> {
+    let args = admitted.args;
     let mut batch=Batch::new();
     let mut i=0;
     while i<args.count {
-        let at=args.packet(i).expect("admitted packet range");
-        let kind=host.byte(at);
+        let occurrence = admitted.occurrences[i as usize];
+        occurrence.require_current(host)?;
+        let at=occurrence.at;
+        let kind=occurrence.kind;
         let last=i+1==args.count;
         if kind<=1 {
             let stamp=host.byte(at+0x28);
@@ -248,43 +338,30 @@ fn consume(host: &mut impl Receiver, args: Submission) {
                 // The original flushes and revisits this same packet,
                 // reading its fields again after the batch callbacks.
                 // The only supported type-one retry is marker-only.
-                if kind==1 && host.word(at+8)!=0 {
-                    fatal("non-null callback retry changed after admission");
+                if kind==1 && occurrence.list!=0 {
+                    return Err("non-null callback retry changed after admission");
                 }
-                batch.flush(host,args.queue);
-                if host.byte(at)!=kind || (kind==1 && host.word(at+8)!=0) {
-                    fatal("retry ownership changed during callbacks");
-                }
+                batch.flush(host,args.queue)?;
+                occurrence.require_current(host)?;
                 continue;
             }
-            let callback_list=if kind==1 {host.word(at+8)} else {0};
             if kind==0 {
-                let list=host.word(at+8) as usize;
-                let owner=host.word(at+0x18) as usize;
-                let arg=host.word(at+0x10) as usize;
-                if list==0 || owner==0 || arg==0 { fatal("list ownership changed after admission"); }
-                batch.push(list,owner,arg);
+                batch.push(occurrence);
             }
             if stamp!=0 { host.marker(args.queue,args.kind); }
-            if last || batch.len==MAX_LISTS { batch.flush(host,args.queue); }
+            if last || batch.len==MAX_LISTS { batch.flush(host,args.queue)?; }
             if kind==1 {
-                if host.byte(at)!=1 || host.word(at+8)!=callback_list {
-                    fatal("callback identity changed during batch retirement");
-                }
-                if callback_list!=0 {
-                    let owner=host.word(at+0x18) as usize;
-                    let arg=host.word(at+0x10) as usize;
-                    if host.word(at+0x20)!=u64::MAX || owner==0 || arg==0 {
-                        fatal("callback ownership changed after admission");
-                    }
-                    host.retire(owner,arg);
+                occurrence.require_current(host)?;
+                if occurrence.list!=0 {
+                    host.retire(occurrence.callback,occurrence.owner,occurrence.argument);
                 }
             }
         } else {
-            if kind>3 { fatal("packet kind changed after admission"); }
-            batch.flush(host,args.queue);
+            if kind>3 { return Err("packet kind changed after admission"); }
+            batch.flush(host,args.queue)?;
+            occurrence.require_current(host)?;
             if host.byte(at)!=kind || (kind==2 && host.dword(at+0x38)>2) {
-                fatal("special packet changed during batch retirement");
+                return Err("special packet changed during batch retirement");
             }
             host.special(args.queue,args.kind,at);
         }
@@ -296,6 +373,13 @@ fn consume(host: &mut impl Receiver, args: Submission) {
     if args.credits!=0 { host.credit(args.credits,args.count); }
     if args.fence!=0 { host.signal_fence(args.queue,args.fence,args.serial); }
     if args.fence_argument!=0 { host.publish_serial(args.fence_argument,args.serial); }
+    Ok(())
+}
+
+#[cfg(test)]
+fn consume(host: &mut impl Receiver, args: Submission) {
+    let admitted = admit_packets(host, args, 0).expect("test packet range admitted");
+    consume_admitted(host, admitted).unwrap();
 }
 
 // Retail frame plane layout already consumed by victory-gpu's queue ABI.
@@ -412,8 +496,14 @@ impl Receiver for Live {
             unsafe {std::mem::transmute(self.vtable(queue,0x118))};
         f(queue,lists.len() as u32,lists.as_ptr(),self.token(),3);
     }
-    fn retire(&mut self,owner:usize,arg:usize) {
-        let f:extern "win64" fn(usize,usize)=unsafe {std::mem::transmute(self.vtable(owner,0))};
+    fn entry_list(&self, entry: usize) -> Option<usize> { read(entry) }
+    fn cache_return(&self, owner: usize) -> Option<usize> {
+        let table = read::<usize>(owner)?;
+        if table == 0 { return None; }
+        read(table)
+    }
+    fn retire(&mut self,callback:usize,owner:usize,arg:usize) {
+        let f:extern "win64" fn(usize,usize)=unsafe {std::mem::transmute(callback)};
         f(owner,arg);
     }
     fn marker(&mut self,queue:usize,kind:u8) {
@@ -449,10 +539,14 @@ extern "win64" fn entry(context:usize) {
             match receive(&mut host,base) {
                 Receive::Original=>break,
                 Receive::Invalid=>fatal("ready credit/count contradiction"),
-                Receive::Record(args)=>{
+                Receive::Record(admitted)=>{
                     CONSUMER.stats.calls.fetch_add(1,Relaxed);
-                    if args.queue==0 { return; }
-                    consume(&mut host,args);
+                    if admitted.args.queue==0 { return; }
+                    if let Err(reason) = consume_admitted(&mut host,admitted) {
+                        // The record was popped and its FIFO credit
+                        // returned. Never replay it through the original.
+                        fatal(reason);
+                    }
                     CONSUMER.stats.matches.fetch_add(1,Relaxed);
                 }
             }
@@ -517,8 +611,11 @@ mod tests {
             let p=self.record.packet(i).unwrap();
             self.put_byte(p,kind);self.put_byte(p+0x28,stamp);
             self.put_word(p+8,10+i as u64);self.put_word(p+0x18,20+i as u64);
-            self.put_word(p+0x10,30+i as u64);
+            let entry = 0x200000 + i as usize * 0x20;
+            self.put_word(p+0x10,entry as u64);
+            self.put_word(entry,10+i as u64);
             if kind==1 { self.put_word(p+0x20,u64::MAX); }
+            if kind==0 { self.put_word(p+0x20,(u64::from(self.record.kind)<<56)|self.record.serial); }
         }
     }
     impl Memory for Fake {
@@ -542,7 +639,10 @@ mod tests {
         fn slot(&self,_:u32)->Submission{assert!(self.locked);self.record}
         fn credit(&mut self,a:usize,n:u32){assert!(!self.locked);self.event(&format!("credit:{a}"),n as u64);}
         fn execute(&mut self,_:usize,lists:&[usize]){assert!(!self.locked);for &l in lists {self.event("execute",l as u64);}}
-        fn retire(&mut self,owner:usize,_:usize){
+        fn entry_list(&self, entry: usize) -> Option<usize> { Some(self.word(entry) as usize) }
+        fn cache_return(&self, owner: usize) -> Option<usize> { Some(0x300000 + owner) }
+        fn retire(&mut self,callback:usize,owner:usize,_:usize){
+            assert_eq!(callback, self.cache_return(owner).unwrap());
             self.event("retire",owner as u64);
             if let Some((at,b))=self.retire_mutation.take() {self.put_byte(at,b);}
         }
@@ -558,9 +658,9 @@ mod tests {
         let mut f=Fake::new(record(5));
         for (i,kind,stamp) in [(0,0,0),(1,0,1),(2,1,0),(3,3,0),(4,0,0)] {f.packet(i,kind,stamp);}
         f.put_dword(HEAD,95);f.put_dword(COUNT,1);
-        let Receive::Record(args)=receive(&mut f,0) else {panic!("not admitted")};
+        let Receive::Record(admitted)=receive(&mut f,0) else {panic!("not admitted")};
         assert_eq!(f.dword(HEAD),0);assert_eq!(f.dword(COUNT),0);
-        consume(&mut f,args);
+        consume_admitted(&mut f,admitted).unwrap();
         let expected=[("claim",1),("lock",0),("unlock",0),("lock",0),("unlock",0),("free",1),("execute",10),("retire",20),
             ("marker",2),("retire",22),("execute",11),("retire",21),("special",3),
             ("execute",14),("retire",24),("packet",5),("signal",17),("serial",17)];
@@ -595,7 +695,7 @@ mod tests {
         assert!(supported_packets(&f,frame,0));
         let stop=Submission::new(0,255,0,0,0,1,0,0,0,u64::MAX);
         f.record=stop;f.put_dword(HEAD,7);f.put_dword(COUNT,1);
-        assert!(matches!(receive(&mut f,0),Receive::Record(s) if s.queue==0));
+        assert!(matches!(receive(&mut f,0),Receive::Record(s) if s.args.queue==0));
         assert_eq!(&f.events[f.events.len()-3..],&[("pressure_stop".into(),1),("unlock".into(),0),(format!("credit:{FREE}"),1)]);
         assert_eq!(f.events.last(),Some(&(format!("credit:{FREE}"),1)));
     }
@@ -671,5 +771,75 @@ mod tests {
         let relevant:Vec<_>=f.events.iter().filter(|(name,_)|name=="execute"||name=="retire")
             .map(|(name,n)|(name.as_str(),*n)).collect();
         assert_eq!(relevant,vec![("execute",10),("retire",20),("execute",11),("retire",21)]);
+    }
+
+    #[test]
+    fn b192_exact_class_serial_and_cache_entry_are_required_before_dequeue() {
+        let mut f = Fake::new(record(2));
+        f.packet(0,0,0); f.packet(1,0,0);
+        let first = f.record.packet(0).unwrap();
+        let second = f.record.packet(1).unwrap();
+        let entry = f.word(second+0x10) as usize;
+        let exact = f.word(second+0x20);
+        let cases = [
+            (second+0x20,exact ^ (1u64<<56)), // a different queue class
+            (second+0x20,exact ^ 1),          // stale serial in same class
+            (entry, f.word(first+8)),         // entry rebound to another list
+            (second+8,f.word(first+8)),       // a different list occurrence
+            (second+0x10,f.word(first+0x10)), // another cache argument
+        ];
+        assert!(supported_packets(&f,f.record,0));
+        for (at,bad) in cases {
+            let original=f.word(at);
+            f.put_word(at,bad);
+            f.put_dword(HEAD,8); f.put_dword(COUNT,1);
+            f.events.clear();
+            assert!(matches!(receive(&mut f,0),Receive::Original));
+            assert_eq!((f.dword(HEAD),f.dword(COUNT)),(8,1));
+            assert_eq!(f.events.last(),Some(&(format!("credit:{READY}"),1)));
+            assert!(!f.events.iter().any(|(name,_)|name=="execute"||name=="retire"||name=="signal"));
+            f.put_word(at,original);
+        }
+        // Even a consistent entry/list rebinding cannot return the same
+        // live list twice within the still-published packet range.
+        f.put_word(second+8,f.word(first+8));
+        f.put_word(entry,f.word(first+8));
+        assert!(!supported_packets(&f,f.record,0));
+    }
+
+    #[test]
+    fn b192_callback_retry_refuses_rebound_occurrence_before_later_execute_and_credit() {
+        for field in [8,0x10,0x18,0x20] {
+            let mut f=Fake::new(record(2));
+            f.packet(0,0,0); f.packet(1,0,1);
+            let second=f.record.packet(1).unwrap();
+            f.put_dword(HEAD,95);f.put_dword(COUNT,1);
+            let Receive::Record(admitted)=receive(&mut f,0) else {panic!("not admitted")};
+            f.retire_mutation=Some((second+field,f.byte(second+field)^1));
+            assert!(consume_admitted(&mut f,admitted).is_err());
+            let relevant:Vec<_>=f.events.iter().filter(|(name,_)|name=="execute"||name=="retire")
+                .map(|(name,n)|(name.as_str(),*n)).collect();
+            assert_eq!(relevant,vec![("execute",10),("retire",20)]);
+            assert!(!f.events.iter().any(|(name,_)|name=="signal"||name=="serial"
+                ||name==&format!("credit:{}",SECONDARY+0x5040)));
+            assert_eq!(f.dword(COUNT),0); // popped: original must never replay
+        }
+    }
+
+    #[test]
+    fn b192_batch_retirement_rechecks_exact_cache_entry_after_earlier_callback() {
+        let mut f=Fake::new(record(2));
+        f.packet(0,0,0);f.packet(1,0,0);
+        let second=f.record.packet(1).unwrap();
+        let entry=f.word(second+0x10) as usize;
+        f.put_dword(HEAD,95);f.put_dword(COUNT,1);
+        let Receive::Record(admitted)=receive(&mut f,0) else {panic!("not admitted")};
+        f.retire_mutation=Some((entry,99));
+        assert!(consume_admitted(&mut f,admitted).is_err());
+        let relevant:Vec<_>=f.events.iter().filter(|(name,_)|name=="execute"||name=="retire")
+            .map(|(name,n)|(name.as_str(),*n)).collect();
+        assert_eq!(relevant,vec![("execute",10),("execute",11),("retire",20)]);
+        assert!(!f.events.iter().any(|(name,_)|name=="signal"||name=="serial"
+            ||name==&format!("credit:{}",SECONDARY+0x5040)));
     }
 }

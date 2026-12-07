@@ -6282,7 +6282,10 @@ impl Host {
             crate::list::recycle(lists, &order);
             return None;
         }
-        if (strict && !late()) || serial_recording_execution(crate::resource::native_title_used(),
+        // The original packet consumer batches fix-up and dependent
+        // lists into one ExecuteX. Strict preparation must still observe
+        // each preceding occurrence's actual fence and CPU state effects.
+        if (strict && (!late() || order.len() > 1)) || serial_recording_execution(crate::resource::native_title_used(),
             order.iter().map(|&i| lists[i].host().needs_serial_execution()))
             || order.iter().any(|&i| late_landing::strict_boundary(lists[i].host()))
             || serial_cpu_landing(order.iter().map(|&i| lists[i].host().deferred().has_cpu_landing())) {
