@@ -7620,7 +7620,8 @@ pub(crate) fn bound_shadow_current(key:BufferKey,width:u64,shadow:&Arc<Shadow>)-
     let map=buffers_read();
     map.get(&(key.start,key.resource)).is_some_and(|entry|
         key.start.checked_add(width)==Some(entry.end) && owned_entry(entry)
-            && entry.shadow.as_ref().is_some_and(|current|Arc::ptr_eq(current,shadow)))
+            && entry.shadow.as_ref().is_some_and(|current|Arc::ptr_eq(current,shadow))
+            && shadow.ring_recording_current())
 }
 
 fn section_source(map: &BTreeMap<(u64, usize), Entry>, resource: usize, start: u64, address: u64, len: u64) -> Option<Arc<Shadow>> {
