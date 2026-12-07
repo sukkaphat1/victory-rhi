@@ -2957,6 +2957,10 @@ fn qualified_source(at: usize, len: usize, physical_only: bool) -> bool {
 /// the legacy materializer from this lease. A refusal abandons only the
 /// speculative ordinary replacement; the live ordinary copy remains.
 pub(crate) fn read_existing_capture(reading: &Reading, at: usize, dst: &mut [u8]) -> bool {
+    read_existing_capture_mode(reading, at, dst, false)
+}
+
+fn read_existing_capture_mode(reading: &Reading, at: usize, dst: &mut [u8], readonly: bool) -> bool {
     if at == 0 || dst.is_empty() || at.checked_add(dst.len()).is_none() { return false; }
     let mut done = 0;
     while done < dst.len() {
@@ -2967,7 +2971,7 @@ pub(crate) fn read_existing_capture(reading: &Reading, at: usize, dst: &mut [u8]
             result
         } else { (false, remaining.len()) };
         if n == 0 || n > remaining.len() { return false; }
-        if !copied && (!committed_capture(start, n)
+        if !copied && (!committed_capture_protection(start, n, readonly)
             || !crate::host::read_private_landing(reading, start, &mut remaining[..n])) {
             return false;
         }
@@ -2981,7 +2985,8 @@ pub(crate) fn read_existing_capture(reading: &Reading, at: usize, dst: &mut [u8]
 /// texture::committed and host::read_into, none of these methods can
 /// materialize a view, take a guest fault, or invoke a mapping callback.
 /// For physical sources, all aliases of each selected range must be
-/// real read-only mappings. Omitted ranges need not be committed.
+/// real read-only mappings or qualified inaccessible logical views.
+/// Omitted ranges need not be committed.
 pub(crate) struct PrivateSourceRead {
     reading: Reading,
     start: usize,
@@ -3016,7 +3021,7 @@ impl PrivateSourceRead {
     pub(crate) fn read(&self, at: usize, dst: &mut [u8]) -> bool {
         self.committed(at, dst.len())
             && if self.producer.section_backed() {
-                read_existing_capture(&self.reading, at, dst)
+                read_existing_capture_mode(&self.reading, at, dst, true)
             } else { crate::host::read_private_landing(&self.reading, at, dst) }
     }
 
