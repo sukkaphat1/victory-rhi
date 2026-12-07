@@ -133,7 +133,8 @@ unsafe fn prepare_current_bump(base: usize, l: usize, class: PoolClass) -> Optio
 
 unsafe fn prepare_pressure_bump(base: usize, l: usize) -> Option<PressureBump> {
     let ctx=l.checked_sub(CTX_OFFSET[0])?;
-    if crate::tracker_close::read::<usize>(base+0x75defe8)?!=ctx { return None; }
+    if crate::tracker_close::read::<usize>(base+0x75defe8)?!=ctx
+        || !embedded_cache_ready(l) { return None; }
     unsafe { prepare_current_bump(base,l,PoolClass::Graphics) }
 }
 
@@ -159,6 +160,85 @@ fn embedded_cache_ready(l: usize) -> bool {
     if !cache_credit_ready(credit,count,index) { return false; }
     entries.checked_add((index as usize)*8)
         .and_then(read::<usize>).is_some_and(|list| list!=0)
+}
+
+/// A zero-credit embedded cache belonging to the actual default graphics
+/// context. The context's sole recorder owns the read index. A submit
+/// callback may return credit but neither a packet nor a fence is credit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CachePressureTarget {
+    pub(crate) list: usize,
+    entries: usize,
+    count: u32,
+    index: u32,
+}
+
+impl CachePressureTarget {
+    pub(crate) fn owner(self) -> usize { self.list + 0x20 }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(list:usize) -> Self {
+        Self {list,entries:0x1000,count:2,index:0}
+    }
+}
+
+fn cache_snapshot(l: usize) -> Option<(CachePressureTarget,u64)> {
+    use crate::tracker_close::read;
+    let credit_at=l.checked_add(0x38).filter(|p|p&7==0)?;
+    l.checked_add(0x48)?;
+    if read::<usize>(l+8)?!=0 || read::<usize>(l+0x48)?!=0 { return None; }
+    let entries=read::<usize>(l+0x28).filter(|p|*p!=0 && p&7==0)?;
+    let count=read::<u32>(l+0x30)?;
+    let index=read::<u32>(l+0x40)?;
+    if count==0 || count>MAX_NODES as u32 || index>=count { return None; }
+    read::<u64>(credit_at)?;
+    let credit=unsafe { (&*(credit_at as *const AtomicU64)).load(Acquire) };
+    Some((CachePressureTarget {list:l,entries,count,index},credit))
+}
+
+fn exhausted_cache(credit:u64)->bool {
+    // No existing waiter deficit or assigned semaphore-pool slot.
+    credit>>32==0 && credit&0x7f==0x7f
+}
+
+pub(super) fn cache_pressure_for_resolver(base:usize)->Option<CachePressureTarget> {
+    use crate::tracker_close::read;
+    let ctx=read::<usize>(base.checked_add(0x75defe8)?)?;
+    if ctx==0 || read::<u8>(ctx.checked_add(0xc)?)?!=1 { return None; }
+    let l=ctx.checked_add(CTX_OFFSET[0])?;
+    let (target,credit)=cache_snapshot(l)?;
+    exhausted_cache(credit).then_some(target)
+}
+
+/// Poll only after a real checked handoff of an earlier packet naming
+/// this cache. No lock, allocator reservation or native wait is held.
+/// The ordinary lazy preflight still rechecks the actual credit and entry.
+fn observe_cache_return(target:CachePressureTarget,mut pause:impl FnMut()->bool)->bool {
+    loop {
+        let Some((now,credit))=cache_snapshot(target.list) else {return false;};
+        if now!=target {return false;}
+        if cache_credit_ready(credit,now.count,now.index) {
+            return embedded_cache_ready(now.list);
+        }
+        if !exhausted_cache(credit) || !pause() {return false;}
+    }
+}
+
+pub(super) fn recover_embedded_cache(l:usize,class:PoolClass) {
+    if class!=PoolClass::Graphics {return;}
+    let Some(target)=crate::tracker_dispatch::take_cache_pressure(l) else {return;};
+    let base=BASE.load(Relaxed);
+    let Some(ctx)=l.checked_sub(CTX_OFFSET[0]) else {return;};
+    if base==0 || crate::tracker_close::read::<usize>(base+0x75defe8)!=Some(ctx)
+        || crate::tracker_close::read::<u8>(ctx+0xc)!=Some(1) {return;}
+    let deadline=std::time::Instant::now()+std::time::Duration::from_millis(2);
+    let mut polls=0;
+    let _=observe_cache_return(target,|| {
+        polls+=1;
+        if polls>128 || std::time::Instant::now()>=deadline {return false;}
+        std::thread::yield_now();
+        true
+    });
 }
 
 /// Reserve the exact destination ledger's capacity before claiming a
@@ -991,6 +1071,73 @@ mod tests {
         assert!(embedded_cache_ready(l));
         unsafe { (&*((l+0x38) as *const AtomicU64)).store(0xffffffff0000007f,Release); }
         assert!(!embedded_cache_ready(l));
+    }
+
+    #[test]
+    fn b185_exhausted_cache_observes_actual_return_before_checked_lazy() {
+        let mut entries=[0usize;2];
+        let mut list=[0u64;10];
+        let l=list.as_mut_ptr() as usize;
+        unsafe {
+            write(l+0x28,entries.as_mut_ptr() as usize);
+            ((l+0x30) as *mut u32).write(2);
+            ((l+0x40) as *mut u32).write(1);
+            (&*((l+0x38) as *const AtomicU64)).store(0x7f,Release);
+        }
+        let (target,credit)=cache_snapshot(l).unwrap();
+        assert!(exhausted_cache(credit));
+        assert!(!embedded_cache_ready(l));
+        let mut polls=0;
+        assert!(observe_cache_return(target,|| {
+            polls+=1;
+            if polls==2 {
+                // The actual native cache callback publishes the entry
+                // and then returns its positive credit. Poll never writes.
+                unsafe {
+                    entries.as_mut_ptr().add(1).write(0x1234);
+                    (&*((l+0x38) as *const AtomicU64)).store(0x10000007f,Release);
+                }
+            }
+            polls<=2
+        }));
+        assert_eq!(polls,2);
+        assert!(embedded_cache_ready(l));
+        assert_eq!(cache_snapshot(l),Some((target,0x10000007f)));
+        // A positive counter without its actual entry is not admission.
+        unsafe { entries.as_mut_ptr().add(1).write(0); }
+        assert!(!observe_cache_return(target,||panic!("positive invalid entry must refuse")));
+    }
+
+    #[test]
+    fn b185_exhausted_cache_refuses_changed_identity_deficit_and_timeout() {
+        let mut entries=[0usize;2];
+        let mut list=[0u64;10];
+        let l=list.as_mut_ptr() as usize;
+        let credit=unsafe { &*((l+0x38) as *const AtomicU64) };
+        unsafe {
+            write(l+0x28,entries.as_mut_ptr() as usize);
+            ((l+0x30) as *mut u32).write(2);
+            ((l+0x40) as *mut u32).write(0);
+        }
+        credit.store(0x7f,Release);
+        let (target,_)=cache_snapshot(l).unwrap();
+        let mut polls=0;
+        assert!(!observe_cache_return(target,|| {polls+=1; polls<3}));
+        assert_eq!(polls,3);
+        assert_eq!(credit.load(Acquire),0x7f);
+        assert!(!observe_cache_return(target,|| {
+            credit.store(0xffff_ffff_0000_0012,Release);
+            true
+        }));
+        credit.store(0x7f,Release);
+        assert!(!observe_cache_return(target,|| {
+            unsafe { ((l+0x40) as *mut u32).write(1); }
+            credit.store(0x10000007f,Release);
+            true
+        }));
+        assert_eq!(credit.load(Acquire),0x10000007f);
+        assert!(!exhausted_cache(0x12));
+        assert!(!exhausted_cache(u64::MAX));
     }
 
     #[test]

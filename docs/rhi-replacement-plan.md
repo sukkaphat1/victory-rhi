@@ -2415,3 +2415,45 @@ gate remains false. Unavailable existing credit, unproved or busy
 node chains, exhausted embedded caches, owner-free marks and
 arbitrary unsupported original fallback are unresolved. The
 five-region constant-ring backing itself remains unchanged.
+
+### B185: exact embedded-cache return before a graphics fix-up
+
+The prior checked close-writer handoff was attempted only when the
+graphics allocator free-head was empty. An allocator can be available
+while the default graphics context's embedded list cache has no credit.
+Entering the lazy nonzero-allocator continuation in that state can
+invoke the original scheduler/close slow path before ResetX.
+
+The eligible outer, unflagged graphics resolver now checks that context's
+actual empty lazy list and embedded cache identity (entry array, count,
+read index, signed zero credit and unassigned semaphore slot).
+For cache-only pressure, an earlier ordinary packet in the same
+still-owned close range must name that exact embedded owner and a cache
+entry naming the packet's actual list. The existing complete range,
+FIFO, native wake and live consumer checks still apply. This transfers
+the same previously published range in order; it does not close a
+context, invoke a callback early or grant a cache credit.
+
+Only a successful handoff creates a scoped one-use cache target. At the
+actual matching graphics lazy entry, before any checked ring or pool
+claim, observe the existing cache for at most 128 yields or two
+milliseconds. The original submit consumer alone returns the entry and
+credit through its existing callback. Recheck the default context and
+the same entry array, count and read index; positive signed credit is useful only with a real
+next entry. A changed identity, deficit, missing entry or timeout does
+not authorize acquisition. The checked current-block/rotation paths
+still perform their own complete preflight. The direct retired-slot
+path now also requires the checked positive cache predicate before
+committing its slot, so its native tail cannot enter a known exhausted
+embedded cache under a retained producer.
+
+This is a bounded continuation for a specific already-published
+graphics cache owner, under the existing pool-progress opt-ins. No
+credit is synthesized, no GPU completion is inferred from a cache
+return, and no original slow wait is replaced generally. Independent
+CPU fixtures cover the actual credit observation and refusal, the
+wrapped packet's exact owner/entry admission, and the one-shot scoped
+target. Global spare-credit
+acquisition, arbitrary cache deficits and compute scheduler waits,
+unproved outer locks, and five-region ring relocation remain open.
+The strict all-busy gate remains false.

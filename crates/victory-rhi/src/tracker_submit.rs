@@ -446,22 +446,45 @@ impl PressureQueue for Live {
     }
 }
 
-pub(super) fn try_pressure_drain(base: usize, at: usize) -> (bool, Option<super::ring_provenance::PressureTarget>) {
+/// The original close writer still owns these packets. A cache-only
+/// handoff must actually contain the exact embedded owner and the
+/// original cache entry naming that packet's list. The full existing
+/// pressure_drain preflight remains mandatory for every packet.
+fn pending_cache_return(host:&impl Memory,at:usize,first:u32,next:u32,serial:u64,owner:usize,
+    mut entry_list:impl FnMut(usize)->Option<usize>)->bool {
+    if first>=256 || next>=256 || first==next || serial>MASK || owner==0 {return false;}
+    for i in 0..occupancy(first,next) {
+        let packet=at+0x38+((first+i)%256) as usize*0x50;
+        if host.word(packet+0x18) as usize!=owner {continue;}
+        let list=host.word(packet+8) as usize;
+        let entry=host.word(packet+0x10) as usize;
+        if host.byte(packet)==0 && host.byte(packet+1)&1==0
+            && host.word(packet+0x20)==serial && list!=0 && entry!=0
+            && entry_list(entry)==Some(list) {return true;}
+    }
+    false
+}
+
+pub(super) fn try_pressure_drain(base: usize, at: usize, pool_empty:bool,
+    cache:Option<super::ring_provenance::CachePressureTarget>)
+    -> (bool, Option<super::ring_provenance::PressureTarget>,Option<super::ring_provenance::CachePressureTarget>) {
     if !PRESSURE_DRAIN_CHECKED.load(Relaxed) || BASE.load(Relaxed) != base
         || !DRAIN.stats.installed.load(Relaxed) || !ENQUEUE.stats.installed.load(Relaxed)
         || !consumer::CONSUMER.stats.installed.load(Relaxed)
         || !consumer::pressure_live() || !pressure_signal_initialized(base)
         || !writable(base + SUBMIT, 0x1b40) {
-        return (false,None);
+        return (false,None,None);
     }
-    let Some(ring) = live_close_ring(base, 0).filter(|r| r.at == at) else { return (false,None); };
+    let Some(ring) = live_close_ring(base, 0).filter(|r| r.at == at) else { return (false,None,None); };
     let mut host=Live(base);
     let first=host.dword(at+0x5038);
     let next=host.dword(at+0x503c);
     let serial=host.word(at+0x30);
+    let cache=cache.filter(|target|pending_cache_return(&host,at,first,next,serial,target.owner(),read::<usize>));
+    if !pool_empty && cache.is_none() {return (false,None,None);}
     // Capture the actual closed list identities before the consumer
     // can recycle them. This is the existing exclusive close writer.
-    let target=if first<256 && next<256 && first!=next && serial<=MASK {
+    let target=if pool_empty && first<256 && next<256 && first!=next && serial<=MASK {
         let mut lists=[0usize;256];
         let n=occupancy(first,next) as usize;
         for (i,list) in lists[..n].iter_mut().enumerate() {
@@ -471,7 +494,7 @@ pub(super) fn try_pressure_drain(base: usize, at: usize) -> (bool, Option<super:
         super::ring_handout::pressure_target(serial,&lists[..n])
     } else { None };
     let drained=pressure_drain(&mut host,base,ring);
-    (drained,if drained {target} else {None})
+    (drained,if drained {target} else {None},if drained {cache} else {None})
 }
 
 extern "win64" fn drain_entry(ring:usize,out:usize) {
@@ -807,6 +830,37 @@ mod tests {
         assert_eq!(actual,expected);
         assert!(!pressure_drain(&mut f,0,ring));
         assert_eq!(f.slots.len(),1);
+    }
+    #[test]
+    fn b185_cache_only_handoff_names_exact_wrapped_packet_owner_and_entry() {
+        let (mut f,ring)=pressure_fixture();
+        let packet=CLOSE+0x38; // wrapped final packet
+        let owner=0xabc0;
+        let entry=0xdef0;
+        let list=0x1230;
+        f.put_word(packet+0x18,owner as u64);
+        f.put_word(packet+0x10,entry as u64);
+        f.put_word(packet+8,list as u64);
+        let lookup=|at|if at==entry {Some(list)} else {None};
+        assert!(!pending_cache_return(&f,CLOSE,254,1,MASK,owner+8,lookup));
+        assert!(!pending_cache_return(&f,CLOSE,254,1,MASK,owner,|_|Some(list+8)));
+        assert!(!pending_cache_return(&f,CLOSE,254,0,MASK,owner,lookup));
+        assert!(!pending_cache_return(&f,CLOSE,254,1,MASK-1,owner,lookup));
+        f.put_byte(packet+1,1);
+        assert!(!pending_cache_return(&f,CLOSE,254,1,MASK,owner,lookup));
+        f.put_byte(packet+1,0);
+        assert!(pending_cache_return(&f,CLOSE,254,1,MASK,owner,lookup));
+        // Matching cache identity is not sufficient for the handoff:
+        // an unrelated unsafe packet or missing FIFO credit still refuses.
+        f.put_byte(CLOSE+0x38+254*0x50+1,1);
+        assert!(!pressure_drain(&mut f,0,ring));
+        assert!(f.slots.is_empty());
+        f.put_byte(CLOSE+0x38+254*0x50+1,0);
+        assert!(pressure_drain(&mut f,0,ring));
+        assert_eq!(f.slots.len(),1);
+        assert_eq!(f.slots[0].1.first,254);
+        assert_eq!(f.slots[0].1.count,3);
+        assert!(!pending_cache_return(&f,CLOSE,1,1,MASK,owner,lookup));
     }
     #[test]
     fn b178_pressure_drain_refuses_held_credit_callback_and_packet_hazards() {

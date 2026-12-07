@@ -17,6 +17,7 @@ use victory_gpu::list::{AllocatorEpoch, capture_allocator_epoch};
 
 #[path = "ring_lazy.rs"]
 mod ring_lazy;
+pub(super) use ring_lazy::CachePressureTarget;
 
 const BLOCK_BASE: usize = 0x75DF1B8;
 const TABLE: usize = 0x75DF1C0;
@@ -387,6 +388,12 @@ unsafe fn live_pool_for(base: usize, lifetime: &PoolLifetime, at: usize) -> Opti
 
 pub(super) fn active() -> bool {
     ACTIVE.load(Acquire)
+}
+
+pub(super) fn cache_pressure_for_resolver(base:usize)->Option<CachePressureTarget> {
+    if BASE.load(Relaxed)!=base || !READY_LAZY_CHECKED.load(Acquire)
+        || !bounded_landing_progress_enabled() {return None;}
+    ring_lazy::cache_pressure_for_resolver(base)
 }
 
 fn strict_admission(checked: impl FnOnce() -> bool) -> bool {
@@ -859,8 +866,12 @@ unsafe fn lazy(site: &Shadow, l: usize) -> usize {
     } else {
         PoolClass::Graphics
     };
+    if new_record && READY_LAZY_CHECKED.load(Acquire) && bounded_landing_progress_enabled() {
+        ring_lazy::recover_embedded_cache(l,class);
+    }
     if new_record && class == PoolClass::Graphics
-        && PRESSURE_LAZY_CHECKED.load(Acquire) && bounded_landing_progress_enabled() {
+        && PRESSURE_LAZY_CHECKED.load(Acquire) && READY_LAZY_CHECKED.load(Acquire)
+        && bounded_landing_progress_enabled() {
         if let Some(target) = super::tracker_dispatch::pressure_target() {
             if let Some(value) = unsafe { ring_lazy::try_pressure_create(l, original, &target) } {
                 return value;

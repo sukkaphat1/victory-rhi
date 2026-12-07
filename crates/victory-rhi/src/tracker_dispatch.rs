@@ -59,29 +59,35 @@ static ALTERNATE: Shadow = Shadow::new("TRACK_DISPATCH_CLASS", ShadowSite {
 thread_local! {
     static PRESSURE_DRAIN_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PRESSURE_TARGET: std::cell::RefCell<Option<super::ring_provenance::PressureTarget>> = const { std::cell::RefCell::new(None) };
+    static PRESSURE_CACHE: std::cell::Cell<Option<super::ring_provenance::CachePressureTarget>> = const { std::cell::Cell::new(None) };
 }
 
-struct PressureDrainScope(bool,Option<super::ring_provenance::PressureTarget>);
+struct PressureDrainScope(bool,Option<super::ring_provenance::PressureTarget>,
+    Option<Option<super::ring_provenance::CachePressureTarget>>);
 impl PressureDrainScope {
     fn enter(drained: bool) -> Self {
-        Self::with_target(drained,None)
+        Self::with_target(drained,None,None)
     }
-    fn with_target(drained: bool,target: Option<super::ring_provenance::PressureTarget>) -> Self {
+    fn with_target(drained: bool,target: Option<super::ring_provenance::PressureTarget>,
+        cache:Option<super::ring_provenance::CachePressureTarget>) -> Self {
         let prior=PRESSURE_TARGET.with(|scope| {
             let mut scope=scope.borrow_mut();
             if drained { std::mem::replace(&mut *scope,target) } else { scope.clone() }
         });
+        // A nested no-op scope must not restore a consumed cache target.
+        let prior_cache=drained.then(||PRESSURE_CACHE.with(|scope|scope.replace(cache)));
         Self(PRESSURE_DRAIN_SCOPE.with(|scope| {
             let prior = scope.get();
             scope.set(prior || drained);
             prior
-        }),prior)
+        }),prior,prior_cache)
     }
 }
 impl Drop for PressureDrainScope {
     fn drop(&mut self) {
         PRESSURE_DRAIN_SCOPE.with(|scope| scope.set(self.0));
         PRESSURE_TARGET.with(|scope| *scope.borrow_mut()=self.1.take());
+        if let Some(prior)=self.2.take() {PRESSURE_CACHE.with(|scope|scope.set(prior));}
     }
 }
 pub(super) fn pressure_drain_in_scope(class: super::ring_provenance::PoolClass) -> bool {
@@ -89,6 +95,13 @@ pub(super) fn pressure_drain_in_scope(class: super::ring_provenance::PoolClass) 
 }
 pub(super) fn pressure_target() -> Option<super::ring_provenance::PressureTarget> {
     PRESSURE_TARGET.with(|scope| scope.borrow().clone())
+}
+pub(super) fn take_cache_pressure(list:usize)->Option<super::ring_provenance::CachePressureTarget> {
+    PRESSURE_CACHE.with(|scope| {
+        let target=scope.get().filter(|target|target.list==list)?;
+        scope.set(None);
+        Some(target)
+    })
 }
 
 trait Host {
@@ -307,11 +320,17 @@ impl Host for Live {
     }
     fn resolve_with_pressure(&mut self, head: usize, eligible: bool) {
         use super::ring_provenance::{self as provenance, PoolClass, PoolHead};
-        let (drained,target) = if eligible && provenance::bounded_landing_progress_enabled()
-            && provenance::pool_head(PoolClass::Graphics) == PoolHead::Empty {
-            super::tracker_submit::try_pressure_drain(self.0, self.1)
-        } else { (false,None) };
-        let _scope = PressureDrainScope::with_target(drained,target);
+        let (drained,target,cache) = if eligible && provenance::bounded_landing_progress_enabled() {
+            let pool=provenance::pool_head(PoolClass::Graphics);
+            let empty=pool==PoolHead::Empty;
+            let cache=if pool!=PoolHead::Unknown {
+                provenance::cache_pressure_for_resolver(self.0)
+            } else {None};
+            if empty || cache.is_some() {
+                super::tracker_submit::try_pressure_drain(self.0,self.1,empty,cache)
+            } else {(false,None,None)}
+        } else { (false,None,None) };
+        let _scope = PressureDrainScope::with_target(drained,target,cache);
         self.resolve(head);
     }
     fn publish(&mut self, head: usize) {
@@ -541,6 +560,26 @@ mod tests {
             assert!(pressure_drain_in_scope(PoolClass::Graphics));
         }
         assert!(!pressure_drain_in_scope(PoolClass::Graphics));
+    }
+    #[test]
+    fn b185_cache_pressure_scope_is_one_shot_and_list_exact() {
+        use super::super::ring_provenance::CachePressureTarget;
+        let target=CachePressureTarget::fixture(0x2000);
+        assert!(take_cache_pressure(target.list).is_none());
+        {
+            let _scope=PressureDrainScope::with_target(true,None,Some(target));
+            assert!(take_cache_pressure(target.list+8).is_none());
+            {
+                let _nested=PressureDrainScope::enter(false);
+                assert_eq!(take_cache_pressure(target.list),Some(target));
+            }
+            assert!(take_cache_pressure(target.list).is_none());
+        }
+        assert!(take_cache_pressure(target.list).is_none());
+        {
+            let _scope=PressureDrainScope::with_target(false,None,Some(target));
+            assert!(take_cache_pressure(target.list).is_none());
+        }
     }
     #[test]
     fn dispatcher_resolves_before_credit_and_publishes_after_enqueue() {
