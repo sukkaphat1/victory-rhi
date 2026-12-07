@@ -178,6 +178,19 @@ fn run(p: &Path, l: usize, size: u32, align: u32) -> usize {
         let acquire: Acquire = std::mem::transmute(base + p.acquire);
         let retire: Retire = std::mem::transmute(base + 0x4D9F4F0);
         let original: Bump = std::mem::transmute(p.site.original());
+        if super::ring_backing::requested() {
+            // Do not call the raw bump or acquire helper against a
+            // partially published relocation. On refusal/exhaustion,
+            // the unmodified outer operation still owns the slow path.
+            let result=context(l,p.offset,size,align).and_then(|ctx|
+                super::ring_backing::context_bump(base,ctx,l,size,align));
+            if let Some(at)=result {
+                p.fast.fetch_add(1,Relaxed);
+                return at;
+            }
+            p.fallback.fetch_add(1,Relaxed);
+            return original(l,size,align);
+        }
         let (value, counter) = match outer(
             l,
             p.offset,

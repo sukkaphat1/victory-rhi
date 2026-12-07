@@ -87,6 +87,7 @@ struct PressureBump {
     previous: usize,
     record: usize,
     remaining: u32,
+    backing:Option<crate::ring_backing::ContextBacking>,
 }
 
 /// Exact native downward allocation, aligned relative to the original
@@ -107,6 +108,7 @@ unsafe fn prepare_current_bump(base: usize, l: usize, class: PoolClass) -> Optio
     let i=class.index();
     let ctx=l.checked_sub(CTX_OFFSET[i])?;
     l.checked_add(0x9c)?;
+    let backing=crate::ring_backing::context_backing(base,ctx)?;
     // This is the actual native lazy entry's caller-owned embedded list.
     // A new ring block would require a different pressure contract.
     if ctx==0
@@ -117,18 +119,22 @@ unsafe fn prepare_current_bump(base: usize, l: usize, class: PoolClass) -> Optio
         || !writable(l+8,0x18) || !writable(l+0x90,12) { return None; }
     let at=read::<usize>(l+0x88)?;
     let node=unsafe { node_at(base,at) }?;
+    if backing.is_some_and(|b|!b.node_matches(at,node.start,node.size)) {return None;}
     if read::<usize>(at+0x40)?!=ctx || read::<u32>(at+0x20)?==0
         || read::<[usize;2]>(at)?!=[0,0] || read::<u64>(at+0x18)?!=u64::MAX-1
         || !writable(at+0x48,8) { return None; }
     let previous=read::<usize>(at+0x48)?;
-    let (record,remaining)=pressure_bump_geometry(read(base+BLOCK_BASE)?,node,
+    let block_base=backing.map_or_else(||read(base+BLOCK_BASE),|b|Some(b.block_base()))?;
+    let (record,remaining)=pressure_bump_geometry(block_base,node,
         read(l+0x90)?,read(l+0x98)?)?;
+    if backing.is_some_and(|b|!b.range_matches(record,RECORD)) {return None;}
     if previous!=0 && (!node.record(previous) || previous<record+RECORD)
         || !writable(record,RECORD) { return None; }
     // The original cache/sideband tail must have an independently
     // admitted current packet reservation, not a blocking arena wrap.
     crate::ring_context_release::packet_reservation(l,class==PoolClass::Graphics)?;
-    Some(PressureBump {node,previous,record,remaining})
+    if backing.is_some_and(|b|!b.current_at_commit()) {return None;}
+    Some(PressureBump {node,previous,record,remaining,backing})
 }
 
 unsafe fn prepare_pressure_bump(base: usize, l: usize) -> Option<PressureBump> {
@@ -257,6 +263,7 @@ struct Rotation {
     old_node:Option<Node>,
     cursor:usize,
     room:u32,
+    backing:Option<crate::ring_backing::ContextBacking>,
     credit:usize,
     mark_tail:usize,
 }
@@ -381,6 +388,7 @@ unsafe fn prepare_rotation_state(base:usize,l:usize,class:PoolClass)->Option<Rot
     let i=class.index();
     let ctx=l.checked_sub(CTX_OFFSET[i])?;
     l.checked_add(0x9c)?;
+    let backing=crate::ring_backing::context_backing(base,ctx)?;
     if ctx==0 || read::<u8>(ctx+0xc)?!=1
         || read::<usize>(l+8)?!=0 || read::<usize>(l+0x10)?!=0
         || read::<usize>(l+0x18)?!=0 || read::<usize>(l+0x48)?!=0
@@ -399,15 +407,18 @@ unsafe fn prepare_rotation_state(base:usize,l:usize,class:PoolClass)->Option<Rot
         None
     } else {
         let node=unsafe {node_at(base,old)}?;
+        if backing.is_some_and(|b|!b.node_matches(old,node.start,node.size)) {return None;}
         // Only a genuine native bump failure, not failure of one of
         // B183's other preflight checks, is eligible for rotation.
-        if !rotation_bump_exhausted(read(base+BLOCK_BASE)?,node,cursor,room)
+        let block_base=backing.map_or_else(||read(base+BLOCK_BASE),|b|Some(b.block_base()))?;
+        if !rotation_bump_exhausted(block_base,node,cursor,room)
             || !crate::ring_owner_release::can_rotate_release(table,ctx,old,l+0x80) {return None;}
         Some(node)
     };
     let mark_tail=read::<usize>(ctx+0x121f8)?;
     if !rotation_mark_tail(table,l,ctx,mark_tail) {return None;}
-    Some(Rotation {ctx,old,old_node,cursor,room,credit,mark_tail})
+    if backing.is_some_and(|b|!b.current_at_commit()) {return None;}
+    Some(Rotation {ctx,old,old_node,cursor,room,credit,mark_tail,backing})
 }
 
 unsafe fn prepare_rotation(base:usize,l:usize,class:PoolClass)->Option<Rotation> {
@@ -507,11 +518,14 @@ pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original
             || recovery_binding.get().is_some_and(|b|!scheduler_grant_still_ready(base,plan,b))
             || recovery_pools.get().is_some_and(|p|sample_rotation_pools(base)!=Some(p)) {return None;}
         let node=node_at(base,at)?;
+        if plan.backing.is_some_and(|b|!b.node_matches(at,node.start,node.size)) {return None;}
         let token=read::<u64>(at+0x18)?;
         if token!=u64::MAX && !selected_fence_complete(base,token) {return None;}
         let room=u32::try_from(node.size).ok()?;
-        let (record,remaining)=pressure_bump_geometry(read(base+BLOCK_BASE)?,node,
+        let block_base=plan.backing.map_or_else(||read(base+BLOCK_BASE),|b|Some(b.block_base()))?;
+        let (record,remaining)=pressure_bump_geometry(block_base,node,
             node.start.checked_add(node.size)?,room)?;
+        if plan.backing.is_some_and(|b|!b.range_matches(record,RECORD)) {return None;}
         if !writable(at,STRIDE) || !writable(record,RECORD) {return None;}
         // Complete native serial retirement, not merely a passed
         // node fence. No lifetime lease is held during this scan.
@@ -544,7 +558,7 @@ pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original
         // original B charge occurs after the ring lock is released.
         if !rotation_credit_ready((&*(plan.credit as *const AtomicU32)).load(Acquire))
             || recovery_binding.get().is_some_and(|b|!scheduler_grant_still_ready(base,plan,b)) {return None;}
-        let (res,producer)=match reserve_live_slot_if(pool,base+class.head(),||
+        let (res,producer)=match reserve_live_slot_if(pool,base+class.head(),plan.backing,||
             recovery_binding.get().is_none_or(|b|scheduler_grant_still_ready(base,plan,b))) {
             Pop::Reserved(pair)=>pair,
             Pop::Empty=>{empty=true; return None;},
@@ -554,7 +568,7 @@ pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original
         // Old chain is retired and no other ring user can select this
         // node until unlink. Establish the new generation's empty ledger.
         *held.0.get_mut(&at).expect("preallocated rotation ledger")=Chain {node:next,links,complete:true};
-        Some((PressureBump {node:next,previous:0,record,remaining},pool,res,lease,producer))
+        Some((PressureBump {node:next,previous:0,record,remaining,backing:plan.backing},pool,res,lease,producer))
       });
       // No pool lifetime, owner or original ring lock survived an
       // empty attempt. Independently retired prior slots remain real.
@@ -588,7 +602,8 @@ pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original
         }
     },assisted)?;
     unsafe {
-        if at!=bump.node.at || node_at(base,at)!=Some(bump.node) || get(at+0x40)!=plan.ctx {
+        if at!=bump.node.at || node_at(base,at)!=Some(bump.node) || get(at+0x40)!=plan.ctx
+            || plan.backing.is_some_and(|b|!b.current_at_commit()) {
             fault("rotation lost committed node identity");
         }
         let release:unsafe extern "win64" fn(usize,usize)->u8=std::mem::transmute(base+0x4d9f4f0);
@@ -637,7 +652,10 @@ pub(super) unsafe fn try_pressure_create(l: usize, original: Original, target: &
         reserved=crate::ring_handout::with_completed_pressure_target(target,|| unsafe {
             if prepare_pressure_bump(base,l)!=Some(bump) { return None; }
             claim_pressure_target(target,bump.node,bump.previous,|stamp,slot| {
-                reserve_retired_slot(slot,stamp.link.serial)
+                match bump.backing {
+                    Some(b)=>b.with_commit(||reserve_retired_slot(slot,stamp.link.serial)),
+                    None=>reserve_retired_slot(slot,stamp.link.serial),
+                }
             })
         });
         if reserved.is_some() { break; }
@@ -663,6 +681,9 @@ unsafe fn finish_current_bump(base: usize,l: usize,original: Original,bump: Pres
     let serial=res.serial;
     let i=pool.class.index();
     let ctx=l-CTX_OFFSET[i];
+    if bump.backing.is_some_and(|b|!b.current_at_commit()) {
+        fault("ring backing changed after committed allocator ownership");
+    }
     unsafe {
         // Consume the already-proved native bump reservation. This
         // context's owner is the current resolver thread throughout.
@@ -849,7 +870,7 @@ unsafe fn pop_slot_with<T>(
 }
 
 fn reserve_live_slot(pool: PoolIdentity, head_at: usize) -> Pop<(Reservation, victory_gpu::list::AllocatorProducer)> {
-    reserve_live_slot_if(pool,head_at,||true)
+    reserve_live_slot_if(pool,head_at,None,||true)
 }
 
 fn guarded_owner_commit(admit:&mut impl FnMut()->bool,commit:&mut dyn FnMut()->bool,
@@ -862,13 +883,24 @@ fn guarded_owner_commit(admit:&mut impl FnMut()->bool,commit:&mut dyn FnMut()->b
 /// transaction, immediately before the tagged free-head CAS. A lost
 /// grant is ordinary refusal before ownership; no native B credit
 /// or scheduler word is changed by this check.
-fn reserve_live_slot_if(pool: PoolIdentity, head_at: usize, mut admit:impl FnMut()->bool)
+fn reserve_live_slot_if(pool: PoolIdentity, head_at: usize, backing:Option<crate::ring_backing::ContextBacking>,mut admit:impl FnMut()->bool)
     -> Pop<(Reservation, victory_gpu::list::AllocatorProducer)> {
     unsafe {
         pop_slot_with(pool,head_at,|reservation,commit| {
             let mut refused=false;
-            let result=victory_gpu::list::reserve_allocator_pool(reservation.com,||
-                guarded_owner_commit(&mut admit,commit,&mut refused));
+            let result=victory_gpu::list::reserve_allocator_pool(reservation.com,|| {
+                let mut entered=false;
+                let mut transaction=|| {
+                    entered=true;
+                    guarded_owner_commit(&mut admit,commit,&mut refused)
+                };
+                let committed=match backing {
+                    Some(b)=>b.with_commit(&mut transaction),
+                    None=>transaction(),
+                };
+                if !entered {refused=true;}
+                committed
+            });
             match result {
                 victory_gpu::list::AllocatorPoolClaim::Reserved(producer) => Claim::Reserved((reservation,producer)),
                 victory_gpu::list::AllocatorPoolClaim::Contended if refused => Claim::Refused,
@@ -918,7 +950,7 @@ pub(super) unsafe fn try_ready_create(l: usize, class: PoolClass, original: Orig
         let Some(pool)=(unsafe { live_pool(base,&lease,class) }) else { return Pop::Refused; };
         let Some(bump)=(unsafe { prepare_current_bump(base,l,class) }) else { return Pop::Refused; };
         if !embedded_cache_ready(l) || !reserve_bump_ledger(bump) { return Pop::Refused; }
-        match reserve_live_slot(pool,base+class.head()) {
+        match reserve_live_slot_if(pool,base+class.head(),bump.backing,||true) {
             Pop::Reserved((res,producer)) => Pop::Reserved((bump,pool,res,lease,producer)),
             Pop::Empty => Pop::Empty,
             Pop::Refused => Pop::Refused,
@@ -1147,10 +1179,10 @@ mod tests {
                 let block=256;
                 let table=Table::test_table(old,2,start,block);
                 let credit=AtomicU32::new(0x42030102);
-                let plan=Rotation {ctx,old,old_node:None,cursor:0,room:0,credit:&credit as *const _ as usize,mark_tail:old+0x30};
+                let plan=Rotation {ctx,old,old_node:None,cursor:0,room:0,backing:None,credit:&credit as *const _ as usize,mark_tail:old+0x30};
                 let node=Node {at:new,generation:9,start:start+block,size:block};
                 let (record,remaining)=pressure_bump_geometry(start,node,node.start+block,block as u32).unwrap();
-                let bump=PressureBump {node,previous:0,record,remaining};
+                let bump=PressureBump {node,previous:0,record,remaining,backing:None};
                 unsafe {
                     write(old+0x10,start);
                     write(old+0x18,usize::MAX-1);
@@ -1196,7 +1228,7 @@ mod tests {
             let ctx=0x20000+class.index()*0x80000;
             let credit=AtomicU32::new(0x0202_0202);
             let spare=AtomicU32::new(3);
-            let plan=Rotation {ctx,old:0x9000,old_node:None,cursor:0,room:0,credit:&credit as *const _ as usize,
+            let plan=Rotation {ctx,old:0x9000,old_node:None,cursor:0,room:0,backing:None,credit:&credit as *const _ as usize,
                 mark_tail:0xa000};
             let binding=scheduler_binding(plan,0x1000,0x2000,ctx,2,plan.credit).unwrap();
             let sample=||Some((binding,credit.load(Acquire)));
@@ -1231,7 +1263,7 @@ mod tests {
 
     #[test]
     fn b186_scheduler_deficit_refuses_default_foreign_phase_and_timeout() {
-        let plan=Rotation {ctx:0x20000,old:0x9000,old_node:None,cursor:0,room:0,credit:0x30000,mark_tail:0xa000};
+        let plan=Rotation {ctx:0x20000,old:0x9000,old_node:None,cursor:0,room:0,backing:None,credit:0x30000,mark_tail:0xa000};
         let binding=scheduler_binding(plan,0x1000,0x2000,plan.ctx,1,plan.credit).unwrap();
         for (default_ctx,default_credit,ctx,worker,credit) in [
             (plan.ctx,0x2000,plan.ctx,1,plan.credit),

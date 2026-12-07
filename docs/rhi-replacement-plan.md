@@ -2875,3 +2875,63 @@ held/unsubmitted work, default-context resolver pressure, unsupported
 fence queues, arbitrary outer-lock dependencies, scheduler parked
 deficit/global grant and backing relocation remain incomplete. No
 pressure admission gate is opened.
+
+### B195: qualified original context cursor and relocation consumers
+
+Map sections 6.5 and 11.2 identify two independent address formulas:
+GPU base plus CPU offset from the ring block base, and CPU pointer plus
+the descriptor heap delta. The original context initializer also copies
+the resource and GPU base into context offsets 0x126B8 and 0x126D0.
+B187's physical backing receipt did not include the original node table
+pointer, these context copies or a recording's actual bump cursor.
+The published geometry now includes the node table as well as its count,
+stride and block extent; a changed table or stale context copy refuses
+the qualified path rather than translating with a mixture of bases.
+
+The opt-in shared-backing graphics and compute outer allocation paths
+now perform the actual checked fast bump directly. Capture the context's
+current node, generation, cursor and room; require the original in-use
+token, unlinked node, matching recording owner and positive reference
+count, exact table-index block address, and cursor equal to block start
+plus room. Align downward relative to the recorded ring base, debit the
+actual alignment padding, and require the complete returned extent to
+have consistent GPU-base/offset and descriptor-delta translation within
+the inline 32-bit range. Recheck the publication, physical registration,
+context copies and cursor occurrence before writing only cursor and room.
+On refusal or exhaustion, call the original outer allocator exactly
+once before any replacement mutation. Its native slow path, hand-out,
+pressure and reference transitions remain authoritative.
+
+The same context/backing receipt supplies the base and record extent to
+the existing checked current-bump, direct pressure and rotation lazy
+paths. Retain it in the prepared bump/rotation and recheck its occurrence
+at the actual native slot ownership CAS, including the direct retired-slot
+transfer. The backing lifecycle uses a shared CPU read leaf during the
+short cursor/slot commits, excluding the already-installed original
+initializer and shutdown retirement without serializing independent
+readers or holding the leaf across native callbacks or fence waits.
+An observed change after irreversible allocator ownership is terminal,
+not permission to replay the original allocator. The disabled route
+continues using its original base reads and existing outer replacement.
+
+The CPU fixture uses both original embedded list offsets and real
+context/node memory to execute the production cursor mutation. It checks
+relative alignment, padding debit, the preserved adjacent dword and node
+ownership, consistent translated addresses under a modeled base change,
+and no mutation on exhaustion, stale resource/GPU copies, changed node
+generation, wrong table or delta. This is a relocation prerequisite,
+not a relocated allocation: the current physical port still requires
+the original same-address guest CPU/GPU resource representation.
+
+The original standalone reset 0x2473090, context initializer 0x1B4D9F0
+and allocation/mapping 0x1E86440/0x5C5FF00 lack a complete replacement
+publication contract in the available source. In particular, a reset
+which reuses the same addresses and bypasses the installed lifecycle
+hooks is not proved by a current-value check. All old copied context
+values, block/serial chains, descriptor and inline root consumers,
+writable C/D/E mappings, outstanding queue/CPU references and teardown
+must agree before any address rewrite. The original recording-thread
+lifetime remains required; the CPU leaf is not a general mapping or GPU
+pin. No reset ABI, new guest delta, backing move, scheduler credit or
+admission gate is introduced. Full relocation and strict all-busy
+pressure acceptance remain incomplete.

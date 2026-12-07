@@ -1,9 +1,11 @@
 //! Original five-view backing contract. Keep all title addresses and
 //! descriptor records intact; qualify the existing writable section port
 //! instead of substituting an upload buffer for shader-writable C/D/E.
-use std::sync::{Mutex,OnceLock};
+use std::sync::{RwLock,OnceLock};
 use victory_gpu::RingSection;
-use super::tracker_close::read;
+use super::tracker_close::{read,writable};
+
+const NODE_STRIDE:usize=0x58;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct Geometry {
@@ -13,6 +15,7 @@ struct Geometry {
     block:usize,
     bytes:usize,
     region_bytes:usize,
+    table:usize,
     count:u32,
     size:u32,
     gpu:usize,
@@ -33,6 +36,9 @@ impl Geometry {
             && self.ab!=0 && self.ab%32==0
             && self.start.checked_add(self.ab)==Some(self.ring)
             && self.count!=0 && self.count<=65536 && self.size!=0
+            && self.table!=0 && self.table%8==0
+            && (self.count as usize).checked_mul(NODE_STRIDE)
+                .and_then(|n|self.table.checked_add(n)).is_some()
             && (self.count as usize).checked_mul(self.size as usize)==Some(self.bytes)
             && self.bytes==self.region_bytes && self.bytes%32==0
             && self.ring.checked_add(self.bytes)==Some(self.d) && self.d<self.e
@@ -55,6 +61,22 @@ impl Geometry {
         resource==self.resource && bytes!=0 && offset%4==0
             && offset.checked_add(bytes as u64).is_some_and(|end|end<=self.bytes as u64)
     }
+
+    fn node_start(self,node:usize)->Option<usize> {
+        let offset=node.checked_sub(self.table)?;
+        if offset%NODE_STRIDE!=0 || offset/NODE_STRIDE>=self.count as usize {return None;}
+        self.block.checked_add((offset/NODE_STRIDE).checked_mul(self.size as usize)?)
+    }
+
+    /// The two documented GPU address formulas must agree for the
+    /// entire allocation, including the last byte of an inline address.
+    fn translate(self,at:usize,len:usize)->Option<usize> {
+        let offset=at.checked_sub(self.block)?;
+        if len==0 || offset.checked_add(len)?>self.bytes {return None;}
+        let gpu=self.gpu.checked_add(offset)?;
+        (gpu==at.wrapping_add(self.delta)
+            && gpu.checked_add(len)? as u64<=1u64<<32).then_some(gpu)
+    }
 }
 
 fn snapshot(base:usize)->Option<Geometry> {
@@ -70,6 +92,7 @@ fn snapshot(base:usize)->Option<Geometry> {
         start:q(0x75df188), ab:q(0x75df190),
         ring:q(0x75df140),block:q(0x75df1b8),
         bytes:q(0x75df1d0),region_bytes:q(0x75df168),
+        table:q(0x75df1c0),
         count:dword(0x75df1c8),size:dword(0x75df1cc),
         gpu:q(0x75df138),gpu_copy:q(0x75df120),
         delta:read(base.checked_add(0x75e73b0)?)?,d:q(0x75df148),e:q(0x75df150),
@@ -83,6 +106,55 @@ struct Published {
     base:usize,
     geometry:Geometry,
     section:RingSection,
+}
+
+/// An exact original initializer occurrence, not merely equal base
+/// addresses. The copied context fields belong to this same publication.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) struct ContextBacking {
+    epoch:u64,
+    published:Published,
+    ctx:usize,
+}
+
+fn context_copies_match(g:Geometry,ctx:usize)->bool {
+    ctx!=0 && ctx.checked_add(0x126d8).is_some()
+        && read::<usize>(ctx+0x126b8)==Some(g.resource)
+        && read::<usize>(ctx+0x126d0)==Some(g.gpu)
+}
+
+impl ContextBacking {
+    fn local_current(self,life:&Lifecycle)->bool {
+        life.epoch==self.epoch && life.published==Some(self.published)
+            && snapshot(self.published.base)==Some(self.published.geometry)
+            && context_copies_match(self.published.geometry,self.ctx)
+    }
+
+    /// CPU ownership commit only: no mapping/fence lock or callback.
+    /// The full physical receipt was proved at the recording preflight.
+    pub(super) fn current_at_commit(self)->bool {
+        LIFE.try_read().is_ok_and(|life|self.local_current(&life))
+    }
+
+    /// Hold only across the finite original ownership CAS, never the
+    /// subsequent ResetX, owner tag, original callback or fence wait.
+    pub(super) fn with_commit(self,commit:impl FnOnce()->bool)->bool {
+        let Ok(life)=LIFE.try_read() else {return false;};
+        self.local_current(&life)
+            && victory_gpu::registered_ring_section_live(self.published.section)
+            && commit()
+    }
+
+    pub(super) fn node_matches(self,at:usize,start:usize,size:usize)->bool {
+        let g=self.published.geometry;
+        g.node_start(at)==Some(start) && size==g.size as usize
+    }
+
+    pub(super) fn block_base(self)->usize {self.published.geometry.block}
+
+    pub(super) fn range_matches(self,at:usize,len:usize)->bool {
+        self.published.geometry.translate(at,len).is_some()
+    }
 }
 
 #[derive(Default)]
@@ -109,7 +181,9 @@ impl Lifecycle {
     }
 }
 
-static LIFE:Mutex<Lifecycle>=Mutex::new(Lifecycle {epoch:0,published:None});
+// Independent recording contexts may check/commit concurrently. Only
+// the installed original init/shutdown hooks need the exclusive leaf.
+static LIFE:RwLock<Lifecycle>=RwLock::new(Lifecycle {epoch:0,published:None});
 
 pub(super) fn requested()->bool {
     static ON:OnceLock<bool>=OnceLock::new();
@@ -118,7 +192,7 @@ pub(super) fn requested()->bool {
 
 pub(super) fn retire() {
     if !requested() {return;}
-    let mut life=LIFE.lock().unwrap_or_else(|e|e.into_inner());
+    let mut life=LIFE.write().unwrap_or_else(|e|e.into_inner());
     life.retire();
     victory_gpu::retire_ring_section();
 }
@@ -128,7 +202,7 @@ pub(super) fn retire() {
 /// No address, resource, descriptor or original init result is changed.
 pub(super) fn publish(base:usize)->bool {
     if !requested() || !super::ring_provenance::backing_lifecycle_installed() {return false;}
-    let epoch=LIFE.lock().unwrap_or_else(|e|e.into_inner()).epoch;
+    let epoch=LIFE.read().unwrap_or_else(|e|e.into_inner()).epoch;
     let Some(geometry)=snapshot(base) else {return false;};
     let Some(section)=victory_gpu::capture_ring_section(geometry.start,geometry.ring,geometry.d,geometry.e) else {return false;};
     if !geometry.section_fits(section)
@@ -136,7 +210,7 @@ pub(super) fn publish(base:usize)->bool {
         || snapshot(base)!=Some(geometry) {
         return false;
     }
-    let mut life=LIFE.lock().unwrap_or_else(|e|e.into_inner());
+    let mut life=LIFE.write().unwrap_or_else(|e|e.into_inner());
     if !life.can_publish(epoch)
         || !victory_gpu::descriptor::split_main_heap_exact(geometry.start as u64,
             geometry.ab as u64,geometry.bytes as u64)
@@ -150,16 +224,16 @@ pub(super) fn publish(base:usize)->bool {
 /// not just a pointer that happens to fall in a reused virtual range.
 /// This is checked before new recording/ownership mutation. The
 /// original recording-thread lifetime still owns the operation.
-fn current(base:usize)->Option<Published> {
+fn current(base:usize)->Option<(u64,Published)> {
     let (epoch,p)={
-        let life=LIFE.try_lock().ok()?;
+        let life=LIFE.try_read().ok()?;
         (life.epoch,life.published?)
     };
     if p.base!=base || snapshot(base)!=Some(p.geometry)
         || !victory_gpu::registered_ring_section_live(p.section)
         || !unsafe {p.section.buffer_matches(p.geometry.resource,p.geometry.gpu)} {return None;}
-    let life=LIFE.try_lock().ok()?;
-    (life.epoch==epoch && life.published==Some(p)).then_some(p)
+    let life=LIFE.try_read().ok()?;
+    (life.epoch==epoch && life.published==Some(p)).then_some((epoch,p))
 }
 
 pub(super) fn ready(base:usize)->bool {
@@ -167,8 +241,83 @@ pub(super) fn ready(base:usize)->bool {
 }
 
 pub(super) fn indirect_ready(base:usize,resource:usize,offset:u64,bytes:usize)->bool {
-    !requested() || current(base).is_some_and(|p|
+    !requested() || current(base).is_some_and(|(_,p)|
         p.geometry.indirect_fits(resource,offset,bytes))
+}
+
+/// The default-disabled path keeps the original consumer contract.
+pub(super) fn context_backing(base:usize,ctx:usize)->Option<Option<ContextBacking>> {
+    if !requested() {return Some(None);}
+    let (epoch,published)=current(base)?;
+    let receipt=ContextBacking {epoch,published,ctx};
+    receipt.current_at_commit().then_some(Some(receipt))
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct Cursor {
+    node:usize,
+    generation:u32,
+    cursor:usize,
+    room:u32,
+}
+
+impl Cursor {
+    fn capture(g:Geometry,ctx:usize,l:usize)->Option<Self> {
+        if read::<u8>(ctx.checked_add(0xc)?)?!=1 {return None;}
+        let bytes=read::<[u8;20]>(l.checked_add(0x88)?)?;
+        let node=usize::from_le_bytes(bytes[..8].try_into().ok()?);
+        let cursor=usize::from_le_bytes(bytes[8..16].try_into().ok()?);
+        let room=u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+        let start=g.node_start(node)?;
+        if read::<[usize;2]>(node)?!=[0,0]
+            || read::<usize>(node+0x10)?!=start
+            || read::<u64>(node+0x18)?!=u64::MAX-1
+            || read::<u32>(node+0x20)?==0
+            || read::<usize>(node+0x40)?!=ctx
+            || start.checked_add(room as usize)?!=cursor
+            || room>g.size {return None;}
+        Some(Self {node,generation:read(node+0x24)?,cursor,room})
+    }
+
+    fn allocate(self,g:Geometry,size:u32,align:u32)->Option<(usize,u32)> {
+        if size==0 || size>i32::MAX as u32 || !align.is_power_of_two()
+            || align>i32::MAX as u32 {return None;}
+        let offset=self.cursor.checked_sub(g.block)?;
+        let next=offset.checked_sub(size as usize)? & !(align as usize-1);
+        let debit=offset.checked_sub(next)?;
+        if debit>self.room as usize {return None;}
+        let at=g.block.checked_add(next)?;
+        g.translate(at,size as usize)?;
+        Some((at,self.room-debit as u32))
+    }
+}
+
+/// Actual fast-cursor mutation. Refusal never writes either field; the
+/// original outer function still owns slow hand-out, credits and reset.
+fn commit_cursor(g:Geometry,ctx:usize,l:usize,old:Cursor,size:u32,align:u32,
+    admit:impl FnOnce()->bool)->Option<usize> {
+    let (at,room)=old.allocate(g,size,align)?;
+    let cursor_at=l.checked_add(0x90)?;
+    if !writable(cursor_at,12) || !admit() || !context_copies_match(g,ctx)
+        || Cursor::capture(g,ctx,l)!=Some(old) {return None;}
+    unsafe {
+        (cursor_at as *mut usize).write_unaligned(at);
+        ((cursor_at+8) as *mut u32).write_unaligned(room);
+    }
+    Some(at)
+}
+
+/// Used by both checked outer allocators. Serialize the short CPU write
+/// with our installed initializer/shutdown retirement, never the native
+/// slow path or a fence wait. Unhooked original reset remains outside
+/// this contract; no new title addresses are published.
+pub(super) fn context_bump(base:usize,ctx:usize,l:usize,size:u32,align:u32)->Option<usize> {
+    let receipt=context_backing(base,ctx)??;
+    let g=receipt.published.geometry;
+    let old=Cursor::capture(g,ctx,l)?;
+    let life=LIFE.try_read().ok()?;
+    commit_cursor(g,ctx,l,old,size,align,||receipt.local_current(&life)
+        && victory_gpu::registered_ring_section_live(receipt.published.section))
 }
 
 #[cfg(test)]
@@ -177,7 +326,7 @@ mod tests {
 
     fn geometry()->Geometry {
         Geometry {start:0x100000,ab:0x30000,ring:0x130000,block:0x130000,
-            bytes:0x80000,region_bytes:0x80000,count:2,size:0x40000,
+            bytes:0x80000,region_bytes:0x80000,table:0x200000,count:2,size:0x40000,
             gpu:0x230000,gpu_copy:0x230000,delta:0x100000,
             d:0x1b0000,e:0x1c0000,resource:0x100,object:0x200}
     }
@@ -189,6 +338,8 @@ mod tests {
         for invalid in [
             Geometry {ab:g.ab-32,..g},
             Geometry {block:g.block+32,..g},
+            Geometry {table:0,..g},
+            Geometry {table:g.table+1,..g},
             Geometry {count:3,..g},
             Geometry {region_bytes:g.bytes+0x10000,..g},
             Geometry {gpu_copy:g.gpu+32,..g},
@@ -205,6 +356,74 @@ mod tests {
         assert!(!negative.valid());
         assert!(Geometry {gpu:0x40000,gpu_copy:0x40000,
             delta:0x40000usize.wrapping_sub(g.ring),..g}.valid());
+    }
+
+    #[test]
+    fn b195_actual_context_cursor_uses_exact_node_and_rebased_delta() {
+        // Both real embedded list offsets, with the documented context
+        // resource/GPU copies and original 0x58-byte node table.
+        for offset in [0x12780usize,0x12300] {
+            let mut context=vec![0usize;0x13000/8];
+            let ctx=context.as_mut_ptr() as usize;
+            context[1]=1usize<<32; // ctx+0xc is recording
+            let mut nodes=[[0usize;11];2];
+            let g=Geometry {table:nodes.as_mut_ptr() as usize,..geometry()};
+            assert!(g.valid());
+            let node=g.table+NODE_STRIDE;
+            let start=g.node_start(node).unwrap();
+            let room=0x31000u32;
+            let cursor=start+room as usize;
+            nodes[1][2]=start;
+            nodes[1][3]=usize::MAX-1;
+            nodes[1][4]=(7usize<<32)|1;
+            nodes[1][8]=ctx;
+            context[0x126b8/8]=g.resource;
+            context[0x126d0/8]=g.gpu;
+            let l=ctx+offset;
+            let word=(offset+0x88)/8;
+            context[word]=node;
+            context[word+1]=cursor;
+            context[word+2]=(0xdeadbeefusize<<32)|room as usize;
+            let old=Cursor::capture(g,ctx,l).unwrap();
+            let untouched=context.clone();
+            assert_eq!(commit_cursor(g,ctx,l,old,0x40,0x20000,||false),None);
+            assert_eq!(context,untouched);
+            assert_eq!(commit_cursor(g,ctx,l,old,room+1,8,||true),None);
+            assert_eq!(context,untouched);
+            context[0x126d0/8]=g.gpu+32;
+            assert_eq!(commit_cursor(g,ctx,l,old,0x40,0x20000,||true),None);
+            context[0x126d0/8]=g.gpu;
+            context[0x126b8/8]=g.resource+8;
+            assert_eq!(commit_cursor(g,ctx,l,old,0x40,0x20000,||true),None);
+            context[0x126b8/8]=g.resource;
+            nodes[1][4]=(8usize<<32)|1;
+            assert_eq!(commit_cursor(g,ctx,l,old,0x40,0x20000,||true),None);
+            nodes[1][4]=(7usize<<32)|1;
+            assert_eq!(context,untouched);
+            assert!(Cursor::capture(Geometry {table:g.table+NODE_STRIDE,..g},ctx,l).is_none());
+            let bad=Geometry {delta:g.delta+32,..g};
+            assert_eq!(commit_cursor(bad,ctx,l,old,0x40,0x20000,||true),None);
+            assert_eq!(context,untouched);
+            // Alignment is ring-relative, not absolute CPU-address
+            // alignment. The copied GPU base and delta agree exactly.
+            let at=commit_cursor(g,ctx,l,old,0x40,0x20000,||true).unwrap();
+            assert_eq!(at,g.block+0x60000);
+            assert_eq!(at%0x20000,0x10000);
+            assert_eq!(g.translate(at,0x40),Some(g.gpu+0x60000));
+            assert_eq!(context[word+1],at);
+            assert_eq!(context[word+2],(0xdeadbeefusize<<32)|0x20000);
+            assert_eq!(context[word],node);
+            let shifted=Geometry {start:g.start+0x10000,ring:g.ring+0x10000,
+                block:g.block+0x10000,d:g.d+0x10000,e:g.e+0x10000,
+                delta:g.delta-0x10000,..g};
+            assert!(shifted.valid());
+            assert_eq!(shifted.translate(at+0x10000,0x40),g.translate(at,0x40));
+            assert!(shifted.translate(shifted.d-16,32).is_none());
+            assert!(Cursor::capture(shifted,ctx,l).is_none());
+            // The cursor publication never touches the node's ownership.
+            assert_eq!(nodes[1][4],(7usize<<32)|1);
+            assert_eq!(nodes[1][8],ctx);
+        }
     }
 
     #[test]
