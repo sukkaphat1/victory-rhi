@@ -18,6 +18,12 @@ impl LandingReceipt {
         Self { first: number, last: number, done: AtomicBool::new(false), children: None }
     }
 
+    // Only a native leaf has a submission number. Composite receipts
+    // must never be substituted for a single owned present occurrence.
+    pub(super) fn leaf_number(&self) -> Option<u64> {
+        self.children.is_none().then_some(self.first)
+    }
+
     pub(crate) fn landed(&self) -> bool {
         if self.done.load(Ordering::Acquire) { return true; }
         if self.children.as_ref().is_some_and(|parts| parts.iter().all(|part| part.landed())) {
@@ -86,6 +92,8 @@ fn cpu_b189_split_landing_retains_every_exact_native_receipt() {
     let foreign = Arc::new(LandingReceipt::new(17));
     let ab = split_landing(true, Some(a.clone()), Some(b.clone())).unwrap().unwrap();
     let abc = split_landing(true, Some(ab.clone()), Some(c.clone())).unwrap().unwrap();
+    assert_eq!(a.leaf_number(), Some(11));
+    assert_eq!(abc.leaf_number(), None);
     assert!(split_landing(true, None, Some(c.clone())).is_err());
     assert!(split_landing(true, Some(c.clone()), None).is_err());
     assert!(split_landing(true, Some(c.clone()), Some(a.clone())).is_err());

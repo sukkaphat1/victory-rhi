@@ -3002,44 +3002,6 @@ impl Deferred {
         None
     }
 
-    fn section_access(&self) -> bool {
-        !self.ring_fills.is_empty() || crate::port::ordering_used() && self.copies.iter().any(|step| match step {
-            Step::Refresh(shadow, ..) | Step::GpuWrite(shadow, ..) => shadow.ordered_section(),
-            _ => false,
-        })
-    }
-
-    fn original_ring_access(&self)->bool {
-        !self.ring_fills.is_empty() || self.copies.iter().any(|step|match step {
-            Step::Refresh(shadow,..)|Step::GpuWrite(shadow,..)=>shadow.ring_occurrence().is_some(),
-            _=>false,
-        })
-    }
-
-    /// Validate the current guest-to-physical identity of every retained
-    /// section read/write under the title mapping read guard. Merely
-    /// retaining the resource cannot validate a remapped raw address.
-    fn section_mappings_current(&self) -> bool {
-        self.ring_fills.values().all(|source|source.current()) && self.copies.iter().all(|step| match step {
-            Step::Refresh(shadow, at, len) | Step::GpuWrite(shadow, at, len)
-                if shadow.ordered_section() && *len != 0 =>
-                    shadow.section_bytes(*at, *len).is_some_and(|expected|
-                        crate::port::canonical_view_matches(*at, *len, expected, &shadow.buffer,
-                            shadow.ring_occurrence())),
-            _ => true,
-        })
-    }
-
-    fn hold_ring_fill(&mut self, at:usize,len:usize) {
-        if len==0 || !crate::port::ring_fill_tracking() {return;}
-        let source=crate::port::RingFillSource::record(at,len)
-            .unwrap_or_else(||fail(format_args!("unproved raw ring fill source {at:#x}+{len:#x}")));
-        if self.ring_fills.get(&(at,len)).is_some_and(|old|*old!=source) {
-            fail(format_args!("raw ring fill source changed within a recording {at:#x}+{len:#x}"));
-        }
-        self.ring_fills.insert((at,len),source);
-    }
-
     fn hold_native_range(&mut self, address: usize, len: usize) {
         if !crate::resource::native_title_used() { return; }
         let Some(owners) = crate::resource::native_title_range_owners(address, len) else {
@@ -3538,6 +3500,7 @@ struct Flight {
 }
 
 mod landing_receipt;
+mod ring_fills;
 pub(crate) use landing_receipt::{Landing, LandingReceipt};
 
 /// Deferred title signals are independent progress obligations only after
@@ -6602,7 +6565,7 @@ impl Host {
 
     #[cfg(test)]
     fn execute_own(&self, list: &HostList) -> u64 {
-        self.execute_own_receipt(list).map_or(0, |receipt| receipt.number())
+        self.execute_own_receipt(list).map_or(0, |receipt| receipt.leaf_number().unwrap_or_else(||fail(format_args!("owned present requires a leaf receipt"))))
     }
 
     /// Waits for the card to run every flight in the air ([`late`]) and
@@ -13315,7 +13278,7 @@ impl Host {
                 Some(i) => {
                     let pins = (owners.map(|owner| owner.cloned()), back.clone());
                     let receipt = self.execute_own_receipt(copy);
-                    let flown = receipt.as_ref().map_or(0, |receipt| receipt.number());
+                    let flown = receipt.as_ref().map_or(0, |receipt| receipt.leaf_number().unwrap_or_else(||fail(format_args!("owned present requires a leaf receipt"))));
                     p.ahead[i].1 = receipt.map(|receipt| retirement::PresentUse::new(receipt, pins));
                     flown
                 }
