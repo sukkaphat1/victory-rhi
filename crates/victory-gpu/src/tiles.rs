@@ -212,6 +212,10 @@ impl FreeTiles {
 struct Heap<B> {
     heap: B,
     free: FreeTiles,
+    // A landed return could not detach this exact empty heap because
+    // its caller was reserving tiles or had no release slot. Recheck
+    // on the next completion; acquiring a lease cancels the request.
+    auto_retire: bool,
 }
 
 // SAFETY: a heap of the device, named only in queue and device calls, which
@@ -243,6 +247,10 @@ struct TilePool<B> {
     // Native creation may block in the driver. Only one growth operation
     // may be outstanding; existing free ranges remain accessible.
     growth_in_flight: bool,
+    // Detached native owners are still charged until their Release
+    // returns. They cannot authorize new growth or supply free tiles.
+    retiring_heaps: usize,
+    auto_retire_pending: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,7 +276,8 @@ impl<B> TilePool<B> {
     fn new() -> Self {
         Self { heaps: Vec::new(), pending: Vec::new(), next_lease: 1,
             live: std::collections::HashMap::new(), live_bytes: 0, pending_bytes: 0,
-            recovery_active: false, quiescent_recovery_active: false, growth_in_flight: false }
+            recovery_active: false, quiescent_recovery_active: false, growth_in_flight: false,
+            retiring_heaps: 0, auto_retire_pending: false }
     }
 
     fn begin_recovery(&mut self) -> bool {
@@ -349,6 +358,9 @@ impl<B> TilePool<B> {
         if let Some((index, grant)) = self.space_for(count, partial, pack, preserve) {
             return Some(HeapGrant::Existing(index, grant));
         }
+        // The current creator may finish publishing the heap that was
+        // already admitted. A new native allocation must wait/refuse.
+        if self.retiring_heaps != 0 && !self.growth_in_flight { return None; }
         let grant = if preserve {
             recovery_allocation_count(self.free_tiles().saturating_add(u64::from(HEAP_TILES)),
                 count, partial, true)?
@@ -369,6 +381,9 @@ impl<B> TilePool<B> {
     // These are owned heap bytes, not sampled physical residency.
     #[cfg(any(test, feature = "diagnostics"))]
     fn memory_snapshot(&self) -> Option<[u64; 4]> {
+        // A detached heap is neither usable capacity nor a pending
+        // tile return. Do not publish an incomplete partition.
+        if self.retiring_heaps != 0 || self.growth_in_flight { return None; }
         let capacity = (self.heaps.iter().flatten().count() as u64)
             .checked_mul(u64::from(HEAP_TILES) * TILE)?;
         let free = self.free_tiles().checked_mul(TILE)?;
@@ -410,6 +425,7 @@ impl<B> TilePool<B> {
         ledger_runs.try_reserve_exact(runs.len()).ok()?;
         ledger_runs.extend_from_slice(&runs);
         for &(start, part) in &runs { h.free.set(start, part, false); }
+        h.auto_retire = false;
         self.next_lease = next_id;
         let lease = TileLease { id, index, runs };
         self.live.insert(id, TileLease { id, index, runs: ledger_runs });
@@ -417,7 +433,8 @@ impl<B> TilePool<B> {
         Some(lease)
     }
 
-    fn return_lease(&mut self, lease: TileLease, after: u64, finished: u64) -> (u64, u64) {
+    fn return_lease_into(&mut self, lease: TileLease, after: u64, finished: u64,
+        released: &mut [Option<B>]) -> (u64, u64) {
         if self.live.get(&lease.id) != Some(&lease) || !self.valid_return(lease.index, &lease.runs) {
             tracing::warn!(id = lease.id, "refusing stale or mismatched texture tile lease");
             return (0, 0);
@@ -425,7 +442,16 @@ impl<B> TilePool<B> {
         let bytes = lease.runs.iter().map(|r| u64::from(r.1) * TILE).sum::<u64>();
         self.live_bytes = self.live_bytes.checked_sub(bytes).expect("live tile accounting");
         self.live.remove(&lease.id);
-        self.return_validated(lease.index, lease.runs, after, finished, bytes)
+        self.return_validated(lease.index, lease.runs, after, finished, bytes, released)
+    }
+
+    #[cfg(test)]
+    fn return_lease(&mut self, lease: TileLease, after: u64, finished: u64) -> (u64, u64) {
+        let mut released = [None];
+        let result = self.return_lease_into(lease, after, finished, &mut released);
+        drop(released);
+        self.finish_retirement(result.1 as usize);
+        result
     }
 
     // Reject malformed, duplicate, and already pending returns before changing
@@ -474,6 +500,7 @@ impl<B> TilePool<B> {
             let mut slots: [Option<B>; 16] = std::array::from_fn(|_| None);
             let count = self.trim_idle_into(&mut slots, limit - released.len(), recovery);
             released.extend(slots.into_iter().flatten());
+            self.finish_retirement(count);
             if count == 0 { break; }
         }
         released
@@ -483,22 +510,44 @@ impl<B> TilePool<B> {
     // two-heap mandatory relief allowance. Drop COM owners outside POOL.
     fn trim_idle_into<const N: usize>(&mut self, slots: &mut [Option<B>; N],
         limit: usize, recovery: bool) -> usize {
+        self.trim_into(slots, limit, recovery, false)
+    }
+
+    fn trim_auto_into<const N: usize>(&mut self, slots: &mut [Option<B>; N]) -> usize {
+        if !self.auto_retire_pending || self.optional_paused() { return 0; }
+        let count = self.trim_into(slots, N, false, true);
+        // Reuse and explicit trims can remove a marked owner. Avoid a
+        // full heap scan on ordinary ticks without a deferred request.
+        self.auto_retire_pending = self.heaps.iter().flatten().any(|h| h.auto_retire);
+        count
+    }
+
+    fn trim_into<const N: usize>(&mut self, slots: &mut [Option<B>; N],
+        limit: usize, recovery: bool, automatic: bool) -> usize {
         if (recovery && !self.recovery_active) || (!recovery && self.optional_paused()) {
             return 0;
         }
         let mut count = 0;
+        let active = if automatic { self.heaps.iter().flatten().count() } else { 0 };
+        let mut free_slots = slots.iter_mut().filter(|slot| slot.is_none());
         for (index, slot) in self.heaps.iter_mut().enumerate() {
             if count == limit.min(N) { break; }
-            if slots[count].is_some() { break; }
-            if slot.as_ref().is_some_and(|h| h.free_tiles() == HEAP_TILES)
+            if automatic && active.saturating_sub(count) <= 1 { break; }
+            if slot.as_ref().is_some_and(|h| h.free_tiles() == HEAP_TILES && (!automatic || h.auto_retire))
                 && !self.pending.iter().any(|p| p.index == index)
                 && !self.live.values().any(|lease| lease.index == index)
             {
-                slots[count] = Some(slot.take().unwrap().heap);
+                let Some(out) = free_slots.next() else { break; };
+                *out = Some(slot.take().unwrap().heap);
                 count += 1;
             }
         }
+        self.retiring_heaps += count;
         count
+    }
+
+    fn finish_retirement(&mut self, count: usize) {
+        self.retiring_heaps = self.retiring_heaps.checked_sub(count).expect("retiring heap ownership");
     }
 
     // Return (bytes reclaimed, empty heaps released).
@@ -509,24 +558,43 @@ impl<B> TilePool<B> {
             return (0, 0);
         }
         let bytes = runs.iter().map(|r| u64::from(r.1) * TILE).sum();
-        self.return_validated(index, runs, after, finished, bytes)
+        let mut released = [None];
+        let result = self.return_validated(index, runs, after, finished, bytes, &mut released);
+        drop(released);
+        self.finish_retirement(result.1 as usize);
+        result
     }
 
     fn return_validated(&mut self, index: usize, runs: Vec<(u32, u32)>,
-        after: u64, finished: u64, bytes: u64) -> (u64, u64) {
+        after: u64, finished: u64, bytes: u64, released: &mut [Option<B>]) -> (u64, u64) {
         if after > finished {
             self.pending_bytes = self.pending_bytes.checked_add(bytes).expect("pending tile accounting");
             self.pending.push(PendingRuns { index, runs, after });
             return (0, 0);
         }
-        (bytes, u64::from(self.free_now(index, &runs)))
+        (bytes, u64::from(self.free_now(index, &runs, released)))
     }
 
+    #[cfg(test)]
     fn reclaim(&mut self, finished: u64) -> (u64, u64) {
+        let mut released: [Option<B>; 16] = std::array::from_fn(|_| None);
+        let result = self.reclaim_into(finished, &mut released);
+        drop(released);
+        self.finish_retirement(result.1 as usize);
+        result
+    }
+
+    fn reclaim_into(&mut self, finished: u64, released: &mut [Option<B>]) -> (u64, u64) {
         let mut reclaimed = (0, 0);
         // Returns from different threads need not have ordered boundaries.
         let mut at = 0;
         while at < self.pending.len() {
+            // Completion callers can flush a full stack batch and
+            // resume. An allocator uses an empty slice intentionally:
+            // reclaim every landed range for immediate reuse.
+            if !released.is_empty() && released.last().is_some_and(Option::is_some) {
+                break;
+            }
             if self.pending[at].after > finished {
                 at += 1;
                 continue;
@@ -542,14 +610,14 @@ impl<B> TilePool<B> {
             let ready = self.pending.swap_remove(at);
             let bytes = ready.runs.iter().map(|r| u64::from(r.1) * TILE).sum::<u64>();
             self.pending_bytes = self.pending_bytes.checked_sub(bytes).expect("pending tile accounting");
-            let (bytes, heaps) = self.return_validated(ready.index, ready.runs, ready.after, finished, bytes);
+            let (bytes, heaps) = self.return_validated(ready.index, ready.runs, ready.after, finished, bytes, released);
             reclaimed.0 += bytes;
             reclaimed.1 += heaps;
         }
         reclaimed
     }
 
-    fn free_now(&mut self, index: usize, runs: &[(u32, u32)]) -> bool {
+    fn free_now(&mut self, index: usize, runs: &[(u32, u32)], released: &mut [Option<B>]) -> bool {
         let Some(Some(h)) = self.heaps.get_mut(index) else {
             return false;
         };
@@ -558,21 +626,29 @@ impl<B> TilePool<B> {
         if all_free && !self.optional_paused() && self.heaps.iter().flatten().count() > 1
             && !self.pending.iter().any(|p| p.index == index)
             && !self.live.values().any(|lease| lease.index == index) {
-            self.heaps[index] = None;
-            true
-        } else {
-            false
+            // Never drop a native owner under POOL, and never allocate
+            // a retirement record after the exact tile return. If the
+            // caller's bounded batch is full, leave real free capacity.
+            if let Some(out) = released.iter_mut().find(|slot| slot.is_none()) {
+                *out = Some(self.heaps[index].take().unwrap().heap);
+                self.retiring_heaps += 1;
+                return true;
+            }
+            self.heaps[index].as_mut().unwrap().auto_retire = true;
+            self.auto_retire_pending = true;
         }
+        false
     }
 }
 
 static POOL: std::sync::LazyLock<Mutex<TilePool<ID3D12Heap>>> =
     std::sync::LazyLock::new(|| Mutex::new(TilePool::new()));
+static HEAP_RELEASED: std::sync::Condvar = std::sync::Condvar::new();
 
 #[test]
 fn cpu_b136_inconsistent_pending_return_stays_charged_and_fragmented_overlap_refuses() {
     let mut pool = TilePool::new();
-    pool.heaps.push(Some(Heap { heap: 1u8, free: FreeTiles::full() }));
+    pool.heaps.push(Some(Heap { auto_retire: false, heap: 1u8, free: FreeTiles::full() }));
     let lease = pool.take_runs(0, 128).unwrap();
     assert_eq!(pool.return_lease(lease, 7, 6), (0, 0));
     // Fault-injection: a conflicting free bit must not cause the
@@ -610,7 +686,7 @@ fn cpu_b132_bitmap_preserves_exact_fragmented_lease_and_pending_ownership() {
     assert_eq!(bits, FreeTiles::full());
 
     let mut pool = TilePool::new();
-    pool.heaps.push(Some(Heap { heap: 1u8, free: FreeTiles::full() }));
+    pool.heaps.push(Some(Heap { auto_retire: false, heap: 1u8, free: FreeTiles::full() }));
     let leases: Vec<_> = (0..HEAP_TILES).map(|_| pool.take_runs(0, 1).unwrap()).collect();
     assert_eq!(pool.free_tiles(), 0);
     let capacity = pool.pending.capacity();
@@ -659,7 +735,7 @@ fn recovery_allocation_count(free: u64, count: u32, partial: bool, preserve: boo
 #[test]
 fn cpu_b95_optional_pool_capacity_preserves_landed_recovery_tiles() {
     let mut pool = TilePool::new();
-    pool.heaps.push(Some(Heap { heap: 1u8, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
+    pool.heaps.push(Some(Heap { auto_retire: false, heap: 1u8, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
     let (_, n) = pool.space_for(HEAP_TILES, true, true, true).unwrap();
     assert_eq!(n, HEAP_TILES - RECOVERY_TILES);
     assert!(pool.space_for(HEAP_TILES, false, true, true).is_none());
@@ -678,7 +754,7 @@ fn cpu_b95_optional_pool_capacity_preserves_landed_recovery_tiles() {
 #[test]
 fn cpu_b196_heap_growth_revalidates_landed_runs_and_recovery_lane() {
     let mut pool = TilePool::new();
-    pool.heaps.push(Some(Heap { heap: 1u8, free: FreeTiles::full() }));
+    pool.heaps.push(Some(Heap { auto_retire: false, heap: 1u8, free: FreeTiles::full() }));
     let prior = pool.take_runs(0, HEAP_TILES).unwrap();
     let prior_id = prior.id;
     assert_eq!(pool.return_lease(prior, 9, 8), (0, 0));
@@ -710,6 +786,118 @@ fn cpu_b196_heap_growth_revalidates_landed_runs_and_recovery_lane() {
     let lease = pool.take_runs(index, count).unwrap();
     assert!(lease.id > prior_id);
     assert_eq!(pool.free_tiles(), u64::from(RECOVERY_TILES));
+    assert!(pool.ledger_matches());
+}
+
+#[test]
+fn cpu_b197_heap_retirement_retains_charge_and_releases_outside_pool() {
+    struct NativeProbe {
+        drops: Arc<AtomicU32>,
+        pool: Option<std::sync::Weak<Mutex<TilePool<NativeProbe>>>>,
+    }
+    impl Drop for NativeProbe {
+        fn drop(&mut self) {
+            if let Some(pool) = self.pool.as_ref().and_then(std::sync::Weak::upgrade) {
+                let pool = pool.try_lock().expect("native release must not hold POOL");
+                assert_eq!(pool.retiring_heaps, 1);
+                assert!(pool.heaps[0].is_none());
+                assert!(pool.memory_snapshot().is_none());
+            }
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let drops = Arc::new(AtomicU32::new(0));
+    let pool = Arc::new(Mutex::new(TilePool::new()));
+    let mut held = pool.lock().unwrap();
+    for watch in [true, false] {
+        held.heaps.push(Some(Heap { auto_retire: false,
+            heap: NativeProbe { drops: drops.clone(), pool: watch.then(|| Arc::downgrade(&pool)) },
+            free: FreeTiles::full(),
+        }));
+    }
+    let returned = held.take_runs(0, HEAP_TILES).unwrap();
+    let stale = returned.clone();
+    let other = held.take_runs(1, HEAP_TILES).unwrap();
+    let mut released = [None];
+    assert_eq!(held.return_lease_into(returned, 9, 8, &mut released), (0, 0));
+    assert_eq!(held.reclaim_into(8, &mut released), (0, 0));
+    assert!(released[0].is_none());
+    assert_eq!(held.retiring_heaps, 0);
+    assert_eq!(held.reclaim_into(9, &mut released), (u64::from(HEAP_TILES)*TILE, 1));
+    assert_eq!(held.retiring_heaps, 1);
+    assert_eq!(drops.load(Ordering::Relaxed), 0);
+    assert_eq!(held.free_tiles(), 0);
+    assert_eq!(held.growth_grant(1, false, true, false, true, None), None);
+    assert!(held.memory_snapshot().is_none());
+    assert!(held.live.contains_key(&other.id));
+    drop(held);
+    drop(released);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+    let mut held = pool.lock().unwrap();
+    // Even after the native drop, the pool must acknowledge this exact
+    // detached owner before it can grant new native capacity.
+    assert_eq!(held.growth_grant(1, false, true, false, true, None), None);
+    held.finish_retirement(1);
+    assert_eq!(held.growth_grant(1, false, true, false, true, None), Some(HeapGrant::Fresh(1)));
+    held.heaps[0] = Some(Heap { auto_retire: false, heap: NativeProbe { drops: drops.clone(), pool: None }, free: FreeTiles::full() });
+    let new = held.take_runs(0, HEAP_TILES).unwrap();
+    assert_ne!(new.id, stale.id);
+    let mut released = [None];
+    assert_eq!(held.return_lease_into(stale, 9, 9, &mut released), (0, 0));
+    assert!(released[0].is_none());
+    assert!(held.live.contains_key(&new.id));
+    assert!(held.ledger_matches());
+}
+
+#[test]
+fn cpu_b197_recovery_reuses_landed_ranges_and_limits_native_retirement() {
+    let mut pool = TilePool::new();
+    for heap in 1u8..=4 {
+        pool.heaps.push(Some(Heap { auto_retire: false, heap, free: FreeTiles::full() }));
+    }
+    let live = pool.take_runs(0, HEAP_TILES).unwrap();
+    let pending = pool.take_runs(1, HEAP_TILES).unwrap();
+    let landed = pool.take_runs(2, HEAP_TILES).unwrap();
+    let mut released = [None; 2];
+    assert!(pool.begin_recovery());
+    assert_eq!(pool.return_lease_into(pending, 10, 8, &mut released), (0, 0));
+    assert_eq!(pool.return_lease_into(landed, 9, 8, &mut released), (0, 0));
+    assert_eq!(pool.reclaim_into(9, &mut released), (u64::from(HEAP_TILES)*TILE, 0));
+    assert_eq!(released, [None, None]);
+    assert_eq!(pool.trim_idle_into(&mut released, 2, false), 0);
+    assert_eq!(pool.trim_idle_into(&mut released, 1, true), 1);
+    assert_eq!(released, [Some(3), None]);
+    assert_eq!(pool.retiring_heaps, 1);
+    assert_eq!(pool.growth_grant(HEAP_TILES, false, true, false, false,
+        Some(RecoveryLane::Settled)), Some(HeapGrant::Existing(3, HEAP_TILES)));
+    let retry = pool.take_runs(3, HEAP_TILES).unwrap();
+    assert_eq!(pool.growth_grant(1, false, true, false, false,
+        Some(RecoveryLane::Settled)), None);
+    assert_eq!(pool.trim_idle_into(&mut released, 1, true), 0);
+    assert_eq!(released[0].take(), Some(3));
+    pool.finish_retirement(1);
+    assert_eq!(pool.reclaim_into(10, &mut released), (u64::from(HEAP_TILES)*TILE, 0));
+    assert_eq!(pool.growth_grant(HEAP_TILES, false, true, false, false,
+        Some(RecoveryLane::Settled)), Some(HeapGrant::Existing(1, HEAP_TILES)));
+    assert!(pool.live.contains_key(&live.id));
+    assert!(pool.live.contains_key(&retry.id));
+    // Allocation-side reclaim can keep an exact landed heap for reuse;
+    // if it is not reused, the next completion retires only that heap,
+    // even without global pressure. Reuse cancels its deferred request.
+    pool.end_recovery();
+    assert_eq!(pool.return_lease_into(retry, 0, 0, &mut []), (u64::from(HEAP_TILES)*TILE, 0));
+    assert!(pool.heaps[3].as_ref().unwrap().auto_retire);
+    let reused = pool.take_runs(3, HEAP_TILES).unwrap();
+    assert!(!pool.heaps[3].as_ref().unwrap().auto_retire);
+    assert_eq!(pool.trim_auto_into(&mut released), 0);
+    assert_eq!(pool.return_lease_into(reused, 0, 0, &mut []), (u64::from(HEAP_TILES)*TILE, 0));
+    assert!(pool.begin_recovery());
+    assert_eq!(pool.trim_auto_into(&mut released), 0);
+    pool.end_recovery();
+    assert_eq!(pool.trim_auto_into(&mut released), 1);
+    assert_eq!(released[0].take(), Some(4));
+    assert!(pool.heaps[1].is_some());
+    pool.finish_retirement(1);
     assert!(pool.ledger_matches());
 }
 
@@ -823,7 +1011,7 @@ fn cpu_b117_settled_recovery_has_priority_over_quiescent_preparation() {
 fn cpu_b117_quiescent_lane_preserves_empty_heaps_through_settled_overlap() {
     let mut pool = TilePool::new();
     for heap in [1u8, 2] {
-        pool.heaps.push(Some(Heap { heap, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
+        pool.heaps.push(Some(Heap { auto_retire: false, heap, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
     }
     let keep = pool.take_runs(0, HEAP_TILES).unwrap();
     let retired = pool.take_runs(1, HEAP_TILES).unwrap();
@@ -845,7 +1033,7 @@ fn cpu_b117_quiescent_lane_preserves_empty_heaps_through_settled_overlap() {
 fn cpu_b109_initial_required_group_rollback_preserves_reusable_heaps() {
     let mut pool = TilePool::new();
     for heap in [1u8, 2] {
-        pool.heaps.push(Some(Heap { heap, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
+        pool.heaps.push(Some(Heap { auto_retire: false, heap, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
     }
     let prior = pool.take_runs(0, HEAP_TILES).unwrap();
     assert!(pool.begin_recovery());
@@ -870,7 +1058,7 @@ fn cpu_b109_initial_required_group_rollback_preserves_reusable_heaps() {
 fn cpu_b92_recovery_preserves_landed_empty_heaps_until_retry_or_cancellation() {
     let mut pool = TilePool::new();
     for heap in [1u8, 2] {
-        pool.heaps.push(Some(Heap { heap, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
+        pool.heaps.push(Some(Heap { auto_retire: false, heap, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
     }
     let keep = pool.take_runs(0, HEAP_TILES).unwrap();
     let retired = pool.take_runs(1, HEAP_TILES).unwrap();
@@ -898,7 +1086,7 @@ fn cpu_b92_recovery_preserves_landed_empty_heaps_until_retry_or_cancellation() {
 fn cpu_b84_packed_heap_selection_leaves_large_free_regions_available() {
     let mut pool = TilePool::new();
     for (heap, free) in [(1u8, 32u32), (2, 8), (3, 16)] {
-        pool.heaps.push(Some(Heap { heap, free: FreeTiles::from_runs(&[(0, free)]) }));
+        pool.heaps.push(Some(Heap { auto_retire: false, heap, free: FreeTiles::from_runs(&[(0, free)]) }));
     }
     assert_eq!(pool.space_with_policy(6, true, false), Some((0, 6)));
     assert_eq!(pool.space_with_policy(6, true, true), Some((1, 6)));
@@ -914,7 +1102,7 @@ fn cpu_b84_packed_heap_selection_leaves_large_free_regions_available() {
 #[test]
 fn cpu_b84_budget_ledger_tracks_live_pending_and_stale_returns() {
     let mut pool = TilePool::new();
-    pool.heaps.push(Some(Heap { heap: 1u8, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
+    pool.heaps.push(Some(Heap { auto_retire: false, heap: 1u8, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
     let mut leases = Vec::new();
     for size in [3, 5, 1, 7, 2, 4] {
         leases.push(pool.take_runs(0, size).unwrap());
@@ -941,7 +1129,7 @@ fn cpu_b84_budget_ledger_tracks_live_pending_and_stale_returns() {
 fn cpu_b112_pool_snapshot_partitions_reserved_pending_and_free() {
     let mut pool = TilePool::new();
     let capacity = u64::from(HEAP_TILES) * TILE;
-    pool.heaps.push(Some(Heap { heap: 1u8, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
+    pool.heaps.push(Some(Heap { auto_retire: false, heap: 1u8, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
     assert_eq!(pool.memory_snapshot(), Some([capacity, 0, 0, capacity]));
     let first = pool.take_runs(0, 3).unwrap();
     let second = pool.take_runs(0, 5).unwrap();
@@ -1571,7 +1759,7 @@ fn cpu_b184_mapping_timeline_rejects_impossible_or_regressed_completion() {
 fn cpu_b185_failed_suffix_drains_exact_physical_lease_without_reviving_receipt() {
     static SLOTS: [ReceiptSlot; 1] = [const { ReceiptSlot::empty() }; 1];
     let mut pool = TilePool::new();
-    pool.heaps.push(Some(Heap { heap: 1u8, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
+    pool.heaps.push(Some(Heap { auto_retire: false, heap: 1u8, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
     assert!(pool.begin_recovery());
     let retained = pool.take_runs(0, 1).unwrap();
     let failed = pool.take_runs(0, HEAP_TILES - 1).unwrap();
@@ -1674,18 +1862,26 @@ fn collect_mapping_flights() {
     MAPPING_LANDED.fetch_add(count as u64, Ordering::Relaxed);
     for mut flight in landed.into_iter().flatten() {
         if !flight.retired.is_empty() {
+            let mut released: [Option<ID3D12Heap>; 16] = std::array::from_fn(|_| None);
             let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
             let mut accepted = 0u64;
             for (_, lease) in flight.retired.drain(..) {
                 // An unmap at rest and its exact same-queue fence prove
                 // that this physical range has no remaining users.
-                let returned = pool.return_lease(lease, 0, 0);
+                let returned = pool.return_lease_into(lease, 0, 0, &mut released);
                 MIP_RECLAIMED_BYTES.fetch_add(returned.0, Ordering::Relaxed);
                 accepted = accepted.saturating_add(returned.0);
-                account_return(returned);
+                account_return((returned.0, 0));
+                if returned.1 != 0 && released.last().is_some_and(Option::is_some) {
+                    drop(pool);
+                    release_heaps(std::mem::replace(&mut released, std::array::from_fn(|_| None)));
+                    pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+                }
             }
             // Publish once, after every lease was processed, under POOL.
             if let Some(receipt) = &flight.retirement { receipt.finish(accepted); }
+            drop(pool);
+            release_heaps(released);
         }
         // The native lifetime notice may itself return other tiles.
         drop(flight);
@@ -1799,7 +1995,8 @@ fn private_candidate_budget() -> u64 {
     // reserve queries or active-pressure checks.
     let charged = {
         let Ok(pool) = POOL.try_lock() else { return 0; };
-        if pool.growth_in_flight || HEAP_GROWTH.load(Ordering::Relaxed) != before { return 0; }
+        if pool.growth_in_flight || pool.retiring_heaps != 0
+            || HEAP_GROWTH.load(Ordering::Relaxed) != before { return 0; }
         private_texture_charge(&pool, crate::resource::KINDS[1].load(Ordering::Relaxed))
     };
     private_budget_headroom(memory, line, reserve, charged,
@@ -1821,7 +2018,7 @@ pub(crate) fn private_candidate_room() -> bool {
 #[test]
 fn cpu_b118_candidate_charge_includes_prepared_and_pending_leases() {
     let mut pool = TilePool::new();
-    pool.heaps.push(Some(Heap { heap: 1u8, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
+    pool.heaps.push(Some(Heap { auto_retire: false, heap: 1u8, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
     let ordinary = 4 * TILE;
     let prepared = pool.take_runs(0, 3).unwrap();
     let mapped = pool.take_runs(0, 2).unwrap();
@@ -1906,19 +2103,50 @@ fn account_return((bytes, heaps): (u64, u64)) {
     STATS[8].fetch_add(heaps, Ordering::Relaxed);
 }
 
+// Caller transferred complete, unowned heaps while holding POOL and
+// has since released that mutex. Keep their charge until Release has
+// returned, then wake legacy required growth. DXGI remains the authority
+// for actual physical residency; dropping our COM owner is not a GPU
+// budget receipt.
+fn release_heaps<const N: usize>(released: [Option<ID3D12Heap>; N]) {
+    let count = released.iter().flatten().count();
+    if count == 0 { return; }
+    drop(released);
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    pool.finish_retirement(count);
+    account_return((0, count as u64));
+    drop(pool);
+    HEAP_RELEASED.notify_all();
+}
+
+// HEAP_CREATE still belongs to this caller. An unpublished native
+// allocation must remain visible as in-flight until its owner drops.
+fn discard_growth<T>(owner: T) {
+    drop(owner);
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    pool.growth_in_flight = false;
+}
+
 /// Called by the shared pool on completion and budget ticks. A busy
 /// allocator reaps eligible runs itself before looking for a free range.
 pub(crate) fn completed(finished: u64) {
     collect_mapping_flights();
-    if let Ok(mut pool) = POOL.try_lock() {
-        account_return(pool.reclaim(finished));
+    loop {
+        let Ok(mut pool) = POOL.try_lock() else { break; };
         let mut released: [Option<ID3D12Heap>; 16] = std::array::from_fn(|_| None);
-        let count = if TRIM_IDLE.load(Ordering::Relaxed) {
-            pool.trim_idle_into(&mut released, 16, false)
-        } else { 0 };
-        account_return((0, count as u64));
+        let (bytes, automatic) = pool.reclaim_into(finished, &mut released);
+        account_return((bytes, 0));
+        let full = automatic as usize == released.len();
+        if !full {
+            if TRIM_IDLE.load(Ordering::Relaxed) {
+                pool.trim_idle_into(&mut released, 16, false);
+            } else {
+                pool.trim_auto_into(&mut released);
+            }
+        }
         drop(pool);
-        drop(released);
+        release_heaps(released);
+        if !full { break; }
     }
 }
 
@@ -1934,16 +2162,15 @@ pub(crate) fn trim_for_required_committed(max_heaps: usize,
     let count = {
         let Ok(mut pool) = POOL.try_lock() else { return 0; };
         if !pool.recovery_active { return 0; }
-        account_return(pool.reclaim(crate::host::submissions().1));
+        account_return((pool.reclaim_into(crate::host::submissions().1, &mut []).0, 0));
         let count = pool.trim_idle_into(&mut released,
             max_heaps.min(proof.remaining_committed_heap_trim()), true);
         let charged = proof.claim_committed_heap_trim(count);
         debug_assert_eq!(charged, count);
-        account_return((0, count as u64));
         count
     };
     let bytes = count as u64 * u64::from(HEAP_TILES) * TILE;
-    drop(released);
+    release_heaps(released);
     bytes
 }
 
@@ -1951,7 +2178,7 @@ pub(crate) fn trim_for_required_committed(max_heaps: usize,
 fn cpu_b135_fixed_heap_trim_keeps_pending_live_and_excess_owners() {
     let mut pool = TilePool::new();
     for heap in 1u8..=5 {
-        pool.heaps.push(Some(Heap { heap, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
+        pool.heaps.push(Some(Heap { auto_retire: false, heap, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
     }
     let live = pool.take_runs(0, 1).unwrap();
     let pending = pool.take_runs(1, 1).unwrap();
@@ -1976,7 +2203,7 @@ fn cpu_b135_fixed_heap_trim_keeps_pending_live_and_excess_owners() {
 fn cpu_b96_committed_recovery_trims_only_whole_landed_heaps_and_respects_lane() {
     let mut pool = TilePool::new();
     for heap in 1u8..=4 {
-        pool.heaps.push(Some(Heap { heap, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
+        pool.heaps.push(Some(Heap { auto_retire: false, heap, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
     }
     let live = pool.take_runs(0, 1).unwrap();
     let pending = pool.take_runs(1, 1).unwrap();
@@ -2011,7 +2238,7 @@ fn take(device: &ID3D12Device, count: u32, required: bool, partial: bool,
     let lane = recovery.map(|owner| owner.lane);
     // Fast path: reuse already committed tiles without another DXGI query.
     let mut held = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    account_return(held.reclaim(crate::host::submissions().1));
+    account_return((held.reclaim_into(crate::host::submissions().1, &mut []).0, 0));
     if !held.admits_recovery_lane(required, lane) || !cap_allows(&held, count, required, preserve) {
         GROWTH_REFUSED.fetch_add(1, Ordering::Relaxed);
         return None;
@@ -2047,7 +2274,7 @@ fn take(device: &ID3D12Device, count: u32, required: bool, partial: bool,
                 // A previous growth or retirement may already have
                 // supplied usable ranges while the budget was sampled.
                 let mut held = POOL.lock().unwrap_or_else(|e| e.into_inner());
-                account_return(held.reclaim(crate::host::submissions().1));
+                account_return((held.reclaim_into(crate::host::submissions().1, &mut []).0, 0));
                 if held.admits_recovery_lane(required, lane) && cap_allows(&held, count, required, preserve) {
                     if let Some((index, grant)) = held.space_for(count, partial, pack, preserve) {
                         let heap = held.heaps[index].as_ref()?.heap.clone();
@@ -2061,7 +2288,16 @@ fn take(device: &ID3D12Device, count: u32, required: bool, partial: bool,
         }
     };
     let mut held = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    account_return(held.reclaim(crate::host::submissions().1));
+    account_return((held.reclaim_into(crate::host::submissions().1, &mut []).0, 0));
+    // A legacy required write historically waited on POOL during native
+    // Release. Wait only if a new heap is still needed, with POOL free
+    // for returns/reuse. Private budget-checked growth refuses instead.
+    while required && held.retiring_heaps != 0
+        && held.space_for(count, partial, pack, preserve).is_none()
+        && held.admits_recovery_lane(required, lane) {
+        held = HEAP_RELEASED.wait(held).unwrap_or_else(|e| e.into_inner());
+        account_return((held.reclaim_into(crate::host::submissions().1, &mut []).0, 0));
+    }
     if !cap_allows(&held, count, required, preserve) {
         GROWTH_REFUSED.fetch_add(1, Ordering::Relaxed);
         return None;
@@ -2104,26 +2340,31 @@ fn take(device: &ID3D12Device, count: u32, required: bool, partial: bool,
     // and recovery lane admission remain available throughout this call.
     let result = unsafe { device.CreateHeap::<ID3D12Heap>(&raw const desc, &raw mut made) };
     let mut held = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    held.growth_in_flight = false;
     if let Err(e) = result {
         drop(held);
+        discard_growth(made);
         if pack { crate::residency::allocation_error(&e); }
         tracing::warn!(error = %e, "no heap for texture levels given on demand: those levels stay empty");
         return None;
     }
-    let Some(native) = made.take() else { return None; };
+    let Some(native) = made.take() else {
+        held.growth_in_flight = false;
+        return None;
+    };
     // Record even a successful allocation which cannot be published
     // after a concurrent recovery or cap change.
     HEAP_GROWTH.fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
-    account_return(held.reclaim(crate::host::submissions().1));
+    account_return((held.reclaim_into(crate::host::submissions().1, &mut []).0, 0));
     if !cap_allows(&held, count, required, preserve) {
         GROWTH_REFUSED.fetch_add(1, Ordering::Relaxed);
         drop(held);
+        discard_growth(native);
         return None;
     }
     let Some(grant) = held.growth_grant(count, partial, pack, preserve, required, lane) else {
         GROWTH_REFUSED.fetch_add(1, Ordering::Relaxed);
         drop(held);
+        discard_growth(native);
         return None;
     };
     let (index, grant) = match grant {
@@ -2133,10 +2374,11 @@ fn take(device: &ID3D12Device, count: u32, required: bool, partial: bool,
             let result = held.take_runs(index, grant)
                 .map(|lease| (held.heaps[index].as_ref().unwrap().heap.clone(), lease));
             drop(held);
+            discard_growth(native);
             return result;
         }
         HeapGrant::Fresh(grant) => {
-            let fresh = Heap { heap: native, free: FreeTiles::full() };
+            let fresh = Heap { auto_retire: false, heap: native, free: FreeTiles::full() };
             let index = match held.heaps.iter().position(Option::is_none) {
                 Some(index) => {
                     held.heaps[index] = Some(fresh);
@@ -2155,9 +2397,10 @@ fn take(device: &ID3D12Device, count: u32, required: bool, partial: bool,
         // the unpublished heap and destroy it outside the ledger.
         let unused = held.heaps[index].take();
         drop(held);
-        drop(unused);
+        discard_growth(unused);
         return None;
     };
+    held.growth_in_flight = false;
     STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
     let heap = held.heaps[index].as_ref()?.heap.clone();
     Some((heap, lease))
@@ -2165,10 +2408,12 @@ fn take(device: &ID3D12Device, count: u32, required: bool, partial: bool,
 
 /// Return an allocation for which no mapping command was sent.
 fn return_unmapped(lease: TileLease) {
+    let mut released = [None];
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     // Test scratch runs were never counted as mapped tile bytes.
-    let (_, heaps) = pool.return_lease(lease, 0, 0);
-    account_return((0, heaps));
+    pool.return_lease_into(lease, 0, 0, &mut released);
+    drop(pool);
+    release_heaps(released);
 }
 
 #[cfg(test)]
@@ -2210,7 +2455,10 @@ fn group_parts<T>(
     Some(parts)
 }
 
-fn return_part((_, lease): (ID3D12Heap, TileLease)) {
+fn return_part((heap, lease): (ID3D12Heap, TileLease)) {
+    // The unissued reservation owns a native clone. Drop it before the
+    // pool can transfer its last heap owner into a release batch.
+    drop(heap);
     return_unmapped(lease);
 }
 
@@ -2653,7 +2901,7 @@ fn cpu_b134_retirement_preparation_preserves_owner_and_moves_exact_runs() {
 fn cpu_b119_committed_relief_selects_only_groups_that_could_empty_heap() {
     let mut pool = TilePool::new();
     for heap in [1u8, 2, 3] {
-        pool.heaps.push(Some(Heap { heap, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
+        pool.heaps.push(Some(Heap { auto_retire: false, heap, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
     }
     // The cheapest group alone shares a heap with a protected owner.
     let small = pool.take_runs(0, 2).unwrap();
@@ -5519,11 +5767,23 @@ impl Drop for Tiled {
             // Sample before locking the pool, and check completion under
             // its lock so a racing completion cannot strand a ready return.
             let after = crate::pool::return_after();
+            let mut released: [Option<ID3D12Heap>; 16] = std::array::from_fn(|_| None);
             let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-            let finished = crate::host::submissions().1;
+            let mut finished = crate::host::submissions().1;
             for (_, lease) in given.leases.drain(..) {
-                account_return(pool.return_lease(lease, after, finished));
+                let (bytes, detached) = pool.return_lease_into(lease, after, finished, &mut released);
+                account_return((bytes, 0));
+                if detached != 0 && released.last().is_some_and(Option::is_some) {
+                    drop(pool);
+                    release_heaps(std::mem::replace(&mut released, std::array::from_fn(|_| None)));
+                    pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+                    // Completion may have advanced during native
+                    // Release; resample at the new ownership boundary.
+                    finished = crate::host::submissions().1;
+                }
             }
+            drop(pool);
+            release_heaps(released);
         }
         STATS[0].fetch_sub(1, Ordering::Relaxed);
         STATS[1].fetch_sub(self.full, Ordering::Relaxed);
@@ -6937,7 +7197,7 @@ void look() {
     #[test]
     fn cpu_b73_active21_retirement_preserves_other_exact_leases() {
         let mut pool = TilePool::new();
-        pool.heaps.push(Some(Heap { heap: 1u8, free: FreeTiles::from_runs(&[(0, 16)]) }));
+        pool.heaps.push(Some(Heap { auto_retire: false, heap: 1u8, free: FreeTiles::from_runs(&[(0, 16)]) }));
         let first = pool.take_runs(0, 4).unwrap();
         let second = pool.take_runs(0, 4).unwrap();
         let keep = pool.take_runs(0, 2).unwrap();
@@ -6962,7 +7222,7 @@ void look() {
     fn cpu_b91_full_pool_self_exchange_waits_for_retirement_and_new_upload() {
         use std::cell::RefCell;
         let pool = RefCell::new(TilePool::new());
-        pool.borrow_mut().heaps.push(Some(Heap { heap: 1u8, free: FreeTiles::from_runs(&[(0, 6)]) }));
+        pool.borrow_mut().heaps.push(Some(Heap { auto_retire: false, heap: 1u8, free: FreeTiles::from_runs(&[(0, 6)]) }));
         let old = pool.borrow_mut().take_runs(0, 4).unwrap();
         let keep = pool.borrow_mut().take_runs(0, 1).unwrap();
         let tail = pool.borrow_mut().take_runs(0, 1).unwrap();
@@ -7230,7 +7490,7 @@ void look() {
     fn cpu_required_reservation21_drop_returns_only_unissued_leases() {
         use std::cell::RefCell;
         let pool = RefCell::new(TilePool::new());
-        pool.borrow_mut().heaps.push(Some(Heap { heap: 1u8, free: FreeTiles::from_runs(&[(0, 12)]) }));
+        pool.borrow_mut().heaps.push(Some(Heap { auto_retire: false, heap: 1u8, free: FreeTiles::from_runs(&[(0, 12)]) }));
         let prior = pool.borrow_mut().take_runs(0, 2).unwrap();
         let wanted = required_groups(&[2, 1], 1, 4, 0, 0b1011, 0b1011, true).unwrap();
         let reserve = || reserve_required_groups(&wanted, |group| {
@@ -7265,7 +7525,7 @@ void look() {
     fn cpu_required_transaction21_exhaustion_restores_pool_and_never_sends() {
         use std::cell::{Cell, RefCell};
         let pool = RefCell::new(TilePool::new());
-        pool.borrow_mut().heaps.push(Some(Heap { heap: 1u8, free: FreeTiles::from_runs(&[(0, 12)]) }));
+        pool.borrow_mut().heaps.push(Some(Heap { auto_retire: false, heap: 1u8, free: FreeTiles::from_runs(&[(0, 12)]) }));
         let existing = pool.borrow_mut().take_runs(0, 2).unwrap();
         let pending = pool.borrow_mut().take_runs(0, 1).unwrap();
         assert_eq!(pool.borrow_mut().return_lease(pending, 9, 8), (0, 0));
@@ -7301,7 +7561,7 @@ void look() {
         let groups = required_groups(&[2, 1], 1, 4, 0, 0b1011, 0b1011, true).unwrap();
         for outcome in [MappingResult::NotSubmitted, MappingResult::Queued, MappingResult::Uncertain] {
             let pool = RefCell::new(TilePool::new());
-            pool.borrow_mut().heaps.push(Some(Heap { heap: 1u8, free: FreeTiles::from_runs(&[(0, 12)]) }));
+            pool.borrow_mut().heaps.push(Some(Heap { auto_retire: false, heap: 1u8, free: FreeTiles::from_runs(&[(0, 12)]) }));
             let prior = pool.borrow_mut().take_runs(0, 1).unwrap();
             let result = required_transaction(&groups, |group| {
                 reserve_slices(2, |_| group_parts(group.tiles, true, |left, partial| {
@@ -7359,8 +7619,8 @@ void look() {
     #[test]
     fn tile_reclaim_waits_for_completion_and_keeps_heap() {
         let mut pool = TilePool::new();
-        pool.heaps.push(Some(Heap { heap: 1u8, free: FreeTiles::from_runs(&[(4, HEAP_TILES - 4)]) }));
-        pool.heaps.push(Some(Heap { heap: 2u8, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
+        pool.heaps.push(Some(Heap { auto_retire: false, heap: 1u8, free: FreeTiles::from_runs(&[(4, HEAP_TILES - 4)]) }));
+        pool.heaps.push(Some(Heap { auto_retire: false, heap: 2u8, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
         assert_eq!(pool.return_runs(0, vec![(0, 4)], 9, 3), (0, 0));
         assert_eq!(pool.heaps[0].as_ref().unwrap().free_tiles(), HEAP_TILES - 4);
         assert_eq!(pool.reclaim(8), (0, 0));
@@ -7522,8 +7782,8 @@ void look() {
     fn virtual_tile_group_rolls_back_all_parts_on_failure() {
         use std::cell::RefCell;
         let pool = RefCell::new(TilePool::new());
-        pool.borrow_mut().heaps.push(Some(Heap { heap: 1u8, free: FreeTiles::from_runs(&[(0, 3)]) }));
-        pool.borrow_mut().heaps.push(Some(Heap { heap: 2u8, free: FreeTiles::from_runs(&[(8, 2)]) }));
+        pool.borrow_mut().heaps.push(Some(Heap { auto_retire: false, heap: 1u8, free: FreeTiles::from_runs(&[(0, 3)]) }));
+        pool.borrow_mut().heaps.push(Some(Heap { auto_retire: false, heap: 2u8, free: FreeTiles::from_runs(&[(8, 2)]) }));
         let allocate = |left, partial| {
             let mut pool = pool.borrow_mut();
             let (index, count) = pool.space(left, partial)?;
@@ -7631,7 +7891,7 @@ void look() {
     #[test]
     fn virtual_tile_cap_counts_reserved_and_pending_before_mapping() {
         let mut pool = TilePool::new();
-        pool.heaps.push(Some(Heap { heap: 1u8, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
+        pool.heaps.push(Some(Heap { auto_retire: false, heap: 1u8, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
         let first = pool.take_runs(0, 2).unwrap();
         let second = pool.take_runs(0, 3).unwrap();
         assert_eq!(pool.reserved_bytes(), 5 * TILE);
@@ -7685,9 +7945,9 @@ void look() {
     #[test]
     fn virtual_tile_trim_keeps_pending_and_live_heaps() {
         let mut pool = TilePool::new();
-        pool.heaps.push(Some(Heap { heap: 1u8, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
-        pool.heaps.push(Some(Heap { heap: 2u8, free: FreeTiles::from_runs(&[(4, HEAP_TILES - 4)]) }));
-        pool.heaps.push(Some(Heap { heap: 3u8, free: FreeTiles::from_runs(&[(1, HEAP_TILES - 1)]) }));
+        pool.heaps.push(Some(Heap { auto_retire: false, heap: 1u8, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
+        pool.heaps.push(Some(Heap { auto_retire: false, heap: 2u8, free: FreeTiles::from_runs(&[(4, HEAP_TILES - 4)]) }));
+        pool.heaps.push(Some(Heap { auto_retire: false, heap: 3u8, free: FreeTiles::from_runs(&[(1, HEAP_TILES - 1)]) }));
         assert_eq!(pool.return_runs(1, vec![(0, 4)], 9, 3), (0, 0));
         assert_eq!(pool.trim_idle(), vec![1]);
         assert_eq!(pool.reclaim(8), (0, 0));
@@ -7703,7 +7963,7 @@ void look() {
     #[test]
     fn virtual_tile_lease_rejects_stale_generation_after_reuse() {
         let mut pool = TilePool::new();
-        pool.heaps.push(Some(Heap { heap: 1u8, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
+        pool.heaps.push(Some(Heap { auto_retire: false, heap: 1u8, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
         let first = pool.take_runs(0, 4).unwrap();
         let old = first.clone();
         assert_eq!(pool.return_lease(first, 8, 0), (0, 0));
@@ -7722,7 +7982,7 @@ void look() {
         assert_eq!(pool.return_lease(second, 8, 8), (4*TILE, 0));
         assert_eq!(pool.return_lease(reused, 8, 8), (4*TILE, 0));
         assert_eq!(pool.trim_idle(), vec![1]);
-        pool.heaps[0] = Some(Heap { heap: 2u8, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) });
+        pool.heaps[0] = Some(Heap { auto_retire: false, heap: 2u8, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) });
         let next = pool.take_runs(0, 4).unwrap();
         assert_eq!(next.id, 4);
     }
@@ -7730,7 +7990,7 @@ void look() {
     #[test]
     fn virtual_tile_return_refuses_overlapping_or_invalid_runs() {
         let mut pool = TilePool::new();
-        pool.heaps.push(Some(Heap { heap: 1u8, free: FreeTiles::from_runs(&[(8, HEAP_TILES - 8)]) }));
+        pool.heaps.push(Some(Heap { auto_retire: false, heap: 1u8, free: FreeTiles::from_runs(&[(8, HEAP_TILES - 8)]) }));
         assert_eq!(pool.return_runs(0, vec![(0, 4)], 8, 0), (0, 0));
         for runs in [vec![(2, 4)], vec![(4, 2), (5, 1)], vec![(7, 2)],
                      vec![(HEAP_TILES, 1)], vec![(u32::MAX, 2)], vec![(4, 0)], vec![]] {
@@ -7747,7 +8007,7 @@ void look() {
     #[test]
     fn tile_reclaim_out_of_order_and_default_return() {
         let mut pool = TilePool::new();
-        pool.heaps.push(Some(Heap { heap: 1u8, free: FreeTiles::from_runs(&[(6, HEAP_TILES - 6)]) }));
+        pool.heaps.push(Some(Heap { auto_retire: false, heap: 1u8, free: FreeTiles::from_runs(&[(6, HEAP_TILES - 6)]) }));
         assert_eq!(pool.return_runs(0, vec![(0, 2)], 10, 0), (0, 0));
         assert_eq!(pool.return_runs(0, vec![(2, 2)], 5, 0), (0, 0));
         assert_eq!(pool.return_runs(0, vec![(4, 2)], 0, 0), (2 * TILE, 0));
