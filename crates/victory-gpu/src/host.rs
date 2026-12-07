@@ -4759,6 +4759,7 @@ pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
+mod strict_upload;
 mod upload_ring;
 pub(crate) use upload_ring::Reservation as UploadReservation;
 

@@ -193,6 +193,8 @@ struct Mapped {
     gpu: u64,
 }
 
+static RING: OnceLock<Option<Arc<Ring<Mapped>>>> = OnceLock::new();
+
 pub(crate) struct Reservation(Lease<Mapped>);
 
 impl Reservation {
@@ -302,7 +304,6 @@ pub(super) fn take_aligned(len: u64, align: u64) -> Option<Reservation> {
     if bytes > CAPACITY {
         return None;
     }
-    static RING: OnceLock<Option<Arc<Ring<Mapped>>>> = OnceLock::new();
     let ring = RING
         .get_or_init(|| {
             let (buffer, data) = super::host()?.upload_buffer(CAPACITY)?;
@@ -330,6 +331,32 @@ pub(super) fn take_aligned(len: u64, align: u64) -> Option<Reservation> {
         })
         .as_ref()?;
     ring.take(bytes, align).map(Reservation)
+}
+
+/// Reuse only already committed storage. A strict submission must not
+/// initialize the shared ring under the ordinary allocation policy.
+pub(super) fn take_aligned_existing(len: u64, align: u64) -> Option<Reservation> {
+    if !enabled() || !matches!(align, 256 | 512) { return None; }
+    take_existing(&RING, len, align).map(Reservation)
+}
+
+fn take_existing<T>(ring: &OnceLock<Option<Arc<Ring<T>>>>, len: u64, align: u64) -> Option<Lease<T>> {
+    ring.get()?.as_ref()?.take(len.checked_next_multiple_of(align)?, align)
+}
+
+#[test]
+fn cpu_b199_strict_upload_ring_reuse_never_initializes_or_overlaps() {
+    let ring = OnceLock::<Option<Arc<Ring<()>>>>::new();
+    assert!(take_existing(&ring, 512, 512).is_none());
+    assert!(ring.get().is_none());
+    assert!(ring.set(Some(Ring::new((), 1024))).is_ok());
+    let first = take_existing(&ring, 1, 512).unwrap();
+    let second = take_existing(&ring, 512, 512).unwrap();
+    assert_eq!((first.at, first.bytes, second.at, second.bytes), (0, 512, 512, 512));
+    assert!(take_existing(&ring, 1, 512).is_none());
+    drop(first);
+    assert_eq!(take_existing(&ring, 512, 512).unwrap().at, 0);
+    assert!(take_existing(&ring, u64::MAX, 512).is_none());
 }
 
 #[cfg(test)]

@@ -2679,7 +2679,7 @@ impl PreludeUpload {
             let submitted = *self.copy.holds.lock().unwrap_or_else(|e| e.into_inner());
             let prior = snapshots.prior(self.copy.serial, submitted);
             let direct = self.staging.strict_snapshot && self.staging.buffer.is_none();
-            let decision = if direct {
+            let (decision, direct_frozen) = if direct {
                 let current = || self._identity.as_ref().is_some_and(|identity| {
                     let resource = identity.resource();
                     crate::resource::is_current_copy(resource, &self.copy)
@@ -2691,13 +2691,12 @@ impl PreludeUpload {
                     return PreludeRefresh::Refused;
                 };
                 if !current() { return PreludeRefresh::Refused; }
-                self.strict_source = frozen;
-                decision
+                (decision, frozen)
             } else {
                 let Some(decision)=self.staging.refresh_ahead_for_list(prior,receipt) else {
                     return PreludeRefresh::Refused;
                 };
-                decision
+                (decision, None)
             };
             if !self.fallback_replay_current() { return PreludeRefresh::Refused; }
             match decision {
@@ -2718,8 +2717,15 @@ impl PreludeUpload {
                         unsafe { std::ptr::copy_nonoverlapping(self.staging.data, data, self.staging.bytes as usize) };
                         self.strict_source = Some((buffer, base));
                     }
-                    if self.strict_source.is_none() { return PreludeRefresh::Refused; }
                     if !self.fallback_replay_current() { return PreludeRefresh::Refused; }
+                    if let Some(source) = direct_frozen {
+                        let region = (source.buffer.clone(), source.base);
+                        // Publish the exact lease and accounting owner only
+                        // after detile and final source-identity admission.
+                        list.keep_descriptor_pin(Arc::new(source));
+                        self.strict_source = Some(region);
+                    }
+                    if self.strict_source.is_none() { return PreludeRefresh::Refused; }
                     snapshots.copied(self.copy.serial, held);
                     let copy = self.copy.clone();
                     list.defer_after_submit(move |submission| commit_snapshot(&copy, submission, held));
@@ -3712,7 +3718,7 @@ impl Staging {
     /// Partial reads keep the existing zero-fill policy but never prove
     /// digest reuse. No source mapping lock spans GPU allocation.
     fn freeze_strict_direct(&self, list: &HostList, prior: SnapshotProof,receipt:Option<crate::port::RingFillSource>)
-        -> Option<(SnapshotDecision, Option<(ID3D12Resource, u64)>)> {
+        -> Option<(SnapshotDecision, Option<crate::host::FrozenCopySource>)> {
         if !self.strict_snapshot || self.on_demand || self.buffer.is_some() { return None; }
         let bytes = usize::try_from(self.bytes).ok()?;
         with_reserved_read(self.read, |read| {
@@ -3723,15 +3729,15 @@ impl Staging {
             if matches!(decision, SnapshotDecision::Reuse(_)) {
                 return Some((decision, None));
             }
-            if !crate::residency::required_staging_room(self.bytes) { return None; }
-            let (buffer, base, data) = list.copy_upload(host()?, self.bytes)?;
-            if data.is_null() { return None; }
-            // SAFETY: the list retains an exclusive range of this size.
+            let (source, data) = list.copy_upload_strict(host()?, self.bytes)?;
+            if data.is_null() || !ahead::immutable_copy_source(&source.buffer, source.base, self.bytes)
+                || !source.matches(self.bytes) { return None; }
+            // SAFETY: the frozen owner retains an exclusive mapped range.
             let dest = unsafe { std::slice::from_raw_parts_mut(data, bytes) };
             dest.fill(0);
             if !self.detile_into(read, dest) { return None; }
             MIRRORLESS[2].fetch_add(self.bytes, std::sync::atomic::Ordering::Relaxed);
-            Some((decision, Some((buffer, base))))
+            Some((decision, Some(source)))
             };
             if let Some(source)=receipt {
                 source.with_host_scratch(read,|read|finish(read,read.len()))?
