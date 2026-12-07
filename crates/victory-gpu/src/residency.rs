@@ -173,6 +173,22 @@ pub(crate) fn begin_upload_growth(bytes: u64, policy: UploadGrowth) -> Option<Co
     })
 }
 
+/// Placed native buffers are an optional optimization: callers retain
+/// their original policy for the exact committed fallback. A required
+/// small resource must not unconditionally authorize a fresh 64 MiB
+/// pool heap, especially during mandatory restoration. Only the new
+/// backing is gated here, not already committed pool ranges.
+fn optional_placed_growth_policy(policy: UploadGrowth) -> UploadGrowth {
+    match policy {
+        UploadGrowth::ExistingRequired => UploadGrowth::Speculative,
+        other => other,
+    }
+}
+
+pub(crate) fn begin_placed_upload_growth(bytes: u64, policy: UploadGrowth) -> Option<CommitGrowth<'static>> {
+    begin_upload_growth(bytes, optional_placed_growth_policy(policy))
+}
+
 /// Recovery has priority over fresh speculative backing even when the
 /// allocator is reached from a worker without title TLS. Recheck after
 /// sampling and reserving commit; a dropped permit spends no capacity.
@@ -563,6 +579,69 @@ mod tests {
         let accepted = with_growth_priority(UploadGrowth::Speculative, || paused.get(),
             || admission.begin_growth(MIB, UploadGrowth::Speculative, 3, || Some(2 * GIB))).unwrap();
         drop(accepted);
+        assert_eq!(admission.pending_growth.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn cpu_b201_optional_placed_growth_preserves_exact_required_fallback() {
+        use std::cell::Cell;
+        let admission = CommitAdmission::new();
+        let paused = Cell::new(false);
+        let original = UploadGrowth::ExistingRequired;
+        let placed = optional_placed_growth_policy(original);
+        let begin = |policy, bytes, tick, available| {
+            with_growth_priority(policy, || paused.get(), ||
+                admission.begin_growth(bytes, policy, tick, || Some(available)))
+        };
+        let block = 64 * MIB;
+        let exact = MIB;
+        let available = GIB + block;
+        // A mandatory recovery already holds a real reservation. The
+        // optional 64 MiB backing must not spend those same bytes.
+        let recovery = begin(UploadGrowth::BoundedRecovery, exact, 0, available).unwrap();
+        assert!(begin(placed, block, 0, available).is_none());
+        assert_eq!(admission.pending_growth.load(Ordering::Acquire), exact);
+        // The exact existing-required fallback retains its native decision.
+        let fallback = admission.begin_growth(exact, original, 0,
+            || panic!("required fallback still uses native decision")).unwrap();
+        assert_eq!(admission.pending_growth.load(Ordering::Acquire), 2 * exact);
+        drop(fallback);
+        drop(recovery);
+        assert_eq!(admission.pending_growth.load(Ordering::Acquire), 0);
+
+        // A mandatory lane may begin during sampling, so the optional
+        // placed permit must be dropped at the final priority recheck.
+        assert!(with_growth_priority(placed, || paused.get(), || {
+            admission.begin_growth(block, placed, 1, || {
+                paused.set(true);
+                Some(available)
+            })
+        }).is_none());
+        assert_eq!(admission.pending_growth.load(Ordering::Acquire), 0);
+        assert!(begin(placed, block, 1, available).is_none());
+        let mandatory = begin(UploadGrowth::BoundedRecovery, exact, 1, available).unwrap();
+        drop(mandatory);
+        paused.set(false);
+        // A concurrent native commitment mutation invalidates in-flight
+        // evidence. A later fresh sample may admit the optional heap.
+        assert!(admission.begin_growth(block, placed, 2, || {
+            admission.changed();
+            Some(available)
+        }).is_none());
+        assert!(begin(placed, block, 2, available - 1).is_none());
+        let accepted = begin(placed, block, 2, available).unwrap();
+        drop(accepted);
+        assert_eq!(admission.pending_growth.load(Ordering::Acquire), 0);
+        // Preserve explicit policies, especially the mandatory lane's
+        // bounded recovery semantics and independence from OOM cooldown.
+        admission.defer(3);
+        assert!(begin(placed, block, 3, available).is_none());
+        let bounded = optional_placed_growth_policy(UploadGrowth::BoundedRecovery);
+        assert!(begin(bounded, block + 1, 3, u64::MAX).is_none());
+        let recovery = begin(bounded, block, 3, available).unwrap();
+        drop(recovery);
+        let protected = optional_placed_growth_policy(UploadGrowth::ReserveProtected);
+        assert!(begin(protected, GIB, 3, u64::MAX).is_none());
         assert_eq!(admission.pending_growth.load(Ordering::Acquire), 0);
     }
 

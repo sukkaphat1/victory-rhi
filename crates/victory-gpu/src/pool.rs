@@ -1287,6 +1287,20 @@ fn cpu_b157_policy_refusal_does_not_poison_required_pool_growth() {
     assert!(native.take_fresh_with(65536, 65536, 501, 1,
         || panic!("real driver failure cooldown")).is_none());
     assert!(native.take_fresh_with(65536, 65536, 502, 1, || Growth::Made(2)).is_some());
+
+    // Production lock/reclaim path: the optional native growth policy
+    // can refuse a new heap without poisoning a later allocation.
+    let pool = Mutex::new(Pool::<u8>::new(0));
+    let len = 65536;
+    assert!(take_fresh_from(&pool, len, len, NATIVE_BUFFER_BLOCKS,
+        || (1, 0), true, || Growth::Deferred).is_none());
+    assert_eq!(pool.lock().unwrap().retry_growth_at, 0);
+    let (first, _, _) = take_fresh_from(&pool, len, len, NATIVE_BUFFER_BLOCKS,
+        || (2, 0), true, || Growth::Made(1)).unwrap();
+    let (second, owner, again) = take_fresh_from(&pool, len, len, NATIVE_BUFFER_BLOCKS,
+        || (3, 0), true, || panic!("existing tail needs no growth admission")).unwrap();
+    assert_eq!((second.block, second.start, owner, again), (first.block, len, 1, false));
+    assert_eq!(pool.lock().unwrap().retry_growth_at, 0);
 }
 
 #[test]
@@ -2228,7 +2242,10 @@ fn native_placed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, kind: Native
         // 64 MiB block, even when the requested resource is small.
         let _growth = match kind {
             NativeKind::Local => None,
-            _ => match crate::residency::begin_upload_growth(BLOCK, policy) {
+            // This optional placed alternative can fall back to the
+            // caller's exact committed resource. Do not spend required
+            // allocation priority on a fresh, full-sized pool heap.
+            _ => match crate::residency::begin_placed_upload_growth(BLOCK, policy) {
                 Some(growth) => Some(growth),
                 None => return Growth::Deferred,
             },

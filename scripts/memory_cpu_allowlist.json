@@ -257,6 +257,7 @@
                       "residency::tests::cpu_b153_growth_refusal_preserves_required_policy_and_releases_charge",
                       "residency::tests::cpu_b156_private_mirror_growth_coordinates_native_page_and_upload_commit",
                       "residency::tests::cpu_b157_worker_upload_growth_obeys_recovery_priority_at_native_boundary",
+                      "residency::tests::cpu_b201_optional_placed_growth_preserves_exact_required_fallback",
                       "watch::tests::cpu_b154_native_free_invalidates_exact_unguarded_readbacks_before_mutation",
                       "watch::tests::cpu_b155_private_change_history_refuses_gaps_overlap_and_overflow",
                       "watch::tests::cpu_b167_private_retirement_positive_proof_requires_exact_coverage",
