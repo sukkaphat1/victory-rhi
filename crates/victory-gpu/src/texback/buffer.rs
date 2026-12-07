@@ -187,6 +187,9 @@ impl BufferDestination {
             Destination::Exact(target) => target.publish(source, crate::watch::kernel_writing),
             Destination::Legacy { at, rows } => {
                 if source.len() < rows.source_extent { return false; }
+                // Keep the compatibility address semantics, but make
+                // these actual writes visible to sparse source receipts.
+                let _producer = crate::inplace::begin_virtual_write(*at, rows.extent);
                 // SAFETY: unchanged compatibility contract: the title
                 // owns a writable buffer through execution and the original
                 // recorder checked its full pitched extent. No lease or
@@ -327,6 +330,10 @@ fn cpu_b185_buffer_readback_compatibility_is_selected_before_proof() {
     expected[16..20].fill(0x42);
     expected[24..28].fill(0x43);
     assert_eq!(actual, &expected);
+    let before = crate::inplace::physical_source_read_receipt(at+16, 12).unwrap();
+    let legacy = BufferDestination::select(resource, 16, shape, false).unwrap();
+    assert!(legacy.publish(&source));
+    assert!(!before.current());
     let exact = BufferDestination::select(resource, 16, shape, true).unwrap();
     assert!(exact.exact());
     super::replaced(at);
