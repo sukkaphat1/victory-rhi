@@ -2877,10 +2877,6 @@ fn private_protection(at: usize, len: usize, readonly: bool) -> bool {
 /// the compatibility path, no materialization or user fault is allowed
 /// under the mapping lease. Every MEM_MAPPED byte must have registered
 /// physical provenance; private bytes must not be logical section views.
-fn committed_capture(at: usize, len: usize) -> bool {
-    committed_capture_protection(at, len, false)
-}
-
 fn committed_capture_protection(at: usize, len: usize, readonly: bool) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_PRIVATE, MEM_MAPPED, MEMORY_BASIC_INFORMATION,
