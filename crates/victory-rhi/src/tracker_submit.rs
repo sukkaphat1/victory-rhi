@@ -220,7 +220,7 @@ fn enqueue(host: &mut impl Queue, base: usize, args: Submission) -> bool {
 // The native submit mutex is the counter at +8, not the recursive
 // scheduler/ring mutex. Claim only its uncontended zero state. The
 // original unlock services any waiter that arrives after this CAS.
-trait PressureQueue: PacketOwnership {
+trait PressureQueue: consumer::PendingFifo {
     fn try_lock(&mut self) -> bool;
     fn unlock(&mut self);
     fn free(&self) -> u64;
@@ -252,9 +252,9 @@ fn pressure_drain(host: &mut impl PressureQueue, base: usize, ring: CloseRing) -
     // Restrict the early handoff to ordinary closed command-list
     // packets. Special operations and failed-Close conversion keep
     // their exact original drain boundaries.
-    if !consumer::pressure_packets(host,args) { return false; }
+    let Some(keys)=consumer::pressure_packets(host,args) else {return false;};
     if !host.try_lock() { return false; }
-    let submitted = pressure_drain_locked(host, base, ring, args, next);
+    let submitted = pressure_drain_locked(host, base, ring, args, next,&keys);
     host.unlock();
     // Match the native enqueue's ownership handoff. The record and
     // producer serial are committed before releasing the mutex, then
@@ -272,15 +272,20 @@ fn next_submit_index(index: u32) -> Option<u32> {
     }
 }
 
-fn pressure_queue_tail(head: u32, tail: u32, count: u32) -> Option<u32> {
+fn fifo_next_tail(head: u32, tail: u32, count: u32) -> Option<u32> {
     let first = next_submit_index(head)?;
     let next = next_submit_index(tail)?;
-    (count < SLOTS && (first + count) % SLOTS == next
+    (count <= SLOTS && (first + count) % SLOTS == next
         && if count == 0 { head == tail } else { tail != u32::MAX }).then_some(next)
 }
 
+fn pressure_queue_tail(head: u32, tail: u32, count: u32) -> Option<u32> {
+    if count==SLOTS {return None;}
+    fifo_next_tail(head,tail,count)
+}
+
 fn pressure_drain_locked(host: &mut impl PressureQueue, base: usize,
-    ring: CloseRing, args: Submission, next: u32) -> bool {
+    ring: CloseRing, args: Submission, next: u32,keys:&consumer::ReturnKeys) -> bool {
     let count = host.dword(base + COUNT);
     let head = host.dword(base + HEAD);
     let Some(tail) = pressure_queue_tail(head, host.dword(base + TAIL), count) else { return false; };
@@ -297,10 +302,7 @@ fn pressure_drain_locked(host: &mut impl PressureQueue, base: usize,
     // consumer also withdraws its admission before popping termination
     // under this mutex. Check the actual FIFO, including wrapped slots.
     let first = next_submit_index(head).expect("validated head");
-    for i in 0..count {
-        let slot = (first + i) % SLOTS;
-        if host.word(base + SUBMIT + 0x10 + slot as usize * 0x48) == 0 { return false; }
-    }
+    if !consumer::pressure_pending_disjoint(host,base,args,keys,first,count) {return false;}
     // A competing producer can take the observed free credit without
     // the mutex. The one-shot CAS is the admission boundary; on a loss
     // no packet/serial or queue metadata has changed.
@@ -761,6 +763,20 @@ mod tests {
             (table!=0).then(||self.word(table) as usize).filter(|&f|f!=0)
         }
     }
+    impl consumer::PendingFifo for Fake {
+        fn close_ring(&self,kind:u8)->Option<CloseRing>{
+            close_ring_identity(0,kind,true,|a|Some(self.word(a) as usize),|a|Some(self.byte(a)))
+        }
+        fn direct(&self)->consumer::Direct {consumer::Direct::default()}
+        fn slot(&self,index:u32)->Submission {
+            assert!(self.locked);
+            let at=SUBMIT+0x10+index as usize*0x48;
+            Submission::new(self.word(at) as usize,self.dword(at+8),
+                self.word(at+0x10) as usize,self.dword(at+0x18),self.dword(at+0x1c),
+                self.dword(at+0x20),self.word(at+0x28) as usize,self.word(at+0x30) as usize,
+                self.word(at+0x38) as usize,self.word(at+0x40))
+        }
+    }
     impl PressureQueue for Fake {
         fn try_lock(&mut self)->bool {
             if self.locked { return false; }
@@ -816,7 +832,25 @@ mod tests {
         f.put_dword(CLOSE+0x5038,254);
         f.put_dword(CLOSE+0x503c,1);
         f.put_dword(HEAD,94);f.put_dword(TAIL,95);f.put_dword(COUNT,1);
-        f.put_word(SUBMIT+0x10+95*0x48,9);
+        f.put_word(CLOSE_TABLE,CLOSE as u64);
+        f.put_word(CLOSE,9);
+        f.put_word(CLOSE+0x10,15);
+        let queued=SUBMIT+0x10+95*0x48;
+        f.put_word(queued,9);
+        f.put_word(queued+0x10,(CLOSE+0x38) as u64);
+        f.put_dword(queued+0x18,256);
+        f.put_dword(queued+0x1c,253);
+        f.put_dword(queued+0x20,1);
+        f.put_word(queued+0x28,(CLOSE+0x5040) as u64);
+        f.put_word(queued+0x30,15);
+        f.put_word(queued+0x38,(CLOSE+0x28) as u64);
+        f.put_word(queued+0x40,MASK-1);
+        let prior=CLOSE+0x38+253*0x50;
+        f.put_word(prior+8,0x100300);
+        f.put_word(prior+0x10,0x200300);
+        f.put_word(prior+0x18,0x300000); // same cache owner, distinct return
+        f.put_word(prior+0x20,MASK-1);
+        f.put_word(0x200300,0x100300);
         f.pressure_free.store(95*CREDIT+0x17f,SeqCst);
         f.pressure_ready.store(CREDIT+0x27f,SeqCst);
         for (i,slot) in [254,255,0].into_iter().enumerate() {
@@ -889,7 +923,7 @@ mod tests {
     }
     #[test]
     fn b178_pressure_drain_refuses_held_credit_callback_and_packet_hazards() {
-        for hazard in 0..18 {
+        for hazard in 0..23 {
             let (mut f,ring)=pressure_fixture();
             match hazard {
                 0=>f.locked=true,
@@ -913,7 +947,12 @@ mod tests {
                     f.put_word(p+0x10,0x200000); // duplicate live return
                 },
                 16=>f.put_word(0x400000,0), // missing actual callback
-                _=>f.put_word(0x300000,0), // missing owner table
+                17=>f.put_word(0x300000,0), // missing owner table
+                18=>f.put_dword(SUBMIT+0x10+95*0x48+0x1c,0), // overlaps wrapped candidate
+                19=>f.put_word(CLOSE+0x38+253*0x50+8,0x100000), // same list, other entry
+                20=>f.put_word(CLOSE+0x38+253*0x50+0x10,0x200200), // same entry, other list
+                21=>f.put_word(SUBMIT+0x10+95*0x48+0x10,0xdead000), // unknown producer
+                _=>f.put_byte(CLOSE+0x38+253*0x50,4), // unsupported pending packet
             }
             let before=f.bytes.clone();
             let ready=f.ready();let free=f.free();

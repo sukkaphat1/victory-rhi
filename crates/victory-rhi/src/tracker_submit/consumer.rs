@@ -103,15 +103,17 @@ impl Submission {
     }
 }
 
-trait Receiver: PacketOwnership {
+pub(super) trait PendingFifo: PacketOwnership {
     fn close_ring(&self, kind:u8) -> Option<CloseRing>;
     fn direct(&self) -> Direct;
+    fn slot(&self, index: u32) -> Submission;
+}
+trait Receiver: PendingFifo {
     fn claim_ready(&mut self);
     fn lock(&mut self);
     fn unlock(&mut self);
     fn pressure_active(&self) -> bool;
     fn stop_pressure(&mut self);
-    fn slot(&self, index: u32) -> Submission;
     fn credit(&mut self, address: usize, count: u32);
     fn execute(&mut self, queue: usize, lists: &[usize]);
     fn retire(&mut self, callback: usize, owner: usize, argument: usize);
@@ -183,26 +185,115 @@ fn return_conflict(occurrence: Occurrence, prior: (usize,usize)) -> bool {
     prior.0 == occurrence.list || prior.1 == occurrence.argument
 }
 
+// Only physical bytes and exact cache return identities are compared.
+// Sharing a queue, fence, owner object or serial is legal: those
+// objects and values do not identify an individual return obligation.
+pub(super) struct ReturnKeys {
+    lists: [usize; MAX_LISTS],
+    entries: [usize; MAX_LISTS],
+    len: usize,
+}
+impl ReturnKeys {
+    fn new() -> Self { Self {lists:[0;MAX_LISTS],entries:[0;MAX_LISTS],len:0} }
+    fn push(&mut self, occurrence: Occurrence) {
+        if occurrence.kind <= 1 && occurrence.list != 0 {
+            self.lists[self.len]=occurrence.list;
+            self.entries[self.len]=occurrence.argument;
+            self.len+=1;
+        }
+    }
+    fn sort(&mut self) {
+        self.lists[..self.len].sort_unstable();
+        self.entries[..self.len].sort_unstable();
+    }
+    fn conflicts(&self,list:usize,entry:usize)->bool {
+        self.lists[..self.len].binary_search(&list).is_ok()
+            || self.entries[..self.len].binary_search(&entry).is_ok()
+    }
+}
+
+// A wrapped range consists of at most two physical half-open spans.
+// Compare bytes, not ring class or just the logical slot indices.
+fn spans(args:Submission)->Option<[(usize,usize);2]> {
+    if args.queue==0 { return Some([(0,0);2]); }
+    let first=args.packet(0)?;
+    let first_count=args.count.min(args.capacity-args.first);
+    let end=first.checked_add((first_count as usize).checked_mul(PACKET_BYTES)?)?;
+    let rest=args.count-first_count;
+    let wrap_end=args.packets.checked_add((rest as usize).checked_mul(PACKET_BYTES)?)?;
+    Some([(first,end),(args.packets,wrap_end)])
+}
+
+/// The submit mutex protects the actual pending FIFO slots; their
+/// close-ring range credits have not yet been returned by the single
+/// consumer. Inspect only known producer layouts, never dereference
+/// future cache-entry/owner pointers. The active popped record is NOT
+/// represented by these slots and is not claimed by this proof.
+fn pending_disjoint(host:&impl PendingFifo, base:usize, args:Submission,
+    keys:&ReturnKeys, first:u32, count:u32, allow_stop:bool)->bool {
+    if first>=SLOTS || count>SLOTS { return false; }
+    let Some(owned)=spans(args) else { return false; };
+    for i in 0..count {
+        let pending=host.slot((first+i)%SLOTS);
+        let direct=if pending.queue==0 || pending.capacity==1 {host.direct()} else {Direct::default()};
+        if !pending.consumer_supported(base,host.close_ring(pending.kind),direct) { return false; }
+        if pending.queue==0 {
+            // The optional producer must never append behind shutdown.
+            if !allow_stop { return false; }
+            continue;
+        }
+        let Some(other)=spans(pending) else { return false; };
+        if owned.iter().any(|&(a,b)|a<b && other.iter().any(|&(c,d)|c<d && a<d && c<b)) {
+            return false;
+        }
+        // Direct frame/present packets have no cache-return fields.
+        // Do not interpret their resource or control payload as one.
+        if pending.capacity!=256 || keys.len==0 { continue; }
+        for n in 0..pending.count {
+            let Some(at)=pending.packet(n) else { return false; };
+            let kind=host.byte(at);
+            match kind {
+                0|1=>{
+                    let list=host.word(at+8) as usize;
+                    let entry=host.word(at+0x10) as usize;
+                    if kind==1 && list==0 { continue; }
+                    if list==0 || entry==0 || keys.conflicts(list,entry) { return false; }
+                },
+                2|3=>{},
+                _=>return false,
+            }
+        }
+    }
+    true
+}
+
 /// The early pressure producer must transfer a range the actual
 /// consumer can own. Do not publish a nonzero but rebound cache entry
 /// or a repeated return argument, then discover it on the submit thread.
 /// The caller still exclusively owns the close-ring writer; this proof
 /// is not a new lifetime or credit acquisition mechanism.
-pub(super) fn pressure_packets(host: &impl PacketOwnership, args: Submission) -> bool {
+pub(super) fn pressure_packets(host: &impl PacketOwnership, args: Submission) -> Option<ReturnKeys> {
     // The pressure caller may own the outer graphics lock. Do not
     // introduce a heap allocation or a second lock into that graph.
-    if args.count as usize > MAX_LISTS { return false; }
-    let mut returns = [(0usize,0usize); MAX_LISTS];
+    if args.count as usize > MAX_LISTS { return None; }
+    let mut keys=ReturnKeys::new();
     for i in 0..args.count {
-        let Some(at) = args.packet(i) else { return false; };
-        let Some(occurrence) = Occurrence::read(host, at) else { return false; };
-        if !ordinary(occurrence,args) || host.byte(at+1)&1 != 0
-            || returns[..i as usize].iter().any(|&prior| return_conflict(occurrence,prior)) {
-            return false;
-        }
-        returns[i as usize]=(occurrence.list,occurrence.argument);
+        let at=args.packet(i)?;
+        let occurrence=Occurrence::read(host,at)?;
+        if !ordinary(occurrence,args) || host.byte(at+1)&1!=0 { return None; }
+        keys.push(occurrence);
     }
-    true
+    keys.sort();
+    if keys.lists[..keys.len].windows(2).any(|w|w[0]==w[1])
+        || keys.entries[..keys.len].windows(2).any(|w|w[0]==w[1]) {return None;}
+    Some(keys)
+}
+
+/// Compare the exclusively writer-owned candidate under the FIFO
+/// mutex before the producer takes FREE or advances serial.
+pub(super) fn pressure_pending_disjoint(host:&impl PendingFifo, base:usize,
+    args:Submission, keys:&ReturnKeys,first:u32,count:u32)->bool {
+    pending_disjoint(host,base,args,keys,first,count,false)
 }
 
 struct Admitted {
@@ -278,15 +369,16 @@ fn receive(host: &mut impl Receiver, base: usize) -> Receive {
     host.lock();
     let count=host.dword(base+COUNT);
     let head=host.dword(base+HEAD);
-    let next=if head==SLOTS-1 || head==u32::MAX { 0 } else { head.wrapping_add(1) };
+    let next=next_submit_index(head);
     // Only the single consumer changes head. The ready credit protects
     // this record until the matching free credit is published.
-    if count==0 || count>SLOTS || next>=SLOTS {
+    if count==0 || fifo_next_tail(head,host.dword(base+TAIL),count).is_none() || next.is_none() {
         host.unlock();
         // The acquired ready credit has no record to name. Do not send a
         // fabricated credit into the unchecked original dequeue either.
         return Receive::Invalid;
     }
+    let next=next.expect("validated head");
     let args=host.slot(next);
     // The ready credit and unadvanced head protect the slot, and the
     // separate range credits protect its packet bytes. The single consumer
@@ -296,17 +388,25 @@ fn receive(host: &mut impl Receiver, base: usize) -> Receive {
         // Serialize the ownership withdrawal with optional early
         // publishers. The checked consumer owns no packet callback
         // or outer graphics lock at this record boundary.
-        if host.pressure_active() {
-            host.lock();
-            host.stop_pressure();
+        host.lock();
+        let count=host.dword(base+COUNT);
+        if count==0 || host.dword(base+HEAD)!=head
+            || fifo_next_tail(head,host.dword(base+TAIL),count).is_none() || host.slot(next)!=args {
             host.unlock();
+            return Receive::Invalid;
         }
+        if host.pressure_active() { host.stop_pressure(); }
+        host.unlock();
         host.credit(base+READY,1);
         return Receive::Original;
     };
+    let mut keys=ReturnKeys::new();
+    for &occurrence in &admitted.occurrences { keys.push(occurrence); }
+    keys.sort();
     host.lock();
     let count=host.dword(base+COUNT);
-    if count==0 || count>SLOTS || host.dword(base+HEAD)!=head || host.slot(next)!=args {
+    if count==0 || host.dword(base+HEAD)!=head
+        || fifo_next_tail(head,host.dword(base+TAIL),count).is_none() || host.slot(next)!=args {
         host.unlock();
         return Receive::Invalid;
     }
@@ -320,6 +420,15 @@ fn receive(host: &mut impl Receiver, base: usize) -> Receive {
         // contradiction, not evidence of a new valid native owner.
         host.unlock();
         return Receive::Invalid;
+    }
+    // Recheck the entire still-queued suffix, including records which
+    // arrived while admission ran outside the mutex. A collision or
+    // unknown producer is unsupported before any dequeue/packet action.
+    if args.queue!=0 && !pending_disjoint(host,base,args,&keys,(next+1)%SLOTS,count-1,true) {
+        if host.pressure_active() {host.stop_pressure();}
+        host.unlock();
+        host.credit(base+READY,1);
+        return Receive::Original;
     }
     // Withdraw optional producer admission while the same FIFO mutex
     // still protects the termination record and its unadvanced head.
@@ -518,15 +627,17 @@ fn fatal(message:&str)->! {
     eprintln!("VIctory: submit consumer: {message}");
     std::process::abort();
 }
-impl Receiver for Live {
+impl PendingFifo for Live {
     fn close_ring(&self,kind:u8)->Option<CloseRing>{live_close_ring(self.0,kind)}
     fn direct(&self)->Direct {live_direct(self.0)}
+    fn slot(&self,index:u32)->Submission { self.get(self.0+SUBMIT+0x10+index as usize*0x48) }
+}
+impl Receiver for Live {
     fn claim_ready(&mut self) { self.claim_credit(READY); }
     fn lock(&mut self) { Queue::lock(self); }
     fn unlock(&mut self) { Queue::unlock(self); }
     fn pressure_active(&self) -> bool { pressure_live() }
     fn stop_pressure(&mut self) { stop_pressure(); }
-    fn slot(&self,index:u32)->Submission { self.get(self.0+SUBMIT+0x10+index as usize*0x48) }
     fn credit(&mut self,address:usize,count:u32) { self.return_credits(address,count); }
     fn execute(&mut self,queue:usize,lists:&[usize]) {
         let f:extern "win64" fn(usize,u32,*const usize,u64,u32)=
@@ -618,11 +729,12 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     struct Fake { mem:BTreeMap<usize,u8>, record:Submission, events:Vec<(String,u64)>, locked:bool,
-        retire_mutation:Option<(usize,u8)>, relock_mutation:Option<(usize,u64)> }
+        retire_mutation:Option<(usize,u8)>, relock_mutation:Option<(usize,u64)>,
+        pending:BTreeMap<u32,Submission>, relock_append:Option<(u32,Submission)> }
     impl Fake {
         fn new(record:Submission)->Self {
             let mut f=Self {mem:BTreeMap::new(),record,events:Vec::new(),locked:false,retire_mutation:None,
-                relock_mutation:None};
+                relock_mutation:None,pending:BTreeMap::new(),relock_append:None};
             if record.capacity==256 {
                 let at=record.packets-0x38;
                 f.put_word(CLOSE_TABLE+usize::from(record.kind)*8,at as u64);
@@ -639,6 +751,11 @@ mod tests {
             f
         }
         fn event(&mut self,name:&str,v:u64) {self.events.push((name.into(),v));}
+        fn fifo(&mut self,head:u32,count:u32) {
+            self.put_dword(HEAD,head);
+            self.put_dword(COUNT,count);
+            self.put_dword(TAIL,if count==0 {head} else {(next_submit_index(head).unwrap()+count-1)%SLOTS});
+        }
         fn packet(&mut self,i:u32,kind:u8,stamp:u8) {
             let p=self.record.packet(i).unwrap();
             self.put_byte(p,kind);self.put_byte(p+0x28,stamp);
@@ -662,23 +779,33 @@ mod tests {
         fn entry_list(&self, entry: usize) -> Option<usize> { Some(self.word(entry) as usize) }
         fn cache_return(&self, owner: usize) -> Option<usize> { Some(0x300000 + owner) }
     }
-    impl Receiver for Fake {
+    impl PendingFifo for Fake {
         fn close_ring(&self,kind:u8)->Option<CloseRing>{
             close_ring_identity(0,kind,true,|a|Some(self.word(a) as usize),|a|Some(self.byte(a)))
         }
         fn direct(&self)->Direct {Direct {checked:true,queue:self.word(FRAME_QUEUE) as usize}}
+        fn slot(&self,index:u32)->Submission{
+            assert!(self.locked);
+            *self.pending.get(&index).unwrap_or(&self.record)
+        }
+    }
+    impl Receiver for Fake {
         fn claim_ready(&mut self){self.event("claim",1);}
         fn lock(&mut self){
             assert!(!self.locked);
             if self.events.iter().any(|(name,_)|name=="unlock") {
                 if let Some((at,value))=self.relock_mutation.take() {self.put_word(at,value);}
+                if let Some((index,args))=self.relock_append.take() {
+                    self.pending.insert(index,args);
+                    self.put_dword(COUNT,self.dword(COUNT)+1);
+                    self.put_dword(TAIL,index);
+                }
             }
             self.locked=true;self.event("lock",0);
         }
         fn unlock(&mut self){assert!(self.locked);self.locked=false;self.event("unlock",0);}
         fn pressure_active(&self)->bool{true}
         fn stop_pressure(&mut self){self.event("pressure_stop",u64::from(self.locked));}
-        fn slot(&self,_:u32)->Submission{assert!(self.locked);self.record}
         fn credit(&mut self,a:usize,n:u32){assert!(!self.locked);self.event(&format!("credit:{a}"),n as u64);}
         fn execute(&mut self,_:usize,lists:&[usize]){assert!(!self.locked);for &l in lists {self.event("execute",l as u64);}}
         fn retire(&mut self,callback:usize,owner:usize,_:usize){
@@ -697,7 +824,7 @@ mod tests {
     fn consumer_wrap_retirement_and_distinct_credits() {
         let mut f=Fake::new(record(5));
         for (i,kind,stamp) in [(0,0,0),(1,0,1),(2,1,0),(3,3,0),(4,0,0)] {f.packet(i,kind,stamp);}
-        f.put_dword(HEAD,95);f.put_dword(COUNT,1);
+        f.fifo(95,1);
         let Receive::Record(admitted)=receive(&mut f,0) else {panic!("not admitted")};
         assert_eq!(f.dword(HEAD),0);assert_eq!(f.dword(COUNT),0);
         consume_admitted(&mut f,admitted).unwrap();
@@ -714,7 +841,7 @@ mod tests {
     fn consumer_handoff_restores_ready_without_popping_or_replaying() {
         let mut f=Fake::new(record(2));
         f.packet(0,0,0);f.packet(1,1,1);
-        f.put_dword(HEAD,3);f.put_dword(COUNT,5);
+        f.fifo(3,5);
         assert!(matches!(receive(&mut f,0),Receive::Original));
         assert_eq!(f.dword(HEAD),3);assert_eq!(f.dword(COUNT),5);
         assert_eq!(f.events,vec![("claim".into(),1),("lock".into(),0),("unlock".into(),0),
@@ -728,16 +855,67 @@ mod tests {
         // class binding or cache entry changes during unlocked admission.
         // A broken lifetime is not an unsupported initial record:
         // neither dequeue nor original replay is valid.
-        for hazard in [SECONDARY, SECONDARY+0x10, 0x200000] {
+        for hazard in [SECONDARY, SECONDARY+0x10, 0x200000, TAIL] {
             let mut f=Fake::new(record(1));
             f.packet(0,0,0);
-            f.put_dword(HEAD,3);f.put_dword(COUNT,1);
-            f.relock_mutation=Some((hazard,99));
+            f.fifo(3,1);
+            // The adjacent dword after TAIL is HEAD; preserve it in
+            // this fixture so only tail geometry becomes inconsistent.
+            f.relock_mutation=Some((hazard,if hazard==TAIL {(3u64<<32)|99} else {99}));
             assert!(matches!(receive(&mut f,0),Receive::Invalid));
             assert_eq!((f.dword(HEAD),f.dword(COUNT)),(3,1));
             assert_eq!(f.events.last(),Some(&("unlock".into(),0)));
             assert!(!f.events.iter().any(|(name,_)|name=="execute" || name=="retire"
                 || name==&format!("credit:{FREE}") || name==&format!("credit:{READY}")));
+        }
+
+        // The selected record is still at slot 95. Its pending suffix
+        // wraps to slot zero and may arrive during unlocked admission.
+        // Equal queue/fence/owner/serial alone is not a return collision.
+        for hazard in 0..9 {
+            let selected=record(2);
+            let mut f=Fake::new(selected);
+            f.packet(0,0,0); f.packet(1,0,0);
+            f.fifo(94,1);
+            let mut later=Submission {first:0,count:1,..selected};
+            let p=later.packet(0).unwrap();
+            f.put_byte(p,0);f.put_word(p+8,100);f.put_word(p+0x10,0x400000);
+            f.put_word(p+0x18,20);f.put_word(p+0x20,(2u64<<56)|17);
+            f.put_word(0x400000,100);
+            match hazard {
+                0=>{}, // distinct physical packet and exact return
+                1=>later.first=255, // selected range overlaps
+                2=>f.put_word(p+8,10), // same list under another cache entry
+                3=>f.put_word(p+0x10,0x200020), // same entry under another list
+                4=>later.packets=0xdead000, // unproved producer
+                5=>f.put_byte(p,4), // unknown pending packet kind
+                6=>{ // distinct ring class, same cache entry
+                    let ring=SECONDARY+0x10000;
+                    f.put_word(CLOSE_TABLE+24,ring as u64);
+                    f.put_word(ring,9);f.put_byte(ring+8,3);f.put_word(ring+0x10,15);
+                    later=Submission::new(9,3,ring+0x38,256,0,1,ring+0x5040,15,ring+0x28,17);
+                    let at=later.packet(0).unwrap();
+                    f.put_word(at+8,100);f.put_word(at+0x10,0x200020);f.put_word(at+0x18,99);
+                },
+                7=>f.put_word(p+8,0), // unowned ordinary pending packet
+                _=>{ // termination is allowed after the selected record
+                    later=Submission::new(0,255,0,0,0,1,0,0,0,u64::MAX);
+                }
+            }
+            f.relock_append=Some((0,later));
+            let result=receive(&mut f,0);
+            if hazard==0 || hazard==8 {
+                assert!(matches!(result,Receive::Record(_)));
+                assert_eq!((f.dword(HEAD),f.dword(COUNT)),(95,1));
+                assert_eq!(f.events.last(),Some(&(format!("credit:{FREE}"),1)));
+            } else {
+                assert!(matches!(result,Receive::Original),"hazard {hazard}");
+                assert_eq!((f.dword(HEAD),f.dword(COUNT)),(94,2));
+                assert_eq!(&f.events[f.events.len()-3..],&[
+                    ("pressure_stop".into(),1),("unlock".into(),0),(format!("credit:{READY}"),1)]);
+                assert!(!f.events.iter().any(|(name,_)|name=="execute" || name=="retire"
+                    || name==&format!("credit:{FREE}")));
+            }
         }
     }
     #[test]
@@ -750,7 +928,7 @@ mod tests {
         let mut f=Fake::new(frame);f.packet(0,3,0);
         assert!(supported_packets(&f,frame,0));
         let stop=Submission::new(0,255,0,0,0,1,0,0,0,u64::MAX);
-        f.record=stop;f.put_dword(HEAD,7);f.put_dword(COUNT,1);
+        f.record=stop;f.fifo(7,1);
         assert!(matches!(receive(&mut f,0),Receive::Record(s) if s.args.queue==0));
         assert_eq!(&f.events[f.events.len()-3..],&[("pressure_stop".into(),1),("unlock".into(),0),(format!("credit:{FREE}"),1)]);
         assert_eq!(f.events.last(),Some(&(format!("credit:{FREE}"),1)));
@@ -784,7 +962,7 @@ mod tests {
         assert!(supported_packets(&f,f.record,0));
         for (address,value) in [(SECONDARY,99),(SECONDARY+0x10,88),(CLOSE_TABLE+16,CLOSE as u64)] {
             let old=f.word(address);f.put_word(address,value);
-            f.put_dword(HEAD,3);f.put_dword(COUNT,1);
+            f.fifo(3,1);
             assert!(matches!(receive(&mut f,0),Receive::Original));
             assert_eq!(f.dword(HEAD),3);assert_eq!(f.dword(COUNT),1);
             f.put_word(address,old);
@@ -848,7 +1026,7 @@ mod tests {
         for (at,bad) in cases {
             let original=f.word(at);
             f.put_word(at,bad);
-            f.put_dword(HEAD,8); f.put_dword(COUNT,1);
+            f.fifo(8,1);
             f.events.clear();
             assert!(matches!(receive(&mut f,0),Receive::Original));
             assert_eq!((f.dword(HEAD),f.dword(COUNT)),(8,1));
@@ -869,7 +1047,7 @@ mod tests {
             let mut f=Fake::new(record(2));
             f.packet(0,0,0); f.packet(1,0,1);
             let second=f.record.packet(1).unwrap();
-            f.put_dword(HEAD,95);f.put_dword(COUNT,1);
+            f.fifo(95,1);
             let Receive::Record(admitted)=receive(&mut f,0) else {panic!("not admitted")};
             f.retire_mutation=Some((second+field,f.byte(second+field)^1));
             assert!(consume_admitted(&mut f,admitted).is_err());
@@ -888,7 +1066,7 @@ mod tests {
         f.packet(0,0,0);f.packet(1,0,0);
         let second=f.record.packet(1).unwrap();
         let entry=f.word(second+0x10) as usize;
-        f.put_dword(HEAD,95);f.put_dword(COUNT,1);
+        f.fifo(95,1);
         let Receive::Record(admitted)=receive(&mut f,0) else {panic!("not admitted")};
         f.retire_mutation=Some((entry,99));
         assert!(consume_admitted(&mut f,admitted).is_err());
