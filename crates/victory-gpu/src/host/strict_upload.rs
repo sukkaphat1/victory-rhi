@@ -25,6 +25,7 @@ impl HostList {
         required: bool, settled: Option<&SettledPrivateSubmission<'_>>)
         -> Option<(StrictCopySource, *mut u8)> {
         if size == 0 || size == u64::MAX || (bounded && size > 64 << 20) { return None; }
+        if required { crate::texture::ahead::collect_reserved_direct_sources(); }
         let stage = card_steps::stage();
         let ring_source = |lease: super::UploadReservation| {
             let (buffer, base, data) = lease.region();

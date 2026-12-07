@@ -2613,6 +2613,13 @@ impl PreludeUpload {
             coverage.digest, fence, after, copy_completion) {
             crate::host::fail(format_args!("reserved upload cannot publish its exact initialized coverage"));
         }
+        if self.reserved_transfer.is_none() {
+            // Only the fresh DIRECT prelude read this frozen source.
+            // The accepted queue receipt can retire its payload while
+            // the main recording retains the empty source slot.
+            ahead::register_reserved_direct_source(
+                self.reserved_source.as_ref().expect("published reserved source"), fence, after);
+        }
         RESERVED_SUBMITTED_UPLOAD_BYTES.fetch_add(self.staging.bytes, std::sync::atomic::Ordering::Relaxed);
         self.staging.full_upload_traffic().publish(&RESERVED_LOGICAL_UPLOAD);
         // Remake views only after the upload's real submission has
