@@ -755,6 +755,11 @@ impl<B: Clone> Pool<B> {
             let (_, _, piece) = self.resting.remove(index).expect("examined return");
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
+                // Recovery detaches at most one owner. If this scan
+                // matures several whole blocks, the ordinary completion
+                // sweep must still see the remainder even with no
+                // resting entries left to trigger it.
+                self.trim_pending |= block.free.whole(BLOCK);
             }
         }
         self.recovery_cursor = if index < self.resting.len() { index } else { 0 };
@@ -1722,6 +1727,53 @@ fn cpu_b120_emergency_trim_resumes_past_a_long_unlanded_prefix() {
     assert_eq!(pool.resting.len(), 256);
     assert_eq!(pool.take_idle_for_recovery(REST, 9), Some(1));
     assert!(pool.resting.is_empty());
+}
+
+#[test]
+fn cpu_b207_native_recovery_preserves_completed_sweep() {
+    use std::sync::Arc;
+    static UNLINKED: AtomicUsize = AtomicUsize::new(0);
+    struct Owner(u8, Box<dyn Fn()>);
+    impl Drop for Owner {
+        fn drop(&mut self) { (self.1)(); }
+    }
+    let pool = Arc::new(Mutex::new(Pool::<Arc<Owner>>::new_native(&UNLINKED)));
+    let released = Arc::new(AtomicUsize::new(0));
+    {
+        let mut p = pool.lock().unwrap();
+        for id in 1..=2u8 {
+            let weak = Arc::downgrade(&pool);
+            let count = released.clone();
+            let i = p.add(Arc::new(Owner(id, Box::new(move || {
+                let Some(pool) = weak.upgrade() else { return; };
+                let p = pool.try_lock().expect("native retirement must run unlocked");
+                assert!(!p.blocks.iter().flatten().any(|b| b.memory.0 == id));
+                assert_eq!(UNLINKED.load(Ordering::Acquire), 1);
+                assert_eq!(p.charged_blocks(), 3 - usize::from(id));
+                assert_eq!(count.fetch_or(1 << id, Ordering::Relaxed) & (1 << id), 0);
+            }))), 0);
+            let b = p.blocks[i].as_mut().unwrap();
+            assert_eq!(b.free.take(BLOCK / 2, 512), Some(0));
+            b.used_to = BLOCK / 2;
+            p.give_after(Piece { block: i, start: 0, len: BLOCK / 2 }, 0, 7);
+        }
+    }
+    assert_eq!(try_retire_idle_backing(&pool, REST, 6), 0);
+    assert_eq!(released.load(Ordering::Relaxed), 0);
+    assert_eq!(try_retire_idle_backing(&pool, REST, 7), BLOCK);
+    assert_eq!(released.load(Ordering::Relaxed), 2);
+    {
+        let p = pool.lock().unwrap();
+        assert!(p.resting.is_empty());
+        assert_eq!(p.charged_blocks(), 1);
+        assert!(p.trim_pending);
+    }
+    // No budget tick or additional return is needed to release the
+    // second matured native owner under the existing zero-spare policy.
+    assert_eq!(try_sweep_pool(&pool, REST, 7, None, true), 1);
+    assert_eq!(released.load(Ordering::Relaxed), 6);
+    assert_eq!(pool.lock().unwrap().charged_blocks(), 0);
+    assert_eq!(try_sweep_pool(&pool, REST, 7, None, true), 0);
 }
 
 #[test]
