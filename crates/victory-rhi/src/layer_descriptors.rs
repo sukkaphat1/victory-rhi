@@ -1056,7 +1056,7 @@ fn try_target_view(obj: usize, desc: usize, depth: bool) -> bool {
 /// The renderer's init returns success in `al`; its caller (`0x19F4F54`) breaks into a debugger on 0, so the
 /// wrapper must hand the whole of `rax` back.
 extern "win64" fn w_init() -> u64 {
-    super::ring_backing::retire();
+    let scope=super::ring_backing::begin(super::ring_backing::InitKind::Renderer);
     let ok = orig!(W_INIT, extern "win64" fn() -> u64)();
     let (start, size) = (r64(gp(0x75D_F188)), r64(gp(0x75D_F190)));
     if start != 0 && size != 0 && size < (1 << 31) {
@@ -1065,7 +1065,7 @@ extern "win64" fn w_init() -> u64 {
         // Only the successful exact backing candidate may publish a
         // new registration. Preserve the original layer's split on
         // refusal, including the ordinary full-scan/watch fallback.
-        if ok as u8==0 || !super::ring_backing::publish(BASE.load(Relaxed)) {
+        if ok as u8==0 || !super::ring_backing::publish(&scope,BASE.load(Relaxed)) {
             victory_gpu::descriptor::split_main_heap(start as u64, size as u64);
         }
     }

@@ -2935,3 +2935,48 @@ lifetime remains required; the CPU leaf is not a general mapping or GPU
 pin. No reset ABI, new guest delta, backing move, scheduler credit or
 admission gate is introduced. Full relocation and strict all-busy
 pressure acceptance remain incomplete.
+
+### B196: bind shared backing publication to the original initializer occurrence
+
+The existing checked wrappers for renderer initialization (0x2478440),
+node initialization (0x247AC20) and renderer shutdown (0x248B570)
+now bracket their actual native calls. Previously the publication epoch
+was sampled only after the renderer call returned. An overlapping
+initializer or shutdown could therefore make the first call publish
+against the second call's epoch, even if all the addresses were equal.
+
+The renderer takes an entry token; a single node initializer nested on
+the same thread can contribute a receipt only after its original call
+returns. The receipt reads the contiguous original block base, table,
+count, size and total byte fields and requires the CPU base, count and
+size passed to the original initializer, an aligned nonnull table and
+the exact checked byte extent. The final renderer publication requires
+that same receipt, matching final geometry, the unchanged five-view
+physical section, writable C/D/E resource and A/B/C descriptor split.
+Failure, overlap, foreign-thread node initialization, duplicate node
+initialization or standalone node initialization leaves the candidate
+unpublished; the original calls and ordinary descriptor split remain
+authoritative. A subsequent clean initialization can publish even when
+it reuses the same virtual addresses.
+
+An active initialization refuses the qualified graphics and compute
+outer cursor and lazy allocation paths. The lazy entry now checks the
+actual embedded context's copied resource/GPU base before any checked
+cache or allocator recovery, rather than only checking global backing
+geometry. The existing per-commit checks still govern actual cursor and
+slot mutations. Local layer resource field reads exclude hooked teardown;
+the lifecycle leaf is released before native initializer/shutdown calls
+and before the GPU-side registration retirement waits for its CPU issue
+interval. No new resource allocation, pointer rewrite, mapping, or
+GPU fence wait is introduced.
+
+The standalone reset (0x2473090) and copied-context initializer
+(0x1B4D9F0) still have no source-backed checked replacement ABI or
+complete caller/lifetime contract. The available documentation names the
+functions and copied fields but does not establish a reset entry/exit
+hook, all live context generations, or the ordering of outstanding
+writable C/D/E aliases. The same-thread nested receipt is deliberately
+required; if the actual original initialization does not follow this
+sequence, the candidate refuses and the original path remains in use.
+This is a checked publication prerequisite, not proof of physical
+relocation, arbitrary standalone reset, or GPU parity.

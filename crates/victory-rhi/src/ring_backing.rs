@@ -1,7 +1,7 @@
 //! Original five-view backing contract. Keep all title addresses and
 //! descriptor records intact; qualify the existing writable section port
 //! instead of substituting an upload buffer for shader-writable C/D/E.
-use std::sync::{RwLock,OnceLock};
+use std::{sync::{RwLock,OnceLock},thread::ThreadId};
 use victory_gpu::RingSection;
 use super::tracker_close::{read,writable};
 
@@ -125,7 +125,7 @@ fn context_copies_match(g:Geometry,ctx:usize)->bool {
 
 impl ContextBacking {
     fn local_current(self,life:&Lifecycle)->bool {
-        life.epoch==self.epoch && life.published==Some(self.published)
+        life.active==0 && life.epoch==self.epoch && life.published==Some(self.published)
             && snapshot(self.published.base)==Some(self.published.geometry)
             && context_copies_match(self.published.geometry,self.ctx)
     }
@@ -157,17 +157,117 @@ impl ContextBacking {
     }
 }
 
+/// Receipt of the actual 0x247AC20 node initializer. The outer renderer
+/// initializer can finish the remaining mappings and descriptors after
+/// this call, so capture only the fields that this initializer owns.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct NodeInit {
+    cpu:usize,
+    count:u32,
+    size:u32,
+    table:usize,
+}
+
+impl NodeInit {
+    fn capture(base:usize,cpu:usize,count:u32,size:u32)->Option<Self> {
+        if base==0 {return None;}
+        Self::capture_at(base.checked_add(0x75df1b8)?,cpu,count,size)
+    }
+
+    fn capture_at(at:usize,cpu:usize,count:u32,size:u32)->Option<Self> {
+        let raw=read::<[u8;32]>(at)?;
+        let block=usize::from_le_bytes(raw[..8].try_into().ok()?);
+        let table=usize::from_le_bytes(raw[8..16].try_into().ok()?);
+        let actual_count=u32::from_le_bytes(raw[16..20].try_into().ok()?);
+        let actual_size=u32::from_le_bytes(raw[20..24].try_into().ok()?);
+        let bytes=(count as usize).checked_mul(size as usize)?;
+        let actual_bytes=usize::from_le_bytes(raw[24..32].try_into().ok()?);
+        (cpu!=0 && count!=0 && count<=65536 && size!=0
+            && block==cpu && actual_count==count && actual_size==size
+            && actual_bytes==bytes
+            && table!=0 && table%8==0
+            && table.checked_add((count as usize).checked_mul(NODE_STRIDE)?).is_some())
+            .then_some(Self {cpu,count,size,table})
+    }
+
+    fn matches(self,g:Geometry)->bool {
+        self.cpu==g.block && self.count==g.count && self.size==g.size && self.table==g.table
+    }
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) enum InitKind { Renderer, Nodes, Shutdown }
+
+#[derive(Clone,Copy)]
+struct InitToken {
+    epoch:u64,
+    owner:ThreadId,
+    kind:InitKind,
+}
+
+struct Attempt {
+    epoch:u64,
+    owner:ThreadId,
+    nodes:Option<NodeInit>,
+}
+
 #[derive(Default)]
 struct Lifecycle {
     epoch:u64,
     published:Option<Published>,
+    active:usize,
+    attempt:Option<Attempt>,
 }
 
 impl Lifecycle {
     fn retire(&mut self)->Option<u64> {
         self.published=None;
+        self.attempt=None;
         self.epoch=self.epoch.checked_add(1).unwrap_or(u64::MAX);
         (self.epoch!=u64::MAX).then_some(self.epoch)
+    }
+
+    /// Only the single nested node initializer on the renderer's own
+    /// thread may join an attempt. Every other overlap invalidates it,
+    /// including a duplicate node init or shutdown. Never wait for an
+    /// original initializer to return while holding this leaf.
+    fn begin(&mut self,kind:InitKind,owner:ThreadId)->(InitToken,bool) {
+        let nested=kind==InitKind::Nodes && self.active==1
+            && self.attempt.as_ref().is_some_and(|a|
+                a.epoch==self.epoch && a.owner==owner && a.nodes.is_none());
+        if !nested {
+            let epoch=self.retire();
+            if kind==InitKind::Renderer && self.active==0
+                && let Some(epoch)=epoch {
+                self.attempt=Some(Attempt {epoch,owner,nodes:None});
+            }
+        }
+        self.active+=1;
+        (InitToken {epoch:self.epoch,owner,kind},!nested)
+    }
+
+    fn finish_nodes(&mut self,token:InitToken,nodes:Option<NodeInit>) {
+        if token.kind==InitKind::Nodes && self.active==2
+            && let Some(a)=self.attempt.as_mut()
+            && a.epoch==token.epoch && a.owner==token.owner
+            && a.nodes.is_none() && nodes.is_some() {
+            a.nodes=nodes;
+        } else {
+            self.attempt=None;
+        }
+    }
+
+    fn leave(&mut self,token:InitToken,finished:bool) {
+        if token.kind!=InitKind::Nodes || !finished {self.attempt=None;}
+        self.active-=1;
+    }
+
+    fn admits(&self,token:InitToken,g:Geometry)->bool {
+        token.kind==InitKind::Renderer && self.active==1
+            && self.can_publish(token.epoch)
+            && self.attempt.as_ref().is_some_and(|a|
+                a.epoch==token.epoch && a.owner==token.owner
+                    && a.nodes.is_some_and(|n|n.matches(g)))
     }
 
     fn publish(&mut self,epoch:u64,value:Published)->bool {
@@ -183,41 +283,76 @@ impl Lifecycle {
 
 // Independent recording contexts may check/commit concurrently. Only
 // the installed original init/shutdown hooks need the exclusive leaf.
-static LIFE:RwLock<Lifecycle>=RwLock::new(Lifecycle {epoch:0,published:None});
+static LIFE:RwLock<Lifecycle>=RwLock::new(Lifecycle {
+    epoch:0,published:None,active:0,attempt:None,
+});
 
 pub(super) fn requested()->bool {
     static ON:OnceLock<bool>=OnceLock::new();
     *ON.get_or_init(||std::env::var_os("VICTORY_RING_SHARED_BACKING").is_some_and(|v|v=="1"))
 }
 
-pub(super) fn retire() {
-    if !requested() {return;}
-    let mut life=LIFE.write().unwrap_or_else(|e|e.into_inner());
-    life.retire();
-    victory_gpu::retire_ring_section();
+/// The native entry and exit bracket the whole operation; no lifecycle
+/// lock is held over original calls or the GPU-side retirement wait.
+pub(super) struct InitScope {
+    token:Option<InitToken>,
+    finished:bool,
+}
+
+pub(super) fn begin(kind:InitKind)->InitScope {
+    if !requested() {return InitScope {token:None,finished:false};}
+    let (token,retire)=LIFE.write().unwrap_or_else(|e|e.into_inner())
+        .begin(kind,std::thread::current().id());
+    if retire {victory_gpu::retire_ring_section();}
+    InitScope {token:Some(token),finished:false}
+}
+
+impl InitScope {
+    pub(super) fn finish_nodes(&mut self,base:usize,cpu:usize,count:u32,size:u32) {
+        let Some(token)=self.token else {return;};
+        let nodes=NodeInit::capture(base,cpu,count,size);
+        LIFE.write().unwrap_or_else(|e|e.into_inner()).finish_nodes(token,nodes);
+        self.finished=true;
+    }
+}
+
+impl Drop for InitScope {
+    fn drop(&mut self) {
+        if let Some(token)=self.token {
+            LIFE.write().unwrap_or_else(|e|e.into_inner()).leave(token,self.finished);
+        }
+    }
 }
 
 /// Called after the real descriptor/renderer initializer returns success.
 /// The original initializer owns the resource and mapping lifetime here.
 /// No address, resource, descriptor or original init result is changed.
-pub(super) fn publish(base:usize)->bool {
-    if !requested() || !super::ring_provenance::backing_lifecycle_installed() {return false;}
-    let epoch=LIFE.read().unwrap_or_else(|e|e.into_inner()).epoch;
-    let Some(geometry)=snapshot(base) else {return false;};
-    let Some(section)=victory_gpu::capture_ring_section(geometry.start,geometry.ring,geometry.d,geometry.e) else {return false;};
-    if !geometry.section_fits(section)
-        || !unsafe {section.buffer_matches(geometry.resource,geometry.gpu)}
-        || snapshot(base)!=Some(geometry) {
-        return false;
-    }
+pub(super) fn publish(scope:&InitScope,base:usize)->bool {
+    let Some(token)=scope.token else {return false;};
+    if !super::ring_provenance::backing_lifecycle_installed() {return false;}
+    let (geometry,section)={
+        // The resource check reads local layer object fields; it does
+        // not invoke native COM or allocate. Exclude hooked teardown
+        // between the admitted token and that raw object access.
+        let Ok(life)=LIFE.try_read() else {return false;};
+        let Some(geometry)=snapshot(base) else {return false;};
+        if !life.admits(token,geometry) {return false;}
+        let Some(section)=victory_gpu::capture_ring_section(geometry.start,geometry.ring,geometry.d,geometry.e) else {return false;};
+        if !geometry.section_fits(section)
+            || !unsafe {section.buffer_matches(geometry.resource,geometry.gpu)}
+            || snapshot(base)!=Some(geometry) {
+            return false;
+        }
+        (geometry,section)
+    };
     let mut life=LIFE.write().unwrap_or_else(|e|e.into_inner());
-    if !life.can_publish(epoch)
+    if !life.admits(token,geometry) || snapshot(base)!=Some(geometry)
         || !victory_gpu::descriptor::split_main_heap_exact(geometry.start as u64,
             geometry.ab as u64,geometry.bytes as u64)
         || !victory_gpu::register_ring_section(section) {
         return false;
     }
-    life.publish(epoch,Published {base,geometry,section})
+    life.publish(token.epoch,Published {base,geometry,section})
 }
 
 /// The opt-in replacement must name the same live initialized backing,
@@ -225,19 +360,19 @@ pub(super) fn publish(base:usize)->bool {
 /// This is checked before new recording/ownership mutation. The
 /// original recording-thread lifetime still owns the operation.
 fn current(base:usize)->Option<(u64,Published)> {
-    let (epoch,p)={
-        let life=LIFE.try_read().ok()?;
-        (life.epoch,life.published?)
-    };
+    let life=LIFE.try_read().ok()?;
+    if life.active!=0 {return None;}
+    let (epoch,p)=(life.epoch,life.published?);
     if p.base!=base || snapshot(base)!=Some(p.geometry)
         || !victory_gpu::registered_ring_section_live(p.section)
         || !unsafe {p.section.buffer_matches(p.geometry.resource,p.geometry.gpu)} {return None;}
-    let life=LIFE.try_read().ok()?;
-    (life.epoch==epoch && life.published==Some(p)).then_some((epoch,p))
+    Some((epoch,p))
 }
 
-pub(super) fn ready(base:usize)->bool {
-    !requested() || current(base).is_some()
+pub(super) fn ready(base:usize,l:usize,compute:bool)->bool {
+    if !requested() {return true;}
+    let Some(ctx)=l.checked_sub(if compute {0x12300} else {0x12780}) else {return false;};
+    context_backing(base,ctx).is_some()
 }
 
 pub(super) fn indirect_ready(base:usize,resource:usize,offset:u64,bytes:usize)->bool {
@@ -445,5 +580,89 @@ mod tests {
         assert_eq!(life.retire(),None);
         assert!(!life.can_publish(u64::MAX));
         assert_eq!(life.retire(),None);
+    }
+
+    #[test]
+    fn b196_node_receipt_reads_actual_completed_global_fields() {
+        let g=geometry();
+        let expected=NodeInit {cpu:g.block,count:g.count,size:g.size,table:g.table};
+        let mut words=[g.block,g.table,(g.count as usize)|((g.size as usize)<<32),g.bytes];
+        let at=words.as_ptr() as usize;
+        assert_eq!(NodeInit::capture_at(at,g.block,g.count,g.size),Some(expected));
+        assert_eq!(NodeInit::capture_at(at,g.block+32,g.count,g.size),None);
+        assert_eq!(NodeInit::capture_at(at,g.block,g.count+1,g.size),None);
+        assert_eq!(NodeInit::capture_at(at,g.block,g.count,g.size+32),None);
+        words[3]=g.bytes-32;
+        assert_eq!(NodeInit::capture_at(words.as_ptr() as usize,g.block,g.count,g.size),None);
+        words[3]=g.bytes;
+        words[1]=g.table+1;
+        assert_eq!(NodeInit::capture_at(words.as_ptr() as usize,g.block,g.count,g.size),None);
+        words[1]=g.table+NODE_STRIDE;
+        let changed=NodeInit::capture_at(words.as_ptr() as usize,g.block,g.count,g.size).unwrap();
+        assert!(!changed.matches(g));
+    }
+
+    #[test]
+    fn b196_publication_requires_completed_exact_nested_initializer() {
+        let g=geometry();
+        let n=NodeInit {cpu:g.block,count:g.count,size:g.size,table:g.table};
+        let owner=std::thread::current().id();
+        let mut life=Lifecycle::default();
+        let (outer,retire)=life.begin(InitKind::Renderer,owner);
+        assert!(retire);
+        assert!(!life.admits(outer,g));
+        let (inner,retire)=life.begin(InitKind::Nodes,owner);
+        assert!(!retire);
+        assert!(!life.admits(outer,g));
+        life.finish_nodes(inner,Some(n));
+        assert!(!life.admits(outer,g));
+        life.leave(inner,true);
+        assert!(life.admits(outer,g));
+        assert!(!life.admits(outer,Geometry {table:g.table+NODE_STRIDE,..g}));
+        assert!(!life.admits(outer,Geometry {count:g.count+1,..g}));
+        assert!(!life.admits(outer,Geometry {size:g.size+32,..g}));
+        assert!(!life.admits(outer,Geometry {block:g.block+32,..g}));
+        life.leave(outer,false);
+        assert_eq!(life.active,0);
+        assert!(!life.admits(outer,g));
+    }
+
+    #[test]
+    fn b196_overlap_shutdown_duplicate_and_standalone_nodes_refuse_publication() {
+        let g=geometry();
+        let n=NodeInit {cpu:g.block,count:g.count,size:g.size,table:g.table};
+        let owner=std::thread::current().id();
+        let other=std::thread::spawn(||std::thread::current().id()).join().unwrap();
+        for (kind,thread) in [(InitKind::Shutdown,owner),(InitKind::Renderer,owner),
+            (InitKind::Nodes,other),(InitKind::Nodes,owner)] {
+            let mut life=Lifecycle::default();
+            let (outer,_)=life.begin(InitKind::Renderer,owner);
+            let (inner,_)=life.begin(InitKind::Nodes,owner);
+            life.finish_nodes(inner,Some(n));
+            life.leave(inner,true);
+            assert!(life.admits(outer,g));
+            let (overlap,retire)=life.begin(kind,thread);
+            assert!(retire);
+            assert!(!life.admits(outer,g));
+            if kind==InitKind::Nodes {life.finish_nodes(overlap,Some(n));}
+            life.leave(overlap,true);
+            assert!(!life.admits(outer,g));
+            life.leave(outer,false);
+            // A later clean native init can publish a fresh occurrence,
+            // even when every address is identical to the failed attempt.
+            let (fresh,_)=life.begin(InitKind::Renderer,owner);
+            let (nested,_)=life.begin(InitKind::Nodes,owner);
+            life.finish_nodes(nested,Some(n));
+            life.leave(nested,true);
+            assert!(life.admits(fresh,g));
+            assert!(!life.admits(outer,g));
+            life.leave(fresh,false);
+            let (standalone,retire)=life.begin(InitKind::Nodes,owner);
+            assert!(retire);
+            life.finish_nodes(standalone,Some(n));
+            life.leave(standalone,true);
+            assert!(life.attempt.is_none());
+            assert_eq!(life.active,0);
+        }
     }
 }

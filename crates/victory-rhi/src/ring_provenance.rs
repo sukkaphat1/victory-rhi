@@ -860,7 +860,7 @@ unsafe fn lazy(site: &Shadow, l: usize) -> usize {
     let new_record = l != 0 && l.checked_add(0x50).is_some() && unsafe { get(l + 8) } == 0;
     // The opt-in backing proof is an extra prerequisite for checked
     // lazy rotation and recovery, never an original-path replacement.
-    if new_record && !super::ring_backing::ready(BASE.load(Relaxed)) {
+    if new_record && !super::ring_backing::ready(BASE.load(Relaxed),l,std::ptr::eq(site,&C)) {
         let result=unsafe {original(l)};
         unsafe {lazy_after(l)};
         return result;
@@ -921,13 +921,14 @@ extern "win64" fn compute(l: usize) -> usize {
 extern "win64" fn init(cpu: usize, count: u32, size: u32) {
     let original: unsafe extern "win64" fn(usize, u32, u32) =
         unsafe { std::mem::transmute(INIT.original()) };
-    super::ring_backing::retire();
+    let mut scope=super::ring_backing::begin(super::ring_backing::InitKind::Nodes);
     invalidate_pool();
     // The original initializer owns the ring teardown/setup contract.
     // Do not retain provenance from the previous ring allocation.
     ledger().lock().unwrap_or_else(|e| e.into_inner()).0.clear();
     POOL_QUARANTINED.store(false, Release);
     unsafe { original(cpu, count, size) };
+    scope.finish_nodes(BASE.load(Relaxed),cpu,count,size);
 }
 
 extern "win64" fn pool_init(pool: usize, device: usize, kind: u32) -> u8 {
@@ -977,7 +978,7 @@ extern "win64" fn pool_cleanup() -> usize {
     unsafe { original() }
 }
 extern "win64" fn shutdown() -> usize {
-    super::ring_backing::retire();
+    let _scope=super::ring_backing::begin(super::ring_backing::InitKind::Shutdown);
     invalidate_pool();
     let original: unsafe extern "win64" fn() -> usize =
         unsafe { std::mem::transmute(SHUTDOWN.original()) };
