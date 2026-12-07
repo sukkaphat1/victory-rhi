@@ -517,9 +517,12 @@ fn ring_section_in(v: &Views, start: usize, ring: usize, d: usize, e: usize)
 // Check actual native committed mapped storage too: soft placeholders
 // or registry-only assertions cannot admit the original backing.
 fn ring_native_mapped(section: RingSection) -> bool {
-    let mut at=section.start();
+    ring_range_mapped(section.start(),section.end)
+}
+
+pub(crate) fn ring_range_mapped(mut at:usize,end:usize)->bool {
     for _ in 0..256 {
-        if at==section.end {return true;}
+        if at==end {return true;}
         let mut info: mem::MEMORY_BASIC_INFORMATION=unsafe {std::mem::zeroed()};
         if unsafe {mem::VirtualQuery(at as *const _,&mut info,size_of_val(&info))}
             != size_of_val(&info) || info.State!=mem::MEM_COMMIT
@@ -528,9 +531,9 @@ fn ring_native_mapped(section: RingSection) -> bool {
         }
         let Some(stop)=(info.BaseAddress as usize).checked_add(info.RegionSize)
             .filter(|&stop|stop>at) else {return false;};
-        at=stop.min(section.end);
+        at=stop.min(end);
     }
-    at==section.end
+    at==end
 }
 
 /// Capture only existing mapped pages and exact section generation.
@@ -597,6 +600,17 @@ fn capture_section_spans(v: &Views, at: usize, len: usize) -> Option<Vec<Section
 /// owns the title mapping read lease; private gaps are allowed.
 pub(crate) fn capture_section_spans_now(at: usize, len: usize, _mapping: &crate::watch::Reading)
     -> Option<Vec<SectionBytes>> {
+    capture_section_spans_leased(at, len, false)
+}
+
+/// Caller owns the title mapping read lease. An image cannot be an alias
+/// of the pagefile-backed original ring, but the other physical-owner
+/// callers deliberately retain their stricter image refusal.
+pub(crate) fn capture_ring_fill_spans(at: usize, len: usize) -> Option<Vec<SectionBytes>> {
+    capture_section_spans_leased(at, len, true)
+}
+
+fn capture_section_spans_leased(at: usize, len: usize, allow_image: bool) -> Option<Vec<SectionBytes>> {
     let v = VIEWS.try_read().ok()?;
     let spans = capture_section_spans(&v, at, len)?;
     // A gap in VIEWS is not automatically private memory: an actual
@@ -615,8 +629,9 @@ pub(crate) fn capture_section_spans_now(at: usize, len: usize, _mapping: &crate:
             let known = capture_section_spans(&v, cursor, stop-cursor)?;
             if known.iter().try_fold(0u64, |bytes, span| bytes.checked_add(span.len()))
                 != Some((stop-cursor) as u64) { return None; }
-        } else if info.Type == mem::MEM_IMAGE
+        } else if info.Type == mem::MEM_IMAGE && !allow_image
             || (info.State == mem::MEM_COMMIT && (info.Type != mem::MEM_PRIVATE
+                && !(allow_image && info.Type == mem::MEM_IMAGE)
                 || !no_shown_views_in(&v.views, cursor, stop-cursor))) {
             return None;
         }

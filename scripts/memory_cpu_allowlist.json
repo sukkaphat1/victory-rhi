@@ -118,6 +118,7 @@
                       "port::tests::b150_whole_section_aliases_use_physical_offsets",
                       "port::tests::cpu_b187_five_real_views_preserve_backing_and_refuse_stale_import",
                       "port::tests::cpu_b188_same_section_republication_refuses_old_recorded_owner",
+                      "port::tests::cpu_b189_raw_ring_fill_preserves_exact_recorded_source",
                       "descriptor::tests::cpu_b187_exact_main_heap_handoff_rejects_wrong_extent",
                       "port::tests::b154_raw_canonical_offset_stays_inside_exact_mapping_and_capacity",
                       "port::tests::b164_canonical_conflict_snapshot_keeps_inline_and_spilled_aliases",

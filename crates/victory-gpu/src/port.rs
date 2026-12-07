@@ -132,6 +132,15 @@ struct RingRegistration {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RingOccurrence(u64);
 
+/// Immutable source identity of a deferred CPU fill. A raw address
+/// (including a same-section alias) is not a renderer publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RingFillSource {
+    at: usize,
+    len: usize,
+    receipt: Option<(RingOccurrence, crate::inplace::SectionBytes)>,
+}
+
 static RING_REGISTRATION: Mutex<Option<RingRegistration>>=Mutex::new(None);
 static RING_REGISTERED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 // Only native issue + Signal holds a reader. Original reset/retirement
@@ -202,12 +211,88 @@ pub fn registered_ring_section_live(section:crate::inplace::RingSection)->bool {
 pub(crate) fn ring_issue_guard()->Option<Option<std::sync::RwLockReadGuard<'static,()>>> {
     // Also exclude the first publication while an earlier untagged
     // recording is issuing under the requested mode.
-    static REQUESTED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
     if !RING_REGISTERED.load(Ordering::Acquire)
-        && !*REQUESTED.get_or_init(||std::env::var_os("VICTORY_RING_SHARED_BACKING").is_some_and(|v|v=="1")) {
+        && !ring_requested() {
         return Some(None);
     }
     RING_ISSUE.try_read().ok().map(Some)
+}
+
+fn ring_requested()->bool {
+    static REQUESTED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *REQUESTED.get_or_init(||std::env::var_os("VICTORY_RING_SHARED_BACKING").is_some_and(|v|v=="1"))
+}
+
+pub(crate) fn ring_fill_tracking()->bool {
+    RING_REGISTERED.load(Ordering::Acquire) || (ordering() && ring_requested())
+}
+
+// Mapping lease held. Exact ring reads require a complete contiguous
+// physical run; unknown mapped aliases or mixed ring/private ranges are
+// not silently downgraded to ordinary upload fills.
+fn ring_fill_receipt(at:usize,len:usize)->Option<Option<(RingOccurrence,crate::inplace::SectionBytes)>> {
+    let end=at.checked_add(len)?;
+    if len==0 || !RING_REGISTERED.load(Ordering::Acquire) {return Some(None);}
+    let registration=(*RING_REGISTRATION.try_lock().ok()?)?;
+    let spans=crate::inplace::capture_ring_fill_spans(at,len)?;
+    let touches=registration.section.overlaps(at,end)
+        || spans.iter().any(|&span|registration.section.owns_bytes(span));
+    if !touches {return Some(None);}
+    let [span]=spans.as_slice() else {return None;};
+    if !registration.live || !registration.section.owns_bytes(*span)
+        || span.len()!=len as u64 || !crate::inplace::ring_section_current(registration.section)
+        || !crate::inplace::ring_range_mapped(at,end) {
+        return None;
+    }
+    Some(Some((registration.occurrence,*span)))
+}
+
+impl RingFillSource {
+    pub(crate) fn record(at:usize,len:usize)->Option<Self> {
+        let _mapping=crate::watch::title_memory_reading_now()?;
+        let _issue=ring_issue_guard()?;
+        Some(Self {at,len,receipt:ring_fill_receipt(at,len)?})
+    }
+
+    /// The caller already owns the title mapping lease (and, at native
+    /// issue, the publication reader). Never restamp a retained fill.
+    pub(crate) fn current(self)->bool {
+        ring_fill_receipt(self.at,self.len)==Some(self.receipt)
+    }
+
+    /// Returns true for an exact ring read, false for a successfully
+    /// checked ordinary fill, or None if the recording receipt was lost.
+    /// Never hold either leaf across the ordinary materialization path.
+    pub(crate) fn copy_checked(self,dst:*mut u8,ordinary:impl FnOnce())->Option<bool> {
+        let mapping=crate::watch::title_memory_reading_now()?;
+        let issue=ring_issue_guard()?;
+        if !self.current() {return None;}
+        if self.receipt.is_none() {
+            // Ordinary fills can materialize soft pages. Observe the
+            // exact mapping and publication interval around that copy,
+            // including a first publication or transient reset/rebind.
+            let epoch=crate::watch::changes();
+            let stamp=ring_publication_stamp()?;
+            drop(issue);
+            drop(mapping);
+            ordinary();
+            let _mapping=crate::watch::title_memory_reading_at_epoch(epoch)?;
+            let _issue=ring_issue_guard()?;
+            return (ring_publication_stamp()?==stamp && self.current()).then_some(false);
+        }
+        // Both leases remain held through the exact kernel read. No
+        // materialization, sparse zeros, callbacks or GPU waits here.
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut done=0;
+        let copied=unsafe {ReadProcessMemory(GetCurrentProcess(),self.at as *const _,dst.cast(),
+            self.len,&mut done)!=0 && done==self.len};
+        copied.then_some(true)
+    }
+}
+
+fn ring_publication_stamp()->Option<Option<(RingOccurrence,bool)>> {
+    Some(RING_REGISTRATION.try_lock().ok()?.map(|r|(r.occurrence,r.live)))
 }
 
 fn ring_admission(registration:Option<RingRegistration>,at:usize,end:usize,
@@ -1066,7 +1151,7 @@ mod tests {
             assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
             return;
         }
-        real_ring_fixture(false);
+        real_ring_fixture(false,false);
     }
 
     #[test]
@@ -1081,10 +1166,25 @@ mod tests {
             assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
             return;
         }
-        real_ring_fixture(true);
+        real_ring_fixture(true,false);
     }
 
-    fn real_ring_fixture(occurrences:bool) {
+    #[test]
+    fn cpu_b189_raw_ring_fill_preserves_exact_recorded_source() {
+        const CHILD:&str="VICTORY_TEST_B189_RING_FILL_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","port::tests::cpu_b189_raw_ring_fill_preserves_exact_recorded_source","--nocapture"])
+                .env(CHILD,"1").env("VICTORY_PORT_CONSTANTS","1")
+                .env("VICTORY_PORT_SECTION_ORDER","1").env("VICTORY_RING_SHARED_BACKING","1")
+                .output().unwrap();
+            assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        real_ring_fixture(false,true);
+    }
+
+    fn real_ring_fixture(occurrences:bool,raw_fills:bool) {
         use windows_sys::Win32::Foundation::{CloseHandle,INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         use crate::inplace::{title_memory_section,title_memory_section_gone,title_memory_view,
@@ -1135,10 +1235,56 @@ mod tests {
             let _mapping=crate::watch::title_memory_reading_now().unwrap();
             ring_import_admitted(at,end,start,5*k,identity,0)
         };
+        let startup=raw_fills.then(||RingFillSource::record(ring,16).unwrap());
         assert!(register_ring_section(section));
         assert!(admit(ring,ring+k,identity));
         // A same-section alias may reuse the real canonical allocation.
         assert!(admit(start+5*k,start+6*k,identity));
+        if let Some(startup)=startup {
+            // A real CPU alias, not just a matching numerical address.
+            let alias=unsafe {mem::MapViewOfFile(handle,mem::FILE_MAP_WRITE,0,(2*k) as u32,k)};
+            let at=alias.Value as usize;
+            assert_ne!(at,0);
+            title_memory_view(at,k,handle as usize,(2*k) as u64);
+            let mut dst=[0u8;16];
+            let must_not_fallback=||panic!("ring source must not fall back to a raw read");
+            assert_eq!(startup.copy_checked(dst.as_mut_ptr(),must_not_fallback),None);
+            let primary=RingFillSource::record(ring,16).unwrap();
+            let aliased=RingFillSource::record(at,16).unwrap();
+            assert_eq!(primary.receipt,aliased.receipt);
+            assert!(primary.receipt.is_some());
+            assert!(RingFillSource::record(start+k-8,16).is_some(),"contiguous physical views may cross a boundary");
+            assert!(RingFillSource::record(usize::MAX-3,8).is_none());
+            unsafe {(ring as *mut u8).write_bytes(0x39,16)};
+            assert_eq!(aliased.copy_checked(dst.as_mut_ptr(),must_not_fallback),Some(true));
+            assert_eq!(dst,[0x39;16]);
+            let ordinary=RingFillSource::record(dst.as_ptr() as usize,dst.len()).unwrap();
+            assert!(ordinary.receipt.is_none());
+            assert_eq!(ordinary.copy_checked(dst.as_mut_ptr(),||{}),Some(false));
+            assert_eq!(ordinary.copy_checked(dst.as_mut_ptr(),||{
+                retire_ring_section();
+                assert!(register_ring_section(section));
+            }),None,"even a transient republish during the unlocked ordinary fill is detected");
+            retire_ring_section();
+            assert_eq!(aliased.copy_checked(dst.as_mut_ptr(),must_not_fallback),None);
+            assert!(register_ring_section(section));
+            assert_eq!(primary.copy_checked(dst.as_mut_ptr(),must_not_fallback),None);
+            assert_eq!(aliased.copy_checked(dst.as_mut_ptr(),must_not_fallback),None);
+            assert_eq!(startup.copy_checked(dst.as_mut_ptr(),must_not_fallback),None);
+            let fresh=RingFillSource::record(at,16).unwrap();
+            assert_ne!(fresh.receipt,aliased.receipt);
+            unsafe {(ring as *mut u8).write_bytes(0x78,16)};
+            assert_eq!(fresh.copy_checked(dst.as_mut_ptr(),must_not_fallback),Some(true));
+            assert_eq!(dst,[0x78;16]);
+            // Even stale registry metadata cannot make an unmapped alias
+            // eligible for another CPU read or the final native check.
+            assert_ne!(unsafe {mem::UnmapViewOfFile(alias)},0);
+            assert_eq!(fresh.copy_checked(dst.as_mut_ptr(),must_not_fallback),None);
+            let mapping=crate::watch::title_memory_reading_now().unwrap();
+            assert!(!fresh.current());
+            drop(mapping);
+            views_gone(at,k);
+        }
         if occurrences {
             // Retain a real independent mapping with the same IUnknown
             // notice mechanism used by the canonical host heap. No D3D

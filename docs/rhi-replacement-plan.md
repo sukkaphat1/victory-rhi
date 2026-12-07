@@ -2612,3 +2612,44 @@ GPU landing still depend on the original lifecycle. A refused retained
 section recording is terminal at the existing submission boundary; no
 speculative replay or rebinding is introduced. No title address is moved
 and all hard admission gates remain unchanged.
+
+### B189: recorded raw ring upload sources
+
+The existing Deferred Fill steps retain an upload destination and a
+title source address, but no Shadow. A raw constant table, scratch fill
+or CPU-built argument upload could therefore outlive the original ring
+publication and read newer bytes at the same address, including through
+a separate physical alias.
+
+With the existing shared ring candidate requested, every nonempty raw
+Fill recording now retains the source's exact publication receipt (or
+its observed absence). Live ring reads require one complete physical
+run from the registered section, its exact allocation generation and
+offset, the publication serial, and actual committed mapped source
+pages. Partial and unknown mapped aliases refuse. Multiple adjacent
+views of the same contiguous physical run are supported; a later
+renderer reset never restamps a retained source. Recording reuse holds
+the same receipt until reset, including the cached scratch fill route.
+
+These recordings use the existing isolated synchronous section issue
+route, even for an ordinary source in this opt-in mode. This is a
+conservative cost of excluding an untagged startup fill from late/card
+promotion before the first ring publication. CPU preparation rechecks
+the receipt and executes exact ring fills directly with the mapping
+lease and publication reader across a complete kernel read. It cannot
+silently zero an inaccessible source, use soft-view callbacks, or
+queue a raw-pointer wide fill. Ordinary fills retain their legacy copy
+but must observe the same mapping epoch and publication stamp across
+that unlocked operation. The preflight and final native issue checks
+also validate the immutable receipts. The issue reader is still not
+held across GPU waits or arbitrary reserved-map callbacks.
+
+The CPU fixture maps a real five-view section and an actual independent
+same-section alias. It reads the physical bytes through that alias,
+refuses a startup receipt after publication, detects retirement and
+same-physical republication, checks a transient republish during an
+ordinary fill, and rejects an unmapped alias even with stale registry
+metadata. No GPU or title executes. Raw CPU copy destinations, opaque
+callbacks, direct guest CPU writes, and post-issue original ring
+mutation are outside this proof. This is a narrower recording lifetime
+fix, not completion of original ring relocation or strict pressure.

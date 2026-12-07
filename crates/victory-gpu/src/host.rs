@@ -2767,6 +2767,9 @@ struct Deferred {
     /// CPU pointers in deferred operations also name native allocations.
     /// Hold their exact owner through abandonment or fence-confirmed reset.
     native_owners: std::collections::HashMap<u64, std::sync::Arc<crate::resource::NativeTitleBuffer>>,
+    /// Raw CPU upload fills retain their recording-time ring receipt,
+    /// including the explicit absence of a ring publication.
+    ring_fills: std::collections::HashMap<(usize,usize),crate::port::RingFillSource>,
     /// Ordinary shadow endpoints of a native GPU copy participate in the
     /// same ordering contract. Match their exact deferred refresh/write.
     native_mixed_reads: std::collections::HashSet<(usize, usize, usize)>,
@@ -3000,14 +3003,14 @@ impl Deferred {
     }
 
     fn section_access(&self) -> bool {
-        crate::port::ordering_used() && self.copies.iter().any(|step| match step {
+        !self.ring_fills.is_empty() || crate::port::ordering_used() && self.copies.iter().any(|step| match step {
             Step::Refresh(shadow, ..) | Step::GpuWrite(shadow, ..) => shadow.ordered_section(),
             _ => false,
         })
     }
 
     fn original_ring_access(&self)->bool {
-        self.copies.iter().any(|step|match step {
+        !self.ring_fills.is_empty() || self.copies.iter().any(|step|match step {
             Step::Refresh(shadow,..)|Step::GpuWrite(shadow,..)=>shadow.ring_occurrence().is_some(),
             _=>false,
         })
@@ -3017,7 +3020,7 @@ impl Deferred {
     /// section read/write under the title mapping read guard. Merely
     /// retaining the resource cannot validate a remapped raw address.
     fn section_mappings_current(&self) -> bool {
-        self.copies.iter().all(|step| match step {
+        self.ring_fills.values().all(|source|source.current()) && self.copies.iter().all(|step| match step {
             Step::Refresh(shadow, at, len) | Step::GpuWrite(shadow, at, len)
                 if shadow.ordered_section() && *len != 0 =>
                     shadow.section_bytes(*at, *len).is_some_and(|expected|
@@ -3025,6 +3028,16 @@ impl Deferred {
                             shadow.ring_occurrence())),
             _ => true,
         })
+    }
+
+    fn hold_ring_fill(&mut self, at:usize,len:usize) {
+        if len==0 || !crate::port::ring_fill_tracking() {return;}
+        let source=crate::port::RingFillSource::record(at,len)
+            .unwrap_or_else(||fail(format_args!("unproved raw ring fill source {at:#x}+{len:#x}")));
+        if self.ring_fills.get(&(at,len)).is_some_and(|old|*old!=source) {
+            fail(format_args!("raw ring fill source changed within a recording {at:#x}+{len:#x}"));
+        }
+        self.ring_fills.insert((at,len),source);
     }
 
     fn hold_native_range(&mut self, address: usize, len: usize) {
@@ -9352,6 +9365,7 @@ impl HostList {
     /// memory at `dst` when the list is submitted.
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
         let mut deferred = self.deferred();
+        deferred.hold_ring_fill(src as usize, len);
         deferred.hold_native_range(src as usize, len);
         deferred.copies.push(Step::Fill(dst as usize, src as usize, len, None));
     }
@@ -9375,6 +9389,7 @@ impl HostList {
     /// title heap's address, and the slot) shows.
     pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
         let mut deferred = self.deferred();
+        deferred.hold_ring_fill(src as usize, len);
         deferred.hold_native_range(src as usize, len);
         deferred.copies.push(Step::Fill(dst as usize, src as usize, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
     }
@@ -9384,6 +9399,7 @@ impl HostList {
     pub(crate) fn defer_fill_buffer(&self, buffer: &ID3D12Resource, dst: *mut u8, src: *const u8, len: usize) {
         let to = (card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone()));
         let mut deferred = self.deferred();
+        deferred.hold_ring_fill(src as usize, len);
         deferred.hold_native_range(src as usize, len);
         deferred.copies.push(Step::Fill(dst as usize, src as usize, len, to));
     }
@@ -10782,7 +10798,8 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
-        for (i, step) in self.deferred().copies.iter().enumerate() {
+        let deferred=self.deferred();
+        for (i, step) in deferred.copies.iter().enumerate() {
             // Invalidate committed results only once the recording is being
             // submitted. Copy steps taken by the card also write this range.
             match step {
@@ -10825,14 +10842,27 @@ impl HostList {
                         copies += 1;
                     }
                     crate::port::filled(src, len);
-                    if wide_fills() {
-                        batch.fills.push((dst, src, len));
-                        bytes += len as u64;
-                        continue;
+                    let tracked=deferred.ring_fills.get(&(src,len));
+                    if let Some(source)=tracked {
+                        // The ordinary batch path only retains raw pointers.
+                        // Execute tracked fills here, with the exact ring
+                        // read guarded against publication and remap.
+                        batch.fill();
+                        let started=std::time::Instant::now();
+                        source.copy_checked(dst as *mut u8,||
+                            copy_mapped(dst as *mut u8,src as *const u8,len,false)).unwrap_or_else(||
+                            fail(format_args!("raw ring fill lost its recorded source {src:#x}+{len:#x}")));
+                        (started,len)
+                    } else {
+                        if wide_fills() {
+                            batch.fills.push((dst, src, len));
+                            bytes += len as u64;
+                            continue;
+                        }
+                        let started = std::time::Instant::now();
+                        copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                        (started, len)
                     }
-                    let started = std::time::Instant::now();
-                    copy_mapped(dst as *mut u8, src as *const u8, len, false);
-                    (started, len)
                 }
                 Step::Placed(p) => {
                     let started = std::time::Instant::now();
