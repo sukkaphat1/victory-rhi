@@ -288,6 +288,8 @@
                       "texture::ahead::cpu_b74_restore21_publication_checks_exact_origin_and_both_source_digests",
                       "texture::ahead::cpu_b82_private_copy_never_sends_after_a_failed_predecessor",
                       "texture::ahead::cpu_b144_private_copy_requires_both_fences_and_bounded_retirement",
+                      "texture::ahead::cpu_b186_failed_direct_drain_retires_owners_without_publication",
+                      "texture::ahead::cpu_b186_failed_direct_drain_requires_accepted_healthy_monotonic_fence",
                       "texture::ahead::cpu_b144_private_staging_checks_exact_rebased_extent",
                       "texture::ahead::cpu_b166_initial_receipt_requires_exact_destination_and_mapped_coverage",
                       "texture::ahead::cpu_b156_restore_completion_validates_only_exact_mapped_union",

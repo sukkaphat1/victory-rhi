@@ -253,6 +253,7 @@ pub(crate) struct InitialQueueReceipt {
     command: ClosedTransferList,
     handoff: Option<PrivateCopyHandoff>,
     final_fence: ID3D12Fence,
+    failed_direct: Option<FailedDirectDrain>,
     phase: RestoreIssuePhase,
 }
 
@@ -269,6 +270,120 @@ fn private_fence_seen(seen: u64) -> u64 {
 
 fn private_retirement_seen(signalled: bool, seen: u64) -> u64 {
     if signalled { private_fence_seen(seen) } else { u64::MAX }
+}
+
+// A failed final DIRECT signal cannot publish copied contents. A distinct
+// one-shot fence on the same queue can nevertheless prove that the actual
+// list, source and destination have no remaining users from this occurrence.
+// Never apply this shortcut to a multi-queue handoff.
+struct FailedDirectDrain {
+    fence: ID3D12Fence,
+    state: Mutex<DirectDrainState>,
+}
+
+#[derive(Default)]
+struct DirectDrainState {
+    attempted: bool,
+    accepted: bool,
+    landed: bool,
+    invalid: bool,
+}
+
+impl DirectDrainState {
+    fn issue(&mut self, send: impl FnOnce() -> bool) {
+        if self.attempted { return; }
+        self.attempted = true;
+        self.accepted = send();
+    }
+
+    fn observe(&mut self, read: impl FnOnce() -> (u64, bool)) -> u64 {
+        if !self.accepted || self.invalid { return u64::MAX; }
+        let (seen, healthy) = read();
+        if !healthy || seen > 1 || (self.landed && seen != 1) {
+            self.invalid = true;
+            return u64::MAX;
+        }
+        self.landed = seen == 1;
+        seen
+    }
+}
+
+impl FailedDirectDrain {
+    fn create(device: &ID3D12Device, final_fence: &ID3D12Fence) -> Option<Self> {
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()? };
+        if fence.as_raw() == final_fence.as_raw() { return None; }
+        Some(Self { fence, state: Mutex::new(DirectDrainState::default()) })
+    }
+
+    fn issue(&self, device: &ID3D12Device, queue: &ID3D12CommandQueue) {
+        // The receipt's issue phase already serializes this occurrence.
+        // Mark the attempt before the native call; a failed second signal
+        // is terminal even if a numeric value subsequently appears.
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).issue(|| unsafe {
+            device.GetDeviceRemovedReason().is_ok() && queue.Signal(&self.fence, 1).is_ok()
+        });
+    }
+
+    fn seen(&self, device: &ID3D12Device) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).observe(|| unsafe {
+            (self.fence.GetCompletedValue(), device.GetDeviceRemovedReason().is_ok())
+        })
+    }
+}
+
+#[test]
+fn cpu_b186_failed_direct_drain_retires_owners_without_publication() {
+    let phase = RestoreIssuePhase::new();
+    assert!(phase.begin_mapping() && phase.mapped());
+    let mut drain = DirectDrainState::default();
+    assert!(!phase.issue(|| {
+        drain.issue(|| true);
+        false
+    }));
+    assert!(phase.failed() && !phase.signalled());
+    assert!(!phase.issue(|| panic!("never replay native commands")));
+    drain.issue(|| panic!("never repeat drain signal"));
+    let mut quarantine = FlightQuarantine::new();
+    quarantine.reserve().unwrap();
+    quarantine.park(42u32);
+    static LEDGER: AtomicU64 = AtomicU64::new(0);
+    assert!(charge_bytes(&LEDGER, 96, 96));
+    let mut destination = InitialCharge(96, &LEDGER);
+    let source = Mutex::new(Some(destination.split(32)));
+    let pending = drain.observe(|| (0, true));
+    assert_eq!(quarantine.landed::<1>(|_| pending), [None]);
+    assert!(take_landed_restore_source(&source, || pending == 1).is_none());
+    assert_eq!(LEDGER.load(Acquire), 96);
+    let landed = drain.observe(|| (1, true));
+    drop(take_landed_restore_source(&source, || landed == 1));
+    assert_eq!(LEDGER.load(Acquire), 64);
+    assert!(take_landed_restore_source(&source, || panic!("source already returned")).is_none());
+    assert_eq!(quarantine.landed::<1>(|_| landed), [Some(42)]);
+    assert_eq!(quarantine.landed::<1>(|_| landed), [None]);
+    assert_eq!(private_retirement_seen(phase.signalled(), landed), u64::MAX);
+    assert!(!restored_contents_complete(phase.signalled(), landed, false));
+    drop(destination);
+    assert_eq!(LEDGER.load(Acquire), 0);
+}
+
+#[test]
+fn cpu_b186_failed_direct_drain_requires_accepted_healthy_monotonic_fence() {
+    let mut refused = DirectDrainState::default();
+    assert_eq!(refused.observe(|| panic!("unissued fence")), u64::MAX);
+    refused.issue(|| false);
+    refused.issue(|| panic!("failed drain is terminal"));
+    assert_eq!(refused.observe(|| panic!("unaccepted fence")), u64::MAX);
+    for (seen, healthy) in [(1, false), (2, true), (u64::MAX, true)] {
+        let mut drain = DirectDrainState::default();
+        drain.issue(|| true);
+        assert_eq!(drain.observe(|| (seen, healthy)), u64::MAX);
+        assert_eq!(drain.observe(|| panic!("invalid fence is terminal")), u64::MAX);
+    }
+    let mut regressed = DirectDrainState::default();
+    regressed.issue(|| true);
+    assert_eq!(regressed.observe(|| (1, true)), 1);
+    assert_eq!(regressed.observe(|| (0, true)), u64::MAX);
+    assert_eq!(regressed.observe(|| panic!("regressed fence is terminal")), u64::MAX);
 }
 
 fn initial_copy_completion(mapped: u64, copied: u64) -> u64 {
@@ -320,8 +435,8 @@ impl InitialFlight {
     fn completion_seen(&self) -> u64 {
         self.receipt.completion_seen()
     }
-    fn retirement_seen(&self) -> u64 {
-        self.receipt.retirement_seen()
+    fn physical_seen(&self) -> u64 {
+        self.receipt.physical_seen()
     }
 }
 
@@ -381,7 +496,13 @@ impl InitialQueueReceipt {
             } else {
                 unsafe {
                     self.mapping_queue.ExecuteCommandLists(&[Some(self.command.list.clone())]);
-                    self.mapping_queue.Signal(&self.final_fence, 1).is_ok()
+                    let sent = self.mapping_queue.Signal(&self.final_fence, 1).is_ok();
+                    if !sent {
+                        if let Some(drain) = &self.failed_direct {
+                            drain.issue(&self.device, &self.mapping_queue);
+                        }
+                    }
+                    sent
                 }
             }
         })
@@ -394,6 +515,12 @@ impl InitialQueueReceipt {
     }
     fn retirement_seen(&self) -> u64 {
         private_retirement_seen(self.signalled(), self.completion_seen())
+    }
+    fn physical_seen(&self) -> u64 {
+        if self.phase.failed() {
+            return self.failed_direct.as_ref().map_or(u64::MAX, |drain| drain.seen(&self.device));
+        }
+        self.retirement_seen()
     }
     pub(crate) fn completed_fence(&self, native: usize, held: u32) -> Option<&ID3D12Fence> {
         (initial_identity_matches(self.destination.as_raw() as usize, native, self.coverage, held)
@@ -1337,7 +1464,9 @@ impl InitialSparse {
         }
         let receipt = Arc::new(InitialQueueReceipt {
             device: host.device.clone(), mapping_queue: queue.clone(), destination: copy.texture.clone(),
-            coverage, command, handoff, final_fence, phase: RestoreIssuePhase::new(),
+            coverage, command,
+            failed_direct: if handoff.is_none() { FailedDirectDrain::create(&host.device, &final_fence) } else { None },
+            handoff, final_fence, phase: RestoreIssuePhase::new(),
         });
         let source = Arc::new(PrivateUploadOwner {
             receipt: PrivateUploadReceipt::Initial(receipt.clone()),
@@ -1467,10 +1596,12 @@ impl Drop for InitialSparse {
         if let Some(mut flight) = self.flight.take() {
             // A failed signal, device removal or pending fence is not
             // proof of completion. Transfer every actual owner together.
-            let seen = flight.retirement_seen();
+            let seen = flight.physical_seen();
             if seen == u64::MAX { INITIAL_DISABLED.store(true, Release); }
-            flight.source.poll();
-            if seen != 1 {
+            if seen == 1 {
+                flight.source.release_proved();
+            } else {
+                flight.source.poll();
                 flight.quarantine.take().expect("preissued quarantine slot").park(flight);
             }
         }
@@ -1480,10 +1611,10 @@ impl Drop for InitialSparse {
 fn collect_initial_quarantine() {
     let complete = {
         let mut pending = INITIAL_QUARANTINE.lock().unwrap_or_else(|e| e.into_inner());
-        pending.landed::<8>(InitialFlight::retirement_seen)
+        pending.landed::<8>(InitialFlight::physical_seen)
     };
     for flight in complete.into_iter().flatten() {
-        flight.source.poll();
+        flight.source.release_proved();
     }
     let (sources, restored) = {
         let mut pending = RESTORE_QUARANTINE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1496,12 +1627,16 @@ fn collect_initial_quarantine() {
                 if at == sources.len() { break; }
             }
         }
-        (sources, pending.landed::<8>(RestoreFlight::retirement_seen))
+        (sources, pending.landed::<8>(|flight| flight.receipt.physical_seen()))
     };
     // Returning pool slices and dropping native allocations can acquire
     // other locks; never do either under the quarantine lock.
     for source in sources.into_iter().flatten() { source.release_landed(); }
     for mut flight in restored.into_iter().flatten() {
+        flight.source.release_proved();
+        // Physical drain of a failed list only releases its owners. The
+        // permit's failed identity remains sticky and cannot publish.
+        if !flight.receipt.signalled() { continue; }
         // The GPU copy physically landed even if its worker timed out.
         // Preserve the exact copied-byte proof, not a claim that the
         // guest still contains those bytes. Future readers independently
@@ -1537,6 +1672,7 @@ pub(crate) struct RestoreQueueReceipt {
     command: ClosedTransferList,
     handoff: Option<RestoreCopyHandoff>,
     final_fence: ID3D12Fence,
+    failed_direct: Option<FailedDirectDrain>,
     copy_signalled: AtomicBool,
     phase: RestoreIssuePhase,
 }
@@ -1572,6 +1708,7 @@ impl RestoreIssuePhase {
         sent
     }
     fn signalled(&self) -> bool { self.0.load(Acquire) == RESTORE_SIGNALLED }
+    fn failed(&self) -> bool { self.0.load(Acquire) == RESTORE_FAILED }
 }
 
 fn restore_queue_roles_valid(mapping: usize, copy: usize, restore: usize, separate: bool) -> bool {
@@ -1740,7 +1877,13 @@ impl RestoreQueueReceipt {
             } else {
                 unsafe {
                     self.mapping_queue.ExecuteCommandLists(&[Some(self.command.list.clone())]);
-                    self.mapping_queue.Signal(&self.final_fence, 1).is_ok()
+                    let sent = self.mapping_queue.Signal(&self.final_fence, 1).is_ok();
+                    if !sent {
+                        if let Some(drain) = &self.failed_direct {
+                            drain.issue(&self.device, &self.mapping_queue);
+                        }
+                    }
+                    sent
                 }
             }
         })
@@ -1759,8 +1902,15 @@ impl RestoreQueueReceipt {
         private_retirement_seen(self.signalled(), self.completion_seen())
     }
 
+    fn physical_seen(&self) -> u64 {
+        if self.phase.failed() {
+            return self.failed_direct.as_ref().map_or(u64::MAX, |drain| drain.seen(&self.device));
+        }
+        self.retirement_seen()
+    }
+
     fn source_landed(&self) -> bool {
-        let Some(handoff) = &self.handoff else { return self.retirement_seen() == 1; };
+        let Some(handoff) = &self.handoff else { return self.physical_seen() == 1; };
         restore_source_landed(self.copy_signalled.load(Acquire),
             unsafe { handoff.prepared.GetCompletedValue() },
             unsafe { handoff.copied.GetCompletedValue() },
@@ -1969,7 +2119,7 @@ enum PrivateUploadReceipt {
 impl PrivateUploadReceipt {
     fn source_landed(&self) -> bool {
         match self {
-            Self::Initial(receipt) => receipt.retirement_seen() == 1,
+            Self::Initial(receipt) => receipt.physical_seen() == 1,
             Self::Restore(receipt) => receipt.source_landed(),
         }
     }
@@ -1987,6 +2137,15 @@ impl PrivateUploadOwner {
 
     fn poll(&self) {
         if let Some(source) = self.take_landed() { source.release_landed(); }
+    }
+
+    // Called only after this exact flight has observed physical completion.
+    // Its proof covers the source as well as the destination. Extract once
+    // outside the quarantine lock, without relying on a second fence read
+    // or a try_lock that might fail just before the last owner is dropped.
+    fn release_proved(&self) {
+        let source = self.source.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(source) = source { source.release_landed(); }
     }
 }
 
@@ -2856,10 +3015,13 @@ impl InPlaceRestore {
             final_fence.as_raw() as usize)) {
             return None;
         }
+        let failed_direct = if handoff.is_none() {
+            FailedDirectDrain::create(&host.device, &final_fence)
+        } else { None };
         let receipt = Arc::new(RestoreQueueReceipt {
             device: host.device.clone(), mapping_queue: queue.clone(), command, handoff,
             destination: copy.texture.clone(), before: permit.before(), coverage: permit.coverage(), copied,
-            final_fence, copy_signalled: AtomicBool::new(false), phase: RestoreIssuePhase::new(),
+            failed_direct, final_fence, copy_signalled: AtomicBool::new(false), phase: RestoreIssuePhase::new(),
         });
         let quarantine = QuarantineSlot::reserve(&RESTORE_QUARANTINE)?;
         if INITIAL_DISABLED.load(Acquire)
