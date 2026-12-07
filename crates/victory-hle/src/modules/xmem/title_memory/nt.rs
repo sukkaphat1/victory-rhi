@@ -174,10 +174,71 @@ fn transaction(api: &Api, ledger: &Mutex<PrivateLedger>, process: HANDLE,
     status
 }
 
+/// The native kernel owns the in/out slots and can round or change
+/// their values. A pre-call probe is not proof of the mutation extent.
+/// Keep source exclusion independent of the accounting diagnostic.
+fn source_transaction(api: &Api, process: HANDLE, base: *mut *mut c_void,
+    size: *mut usize, op: Operation, call: impl FnOnce() -> i32) -> i32 {
+    source_transaction_mode(api, process, base, size, op, native_accounting_enabled(), call)
+}
+
+fn source_transaction_mode(api: &Api, process: HANDLE, base: *mut *mut c_void,
+    size: *mut usize, op: Operation, account: bool, call: impl FnOnce() -> i32) -> i32 {
+    let input = ThreadErrors::capture(api);
+    let scope = process_scope(process, false);
+    let producer = source_vm_change(0, 0, scope, false);
+    input.restore(api);
+    let status = if account {
+        transaction(api, &PRIVATE, process, base, size, op, call)
+    } else { call() };
+    let output = ThreadErrors::capture(api);
+    drop(producer);
+    output.restore(api);
+    status
+}
+
+#[test]
+fn cpu_b185_source_only_native_transaction_preserves_arguments_without_accounting() {
+    use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+    let api = api().unwrap();
+    let process = unsafe { GetCurrentProcess() };
+    let before = PRIVATE.lock().unwrap().sample();
+    let input = ThreadErrors { win32: 0x185, nt: 0xc000000du32 as i32 };
+    let mut base = std::ptr::null_mut();
+    let mut size = PAGE;
+    input.restore(api);
+    let status = source_transaction_mode(api, process, &raw mut base, &raw mut size,
+        Operation::Allocate(MEM_RESERVE | MEM_COMMIT), false,
+        || unsafe { (api.allocate)(process, &raw mut base, 0, &raw mut size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) });
+    assert!(status >= 0 && !base.is_null());
+    assert_eq!(PRIVATE.lock().unwrap().sample(), before);
+    let mut bad_base = base.wrapping_byte_add(4096);
+    let mut bad_size = 0usize;
+    input.restore(api);
+    let expected = unsafe { (api.free)(process, &raw mut bad_base, &raw mut bad_size, MEM_RELEASE) };
+    let errors = ThreadErrors::capture(api);
+    assert!(expected < 0);
+    let rounded = (bad_base, bad_size);
+    bad_base = base.wrapping_byte_add(4096);
+    bad_size = 0;
+    input.restore(api);
+    let actual = source_transaction_mode(api, process, &raw mut bad_base, &raw mut bad_size,
+        Operation::Free(MEM_RELEASE), false,
+        || unsafe { (api.free)(process, &raw mut bad_base, &raw mut bad_size, MEM_RELEASE) });
+    assert_eq!(actual, expected);
+    assert_eq!(ThreadErrors::capture(api), errors);
+    assert_eq!((bad_base, bad_size), rounded);
+    size = 0;
+    assert!(source_transaction_mode(api, process, &raw mut base, &raw mut size,
+        Operation::Free(MEM_RELEASE), false,
+        || unsafe { (api.free)(process, &raw mut base, &raw mut size, MEM_RELEASE) }) >= 0);
+    assert_eq!(PRIVATE.lock().unwrap().sample(), before);
+}
+
 extern "system" fn allocate(process: HANDLE, base: *mut *mut c_void, zero_bits: usize,
     size: *mut usize, kind: u32, protect: u32) -> i32 {
     let api = api().expect("registered native VM provider");
-    let status = observe_status(api, transaction(api, &PRIVATE, process, base, size, Operation::Allocate(kind),
+    let status = observe_status(api, source_transaction(api, process, base, size, Operation::Allocate(kind),
         || unsafe { (api.allocate)(process, base, zero_bits, size, kind, protect) }));
     if status >= 0 && kind & MEM_COMMIT != 0 { victory_gpu::note_host_commit_changed(); }
     status
@@ -221,7 +282,7 @@ extern "system" fn free(process: HANDLE, base: *mut *mut c_void, size: *mut usiz
         .then(|| probe_range(base, size)).flatten()
         .map(|range| victory_gpu::title_memory_preparing_free(range.base, range.size, kind));
     input.restore(api);
-    let status = transaction(api, &PRIVATE, process, base, size, Operation::Free(kind),
+    let status = source_transaction(api, process, base, size, Operation::Free(kind),
         || unsafe { (api.free)(process, base, size, kind) });
     let output = ThreadErrors::capture(api);
     if status >= 0 && kind & (MEM_RELEASE | MEM_DECOMMIT) != 0 { victory_gpu::note_host_commit_changed(); }
@@ -234,7 +295,7 @@ extern "system" fn allocate_ex(process: HANDLE, base: *mut *mut c_void, size: *m
     kind: u32, protect: u32, parameters: *mut MEM_EXTENDED_PARAMETER, count: u32) -> i32 {
     let api = api().expect("registered native VM provider");
     let native = api.allocate_ex.expect("registered extended native VM provider");
-    let status = observe_status(api, transaction(api, &PRIVATE, process, base, size, Operation::Allocate(kind),
+    let status = observe_status(api, source_transaction(api, process, base, size, Operation::Allocate(kind),
         || unsafe { native(process, base, size, kind, protect, parameters, count) }));
     if status >= 0 && kind & MEM_COMMIT != 0 { victory_gpu::note_host_commit_changed(); }
     status

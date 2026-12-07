@@ -989,3 +989,16 @@ offset refusal, registry contention and subsequent materialization,
 and a GPU test provider with real backing exercises the actual capture,
 physical producer and native-import issue path. Arbitrary direct
 native VM calls and untracked writes remain outside the proof.
+
+The existing Win32 and NT allocation/free imports are now also
+available when source protection tracking is requested without the
+independent memory-accounting diagnostic. Their actual native call is
+bracketed by the source producer registration. An exact current-process
+commit/decommit request can use its page-rounded range; reserve,
+release, unknown process scope and NT in/out slots use an unknown
+producer instead of assuming the kernel's returned extent. A known
+other-process operation does not register a local write. Native
+arguments, return values and thread errors are preserved, and the
+source-only route does not populate the accounting ledger. Existing
+free mapping notifications remain separate. These imports do not
+establish coverage of direct syscalls or arbitrary unhooked VM APIs.

@@ -722,6 +722,7 @@
                       "modules::xmem::title_memory::nt::cpu_b145_nt_extended_private_reservation_and_cross_api_release",
                       "modules::xmem::title_memory::nt::cpu_b145_guest_commit_limit_forwarding_preserves_native_errors",
                       "modules::xmem::title_memory::nt::cpu_b183_native_protect_forwarding_preserves_rounding_and_errors",
+                      "modules::xmem::title_memory::nt::cpu_b185_source_only_native_transaction_preserves_arguments_without_accounting",
                       "modules::xmem::title_memory::cpu_b129_issued_pages_are_distinct_from_retained_section_backing",
                       "modules::xmem::native_heap::tests::cpu_b139_realloc_failure_and_address_reuse",
                       "modules::xmem::native_heap::tests::cpu_b139_destroy_failure_and_generation",

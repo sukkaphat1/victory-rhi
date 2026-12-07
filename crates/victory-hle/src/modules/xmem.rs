@@ -3390,9 +3390,21 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// Observe guest-owned reservations made through a native import when the
 /// title memory diagnostic is enabled. Forward the original allocation.
 extern "system" fn title_virtual_alloc(address: *const c_void, size: usize, kind: u32, protect: u32) -> *mut c_void {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    let input = unsafe { GetLastError() };
+    // Native reserve rounds to allocation granularity rather than the
+    // protection page size; the kernel may also select a new address.
+    let producer = if address.is_null() || kind != MEM_COMMIT || size == 0 {
+        victory_gpu::begin_unknown_source_protection_change()
+    } else { victory_gpu::begin_source_protection_change(address as usize, size) };
+    unsafe { SetLastError(input) };
     // SAFETY: forwards the title's own arguments unchanged.
-    title_memory::observe_native_allocation_result(title_memory::private_alloc(address, kind,
-        || unsafe { VirtualAlloc(address, size, kind, protect) }))
+    let at = title_memory::observe_native_allocation_result(title_memory::private_alloc(address, kind,
+        || unsafe { VirtualAlloc(address, size, kind, protect) }));
+    let output = unsafe { GetLastError() };
+    drop(producer);
+    unsafe { SetLastError(output) };
+    at
 }
 
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
@@ -3477,14 +3489,15 @@ pub(crate) fn module() -> HleModule {
         crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize });
     let protect_ex = victory_gpu::source_protection_tracking().then_some(
         crate::HleExport { name: "VirtualProtectEx", address: title_virtual_protect_ex as *const () as usize });
-    let track_native = title_memory::enabled().then_some(crate::HleExport {
+    let track_vm = title_memory::enabled() || victory_gpu::source_protection_tracking();
+    let track_native = track_vm.then_some(crate::HleExport {
         name: "VirtualAlloc", address: title_virtual_alloc as *const () as usize,
     });
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*", "api-ms-win-core-heap-*"],
         exports: query.into_iter().chain(protect).chain(protect_ex).chain(track_native)
-            .chain(title_memory::enabled().then(title_memory::native_exports).into_iter().flatten())
+            .chain(track_vm.then(title_memory::native_exports).into_iter().flatten())
             .chain((title_memory::enabled() && !on_wine()).then(native_heap::win32_exports).into_iter().flatten())
             .chain(title_memory::enabled().then(native_heap::exports).into_iter().flatten()).chain([
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
@@ -3514,8 +3527,8 @@ pub(crate) fn rtl_heap_module() -> Option<HleModule> {
     let mut exports = Vec::new();
     if heap {
         exports.extend(native_heap::rtl_exports());
-        exports.extend(title_memory::nt_exports().into_iter().flatten());
     }
+    if heap || protection { exports.extend(title_memory::nt_exports().into_iter().flatten()); }
     if protection { exports.extend(title_memory::nt_protection_export()); }
     Some(HleModule {
         name: "native_heap",

@@ -482,36 +482,81 @@ fn private_free_in(ledger: &Mutex<PrivateLedger>, scope: ProcessScope, base: usi
 // are forwarded, including VirtualAlloc2's extended parameter array.
 // These imports observe the native operation, with no synthetic XMem or
 // soft-view behavior for Ex/2 callers.
+/// Allocation/protection mutations participate in source exclusion even
+/// when the independent guest-accounting diagnostic is disabled.
+/// Unknown process scope or an OS-selected/released extent is not a
+/// precise physical disjointness claim.
+fn source_vm_change(base: usize, size: usize, scope: ProcessScope, exact: bool)
+    -> victory_gpu::PhysicalSectionWrite {
+    if scope == ProcessScope::Other {
+        victory_gpu::begin_source_protection_change(0, 0)
+    } else if scope != ProcessScope::Current || !exact || base == 0 || size == 0 {
+        victory_gpu::begin_unknown_source_protection_change()
+    } else {
+        victory_gpu::begin_source_protection_change(base, size)
+    }
+}
+
+// Before source-only registration existed, these native entrypoints
+// were installed only with accounting enabled and always observed
+// native ownership. Preserve that behavior for existing direct callers;
+// the newly available source-only import route does not populate it.
+fn native_accounting_enabled() -> bool {
+    enabled() || !victory_gpu::source_protection_tracking()
+}
+
 extern "system" fn alloc_ex(process: HANDLE, base: *const c_void, size: usize,
     kind: u32, protect: u32) -> *mut c_void {
-    let at = observe_native_allocation_result(private_alloc_in(&PRIVATE, process_scope(process, false), base, kind,
-        || unsafe { VirtualAllocEx(process, base, size, kind, protect) }));
+    let input = unsafe { GetLastError() };
+    let scope = process_scope(process, false);
+    let producer = source_vm_change(base as usize, size, scope, kind == MEM_COMMIT);
+    unsafe { SetLastError(input) };
+    let call = || unsafe { VirtualAllocEx(process, base, size, kind, protect) };
+    let at = observe_native_allocation_result(if native_accounting_enabled() {
+        private_alloc_in(&PRIVATE, scope, base, kind, call)
+    } else { call() });
+    let output = unsafe { GetLastError() };
     note_commit_allocation(at, kind);
+    drop(producer);
+    unsafe { SetLastError(output) };
     at
 }
 
 extern "system" fn alloc2(process: HANDLE, base: *const c_void, size: usize, kind: u32,
     protect: u32, parameters: *mut MEM_EXTENDED_PARAMETER, count: u32) -> *mut c_void {
-    let at = observe_native_allocation_result(private_alloc_in(&PRIVATE, process_scope(process, true), base, kind,
-        || unsafe { VirtualAlloc2(process, base, size, kind, protect, parameters, count) }));
+    let input = unsafe { GetLastError() };
+    let scope = process_scope(process, true);
+    let producer = source_vm_change(base as usize, size, scope, kind == MEM_COMMIT);
+    unsafe { SetLastError(input) };
+    let call = || unsafe { VirtualAlloc2(process, base, size, kind, protect, parameters, count) };
+    let at = observe_native_allocation_result(if native_accounting_enabled() {
+        private_alloc_in(&PRIVATE, scope, base, kind, call)
+    } else { call() });
+    let output = unsafe { GetLastError() };
     note_commit_allocation(at, kind);
+    drop(producer);
+    unsafe { SetLastError(output) };
     at
 }
 
 extern "system" fn free_ex(process: HANDLE, base: *mut c_void, size: usize, kind: u32) -> i32 {
     let input_error = unsafe { GetLastError() };
     let scope = process_scope(process, false);
+    let producer = source_vm_change(base as usize, size, scope,
+        kind == windows_sys::Win32::System::Memory::MEM_DECOMMIT);
     // Native Ex is observational for remote/unknown handles. Only an
     // established current-process mutation owns the GPU mapping lease.
     let mut changing = (scope == ProcessScope::Current && native_free_notification(kind))
         .then(|| victory_gpu::title_memory_preparing_free(base as usize, size, kind));
     unsafe { SetLastError(input_error) };
-    let ok = private_free_in(&PRIVATE, scope, base as usize, size, kind,
-        || unsafe { VirtualFreeEx(process, base, size, kind) });
+    let call = || unsafe { VirtualFreeEx(process, base, size, kind) };
+    let ok = if native_accounting_enabled() { private_free_in(&PRIVATE, scope, base as usize, size, kind, call) }
+        else { call() };
     let output_error = unsafe { GetLastError() };
     note_commit_release(ok, kind);
     if ok != 0 && let Some(free) = changing.as_mut() { free.certify_private_free(); }
     drop(changing);
+    drop(producer);
     unsafe { SetLastError(output_error) };
     ok
 }
