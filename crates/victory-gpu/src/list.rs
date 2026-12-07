@@ -3116,6 +3116,9 @@ mod state {
         compute_view(this, slot, address);
     }
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
+        with_binding(this, |s| s.set_view_direct(true, slot, address));
+    }
+    pub(super) extern "system" fn compute_view_unowned(this: This, slot: u32, address: u64) {
         with_binding(this, |s| s.set_view(true, slot, address));
     }
     pub(super) extern "system" fn graphics_view_at<const SLOT: u16>(this: This, slot: u32, address: u64) {
@@ -3123,6 +3126,9 @@ mod state {
         graphics_view(this, slot, address);
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
+        with_binding(this, |s| s.set_view_direct(false, slot, address));
+    }
+    pub(super) extern "system" fn graphics_view_unowned(this: This, slot: u32, address: u64) {
         with_binding(this, |s| s.set_view(false, slot, address));
     }
     pub(super) fn view_owned(this: This, compute: bool, slot: u32, address: u64, key: Option<crate::shadow::BufferKey>) {

@@ -7605,6 +7605,24 @@ pub(crate) fn registered_buffer_extent(resource: usize) -> Option<(u64, u64)> {
     Some((start, entry.end.checked_sub(start)?))
 }
 
+/// A recorded BufferKey already names the exact registry entry. No
+/// linear resource search, ambiguous alias selection or new mirror.
+pub(crate) fn bound_buffer_extent(key: BufferKey) -> Option<u64> {
+    let map=buffers_read();
+    let entry=map.get(&(key.start,key.resource))?;
+    owned_entry(entry).then_some(())?;
+    entry.end.checked_sub(key.start)
+}
+
+/// The caller retains the title Resource. Check its current backing
+/// without creating another Shadow or churning a Resource reference.
+pub(crate) fn bound_shadow_current(key:BufferKey,width:u64,shadow:&Arc<Shadow>)->bool {
+    let map=buffers_read();
+    map.get(&(key.start,key.resource)).is_some_and(|entry|
+        key.start.checked_add(width)==Some(entry.end) && owned_entry(entry)
+            && entry.shadow.as_ref().is_some_and(|current|Arc::ptr_eq(current,shadow)))
+}
+
 fn section_source(map: &BTreeMap<(u64, usize), Entry>, resource: usize, start: u64, address: u64, len: u64) -> Option<Arc<Shadow>> {
     if resource == 0 || len == 0 || address < start { return None; }
     let end = address.checked_add(len)?;

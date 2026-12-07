@@ -575,8 +575,8 @@ plain! {
     GRAPHICS_TABLE graphics_table = state::graphics_table, (slot: u32, handle: u64);
     COMPUTE_CONSTANT compute_constant = state::compute_constant, (slot: u32, value: u32, offset: u32);
     GRAPHICS_CONSTANT graphics_constant = state::graphics_constant, (slot: u32, value: u32, offset: u32);
-    COMPUTE_VIEW compute_view = state::compute_view, (slot: u32, address: u64);
-    GRAPHICS_VIEW graphics_view = state::graphics_view, (slot: u32, address: u64);
+    COMPUTE_VIEW compute_view = state::compute_view_unowned, (slot: u32, address: u64);
+    GRAPHICS_VIEW graphics_view = state::graphics_view_unowned, (slot: u32, address: u64);
     SET_PIPELINE set_pipeline = super::set_pipeline, (pipeline: This);
     DRAW draw = state::draw, (vertices: u32, instances: u32, first: u32, first_instance: u32);
     DRAW_INDEXED draw_indexed = state::draw_indexed, (indices: u32, instances: u32, first: u32, base: i32, first_instance: u32);

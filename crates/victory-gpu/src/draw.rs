@@ -753,6 +753,13 @@ pub(crate) struct State {
     root_srv_slots: std::collections::HashMap<(usize, u64, u64, Option<crate::shadow::BufferKey>), RootSlot>,
     /// Root UAVs bound as one-view tables in this list, likewise.
     root_uav_slots: std::collections::HashMap<(usize, u64, u64, Option<crate::shadow::BufferKey>), RootSlot>,
+    /// A command-position root view keeps the exact title owner and native
+    /// backing used for both its shader bias and its descriptor. Never
+    /// replace a retained capture with a newer resource at the same VA.
+    ordered_roots: std::collections::HashMap<(u64, crate::shadow::BufferKey), std::sync::Arc<OrderedRoot>>,
+    // Synchronous root commands acquire their owner at the setter, not
+    // later at the draw. Thin recordings already own their packet pins.
+    direct_root_owners: std::collections::HashMap<crate::shadow::BufferKey, RootResourceOwner>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
@@ -805,6 +812,8 @@ impl State {
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
+        self.ordered_roots.clear();
+        self.direct_root_owners.clear();
         self.tables_gone = true;
     }
 }
@@ -989,7 +998,157 @@ pub(crate) fn take_dropped() -> u64 {
     DROPPED.swap(0, Ordering::Relaxed)
 }
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
-type RootSlot = (u32, u64, Option<std::sync::Arc<crate::shadow::Shadow>>);
+type RootSlot = (u32, u64, Option<std::sync::Arc<crate::shadow::Shadow>>, Option<(u64,u64)>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RootGeometry {
+    gpu: u64,
+    offset: u64,
+    len: u64,
+    bias: u64,
+}
+
+fn ordered_root_geometry(start: u64, width: u64, address: u64,
+    gpu: u64, native_base: u64, native_width: u64) -> Option<RootGeometry> {
+    let relative = address.checked_sub(start)?;
+    let len = width.checked_sub(relative)?;
+    let offset = gpu.checked_sub(native_base)?;
+    let bias = offset & 15;
+    if len == 0 || start.checked_add(width).is_none()
+        || native_base == 0 || !native_base.is_multiple_of(16)
+        || bias > relative || offset.checked_add(len)? > native_width
+        || gpu.checked_add(len).is_none() {
+        return None;
+    }
+    Some(RootGeometry { gpu, offset, len, bias })
+}
+
+impl RootGeometry {
+    fn raw(self, limit: u64, biased: bool) -> Option<(u64, u64)> {
+        let bias = if biased { self.bias } else { 0 };
+        let offset = self.offset.checked_sub(bias)?;
+        let len = self.len.min(limit).checked_add(bias)?;
+        (self.len.min(limit) != 0 && offset.is_multiple_of(16)
+            && len.is_multiple_of(4) && len >= 4
+            && len / 4 <= u64::from(u32::MAX)).then_some((offset, len))
+    }
+}
+
+struct OrderedRoot {
+    key: crate::shadow::BufferKey,
+    address: u64,
+    shadow: std::sync::Arc<crate::shadow::Shadow>,
+    geometry: RootGeometry,
+}
+
+impl Drop for OrderedRoot {
+    fn drop(&mut self) {
+        crate::resource::resource_release(self.key.resource as This);
+    }
+}
+
+struct RootResourceOwner(usize);
+impl Drop for RootResourceOwner {
+    fn drop(&mut self) { crate::resource::resource_release(self.0 as This); }
+}
+
+fn ordered_roots_enabled() -> bool {
+    crate::resource::native_title_used() || crate::port::ordering() || crate::port::ordering_used()
+}
+
+fn root_owner_current(shadow: &crate::shadow::Shadow, start: u64, width: u64) -> bool {
+    (match crate::resource::native_title_lease(start, width) {
+        crate::resource::NativeRange::Owned(owner, _) => shadow.native_owner_matches(&owner),
+        crate::resource::NativeRange::Unknown => !shadow.direct_title(),
+        crate::resource::NativeRange::Conflict => false,
+    }) && (!shadow.in_place() || shadow.ordered_shared())
+}
+
+fn same_root_shadow<T>(a: Option<&std::sync::Arc<T>>, b: Option<&std::sync::Arc<T>>) -> bool {
+    match (a,b) {
+        (Some(a),Some(b)) => std::sync::Arc::ptr_eq(a,b),
+        (None,None) => true,
+        _ => false,
+    }
+}
+
+impl OrderedRoot {
+    fn capture(key: crate::shadow::BufferKey, address: u64) -> Option<std::sync::Arc<Self>> {
+        let start=key.start;
+        let width=crate::shadow::bound_buffer_extent(key)?;
+        let len = start.checked_add(width)?.checked_sub(address)?;
+        if address < start || len == 0 { return None; }
+        let shadow = crate::shadow::find_bound(Some(key), start, width, false)?;
+        if !root_owner_current(&shadow, start, width) || shadow.offset_in(start).is_none()
+            || shadow.left(start)<width || shadow.offset_in(address).is_none()
+            || shadow.left(address) < len { return None; }
+        let geometry = ordered_root_geometry(start, width, address, shadow.gpu(address),
+            unsafe { shadow.buffer.GetGPUVirtualAddress() }, shadow.width())?;
+        if !crate::shadow::pin_copy_endpoint(key.resource, start, start, width, &shadow) { return None; }
+        Some(std::sync::Arc::new(Self { key, address, shadow, geometry }))
+    }
+
+    fn current(&self) -> bool {
+        let start=self.key.start;
+        let Some(width)=crate::shadow::bound_buffer_extent(self.key) else {return false;};
+        start.checked_add(width).and_then(|end| end.checked_sub(self.address))
+            == Some(self.geometry.len)
+            && root_owner_current(&self.shadow, start, width)
+            && crate::shadow::bound_shadow_current(self.key,width,&self.shadow)
+    }
+}
+
+#[test]
+fn cpu_b188_ordered_root_geometry_bounds_bias_and_raw_extent() {
+    let g = ordered_root_geometry(0x1000, 256, 0x101c, 0x80001c, 0x800000, 256).unwrap();
+    assert_eq!(g, RootGeometry { gpu: 0x80001c, offset: 28, len: 228, bias: 12 });
+    assert_eq!(g.raw(u64::MAX, true), Some((16,240)));
+    assert_eq!(g.raw(64, true), Some((16,76)));
+    assert!(g.raw(u64::MAX, false).is_none());
+    assert!(g.raw(0, true).is_none());
+    assert!(g.raw(63, true).is_none());
+    assert!(ordered_root_geometry(0x1000,256,0x1004,0x80000c,0x800000,256).is_none());
+    assert!(ordered_root_geometry(0x1000,256,0x1100,0x800100,0x800000,256).is_none());
+    assert!(ordered_root_geometry(0x1000,256,0x101c,0x80001c,0x800000,255).is_none());
+    assert!(ordered_root_geometry(0x1000,256,0xffc,0x800000,0x800000,256).is_none());
+}
+
+#[test]
+fn cpu_b188_ordered_root_slot_rejects_replaced_or_missing_backing() {
+    let first = std::sync::Arc::new(7);
+    let same = first.clone();
+    let replacement = std::sync::Arc::new(7);
+    assert!(same_root_shadow(Some(&first), Some(&same)));
+    assert!(!same_root_shadow(Some(&first), Some(&replacement)));
+    assert!(!same_root_shadow(Some(&first), None));
+    assert!(!same_root_shadow(None, Some(&first)));
+    assert!(same_root_shadow::<u32>(None,None));
+}
+
+#[test]
+fn cpu_b188_direct_root_command_pins_owner_without_repinning_unowned_packet() {
+    let resource=crate::resource::test_buffer(256);
+    let (data,width)=crate::resource::buffer_bytes(resource).unwrap();
+    let base=data as u64;
+    let address=base+16;
+    let key=crate::shadow::BufferKey {start:base,resource:resource as usize};
+    let mut state=State::default();
+    state.set_view_recorded(false,3,address);
+    state.set_view_recorded(false,3,address);
+    assert_eq!(state.graphics[3],Root::View(address,Some(key)));
+    assert_eq!(state.direct_root_owners.len(),1);
+    assert_eq!(crate::resource::resource_release(resource),1);
+    assert_eq!(crate::shadow::registered_buffer_extent(key.resource),Some((base,width)));
+    assert_eq!(crate::shadow::bound_buffer_extent(key),Some(width));
+    assert!(crate::shadow::bound_buffer_extent(crate::shadow::BufferKey {start:base+16,..key}).is_none());
+    // The unowned thin translation must not acquire the still-live
+    // owner here even though its raw address now resolves.
+    state.set_view(false,3,address);
+    assert_eq!(state.graphics[3],Root::View(address,None));
+    drop(state);
+    assert!(crate::shadow::registered_buffer_extent(key.resource).is_none());
+    assert!(crate::shadow::bound_buffer_extent(key).is_none());
+}
 
 /// Buffer views of the heap whose slot showed another host buffer than
 /// the copy the pass brought up to date for them, since the start
@@ -1445,7 +1604,8 @@ type TargetKey = (usize, (usize, [u32; 7]));
 /// streams of a cutscene frame reach further, and what lay past the first
 /// megabyte was never brought up to date - meshes without bodies, exploded
 /// triangles. `VICTORY_ROOT_VIEW_MB` sets a limit again.)
-fn root_view(list: &HostList, address: u64, srv: bool, key: Option<crate::shadow::BufferKey>) -> Option<u64> {
+fn root_view(list: &HostList, address: u64, srv: bool, key: Option<crate::shadow::BufferKey>,
+    ordered: Option<&OrderedRoot>) -> Option<u64> {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
         std::env::var("VICTORY_ROOT_VIEW_MB")
@@ -1453,10 +1613,13 @@ fn root_view(list: &HostList, address: u64, srv: bool, key: Option<crate::shadow
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(u64::MAX, |mb| mb << 20)
     });
-    let shadow = crate::shadow::find_bound(key, address, 1, false)?;
-    let len = shadow
-        .left(address)
+    let shadow = match ordered {
+        Some(binding) => binding.shadow.clone(),
+        None => crate::shadow::find_bound(key, address, 1, false)?,
+    };
+    let len = ordered.map_or_else(|| shadow.left(address), |binding| binding.geometry.len)
         .min(if srv { limit } else { 1 << 16 });
+    if ordered.is_some() && len == 0 { return None; }
     let gpu = shadow.gpu(address);
     if !srv && shadow.direct_title() {
         return list.native_constant_view(&shadow, address, len).map(|(_, gpu)| gpu);
@@ -1760,6 +1923,24 @@ impl State {
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64) {
         self.set_view_owned(compute, slot, address, None);
+    }
+
+    pub(crate) fn set_view_direct(&mut self, compute: bool, slot: u32, address: u64) {
+        if ordered_roots_enabled() {
+            self.set_view_recorded(compute,slot,address);
+        } else {
+            self.set_view(compute,slot,address);
+        }
+    }
+
+    fn set_view_recorded(&mut self, compute: bool, slot: u32, address: u64) {
+        let key=crate::shadow::pin_buffer(address,None);
+        if let Some(key)=key {
+            // or_insert drops the newly acquired duplicate reference if
+            // this recording already owns the same Resource.
+            self.direct_root_owners.entry(key).or_insert(RootResourceOwner(key.resource));
+        }
+        self.set_view_owned(compute,slot,address,key);
     }
 
     pub(crate) fn set_view_owned(&mut self, compute: bool, slot: u32, address: u64, key: Option<crate::shadow::BufferKey>) {
@@ -2289,6 +2470,29 @@ impl State {
         })
     }
 
+    fn ordered_root(&mut self, list: &HostList, compute: bool, slot: u8)
+        -> Result<Option<std::sync::Arc<OrderedRoot>>, ()> {
+        let Some(&Root::View(address, key)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return Ok(None);
+        };
+        if address == 0 { return Ok(None); }
+        // An unowned thin packet may have failed unique-owner admission
+        // when it was recorded. Never bind a newer allocation just because
+        // that raw address can be resolved when it reaches translation.
+        let key = key.ok_or(())?;
+        let capture = match self.ordered_roots.get(&(address,key)) {
+            Some(previous) if previous.current() => previous.clone(),
+            Some(_) => return Err(()),
+            None => {
+                let capture = OrderedRoot::capture(key,address).ok_or(())?;
+                self.ordered_roots.insert((address,key),capture.clone());
+                capture
+            }
+        };
+        list.keep_descriptor_pin(capture.clone());
+        Ok(Some(capture))
+    }
+
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let private_draw = self.private_srv_draw(p, compute);
         if !private_draw && !self.ordinary_heap_ready() { return false; }
@@ -2398,6 +2602,26 @@ impl State {
         );
         for stage in &p.stages {
             let t = stage.translated();
+            let ordered = ordered_roots_enabled();
+            let mut ordered_roots = std::collections::HashMap::new();
+            if ordered {
+                use victory_shader::emit::{SLOT_MEMORY,SLOT_STRIDES,SLOT_TABLE_STRIDES,SLOT_MESH_OUT,SLOT_FAULTS,USER_VIEW_BIAS};
+                // Capture once before emitting either the shader's bias
+                // word or the corresponding raw root descriptor.
+                let slots = stage.root_srvs.iter().map(|&(slot,_)|slot)
+                    .filter(|slot| ![SLOT_MEMORY,SLOT_STRIDES,SLOT_TABLE_STRIDES].contains(slot))
+                    .chain(stage.root_uavs.iter().map(|&(slot,_)|slot)
+                        .filter(|slot| ![SLOT_MESH_OUT,SLOT_FAULTS].contains(slot)))
+                    .chain(t.host.user_data.iter().filter(|u|u.root==RootType::Other(USER_VIEW_BIAS)).map(|u|u.slot));
+                for slot in slots {
+                    if ordered_roots.contains_key(&slot) { continue; }
+                    match self.ordered_root(list,compute,slot) {
+                        Ok(Some(binding)) => { ordered_roots.insert(slot,binding); }
+                        Ok(None) => (),
+                        Err(()) => return false,
+                    }
+                }
+            }
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
@@ -2446,8 +2670,11 @@ impl State {
                 };
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
-                        values[u.index as usize] =
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
+                        values[u.index as usize] = if ordered && kind==victory_shader::emit::USER_VIEW_BIAS {
+                            ordered_roots.get(&u.slot).map_or(0,|b|b.geometry.bias as u32)
+                        } else {
+                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref())
+                        };
                         continue;
                     }
                     let fresh = made
@@ -2528,8 +2755,9 @@ impl State {
                     let Some(&Root::View(address, key)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
+                        if ordered && srv && !tabled { return false; }
                         // A table left unset is undefined: a null view.
-                        if tabled && !self.root_srv_table(list, None, param, compute, false, None) {
+                        if tabled && !self.root_srv_table(list, None, param, compute, false, None, None) {
                             return false;
                         }
                         continue;
@@ -2541,22 +2769,28 @@ impl State {
                                 && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
                         });
                     if tabled {
-                        if !self.root_srv_table(list, Some(address), param, compute, biased, key) {
+                        let address=if ordered && address==0 {None} else {Some(address)};
+                        if !self.root_srv_table(list, address, param, compute, biased, key,
+                            ordered_roots.get(&slot).map(|b|b.as_ref())) {
                             return false;
                         }
                         continue;
                     }
-                    let Some(mut gpu) = root_view(list, address, srv, key) else {
+                    let binding = if srv { ordered_roots.get(&slot).map(|b|b.as_ref()) } else { None };
+                    if ordered && srv && binding.is_none() { return false; }
+                    if binding.is_some_and(|b|!biased && b.geometry.bias!=0) { return false; }
+                    let Some(mut gpu) = root_view(list, address, srv, key, binding) else {
+                        if binding.is_some() { return false; }
                         continue;
                     };
                     if biased {
-                        gpu -= u64::from(self.host_word(
+                        gpu -= if let Some(binding)=binding { binding.geometry.bias } else { u64::from(self.host_word(
                             compute,
                             victory_shader::emit::USER_VIEW_BIAS,
                             slot,
                             0,
                             None,
-                        ));
+                        )) };
                     }
                     // SAFETY: an open list; the address is in live memory.
                     unsafe {
@@ -2601,13 +2835,19 @@ impl State {
                     continue;
                 }
                 let (address, key) = match self.roots_ref(compute).get(usize::from(slot)) {
-                    Some(&Root::View(address, key)) => (Some(address), key),
+                    Some(&Root::View(address, key)) => (if ordered && address==0 {None} else {Some(address)}, key),
                     _ => {
                         once!(slot, "a shader writes through a root view the title did not set");
                         (None, None)
                     }
                 };
-                if !self.root_uav(list, address, param, compute, writes, key) {
+                if ordered_roots.get(&slot).is_some_and(|binding| binding.geometry.bias!=0
+                    && !t.host.user_data.iter().any(|u|u.slot==slot
+                        && u.root==RootType::Other(victory_shader::emit::USER_VIEW_BIAS))) {
+                    return false;
+                }
+                if !self.root_uav(list, address, param, compute, writes, key,
+                    ordered_roots.get(&slot).map(|b|b.as_ref())) {
                     return false;
                 }
             }
@@ -2638,6 +2878,7 @@ impl State {
         compute: bool,
         writes: bool,
         owner: Option<crate::shadow::BufferKey>,
+        ordered: Option<&OrderedRoot>,
     ) -> bool {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -2647,8 +2888,23 @@ impl State {
                 .and_then(|v| v.parse::<u64>().ok())
                 .map_or(u64::MAX, |mb| mb << 20)
         });
+        let ordered_raw = match ordered {
+            Some(binding) => {
+                if address!=Some(binding.address)
+                    || writes && !binding.shadow.ordered_copy_writable()
+                    || unsafe {binding.shadow.buffer.GetDesc()}.Flags.0 & UNORDERED == 0 {
+                    return false;
+                }
+                let Some(raw)=binding.geometry.raw(limit,true) else {return false;};
+                Some(raw)
+            }
+            None => None,
+        };
         let find = |a: u64| {
-            let s = crate::shadow::find_bound(owner, a, 1, false)?;
+            let s = match ordered {
+                Some(binding) => (a==binding.address).then(||binding.shadow.clone())?,
+                None => crate::shadow::find_bound(owner, a, 1, false)?,
+            };
             // SAFETY: a live buffer.
             let flags = unsafe { s.buffer.GetDesc() }.Flags;
             if flags.0 & UNORDERED == 0 {
@@ -2658,7 +2914,7 @@ impl State {
             Some(s)
         };
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
-            let len = s.left(a).min(limit);
+            let len = ordered.map_or_else(||s.left(a),|b|b.geometry.len).min(limit);
             s.refresh(list, a, len);
             if writes {
                 #[cfg(feature = "diagnostics")]
@@ -2675,7 +2931,8 @@ impl State {
             // From the 16 bytes below: the shader adds the rest.
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-            let gpu = base + ((s.gpu(a) - base) & !15);
+            let gpu = ordered.map_or_else(||base + ((s.gpu(a) - base) & !15),
+                |b|b.geometry.gpu-b.geometry.bias);
             // SAFETY: an open list; the address is in a live buffer.
             unsafe {
                 if compute {
@@ -2696,12 +2953,17 @@ impl State {
         };
         let key = (std::ptr::from_ref(heap) as usize, host.id(), address.unwrap_or(0), owner);
         let (index, shadow) = match self.root_uav_slots.get(&key) {
-            Some((index, version, shadow)) => {
+            Some((index, version, shadow, raw)) => {
                 if !host.private_span_current(*index, 1, *version) { return false; }
+                if ordered.is_some_and(|binding|!same_root_shadow(shadow.as_ref(),Some(&binding.shadow))
+                    || *raw!=ordered_raw) {
+                    return false;
+                }
                 (*index, address.zip(shadow.clone()))
             }
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
+                if ordered.is_some() && shadow.is_none() { return false; }
                 let Some(index) = host.dynamic(1).or_else(|| {
                     crate::host::settle_for_fence();
                     host.dynamic(1)
@@ -2719,7 +2981,8 @@ impl State {
                     // not on 16 bytes got a null view at first: the
                     // builder's counters are at such addresses.)
                     let bias = offset & 15;
-                    host.raw_uav_at(index, &s.buffer, offset - bias, s.left(*a).min(limit) + bias);
+                    let (offset,len)=ordered_raw.unwrap_or_else(||(offset-bias,s.left(*a).min(limit)+bias));
+                    host.raw_uav_at(index, &s.buffer, offset, len);
                 }
                 if shadow.is_none() {
                     host.null_raw_uav_at(index);
@@ -2727,7 +2990,7 @@ impl State {
                 let Some(version) = host.seal_private_span(index, 1) else { return false; };
                 self.dynamic.last_mut().unwrap().4 = Some(version);
                 self.root_uav_slots
-                    .insert(key, (index, version, shadow.as_ref().map(|(_, s)| s.clone())));
+                    .insert(key, (index, version, shadow.as_ref().map(|(_, s)| s.clone()),ordered_raw));
                 (index, shadow)
             }
         };
@@ -2760,7 +3023,16 @@ impl State {
         compute: bool,
         biased: bool,
         owner: Option<crate::shadow::BufferKey>,
+        ordered: Option<&OrderedRoot>,
     ) -> bool {
+        let ordered_raw=match ordered {
+            Some(binding) => {
+                if address!=Some(binding.address) {return false;}
+                let Some(raw)=binding.geometry.raw(u64::MAX,biased) else {return false;};
+                Some(raw)
+            }
+            None => None,
+        };
         let heap = match self.heaps[0] {
             0 => None,
             h => Some(crate::descriptor::heap(h as This)),
@@ -2778,12 +3050,19 @@ impl State {
             owner,
         );
         let (index, shadow) = match self.root_srv_slots.get(&key) {
-            Some((index, version, shadow)) => {
+            Some((index, version, shadow, raw)) => {
                 if !host.private_span_current(*index, 1, *version) { return false; }
+                if ordered.is_some_and(|binding|!same_root_shadow(shadow.as_ref(),Some(&binding.shadow))
+                    || *raw!=ordered_raw) {
+                    return false;
+                }
                 (*index, address.zip(shadow.clone()))
             }
             None => {
-                let shadow = address.and_then(|a| crate::shadow::find_bound(owner, a, 1, false).map(|s| (a, s)));
+                let shadow = match ordered {
+                    Some(binding) => Some((binding.address,binding.shadow.clone())),
+                    None => address.and_then(|a| crate::shadow::find_bound(owner, a, 1, false).map(|s| (a, s))),
+                };
                 let Some(index) = host.dynamic(1).or_else(|| {
                     crate::host::settle_for_fence();
                     host.dynamic(1)
@@ -2796,7 +3075,9 @@ impl State {
                         // SAFETY: a live buffer.
                         let base = unsafe { s.buffer.GetGPUVirtualAddress() };
                         let offset = s.gpu(*a) - base;
-                        if biased {
+                        if let Some((offset,len))=ordered_raw {
+                            host.raw_at(index,&s.buffer,offset,len);
+                        } else if biased {
                             // From the 16 bytes below; the shader adds the
                             // rest (`victory_shader::emit::USER_VIEW_BIAS`).
                             let bias = offset & 15;
@@ -2818,7 +3099,7 @@ impl State {
                 let Some(version) = host.seal_private_span(index, 1) else { return false; };
                 self.dynamic.last_mut().unwrap().4 = Some(version);
                 self.root_srv_slots
-                    .insert(key, (index, version, shadow.as_ref().map(|(_, s)| s.clone())));
+                    .insert(key, (index, version, shadow.as_ref().map(|(_, s)| s.clone()),ordered_raw));
                 (index, shadow)
             }
         };
@@ -2826,7 +3107,7 @@ impl State {
         // buffer is brought up to date. The first 1 MiB only left what lay
         // past it stale (most mesh vertex streams reach further).
         if let Some((a, s)) = &shadow {
-            s.refresh(list, *a, s.left(*a));
+            s.refresh(list, *a, ordered.map_or_else(||s.left(*a),|b|b.geometry.len));
         }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
