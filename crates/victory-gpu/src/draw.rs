@@ -2467,6 +2467,12 @@ impl State {
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
+        if kind == victory_shader::emit::USER_STATIC_VIEW_COUNT {
+            return self.bound_heap_owners[0].as_ref()
+                .filter(|owner| owner.0 == self.heaps[0])
+                .and_then(|owner| crate::descriptor::heap(owner.0 as This).host())
+                .and_then(|host| host.static_bound_count()).unwrap_or(0);
+        }
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
@@ -2778,6 +2784,14 @@ impl State {
         let host_heaps = self.heaps.map(|h| {
             if h == 0 { None } else { crate::descriptor::heap(h as This).host() }
         });
+        if p.stages.iter().any(|stage| stage.translated().host.user_data.iter()
+            .any(|u| u.root == RootType::Other(victory_shader::emit::USER_STATIC_VIEW_COUNT)))
+            && (self.bound_heap_owners[0].as_ref().is_none_or(|owner| owner.0 != self.heaps[0])
+                || host_heaps[0].and_then(|host| host.static_bound_count()).is_none()) {
+            // Never issue a guarded shader against a fallback heap or a
+            // heap without the permanent initialized null descriptor.
+            return false;
+        }
         if !private_draw && !self.ordinary_heap_ready() { return false; }
         let identities = host_heaps.map(|h| h.map_or(0, |h| h.id()));
         if !self.host_heaps_set || self.host_heaps != identities {

@@ -99,6 +99,9 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// Exclusive upper bound of the bound title view heap's static slots.
+/// A ResourceHeap leaf must not address private dynamic table slots.
+pub const USER_STATIC_VIEW_COUNT: u32 = 0x107;
 
 /// Mesh emulation (a host without mesh shaders, `set_host_mesh_shaders`):
 /// the root UAV `u<SLOT_MESH_OUT>` in [`ROOT_CBV_SPACE`] that a mesh
@@ -232,6 +235,23 @@ pub fn set_view_heap_limit(null_slot: u32) {
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static STATIC_BOUND_NULL_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Experimental confinement of direct ResourceHeap indices. The
+/// permanent null slot must already be part of the host heap layout.
+/// The shader fingerprint includes the source and this switch.
+pub(crate) fn static_bound_null() -> Option<u32> {
+    #[cfg(test)]
+    if let Some(null) = STATIC_BOUND_NULL_HERE.get() { return (null != 0).then_some(null); }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_STATIC_HEAP_BOUNDS").is_some_and(|v| v == "1"));
+    let null = view_heap_limit();
+    (on && null != 0).then_some(null)
 }
 
 /// Where the host's raw twins of its buffer views start in its view heaps (0: there are none).

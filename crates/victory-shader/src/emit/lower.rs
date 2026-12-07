@@ -8430,6 +8430,20 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Qualify a direct title heap leaf before a phi/select or raw twin
+    /// transformation. Table and host-generated indices intentionally
+    /// occupy a different namespace and must not be clamped here.
+    fn static_heap_index(&mut self, root: RootType, sampler: bool, index: V) -> V {
+        if sampler || root != RootType::ResourceHeap { return index; }
+        let Some(null) = super::shader::static_bound_null() else { return index; };
+        let count = self.host_word(RootType::Other(super::shader::USER_STATIC_VIEW_COUNT), 0, 0);
+        let null = self.s.m.i32(null);
+        let valid = self.s.m.cmp(self.cur, pred::IULT, index, count);
+        let confined = self.s.m.select(self.cur, valid, index, null);
+        self.s.m.tag(confined, Tag::Clamp);
+        confined
+    }
+
     /// The heap index of the descriptor at dword `first` of what the global
     /// load at `load` reads, in each lane: its address (base plus offsets)
     /// over the descriptor size.
@@ -8439,10 +8453,10 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&load)
             .ok_or("an untracked descriptor load")?;
-        match self.x.native.layout.get(a.param).map(|p| p.root) {
-            Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
+        let root = match self.x.native.layout.get(a.param).map(|p| p.root) {
+            Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
-        }
+        };
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Flat {
             addr: Some(Operand::Vector { reg, .. }),
@@ -8469,7 +8483,8 @@ impl<'a> Lower<'a> {
             .i32((offset as i32 as u32).wrapping_add(4 * u32::from(first)));
         at = self.s.m.bin(c, Bin::Add, at, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, at, shift))
+        let index = self.s.m.bin(c, Bin::LShr, at, shift);
+        Ok(self.static_heap_index(root, sampler, index))
     }
 
     /// The heap index of the descriptor at dword `first` of what the scalar
@@ -8479,10 +8494,10 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&load)
             .ok_or("an untracked descriptor load")?;
-        match self.x.native.layout.get(a.param).map(|p| p.root) {
-            Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
+        let root = match self.x.native.layout.get(a.param).map(|p| p.root) {
+            Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
-        }
+        };
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Smem {
             base,
@@ -8509,7 +8524,8 @@ impl<'a> Lower<'a> {
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
+        let index = self.s.m.bin(c, Bin::LShr, addr, shift);
+        Ok(self.static_heap_index(root, sampler, index))
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -14136,6 +14152,41 @@ mod tests {
             // dwords: no wave operation is left.
             assert_eq!(l.nonuniform_handles, 1);
             assert!(!l.wave_ops);
+        }
+    }
+
+    #[test]
+    fn cpu_b196_static_bound_lowering_only_confines_direct_resource_leaves() {
+        use super::super::shader::{STATIC_BOUND_NULL_HERE, USER_STATIC_VIEW_COUNT};
+        use crate::resource::tests::{WATERFALL_FETCHED_WAVE32, WATERFALL_PICKED_WAVE32};
+        struct Restore(Option<u32>);
+        impl Drop for Restore {
+            fn drop(&mut self) { STATIC_BOUND_NULL_HERE.set(self.0); }
+        }
+        let _restore = Restore(STATIC_BOUND_NULL_HERE.replace(Some(999)));
+        let count = |l: &Lowered| l.user_data.iter()
+            .filter(|u| u.root == RootType::Other(USER_STATIC_VIEW_COUNT)).count();
+        for words in [WATERFALL_FETCHED_WAVE32, WATERFALL_PICKED_WAVE32] {
+            let (layout, used) = texture_tables();
+            let table = lower_wave(words, layout.clone(), used.clone(), false).unwrap();
+            assert_eq!(count(&table), 0);
+            let mut direct = layout;
+            let mut direct_used = used;
+            direct[0].root = RootType::ResourceHeap;
+            direct_used[0].root = RootType::ResourceHeap;
+            let guarded = lower_wave(words, direct.clone(), direct_used.clone(), false).unwrap();
+            assert_eq!(count(&guarded), 1);
+            assert_eq!(guarded.nonuniform_handles, table.nonuniform_handles);
+            #[cfg(windows)]
+            if let Ok(mut validator) = super::super::validator::Validator::load(
+                super::super::validator::Validator::default_path().as_deref()) {
+                validator.validate(&mut guarded.dxil.clone()).expect("guarded DXIL validation");
+            }
+            STATIC_BOUND_NULL_HERE.set(Some(0));
+            let legacy = lower_wave(words, direct, direct_used, false).unwrap();
+            assert_eq!(count(&legacy), 0);
+            assert_ne!(guarded.dxil, legacy.dxil);
+            STATIC_BOUND_NULL_HERE.set(Some(999));
         }
     }
 

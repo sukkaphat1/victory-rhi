@@ -1061,6 +1061,39 @@ fn cpu_b195_card_constant_claim_rejects_recycled_slot_and_wrong_phase() {
     assert!(!claims.current(4, &replacement, false));
 }
 
+/// The primary and raw-twin namespaces have the same allocation
+/// extent. Padding and the permanent null slot are not allocations.
+fn allocatable_descriptor(count: u32, dynamic: u32, raw: u32, index: u32) -> bool {
+    let Some(end) = count.checked_add(dynamic) else { return false; };
+    index < end || (raw != 0 && index.checked_sub(raw).is_some_and(|at| at < end))
+}
+
+fn guarded_static_count(initialized: bool, sampler: bool, count: u32, dynamic: u32,
+    null: u32, raw: u32, expected_raw: u32) -> Option<u32> {
+    (initialized && !sampler && count != 0 && null != 0
+        && null < victory_shader::emit::SLOT_STRIDES_COUNT
+        && raw == expected_raw && (raw == 0 || (raw.is_power_of_two() && raw.checked_sub(1) == Some(null)))
+        && count.checked_add(dynamic).is_some_and(|end| end <= null))
+        .then_some(count)
+}
+
+#[test]
+fn cpu_b196_static_heap_bound_excludes_dynamic_padding_and_null_writes() {
+    assert_eq!(guarded_static_count(true, false, 64, 16, 127, 128, 128), Some(64));
+    assert_eq!(guarded_static_count(true, false, 64, 16, 999, 0, 0), Some(64));
+    assert_eq!(guarded_static_count(false, false, 64, 16, 127, 128, 128), None);
+    assert_eq!(guarded_static_count(true, true, 64, 16, 127, 128, 128), None);
+    assert_eq!(guarded_static_count(true, false, 64, 64, 127, 128, 128), None);
+    assert_eq!(guarded_static_count(true, false, 64, 16, 127, 0, 128), None);
+    assert_eq!(guarded_static_count(true, false, u32::MAX, 16, 127, 128, 128), None);
+    for index in [0, 63, 64, 79, 128, 191, 192, 207] {
+        assert!(allocatable_descriptor(64, 16, 128, index));
+    }
+    for index in [80, 126, 127, 208, 254, 255, 256, u32::MAX] {
+        assert!(!allocatable_descriptor(64, 16, 128, index));
+    }
+}
+
 pub(crate) struct HostHeap {
     /// Identity of this host heap instance, checked by [`release`] so a stale
     /// list resetting after a title heap was replaced at the same address does
@@ -1084,6 +1117,7 @@ pub(crate) struct HostHeap {
     /// ours keeps 2^18 there: 2^16 and 2^17 both ran out in this title.)
     dynamic: u32,
     sampler: bool,
+    null_initialized: bool,
     /// Where the raw twins of the title's slots start
     /// (`victory_shader::emit::raw_views`; 0: there are none), and which of
     /// them are not null.
@@ -3427,7 +3461,7 @@ impl HostHeap {
             })
             .flatten();
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
-        let h = HostHeap {
+        let mut h = HostHeap {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             flip_alive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             buffer_sweep: Mutex::default(),
@@ -3439,6 +3473,7 @@ impl HostHeap {
             count,
             dynamic: extra,
             sampler,
+            null_initialized: false,
             raw,
             twins: (0..if raw == 0 { 0 } else { count + extra }).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
             #[cfg(feature = "diagnostics")]
@@ -3490,6 +3525,8 @@ impl HostHeap {
         let started = std::time::Instant::now();
         if let Err(e) = h.fill_null(kind, size) {
             tracing::warn!(error = %e, "host descriptor heap not made null");
+        } else {
+            h.null_initialized = true;
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
         Some(h)
@@ -3690,6 +3727,16 @@ impl HostHeap {
     /// when the host caps its size.
     pub(crate) fn count(&self) -> u32 {
         self.count
+    }
+
+    /// The permanent null slot and (if present) its raw twin are outside
+    /// every allocatable slot. The shader's bound count cannot use the
+    /// larger guest wrapper count after a hardware cap.
+    pub(crate) fn static_bound_count(&self) -> Option<u32> {
+        let null = victory_shader::emit::view_heap_limit();
+        let raw = victory_shader::emit::raw_views();
+        guarded_static_count(self.null_initialized, self.sampler, self.count, self.dynamic,
+            null, self.raw, raw)
     }
 
     /// The GPU address of the table of element strides by title slot (view
@@ -4961,6 +5008,7 @@ impl HostHeap {
     }
 
     fn writable_slot(&self, index: u32) -> bool {
+        if !allocatable_descriptor(self.count, self.dynamic, 0, index) { return false; }
         index < self.count || index.checked_add(1).is_some_and(|end|
             !self.private_versions.lock().unwrap_or_else(|e| e.into_inner()).overlaps(index, end))
     }
@@ -5571,6 +5619,7 @@ impl HostHeap {
     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
     /// see.
     fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        if !allocatable_descriptor(self.count, self.dynamic, self.raw, to) { return; }
         self.forget_buffer_binding(to);
         self.forget_card_constant(to);
         #[cfg(feature = "diagnostics")]
@@ -6068,6 +6117,7 @@ impl HostHeap {
     }
 
     fn copy_to(&self, to: u32, which: u32) {
+        if !allocatable_descriptor(self.count, self.dynamic, self.raw, to) { return; }
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
