@@ -87,6 +87,7 @@
                       "draw::cpu_b188_ordered_root_geometry_bounds_bias_and_raw_extent",
                       "draw::heap_range_tests::every_slot_is_looked_at_again_in_a_round",
                       "draw::heap_range_tests::cpu_b194_packed_ranges_preserve_exact_slots_and_return_removed_owners",
+                      "draw::cpu_b194_bound_heap_retains_actual_dynamic_owner_after_rebind",
                       "draw::cpu_b190_table_constant_retains_capture_without_reacquiring_owner",
                       "draw::cpu_b188_ordered_root_slot_rejects_replaced_or_missing_backing",
                       "draw::cpu_b188_direct_root_command_pins_owner_without_repinning_unowned_packet",

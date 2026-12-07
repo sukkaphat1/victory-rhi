@@ -676,6 +676,10 @@ pub(crate) struct State {
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
+    // The current explicit bindings are real title references, not raw
+    // addresses that can later resolve to an unrelated heap generation.
+    bound_heap_owners: [Option<std::sync::Arc<PrivateHeapOwner>>; 2],
+    heap_binding_refused: bool,
     graphics: Vec<Root>,
     compute: Vec<Root>,
     vertex: [VertexView; 32],
@@ -742,10 +746,10 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32, Option<u64>)>,
-    /// Sparse-private spans can be rewritten after the title's last heap
-    /// Release, and replayed until Reset. State owns these heap wrappers
-    /// through dynamic slot release, including all siblings of a cut.
-    private_heap_owners: std::collections::HashMap<usize, PrivateHeapOwner>,
+    /// All dynamic spans (including ordinary CBV slots) can require
+    /// wrapper metadata after title Release. Retain the exact heap
+    /// until dynamic slot release, including all siblings of a cut.
+    private_heap_owners: std::collections::HashMap<usize, std::sync::Arc<PrivateHeapOwner>>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none, optional allocation identity) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -824,7 +828,7 @@ fn cpu_b84_fallback_private_heap_owner_survives_title_release() {
     let title = crate::descriptor::test_visible_heap();
     let at = title as usize;
     let mut state = State::default();
-    let owner = PrivateHeapOwner::pin(at).expect("live shader heap");
+    let owner = std::sync::Arc::new(PrivateHeapOwner::pin(at).expect("live shader heap"));
     state.private_heap_owners.insert(at, owner);
     assert_eq!(crate::object::release_boxed::<crate::descriptor::Heap>(title), 1);
     assert!(crate::descriptor::with_heap(at, |_| ()).is_some());
@@ -844,6 +848,35 @@ fn cpu_copy73_synchronous_dynamic_tables_survive_first_submission() {
     assert!(state.retains_native_tables());
     state.dynamic.clear();
     assert!(!state.retains_native_tables());
+}
+
+#[test]
+fn cpu_b194_bound_heap_retains_actual_dynamic_owner_after_rebind() {
+    let title = crate::descriptor::test_visible_heap();
+    let at = title as usize;
+    let replacement = crate::descriptor::test_visible_heap();
+    let mut state = State::default();
+    // No native GPU heap is made by this CPU fixture.
+    state.set_heaps(&[title]);
+    assert_eq!(state.heaps, [at, 0]);
+    assert!(!state.heap_binding_refused);
+    assert!(state.retain_dynamic_heap(at));
+    assert!(state.retain_dynamic_heap(at));
+    // The current binding and the dynamic allocation share one reference.
+    assert_eq!(crate::object::release_boxed::<crate::descriptor::Heap>(title), 1);
+    state.set_heaps(&[replacement]);
+    assert!(crate::descriptor::with_heap(at, |_| ()).is_some());
+    assert_eq!(state.heaps[0], replacement as usize);
+    assert_eq!(crate::object::release_boxed::<crate::descriptor::Heap>(replacement), 1);
+    state.tables_done();
+    assert!(crate::descriptor::with_heap(at, |_| ()).is_none());
+    assert!(crate::descriptor::with_heap(replacement as usize, |_| ()).is_some());
+    state.set_heaps(&[at as This]);
+    assert!(state.heap_binding_refused);
+    assert_eq!(state.heaps, [0, 0]);
+    assert!(crate::descriptor::with_heap(replacement as usize, |_| ()).is_none());
+    state.set_heaps(&[]);
+    assert!(!state.heap_binding_refused);
 }
 
 #[cfg(test)]
@@ -2065,22 +2098,46 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
-        let was = std::mem::take(&mut self.heaps);
+        let was = self.heaps;
+        let was_refused = self.heap_binding_refused;
+        // Preserve the previous binding until the new exact owner is
+        // acquired; the same pointer must not become unowned during rebind.
+        let mut next = [None, None];
+        let mut refused = false;
         for &h in heaps {
             if !h.is_null() {
-                let samplers = crate::descriptor::heap(h).samplers();
-                self.heaps[usize::from(samplers)] = h as usize;
+                let at = h as usize;
+                let owner = self.bound_heap_owners.iter().flatten().find(|owner| owner.0 == at).cloned()
+                    .or_else(|| self.private_heap_owners.get(&at).cloned())
+                    .or_else(|| PrivateHeapOwner::pin(at).map(std::sync::Arc::new));
+                if let Some(owner) = owner {
+                    let samplers = crate::descriptor::heap(h).samplers();
+                    next[usize::from(samplers)] = Some(owner);
+                } else {
+                    refused = true;
+                }
             }
         }
+        self.heaps = next.each_ref().map(|owner| owner.as_ref().map_or(0, |owner| owner.0));
+        self.bound_heap_owners = next;
+        self.heap_binding_refused = refused;
         // An explicit rebind can name a replacement heap at the same
         // guest address. Do not merge indirect calls across that change.
-        let changed = was != self.heaps || (self.host_heaps_set
+        let changed = was_refused != refused || was != self.heaps || (self.host_heaps_set
             && self.host_heaps != self.heaps.map(|h| {
                 if h == 0 { 0 } else {
                     crate::descriptor::heap(h as This).host().map_or(0, |host| host.id())
                 }
             }));
         self.rebound(OTHERS, changed);
+    }
+
+    fn retain_dynamic_heap(&mut self, at: usize) -> bool {
+        if self.private_heap_owners.contains_key(&at) { return true; }
+        let Some(owner) = self.bound_heap_owners.iter().flatten().find(|owner| owner.0 == at).cloned()
+            else { return false; };
+        self.private_heap_owners.insert(at, owner);
+        true
     }
 
     /// The title changed (`changed`) what the next draw or dispatch binds:
@@ -2683,6 +2740,7 @@ impl State {
     }
 
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        if self.heap_binding_refused { return false; }
         let private_draw = self.private_srv_draw(p, compute);
         if !private_draw && !self.ordinary_heap_ready() { return false; }
         list.begin_native_binding();
@@ -2708,8 +2766,12 @@ impl State {
             && p.stages.iter().any(|s| !s.root_uavs.is_empty() || !s.root_srvs.is_empty())
             && let Some(heap) = crate::descriptor::lent_heap()
         {
-            once!("a dispatch without a view heap that needs one gets the title's");
-            self.heaps[0] = heap;
+            if let Some(owner) = PrivateHeapOwner::pin(heap)
+                && !crate::descriptor::heap(heap as This).samplers() {
+                once!("a dispatch without a view heap that needs one gets the title's");
+                self.bound_heap_owners[0] = Some(std::sync::Arc::new(owner));
+                self.heaps[0] = heap;
+            }
         }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them, with both a view heap and a sampler heap bound.
@@ -3109,12 +3171,14 @@ impl State {
             }
             Some(s)
         };
+        #[cfg(feature = "diagnostics")]
+        let pipeline = self.pipeline;
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             let len = ordered.map_or_else(||s.left(a),|b|b.geometry.len).min(limit);
             s.refresh(list, a, len);
             if writes {
                 #[cfg(feature = "diagnostics")]
-                crate::host::wide_write(a, len, self.pipeline);
+                crate::host::wide_write(a, len, pipeline);
                 s.gpu_writes(list, a, len);
             }
         };
@@ -3160,6 +3224,7 @@ impl State {
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
                 if ordered.is_some() && shadow.is_none() { return false; }
+                if !self.retain_dynamic_heap(key.0) { return false; }
                 let Some(index) = host.dynamic(1).or_else(|| {
                     crate::host::settle_for_fence();
                     host.dynamic(1)
@@ -3259,6 +3324,7 @@ impl State {
                     Some(binding) => Some((binding.address,binding.shadow.clone())),
                     None => address.and_then(|a| crate::shadow::find_bound(owner, a, 1, false).map(|s| (a, s))),
                 };
+                if !self.retain_dynamic_heap(key.0) { return false; }
                 let Some(index) = host.dynamic(1).or_else(|| {
                     crate::host::settle_for_fence();
                     host.dynamic(1)
@@ -6117,6 +6183,11 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
+            let heap_at = std::ptr::from_ref(heap) as usize;
+            if !self.retain_dynamic_heap(heap_at) {
+                made.push((slot, u32::MAX));
+                continue;
+            }
             let Some(first) = host.dynamic(n).or_else(|| {
                 if native_snapshot { return None; }
                 crate::host::settle_for_fence();
@@ -6427,17 +6498,8 @@ impl State {
                     }
                 }
             }
-            // Pin the exact guest heap wrapper before sealing a sparse
-            // span. The native D3D12 heap alone does not own the slot
-            // metadata needed by late fallback. Failed tables do not
-            // retain an additional heap owner.
-            let heap_at = std::ptr::from_ref(heap) as usize;
-            let pending_heap = if complete && !pending_sparse.is_empty()
-                && !self.private_heap_owners.contains_key(&heap_at) {
-                let owner = PrivateHeapOwner::pin(heap_at);
-                complete &= owner.is_some();
-                owner
-            } else { None };
+            // The exact wrapper was retained before the dynamic
+            // allocation, including ordinary command-position CBVs.
             // Submission-patched CBV descriptors are deliberately mutable;
             // never describe a span containing one as immutable.
             let version = if complete && !group.has_cbv && !records.iter().any(|&words|
@@ -6447,9 +6509,6 @@ impl State {
                     Some(version) => {
                         self.dynamic[allocation].4 = Some(version);
                         if !pending_sparse.is_empty() {
-                            if let Some(owner) = pending_heap {
-                                self.private_heap_owners.insert(heap_at, owner);
-                            }
                             list.keep_private_span(
                                 heap_at,
                                 host.id(),
