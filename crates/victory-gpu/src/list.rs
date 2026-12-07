@@ -2239,7 +2239,13 @@ extern "system" fn copy_texture_region(
                 (buffer,footprint.offset)
             } else if ordered_source {
                 crate::host::fail(format_args!("unsupported native-dependent texture source footprint; CPU staging would read stale bytes"))
-            } else { match list.place_source_owned(src.resource, data as usize, bytes as usize) {
+            } else {
+                // Both ordinary routes can read the explicit buffer's
+                // title bytes at submission, after its caller releases it.
+                if !list.retain_texture_source(src.resource, data as usize, bytes as usize) {
+                    return;
+                }
+                match list.place_source_owned(src.resource, data as usize, bytes as usize) {
                 // What shaders wrote to it, at this place of the list.
                 Some(buffer) => (buffer, 0),
                 None => {

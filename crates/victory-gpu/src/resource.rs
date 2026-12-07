@@ -1360,6 +1360,9 @@ extern "system" fn heap_desc(this: This, out: *mut HeapDesc) {
 /// to.
 enum Backing {
     Committed(Memory),
+    // Texture staging can survive the guest wrapper. Keep its allocation
+    // separately reference-counted, without changing ordinary buffers.
+    CommittedTexture(std::sync::Arc<Memory>),
     Placed {
         heap: This,
         offset: u64,
@@ -7013,16 +7016,22 @@ pub(crate) fn texture_subresources(this: This) -> Option<u32> {
     mips.checked_mul(layers)?.checked_mul(layout.planes.len() as u32)
 }
 
-/// A deferred upload of a device-placed texture retains the actual heap
-/// allocation, without creating a cycle with the title COM wrapper.
+/// A deferred upload retains the actual committed or placed allocation,
+/// without creating a cycle with the title COM wrapper. An externally
+/// mapped address is not an owned allocation and cannot provide this lease.
 #[cfg(windows)]
 pub(crate) fn texture_heap_backing(this: This) -> Option<std::sync::Arc<Memory>> {
     if this.is_null() { return None; }
     let r = resource(this);
     if r.desc.dimension == BUFFER { return None; }
-    let Backing::Placed { heap, .. } = r.backing else { return None; };
-    // SAFETY: the live placed resource owns a reference to this heap.
-    Some(unsafe { &*heap.cast::<Heap>() }.memory.clone())
+    match &r.backing {
+        Backing::CommittedTexture(memory) => Some(memory.clone()),
+        Backing::Placed { heap, .. } => {
+            // SAFETY: the live placed resource owns a reference to this heap.
+            Some(unsafe { &*heap.cast::<Heap>() }.memory.clone())
+        }
+        _ => None,
+    }
 }
 
 /// Whether resource `this` lies in memory the title mapped itself (made at
@@ -7065,6 +7074,7 @@ impl Resource {
     fn data(&self) -> *mut u8 {
         match self.backing {
             Backing::Committed(ref memory) => memory.ptr.as_ptr(),
+            Backing::CommittedTexture(ref memory) => memory.ptr.as_ptr(),
             // SAFETY: placement checked the range lies inside the heap.
             Backing::Placed { heap, offset } => unsafe {
                 (&*heap.cast::<Heap>())
@@ -7279,7 +7289,11 @@ pub(crate) extern "system" fn create_committed(
         desc,
         heap,
         heap_flags,
-        Backing::Committed(memory),
+        if desc.dimension == BUFFER {
+            Backing::Committed(memory)
+        } else {
+            Backing::CommittedTexture(std::sync::Arc::new(memory))
+        },
         state,
         clear,
         iid,
@@ -7767,6 +7781,7 @@ extern "system" fn gpu_address(this: This) -> u64 {
         static ONCE: [std::sync::Once; 2] = [std::sync::Once::new(), std::sync::Once::new()];
         let backing = match r.backing {
             Backing::Committed(ref m) => format!("committed, attributes {:?}", m.attributes),
+            Backing::CommittedTexture(ref m) => format!("committed texture, attributes {:?}", m.attributes),
             Backing::Placed { offset, .. } => format!("placed in a heap at {offset:#x}"),
             Backing::Address(_) => "at a title address".into(),
             #[cfg(windows)]
@@ -8958,6 +8973,31 @@ mod tests {
         // all device objects have gone, exactly as Staging does.
         assert_eq!(unsafe { pa.read() }, 0xA7);
         drop(lease);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn cpu_b190_committed_texture_staging_backing_outlives_guest_resource() {
+        let d = texture(64, 64, 28, 1);
+        let mut r = std::ptr::null();
+        assert_eq!(create_committed(std::ptr::null(), &PROPERTIES, 0, &d, 0,
+            std::ptr::null(), &RESOURCE_IIDS[0], &mut r), S_OK);
+        let (data, _) = texture_memory(r).unwrap();
+        // This is the same backing lease acquired by make_staging and
+        // cloned by mirrorless_geometry, not a duplicate texture payload.
+        let lease = texture_heap_backing(r).unwrap();
+        assert_eq!(lease.address(), data as u64);
+        let mirrorless = lease.clone();
+        let weak = std::sync::Arc::downgrade(&lease);
+        unsafe { data.cast_mut().write(0xa7); }
+        assert_eq!(resource_release(r), 0);
+        assert_eq!(std::sync::Arc::strong_count(&lease), 2);
+        assert_eq!(unsafe { data.read() }, 0xa7);
+        drop(lease);
+        assert!(weak.upgrade().is_some());
+        assert_eq!(unsafe { data.read() }, 0xa7);
+        drop(mirrorless);
         assert!(weak.upgrade().is_none());
     }
 

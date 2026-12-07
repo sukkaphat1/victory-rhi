@@ -69,8 +69,9 @@ pub(crate) struct Staging {
     /// The staging buffer's bytes (counted in `STAGED` while it lives).
     bytes: u64,
     memory: *const u8,
-    // A device-placed texture's actual local heap allocation. Deferred
-    // uploads outlive the title resource and heap COM wrappers.
+    // Actual committed or device-placed local allocation. Deferred direct
+    // uploads and movie-plane fills can outlive the title Resource, and
+    // keeping memory rather than the wrapper avoids a Staging cache cycle.
     _heap_backing: Option<Arc<crate::resource::Memory>>,
     last: Mutex<Last>,
     /// Whether the staging buffer was detiled since a submitted list last

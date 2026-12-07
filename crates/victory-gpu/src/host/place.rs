@@ -60,9 +60,30 @@ pub(super) struct MixedConstantCopy {
 /// allocation when the list completes.
 pub(super) struct ConstantOwner(usize);
 
+impl ConstantOwner {
+    fn explicit_buffer(resource: crate::object::This, address: usize, len: usize) -> Option<Self> {
+        if resource.is_null() || len == 0 || !unsafe { crate::object::try_add_live_ref(resource) } {
+            return None;
+        }
+        let owner = Self(resource as usize);
+        let (base, width) = crate::resource::buffer_bytes(resource)?;
+        let offset = address.checked_sub(base as usize)?;
+        if u64::try_from(offset.checked_add(len)?).ok()? > width { return None; }
+        Some(owner)
+    }
+}
+
 impl Drop for ConstantOwner {
     fn drop(&mut self) {
         crate::resource::resource_release(self.0 as crate::object::This);
+    }
+}
+
+impl Deferred {
+    fn retain_texture_source(&mut self, resource: crate::object::This, address: usize, len: usize) -> bool {
+        let Some(owner) = ConstantOwner::explicit_buffer(resource, address, len) else { return false; };
+        self.native_table_owners.push(owner);
+        true
     }
 }
 
@@ -579,6 +600,14 @@ impl HostList {
         }
         let from = shaders_own(src, len)?;
         self.copy_texture_source(&from, src, len)
+    }
+
+    /// Retain the explicit buffer source before recording its ordinary
+    /// deferred upload or shadow refresh.
+    pub(crate) fn retain_texture_source(&self, resource: crate::object::This, address: usize, len: usize) -> bool {
+        // The recording already owns the destination upload allocation.
+        // Keep its explicit CPU source through fill/refresh and native landing.
+        self.deferred().retain_texture_source(resource, address, len)
     }
 
     /// The explicit buffer resource of a placed texture footprint. A
@@ -1450,6 +1479,30 @@ mod tests {
         assert_eq!(crate::resource::resource_release(resource), 1);
         drop(retained);
         assert!(crate::shadow::pin_buffer(address, Some(16)).is_none());
+    }
+
+    #[test]
+    fn cpu_b190_explicit_texture_source_retained_through_recording_reset() {
+        for submitted in [false, true] {
+            let resource = crate::resource::test_buffer(256);
+            let (data, _) = crate::resource::buffer_bytes(resource).unwrap();
+            let at = data as usize;
+            assert!(super::ConstantOwner::explicit_buffer(resource, at+250, 16).is_none());
+            assert!(super::ConstantOwner::explicit_buffer(resource, at, 0).is_none());
+            let mut recording = super::Deferred::default();
+            assert!(recording.retain_texture_source(resource, at+16, 32));
+            // The deferred fill must read submission-time bytes, not a
+            // snapshot taken at recording.
+            unsafe { data.add(16).write_bytes(0x7b, 32); }
+            assert_eq!(crate::resource::resource_release(resource), 1);
+            if submitted {
+                let mut bytes = [0u8; 32];
+                super::copy_mapped(bytes.as_mut_ptr(), (at+16) as *const u8, bytes.len(), false);
+                assert_eq!(bytes, [0x7b; 32]);
+            }
+            drop(recording);
+            assert!(crate::shadow::registered_buffer_extent(resource as usize).is_none());
+        }
     }
 
     #[test]
