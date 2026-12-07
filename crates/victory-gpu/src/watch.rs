@@ -3282,9 +3282,11 @@ fn cpu_b182_existing_capture_requires_registered_native_backing() {
     assert!(!raw.is_null());
     unsafe { raw.cast::<u8>().write_bytes(0x38, P); }
     let handle = unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(),
-        PAGE_READWRITE, 0, P as u32, std::ptr::null()) };
+        PAGE_READWRITE, 0, (2*P) as u32, std::ptr::null()) };
     assert!(!handle.is_null());
-    let view = unsafe { MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, P) };
+    // The second half is deliberately mapped but unregistered. Do
+    // not depend on the unrelated VA immediately after a one-page map.
+    let view = unsafe { MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, 2*P) };
     assert!(!view.Value.is_null());
     unsafe { view.Value.cast::<u8>().write_bytes(0x71, P); }
     let at = view.Value as usize;
@@ -3295,7 +3297,7 @@ fn cpu_b182_existing_capture_requires_registered_native_backing() {
         assert_eq!(out, [0x38; 64]);
         assert!(!read_existing_capture(&reading, at, &mut out));
     }
-    crate::inplace::title_memory_section(handle as usize, P as u64, true);
+    crate::inplace::title_memory_section(handle as usize, (2*P) as u64, true);
     crate::inplace::title_memory_view(at, P, handle as usize, 0);
     assert!(crate::inplace::capture_section_matches(at+16, 64, handle as usize, 16));
     assert!(!crate::inplace::capture_section_matches(at+16, 64, handle as usize, 0));
