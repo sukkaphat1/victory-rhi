@@ -2224,6 +2224,78 @@ pub(crate) struct PreludeUpload {
     _identity: Option<Arc<crate::resource::TextureIdentityPin>>,
 }
 
+/// The exact immutable source of one strict ordinary occurrence. A
+/// pooled slice is just as exclusive as a ring lease, but cannot be
+/// returned to the pool until the ordinary list's readers retire.
+pub(crate) struct StrictCopySource {
+    buffer: ID3D12Resource,
+    base: u64,
+    bytes: u64,
+    owner: StrictCopyOwner,
+}
+
+enum StrictCopyOwner {
+    Frozen(crate::host::FrozenCopySource),
+    Pooled(StrictStagingOwner),
+}
+
+struct StrictStagingOwner {
+    piece: Option<crate::pool::StagingPiece>,
+    published: bool,
+}
+
+impl Drop for StrictStagingOwner {
+    fn drop(&mut self) {
+        if !self.published && let Some(piece) = self.piece.take() {
+            // SAFETY: no command recording has been given this exact
+            // slice. The only potential reader was its local CPU detile.
+            unsafe { piece.return_private_completed(); }
+        }
+        // Published pieces use the normal conservative staging Drop.
+    }
+}
+
+impl StrictCopySource {
+    pub(crate) fn frozen(source: crate::host::FrozenCopySource, bytes: u64) -> Self {
+        Self { buffer: source.buffer.clone(), base: source.base, bytes,
+            owner: StrictCopyOwner::Frozen(source) }
+    }
+
+    pub(crate) fn pooled(piece: crate::pool::StagingPiece, buffer: ID3D12Resource,
+        base: u64, bytes: u64, data: *mut u8) -> Option<(Self, *mut u8)> {
+        let source = Self { buffer, base, bytes, owner: StrictCopyOwner::Pooled(
+            StrictStagingOwner { piece: Some(piece), published: false }) };
+        if data.is_null() || !source.matches(bytes, true) { return None; }
+        Some((source, data))
+    }
+
+    fn matches(&self, bytes: u64, bounded: bool) -> bool {
+        if self.bytes != bytes { return false; }
+        match &self.owner {
+            StrictCopyOwner::Frozen(source) => {
+                if !source.matches(bytes) { return false; }
+            }
+            StrictCopyOwner::Pooled(owner) => {
+                if owner.piece.is_none() { return false; }
+            }
+        }
+        if bounded || matches!(&self.owner, StrictCopyOwner::Pooled(_)) {
+            ahead::immutable_copy_source(&self.buffer, self.base, bytes)
+        } else {
+            ahead::private_source_bounds(self.base, bytes, unsafe { self.buffer.GetDesc() }.Width)
+        }
+    }
+
+    fn retain(mut self, list: &HostList) -> (ID3D12Resource, u64) {
+        if let StrictCopyOwner::Pooled(owner) = &mut self.owner {
+            owner.published = true;
+        }
+        let region = (self.buffer.clone(), self.base);
+        list.keep_descriptor_pin(Arc::new(self));
+        region
+    }
+}
+
 /// Result of preparing a deferred texture upload. Reuse is a valid no-op;
 /// Refused means the recorded consumer needs an ordinary descriptor fallback
 /// before its command list may be submitted.
@@ -2639,7 +2711,8 @@ impl PreludeUpload {
     /// list's own upload noted when it was recorded (a host copy grown, the
     /// levels on demand given memory, what the host copy holds).
     pub(crate) fn finish_refresh(&mut self, list: &HostList, snapshots: &mut SnapshotPlan,
-        receipt:Option<crate::port::RingFillSource>) -> PreludeRefresh {
+        receipt:Option<crate::port::RingFillSource>,
+        settled: Option<&crate::host::SettledPrivateSubmission<'_>>) -> PreludeRefresh {
         use std::sync::atomic::Ordering::Relaxed;
         if self.is_reserved() {
             // Reserved mapping callbacks cannot run with the original
@@ -2703,7 +2776,14 @@ impl PreludeUpload {
                         && ahead_snapshot_covers(resource, &self.copy, &self.staging, 0)
                 });
                 if !self.required_fallback && !current() { return PreludeRefresh::Refused; }
-                let Some((decision, frozen)) = self.staging.freeze_strict_direct(list, prior,receipt) else {
+                // Only a sole-native ordinary recovery was admitted to
+                // the settled staging allowance in prepare_sparse_fallback.
+                // Paired and nonsettled ordinary consumers retain their
+                // existing compatible allocation policy.
+                let single_recovery = self.required_fallback && self.copy.single_native_recovery();
+                let settled = if single_recovery { settled } else { None };
+                let Some((decision, frozen)) = self.staging.freeze_strict_direct(list, prior, receipt,
+                    self.required_fallback, single_recovery, settled) else {
                     return PreludeRefresh::Refused;
                 };
                 if !self.required_fallback && !current() { return PreludeRefresh::Refused; }
@@ -2735,11 +2815,9 @@ impl PreludeUpload {
                     }
                     if !self.fallback_replay_current() { return PreludeRefresh::Refused; }
                     if let Some(source) = direct_frozen {
-                        let region = (source.buffer.clone(), source.base);
                         // Publish the exact lease and accounting owner only
                         // after detile and final source-identity admission.
-                        list.keep_descriptor_pin(Arc::new(source));
-                        self.strict_source = Some(region);
+                        self.strict_source = Some(source.retain(list));
                     }
                     if self.strict_source.is_none() { return PreludeRefresh::Refused; }
                     snapshots.copied(self.copy.serial, held);
@@ -3735,23 +3813,25 @@ impl Staging {
     /// digest reuse. No source mapping lock spans GPU allocation.
     /// For a required fallback, leave any retained mirror and its Last
     /// metadata untouched; strict replays use native proof and fresh reads.
-    fn freeze_strict_direct(&self, list: &HostList, prior: SnapshotProof,receipt:Option<crate::port::RingFillSource>)
-        -> Option<(SnapshotDecision, Option<crate::host::FrozenCopySource>)> {
+    fn freeze_strict_direct(&self, list: &HostList, prior: SnapshotProof, receipt:Option<crate::port::RingFillSource>,
+        required: bool, single_recovery: bool, settled: Option<&crate::host::SettledPrivateSubmission<'_>>)
+        -> Option<(SnapshotDecision, Option<StrictCopySource>)> {
         if !self.strict_snapshot || self.on_demand { return None; }
-        let bounded = self.buffer.is_none();
+        // A fresh settled recovery's geometry belongs only to its
+        // recorded required intent. A later nonsettled replay may still
+        // use the legacy required allocation; an optional mirrorless
+        // cache entry always keeps its B199 reserve policy.
+        let bounded = self.buffer.is_none() && !single_recovery;
         let bytes = usize::try_from(self.bytes).ok()?;
         let capture = |read: &mut [u8]| {
             let finish=|read:&[u8],got:usize| freeze_snapshot_payload(prior, self.first, read, got, |read| {
-                let (source, data) = list.copy_upload_strict(host()?, self.bytes, bounded)?;
-                if data.is_null() || !source.matches(self.bytes)
-                    || if bounded { !ahead::immutable_copy_source(&source.buffer, source.base, self.bytes) }
-                        else { !ahead::private_source_bounds(source.base, self.bytes,
-                            unsafe { source.buffer.GetDesc() }.Width) } { return None; }
+                let (source, data) = list.copy_upload_strict(host()?, self.bytes, bounded, required, settled)?;
+                if data.is_null() || !source.matches(self.bytes, bounded || settled.is_some()) { return None; }
                 // SAFETY: the frozen owner retains an exclusive mapped range.
                 let dest = unsafe { std::slice::from_raw_parts_mut(data, bytes) };
                 dest.fill(0);
                 if !self.detile_into(read, dest) { return None; }
-                if bounded {
+                if self.buffer.is_none() {
                     MIRRORLESS[2].fetch_add(self.bytes, std::sync::atomic::Ordering::Relaxed);
                 }
                 Some(source)
@@ -4800,6 +4880,10 @@ fn staging_for_recovery(resource: This, copy: &crate::resource::HostTexture, fir
         if on_demand || first != 0 { return None; }
         make_staging_bounded_inner(resource, copy, first, false, 64 << 20, Some(proof), |_| Some(()))?.0
     } else { make_staging(resource, copy, first, on_demand)? };
+    // A fresh settled required intent uses only geometry: do not expose
+    // its allocation policy through the ordinary staging cache. Replays
+    // retain this Arc on their own recording.
+    if settled.is_some() && s.buffer.is_none() { return Some(s); }
     map.insert(resource as usize, s.clone());
     Some(s)
 }
@@ -4970,12 +5054,16 @@ fn make_staging_bounded_inner<C>(resource: This, copy: &crate::resource::HostTex
     let mirrorless = strict_mirrorless_eligible(strict_mirrorless_on(), strict, on_demand,
         copy.single_native_recovery(), copy.ahead.load(std::sync::atomic::Ordering::Acquire))
         && total <= 64 << 20 && read as u64 <= 64 << 20;
+    // The settled caller is exclusively a mandatory sole-native ordinary
+    // fallback. B200 freezes its source directly, so a newly allocated
+    // persistent mirror would consume the same 64 MiB allowance twice.
+    let required_geometry = settled.is_some() && strict && !on_demand && copy.single_native_recovery();
     // The ahead worker reserves its exact footprint before taking a
     // pooled slice or committing an upload buffer. Other callers keep
     // their existing allocation contracts. A failed allocation drops
     // the reservation locally, before a job could become visible.
     let admission = admit(total)?;
-    let (piece, buffer, base, data) = if on_demand || mirrorless {
+    let (piece, buffer, base, data) = if on_demand || mirrorless || required_geometry {
         // Cache geometry, not a second full upload allocation.
         (None, None, 0, std::ptr::null_mut())
     } else { match if settled.is_some() { crate::pool::staging_reuse_only(host, total) }
@@ -5016,7 +5104,7 @@ fn make_staging_bounded_inner<C>(resource: This, copy: &crate::resource::HostTex
     if buffer.is_some() {
         STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
-    } else if mirrorless {
+    } else if mirrorless || required_geometry {
         MIRRORLESS[0].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
         MIRRORLESS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }

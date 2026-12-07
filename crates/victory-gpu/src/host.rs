@@ -10550,7 +10550,7 @@ impl HostList {
                     checkpoints.entry(serial).or_insert_with(|| snapshots.checkpoint_reserved(serial));
                 }
                 let receipt=self.deferred().texture_ring_source(&upload.staging());
-                match upload.finish_refresh(self, snapshots, receipt) {
+                match upload.finish_refresh(self, snapshots, receipt, settled_private) {
                     crate::texture::PreludeRefresh::Upload(first) => ready.push((upload, first)),
                     crate::texture::PreludeRefresh::Reuse => {},
                     crate::texture::PreludeRefresh::Refused => {
