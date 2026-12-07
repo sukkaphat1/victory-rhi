@@ -1002,3 +1002,56 @@ arguments, return values and thread errors are preserved, and the
 source-only route does not populate the accounting ledger. Existing
 free mapping notifications remain separate. These imports do not
 establish coverage of direct syscalls or arbitrary unhooked VM APIs.
+
+### B186: exact ordered buffer descriptors and callback destinations
+
+Under the existing native-title/section-order opt-in, SRV/UAV table
+recording uses fresh dynamic spans for resource tables. Capture each
+record's words and native generation, retain the actual named Resource
+or a unique live placed-buffer owner, and revalidate the recorded
+identity before descriptor construction. The strict builder keeps its
+resolved Shadow; it cannot choose a second window/mirror to fix an
+alignment mismatch. Check both logical bounds and the final native
+descriptor byte geometry, including an exact raw twin when present.
+Counter-backed UAVs, ambiguous placed owners, retired generations,
+unproved in-place backing, and unsupported geometry refuse this path.
+Refresh and GPU-write declarations use the same Shadow and exact
+logical range returned by the actual builder. Retain the reference
+and Shadow in the recording, bypass reusable table cache entries,
+and refuse nonzero expired records instead of substituting null.
+The default ordinary descriptor route remains unchanged apart from
+checked extent arithmetic. The narrow CPU tests exercise the actual
+Resource registry, retained references, stale descriptor records,
+malformed extents and geometry. Native descriptor creation, arbitrary
+bindless accesses outside these captured table spans, dynamic-table
+pressure and general command-position synchronization still require
+validation. This does not open reserved texture admission.
+
+The pinned GPL-3.0-or-later Hydra descriptor implementation at
+60d36c72792e60643b6905947444af4ea98c0c58 also performs separate
+extent-based Shadow lookup for buffer construction and preparation,
+including an alternate view-sized mirror for off-element views.
+Reuse the existing buffer storage and lifetime machinery rather than
+importing another mirror or that independent lookup into ordered mode.
+
+Bottom-of-pipe value/timestamp and query-result stores now retain an
+exact Resource or native allocation lease, destination ticket and
+mapping epoch in the existing ordered opt-in. Exact stores require
+strict wait evidence and a real recording cut; the synchronous native
+occurrence advertises its CPU landing ranges until all callbacks have
+actually completed. Recheck the destination before preparation and
+after the kernel-write guard; never publish completion after refused
+landing or fall back to an invalidated address. The ordinary legacy
+route keeps its historical behavior and registers its actual write
+with the sparse-source producer tracker. General late shader merge,
+unknown raw ownership, and external title polling remain unproved.
+
+A failed final Signal of a private DIRECT initial or restore transfer
+can use a distinct precreated fence on the exact same queue to prove
+physical retirement of that occurrence. The independent marker must
+have been accepted, observed at exactly one, and the device must be
+healthy; contradictions and regressions refuse. It never publishes
+failed texture contents, replays commands, or turns the original
+receipt into a successful one. If the marker cannot be allocated or
+signalled, the existing quarantine remains. Multi-queue failure,
+device-removal teardown and physical driver validation remain open.
