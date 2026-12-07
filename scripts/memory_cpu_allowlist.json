@@ -556,6 +556,7 @@
                       "tiles::tests::cpu_b89_only_settled_submission_can_refresh_pinned_resident_groups",
                       "tiles::tests::cpu_b90_pending_demand_does_not_fabricate_sampleable_coverage",
                       "tiles::cpu_b160_pending_scope_matches_restore_union_and_fallback",
+                      "tiles::tests::cpu_b206_inflight_partial_restore_retains_pending_source_union",
                       "tiles::tests::cpu_b90_settled_expansion_preserves_every_previous_mapped_group",
                       "tiles::tests::cpu_b91_exact_native_retirement_credit_rejects_unrelated_progress",
                       "tiles::tests::cpu_b91_full_pool_self_exchange_waits_for_retirement_and_new_upload",

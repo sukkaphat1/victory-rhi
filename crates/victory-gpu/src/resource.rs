@@ -4525,7 +4525,8 @@ pub(crate) fn single_native_pending_copy(this: This, requested: u32)
     // Retain only a null demand while preflighting source commitment.
     // The selected union includes all currently mapped groups, newly
     // demanded groups and native packed siblings, not just the SRV.
-    // Legacy and in-flight owners retain the whole-source preflight.
+    // An active partial restore with retained level lineage includes its
+    // planned union; legacy/full or unproven lineage retains whole-source preflight.
     use crate::tiles::PendingSourceScope;
     let scope = range.source_scope()?;
     let committed = match scope {
