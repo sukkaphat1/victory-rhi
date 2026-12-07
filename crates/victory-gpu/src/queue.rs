@@ -44,7 +44,7 @@ struct Queue {
     #[cfg(windows)]
     identity: usize,
     #[cfg(windows)]
-    last_landing: std::sync::Mutex<Option<crate::host::Landing>>,
+    pending_landings: std::sync::Mutex<Vec<crate::host::Landing>>,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
@@ -106,15 +106,19 @@ impl Queue {
         self.prior_landed_for(strict_wait_evidence())
     }
     fn prior_landed_for(&self,strict:bool)->bool{
-        !strict || lock(&self.last_landing).as_ref().is_none_or(|r|r.landed())
+        if !strict { return true; }
+        let mut pending = lock(&self.pending_landings);
+        pending.retain(|receipt| !receipt.landed());
+        pending.is_empty()
     }
     fn record_landing(&self,receipt:Option<crate::host::Landing>){
         if let Some(receipt)=receipt{
-            let mut last=lock(&self.last_landing);
-            // Concurrent callers can return from their actual host sends
-            // out of order. Never replace a newer receipt with an older one.
-            if last.as_ref().is_none_or(|r|r.number()<receipt.number()){
-                *last=Some(receipt);
+            let mut pending = lock(&self.pending_landings);
+            pending.retain(|prior| !prior.landed());
+            // Independent receipts are not a numeric watermark. A later
+            // receipt may return first; keep every unfinished exact owner.
+            if !receipt.landed() && !pending.iter().any(|prior| std::sync::Arc::ptr_eq(prior, &receipt)) {
+                pending.push(receipt);
             }
         }
     }
@@ -606,7 +610,7 @@ pub(crate) extern "system" fn create(
                 .unwrap_or_else(|_|crate::host::fail(format_args!("queue identity space exhausted")))
         },
         #[cfg(windows)]
-        last_landing: Default::default(),
+        pending_landings: Default::default(),
     });
     let made = object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out);
     #[cfg(windows)]
@@ -1453,6 +1457,33 @@ mod tests {
         assert_ne!(queue(c).identity,key);
         assert!(queue(c).prior_landed_for(true));
         assert_eq!(release(c),0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cpu_b189_queue_does_not_replace_pending_receipts_with_later_completion() {
+        let mut a = std::ptr::null();
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 1 };
+        assert_eq!(create(std::ptr::null(), &desc, &QUEUE_IIDS[0], &mut a), S_OK);
+        let pin = WaitingPin::new(a);
+        let early = crate::host::test_landing(21);
+        let late = crate::host::test_landing(23);
+        let foreign = crate::host::test_landing(21);
+        pin.record_landing(Some(late.clone()));
+        pin.record_landing(Some(early.clone()));
+        pin.record_landing(Some(early.clone()));
+        pin.record_landing(Some(foreign.clone()));
+        assert_eq!(lock(&queue(a).pending_landings).len(), 3);
+        crate::host::test_complete_landing(&late);
+        assert!(!queue(a).prior_landed_for(true));
+        crate::host::test_complete_landing(&foreign);
+        assert!(!queue(a).prior_landed_for(true));
+        assert_eq!(lock(&queue(a).pending_landings).len(), 1);
+        crate::host::test_complete_landing(&early);
+        assert!(queue(a).prior_landed_for(true));
+        assert!(lock(&queue(a).pending_landings).is_empty());
+        drop(pin);
+        assert_eq!(release(a), 0);
     }
 
     #[cfg(windows)]

@@ -3524,20 +3524,8 @@ struct Flight {
     private_reads: Option<crate::descriptor::host::PrivateSubmissionReads>,
 }
 
-/// Exact one-flight receipt, published only after a real host send and
-/// signalled by its landing item after the flight's CPU memory effects.
-/// Dropping it or completing some other flight cannot satisfy it.
-pub(crate) struct LandingReceipt {
-    number:u64,
-    done:std::sync::atomic::AtomicBool,
-}
-impl LandingReceipt {
-    fn new(number:u64)->Self{Self{number,done:std::sync::atomic::AtomicBool::new(false)}}
-    pub(crate) fn number(&self)->u64{self.number}
-    pub(crate) fn landed(&self)->bool {self.done.load(Ordering::Acquire)}
-    fn complete(&self){self.done.store(true,Ordering::Release);}
-}
-pub(crate) type Landing = std::sync::Arc<LandingReceipt>;
+mod landing_receipt;
+pub(crate) use landing_receipt::{Landing, LandingReceipt};
 
 /// Deferred title signals are independent progress obligations only after
 /// they have entered the actual relay landing line. A queue job that has
@@ -6416,10 +6404,11 @@ impl Host {
     /// [`Host::execute_late`] of parts of submissions in one: another begins
     /// at each place of `order` in `parts` ([`joins`]).
     pub(crate) fn execute_parts(&self, mut lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) -> Option<Landing> {
+        let strict = crate::queue::strict_wait_evidence();
+        if strict && !landing_receipt::valid_order(lists.len(), &order, parts) {
+            fail(format_args!("strict submission has invalid owner order or part boundaries"));
+        }
         if order.is_empty() {
-            if crate::queue::strict_wait_evidence() && !lists.is_empty() {
-                fail(format_args!("strict queue submission has owners but no actual execution order"));
-            }
             crate::list::recycle(lists, &order);
             return None;
         }
@@ -6442,23 +6431,29 @@ impl Host {
                     fail(format_args!("serialized detached submission returned without completion"));
                 }
                 lists[i].allocator_done();
+                if strict && landed.as_ref().is_none_or(|r| !r.landed()) {
+                    fail(format_args!("serialized occurrence lost its completed landing receipt"));
+                }
                 receipt = landed;
             }
             crate::list::recycle(lists, &order);
             return receipt;
         }
         late_threads();
-        if let Some(cut) = {
+        let original_cut = landing_receipt::original_cut(strict, order.len(), parts);
+        if let Some(cut) = original_cut.or_else(|| {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             card_steps::cut_for(&runs)
-        } {
+        }) {
             return match split(lists, order, cut) {
                 Ok([(lists, order), (more, behind)]) => {
-                    let first: Vec<usize> = parts.iter().copied().filter(|&p| p < cut).collect();
-                    let second: Vec<usize> = parts.iter().filter(|&&p| p > cut).map(|p| p - cut).collect();
-                    self.execute_parts(lists, order, &first);
-                    self.execute_parts(more, behind, &second)
+                    let [first, second] = landing_receipt::split_parts(parts, cut);
+                    let prefix = self.execute_parts(lists, order, &first);
+                    let suffix = self.execute_parts(more, behind, &second);
+                    landing_receipt::split_landing(strict, prefix, suffix)
+                        .unwrap_or_else(|_| fail(format_args!("strict split lost an exact ordered landing receipt")))
                 }
+                Err(_) if strict => fail(format_args!("strict split shares a recording owner across its boundary")),
                 Err((lists, order)) => self.send_late(lists, order, parts),
             };
         }

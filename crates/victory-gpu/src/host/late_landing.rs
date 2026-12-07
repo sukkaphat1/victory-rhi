@@ -168,7 +168,10 @@ pub(super) fn strict_boundary(run: &HostList) -> bool {
 }
 
 fn requires_exact_landing(deferred: &Deferred, picked: bool) -> bool {
-    deferred.has_cpu_landing() || picked || deferred.copies.iter().any(|step| matches!(step, Step::GpuWrite(..)))
+    deferred.has_cpu_landing() || picked
+        || !deferred.before_submit.is_empty() || !deferred.after_submit.is_empty()
+        || !deferred.recorded_host_writes.is_empty()
+        || deferred.copies.iter().any(|step| matches!(step, Step::GpuWrite(..) | Step::Run(..) | Step::Host(..)))
 }
 
 /// A compare range may join several declarations, but must name the same
@@ -232,6 +235,25 @@ fn cpu_b188_strict_shader_and_callback_occurrences_refuse_shared_fetch() {
     assert!(requires_exact_landing(&deferred, false));
     deferred.copies.pop();
     deferred.writes.push(super::DeferredStore::legacy(at + 8, crate::queue::Written::Value(3), 4));
+    assert!(requires_exact_landing(&deferred, false));
+}
+
+#[test]
+fn cpu_b189_strict_preparation_and_publication_callbacks_preserve_occurrence_boundary() {
+    let mut deferred = Deferred::default();
+    assert!(!requires_exact_landing(&deferred, false));
+    deferred.defer_before_submit(|| {});
+    assert!(requires_exact_landing(&deferred, false));
+    drop(deferred.take_before_submit());
+    assert!(!requires_exact_landing(&deferred, false));
+    deferred.after_submit.push(Box::new(|_| {}));
+    assert!(requires_exact_landing(&deferred, false));
+    drop(deferred.take_after_submit());
+    assert!(!requires_exact_landing(&deferred, false));
+    deferred.copies.push(Step::Host(Box::new(|| {}), (0, 0)));
+    assert!(requires_exact_landing(&deferred, false));
+    deferred.copies.clear();
+    deferred.copies.push(Step::Run(Box::new(|| {})));
     assert!(requires_exact_landing(&deferred, false));
 }
 
