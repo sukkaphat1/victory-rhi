@@ -1055,3 +1055,21 @@ failed texture contents, replays commands, or turns the original
 receipt into a successful one. If the marker cannot be allocated or
 signalled, the existing quarantine remains. Multi-queue failure,
 device-removal teardown and physical driver validation remain open.
+
+### B187: failed private COPY handoff retirement
+
+Reserve a distinct failure marker before issuing the private multi-queue
+mapping/alias/COPY/restore chain. Stop at the first failed Signal or Wait;
+the failure identifies the last attempted queue, accepted predecessor
+signals, and the only original fences that could have been touched.
+Signal the marker once on that exact queue, without replaying work or
+issuing any new waits. Even a failed Wait may have reached its target,
+so require physical completion of the target marker and every accepted
+predecessor. Reject removed devices, impossible or regressed values,
+and nonzero unissued fences. The failed generation remains unpublished.
+An accepted earlier COPY signal may independently retire the immutable
+upload source, but a failed COPY signal cannot. Refused marker allocation
+prevents the multi-queue candidate from issuing; failed marker submission
+keeps unproved owners quarantined. This is CPU-tested failure-path
+ownership, not physical driver validation or device-removal teardown.
+Admission gates remain unchanged.

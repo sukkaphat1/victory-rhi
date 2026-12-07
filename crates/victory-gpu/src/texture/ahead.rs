@@ -254,6 +254,7 @@ pub(crate) struct InitialQueueReceipt {
     handoff: Option<PrivateCopyHandoff>,
     final_fence: ID3D12Fence,
     failed_direct: Option<FailedDirectDrain>,
+    failed_handoff: Option<FailedHandoffDrain>,
     phase: RestoreIssuePhase,
 }
 
@@ -327,6 +328,107 @@ impl FailedDirectDrain {
     fn seen(&self, device: &ID3D12Device) -> u64 {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).observe(|| unsafe {
             (self.fence.GetCompletedValue(), device.GetDeviceRemovedReason().is_ok())
+        })
+    }
+}
+
+// A failed cross-queue operation may still have reached its target. The
+// last attempted queue must drain, and every accepted predecessor signal
+// must independently land. A failed Wait is included in the attempted
+// prefix, but its predecessor Signal was accepted before issuing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FailedHandoffPrefix {
+    target: RestoreQueueRole,
+    accepted: u8,
+    possible: u8,
+}
+
+#[derive(Default)]
+struct HandoffDrainState {
+    prefix: Option<FailedHandoffPrefix>,
+    drain: DirectDrainState,
+    observed: u8,
+    invalid: bool,
+}
+
+impl HandoffDrainState {
+    fn issue(&mut self, prefix: FailedHandoffPrefix, send: impl FnOnce() -> bool) {
+        if self.prefix.is_some() { return; }
+        self.prefix = Some(prefix);
+        self.drain.issue(send);
+    }
+
+    fn observe_originals(&mut self, fences: [u64; 3], healthy: bool) -> Option<u8> {
+        let prefix = self.prefix?;
+        if self.invalid { return None; }
+        let mut observed = 0;
+        for (i, value) in fences.into_iter().enumerate() {
+            if value > 1 || (value == 1 && prefix.possible & (1 << i) == 0) {
+                self.invalid = true;
+                return None;
+            }
+            if value == 1 { observed |= 1 << i; }
+        }
+        if !healthy || self.observed & !observed != 0 {
+            self.invalid = true;
+            return None;
+        }
+        self.observed = observed;
+        Some(observed)
+    }
+
+    fn observe(&mut self, read: impl FnOnce() -> ([u64; 3], u64, bool)) -> u64 {
+        let Some(prefix) = self.prefix else { return u64::MAX; };
+        if self.invalid || !self.drain.accepted || self.drain.invalid { return u64::MAX; }
+        let (fences, marker, healthy) = read();
+        let Some(observed) = self.observe_originals(fences, healthy) else { return u64::MAX; };
+        match self.drain.observe(|| (marker, healthy)) {
+            1 if observed & prefix.accepted == prefix.accepted => 1,
+            0 | 1 => 0,
+            _ => u64::MAX,
+        }
+    }
+
+    // Restore source is read only by COPY. Its earlier accepted COPY
+    // signal is independently sufficient, even if the final queue's
+    // marker was refused. Never use the numeric value of a failed signal.
+    fn source_landed(&mut self, read: impl FnOnce() -> ([u64; 3], bool)) -> bool {
+        if self.invalid || self.drain.invalid
+            || !self.prefix.is_some_and(|prefix| prefix.accepted & 3 == 3) { return false; }
+        let (fences, healthy) = read();
+        self.observe_originals(fences, healthy).is_some_and(|seen| seen & 3 == 3)
+    }
+}
+
+struct FailedHandoffDrain {
+    fence: ID3D12Fence,
+    state: Mutex<HandoffDrainState>,
+}
+
+impl FailedHandoffDrain {
+    fn create(device: &ID3D12Device, originals: &[&ID3D12Fence]) -> Option<Self> {
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()? };
+        if originals.iter().any(|original| original.as_raw() == fence.as_raw()) { return None; }
+        Some(Self { fence, state: Mutex::new(HandoffDrainState::default()) })
+    }
+
+    fn issue(&self, prefix: FailedHandoffPrefix, device: &ID3D12Device, queue: &ID3D12CommandQueue) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).issue(prefix, || unsafe {
+            device.GetDeviceRemovedReason().is_ok() && queue.Signal(&self.fence, 1).is_ok()
+        });
+    }
+
+    fn seen(&self, device: &ID3D12Device, originals: [&ID3D12Fence; 2], third: Option<&ID3D12Fence>) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).observe(|| unsafe {
+            ([originals[0].GetCompletedValue(), originals[1].GetCompletedValue(),
+                third.map_or(0, |fence| fence.GetCompletedValue())],
+                self.fence.GetCompletedValue(), device.GetDeviceRemovedReason().is_ok())
+        })
+    }
+
+    fn restore_source_landed(&self, device: &ID3D12Device, originals: [&ID3D12Fence; 3]) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).source_landed(|| unsafe {
+            (originals.map(|fence| fence.GetCompletedValue()), device.GetDeviceRemovedReason().is_ok())
         })
     }
 }
@@ -452,12 +554,24 @@ enum PrivateCopyStep {
 // Unlike the ordinary reserved prelude, the destination is private.
 // No consumer needs a queue wait: it can only acquire a completed
 // generation after the final COPY fence has physically landed.
-fn send_private_copy<E>(mut step: impl FnMut(PrivateCopyStep) -> Result<(), E>) -> Result<(), E> {
+fn send_private_copy<E>(mut step: impl FnMut(PrivateCopyStep) -> Result<(), E>) -> Result<(), (PrivateCopyStep, E)> {
     use PrivateCopyStep::*;
     for op in [Alias, SignalMapping, WaitMapping, Copy, SignalComplete] {
-        step(op)?;
+        step(op).map_err(|error| (op, error))?;
     }
     Ok(())
+}
+
+fn initial_failed_prefix(step: PrivateCopyStep) -> Option<FailedHandoffPrefix> {
+    use PrivateCopyStep::*;
+    let (target, accepted, possible) = match step {
+        SignalMapping => (RestoreQueueRole::Prepare, 0, 1),
+        WaitMapping => (RestoreQueueRole::Copy, 1, 1),
+        SignalComplete => (RestoreQueueRole::Copy, 1, 3),
+        // ExecuteCommandLists has no failure return.
+        Alias | PrivateCopyStep::Copy => return None,
+    };
+    Some(FailedHandoffPrefix { target, accepted, possible })
 }
 
 fn initial_identity_matches(expected: usize, actual: usize, coverage: u32, mapped: u32) -> bool {
@@ -483,7 +597,7 @@ impl InitialQueueReceipt {
         if self.mapping_queue.as_raw() != locked_queue.as_raw() { return false; }
         self.phase.issue(|| {
             if let Some(handoff) = &self.handoff {
-                send_private_copy(|step| unsafe {
+                let sent = send_private_copy(|step| unsafe {
                     match step {
                         PrivateCopyStep::Alias => self.mapping_queue.ExecuteCommandLists(&[Some(handoff.alias.list.clone())]),
                         PrivateCopyStep::SignalMapping => self.mapping_queue.Signal(&handoff.mapped, 1)?,
@@ -492,7 +606,18 @@ impl InitialQueueReceipt {
                         PrivateCopyStep::SignalComplete => handoff.queue.Signal(&self.final_fence, 1)?,
                     }
                     Ok::<(), windows::core::Error>(())
-                }).is_ok()
+                });
+                if let Err((step, _)) = &sent {
+                    if let (Some(drain), Some(prefix)) = (&self.failed_handoff, initial_failed_prefix(*step)) {
+                        let target = match prefix.target {
+                            RestoreQueueRole::Prepare => &self.mapping_queue,
+                            RestoreQueueRole::Copy => &handoff.queue,
+                            RestoreQueueRole::Restore => unreachable!("initial copy has no restore queue"),
+                        };
+                        drain.issue(prefix, &self.device, target);
+                    }
+                }
+                sent.is_ok()
             } else {
                 unsafe {
                     self.mapping_queue.ExecuteCommandLists(&[Some(self.command.list.clone())]);
@@ -518,6 +643,10 @@ impl InitialQueueReceipt {
     }
     fn physical_seen(&self) -> u64 {
         if self.phase.failed() {
+            if let Some(handoff) = &self.handoff {
+                return self.failed_handoff.as_ref().map_or(u64::MAX, |drain|
+                    drain.seen(&self.device, [&handoff.mapped, &self.final_fence], None));
+            }
             return self.failed_direct.as_ref().map_or(u64::MAX, |drain| drain.seen(&self.device));
         }
         self.retirement_seen()
@@ -1462,11 +1591,15 @@ impl InitialSparse {
         if handoff.as_ref().is_some_and(|handoff| handoff.mapped.as_raw() == final_fence.as_raw()) {
             return None;
         }
+        let failed_handoff = match &handoff {
+            Some(handoff) => Some(FailedHandoffDrain::create(&host.device, &[&handoff.mapped, &final_fence])?),
+            None => None,
+        };
         let receipt = Arc::new(InitialQueueReceipt {
             device: host.device.clone(), mapping_queue: queue.clone(), destination: copy.texture.clone(),
             coverage, command,
             failed_direct: if handoff.is_none() { FailedDirectDrain::create(&host.device, &final_fence) } else { None },
-            handoff, final_fence, phase: RestoreIssuePhase::new(),
+            failed_handoff, handoff, final_fence, phase: RestoreIssuePhase::new(),
         });
         let source = Arc::new(PrivateUploadOwner {
             receipt: PrivateUploadReceipt::Initial(receipt.clone()),
@@ -1587,6 +1720,7 @@ impl InitialSparse {
             flight.staging.full_upload_traffic().publish(&COMPLETED_UPLOAD_PAYLOAD);
         }
         let flight = self.flight.take()?;
+        flight.source.release_proved();
         Some(flight.copy)
     }
 }
@@ -1673,6 +1807,7 @@ pub(crate) struct RestoreQueueReceipt {
     handoff: Option<RestoreCopyHandoff>,
     final_fence: ID3D12Fence,
     failed_direct: Option<FailedDirectDrain>,
+    failed_handoff: Option<FailedHandoffDrain>,
     copy_signalled: AtomicBool,
     phase: RestoreIssuePhase,
 }
@@ -1759,13 +1894,173 @@ fn restore_queue_role(step: RestoreCopyStep, separate_restore: bool) -> RestoreQ
     }
 }
 
-fn send_restore_copy<E>(mut step: impl FnMut(RestoreCopyStep) -> Result<(), E>) -> Result<(), E> {
+fn send_restore_copy<E>(mut step: impl FnMut(RestoreCopyStep) -> Result<(), E>) -> Result<(), (RestoreCopyStep, E)> {
     use RestoreCopyStep::*;
     for op in [Prepare, SignalPrepared, WaitPrepared, Copy, SignalCopied,
         WaitCopied, RestoreState, SignalComplete] {
-        step(op)?;
+        step(op).map_err(|error| (op, error))?;
     }
     Ok(())
+}
+
+fn restore_failed_prefix(step: RestoreCopyStep, separate: bool) -> Option<FailedHandoffPrefix> {
+    use RestoreCopyStep::*;
+    let (accepted, possible) = match step {
+        SignalPrepared => (0, 1),
+        WaitPrepared => (1, 1),
+        SignalCopied => (1, 3),
+        WaitCopied => (3, 3),
+        SignalComplete => (3, 7),
+        Prepare | Copy | RestoreState => return None,
+    };
+    Some(FailedHandoffPrefix { target: restore_queue_role(step, separate), accepted, possible })
+}
+
+#[test]
+fn cpu_b187_failed_handoff_tracks_exact_attempted_queue_and_accepted_predecessors() {
+    use RestoreQueueRole as Q;
+    use RestoreCopyStep as R;
+    use PrivateCopyStep as I;
+    for (failure, expected) in [
+        (I::SignalMapping, (Q::Prepare, 0, 1)),
+        (I::WaitMapping, (Q::Copy, 1, 1)),
+        (I::SignalComplete, (Q::Copy, 1, 3)),
+    ] {
+        let mut attempted = Vec::new();
+        let error = send_private_copy(|op| {
+            attempted.push(op);
+            if op == failure { Err(()) } else { Ok(()) }
+        }).unwrap_err();
+        assert_eq!(attempted.last(), Some(&failure));
+        let prefix = initial_failed_prefix(error.0).unwrap();
+        assert_eq!((prefix.target, prefix.accepted, prefix.possible), expected);
+        if failure == I::SignalMapping {
+            assert!(!attempted.contains(&I::WaitMapping));
+        }
+        if failure != I::SignalComplete {
+            assert!(!attempted.contains(&I::Copy));
+        }
+    }
+    for separate in [false, true] {
+        let final_queue = if separate { Q::Restore } else { Q::Prepare };
+        for (failure, expected) in [
+            (R::SignalPrepared, (Q::Prepare, 0, 1)),
+            (R::WaitPrepared, (Q::Copy, 1, 1)),
+            (R::SignalCopied, (Q::Copy, 1, 3)),
+            (R::WaitCopied, (final_queue, 3, 3)),
+            (R::SignalComplete, (final_queue, 3, 7)),
+        ] {
+            let mut attempted = Vec::new();
+            let error = send_restore_copy(|op| {
+                attempted.push(op);
+                if op == failure { Err(()) } else { Ok(()) }
+            }).unwrap_err();
+            assert_eq!(attempted.last(), Some(&failure));
+            let prefix = restore_failed_prefix(error.0, separate).unwrap();
+            assert_eq!((prefix.target, prefix.accepted, prefix.possible), expected);
+            if failure == R::SignalPrepared {
+                assert!(!attempted.contains(&R::WaitPrepared));
+            }
+            if !attempted.contains(&R::SignalCopied) || failure == R::SignalCopied {
+                assert!(!attempted.contains(&R::WaitCopied));
+            }
+        }
+    }
+    assert!(initial_failed_prefix(I::Alias).is_none());
+    assert!(initial_failed_prefix(I::Copy).is_none());
+    assert!(restore_failed_prefix(R::RestoreState, true).is_none());
+}
+
+#[test]
+fn cpu_b187_failed_handoff_retires_only_exact_proved_prefix_without_publication() {
+    use RestoreCopyStep as R;
+    for failure in [R::SignalPrepared, R::WaitPrepared, R::SignalCopied,
+        R::WaitCopied, R::SignalComplete] {
+        let prefix = restore_failed_prefix(failure, true).unwrap();
+        let mut state = HandoffDrainState::default();
+        let phase = RestoreIssuePhase::new();
+        assert!(phase.begin_mapping() && phase.mapped());
+        assert!(!phase.issue(|| {
+            state.issue(prefix, || true);
+            false
+        }));
+        state.issue(prefix, || panic!("never retry marker"));
+        let mut quarantine = FlightQuarantine::new();
+        quarantine.reserve().unwrap();
+        quarantine.park(42);
+        let predecessors = std::array::from_fn(|i| u64::from(prefix.accepted & (1 << i) != 0));
+        let seen = state.observe(|| (predecessors, 0, true));
+        assert_eq!(quarantine.landed::<1>(|_| seen), [None]);
+        let seen = state.observe(|| (predecessors, 1, true));
+        assert_eq!(quarantine.landed::<1>(|_| seen), [Some(42)]);
+        assert_eq!(quarantine.landed::<1>(|_| seen), [None]);
+        assert!(!phase.signalled());
+        assert_eq!(private_retirement_seen(phase.signalled(), seen), u64::MAX);
+        assert!(!restored_contents_complete(phase.signalled(), seen, false));
+    }
+    // A failed Wait might have been refused, so its target marker can
+    // land before the accepted predecessor. Both proofs are necessary.
+    let prefix = restore_failed_prefix(R::WaitCopied, true).unwrap();
+    let mut state = HandoffDrainState::default();
+    state.issue(prefix, || true);
+    assert_eq!(state.observe(|| ([1, 0, 0], 1, true)), 0);
+    assert_eq!(state.observe(|| ([1, 1, 0], 1, true)), 1);
+}
+
+#[test]
+fn cpu_b187_failed_handoff_rejects_unissued_regressed_and_removed_fences() {
+    use RestoreCopyStep as R;
+    let prefix = restore_failed_prefix(R::WaitPrepared, true).unwrap();
+    let mut refused = HandoffDrainState::default();
+    refused.issue(prefix, || false);
+    assert_eq!(refused.observe(|| panic!("failed marker is not evidence")), u64::MAX);
+    for (fences, marker, healthy) in [
+        ([1, 1, 0], 1, true), ([1, 0, 1], 1, true),
+        ([2, 0, 0], 1, true), ([1, 0, 0], 2, true),
+        ([1, 0, 0], 1, false), ([u64::MAX, 0, 0], 1, true),
+    ] {
+        let mut state = HandoffDrainState::default();
+        state.issue(prefix, || true);
+        assert_eq!(state.observe(|| (fences, marker, healthy)), u64::MAX);
+        assert_eq!(state.observe(|| ([1, 0, 0], 1, true)), u64::MAX);
+    }
+    let mut state = HandoffDrainState::default();
+    state.issue(prefix, || true);
+    assert_eq!(state.observe(|| ([1, 0, 0], 0, true)), 0);
+    assert_eq!(state.observe(|| ([0, 0, 0], 1, true)), u64::MAX);
+    assert_eq!(state.observe(|| ([1, 0, 0], 1, true)), u64::MAX);
+    // Failed Signal may nevertheless leave its numeric value, but that
+    // is never accepted as a completion substitute for the marker.
+    let mut state = HandoffDrainState::default();
+    state.issue(restore_failed_prefix(R::SignalCopied, true).unwrap(), || true);
+    assert_eq!(state.observe(|| ([1, 1, 0], 0, true)), 0);
+    assert_eq!(state.observe(|| ([1, 1, 0], 1, true)), 1);
+}
+
+#[test]
+fn cpu_b187_failed_handoff_source_requires_accepted_copy_or_whole_drain() {
+    use RestoreCopyStep as R;
+    let mut failed_copy = HandoffDrainState::default();
+    failed_copy.issue(restore_failed_prefix(R::SignalCopied, true).unwrap(), || false);
+    assert!(!failed_copy.source_landed(|| panic!("failed COPY signal not accepted")));
+    let mut failed_restore = HandoffDrainState::default();
+    failed_restore.issue(restore_failed_prefix(R::WaitCopied, true).unwrap(), || false);
+    assert_eq!(failed_restore.observe(|| panic!("refused marker")), u64::MAX);
+    static LEDGER: AtomicU64 = AtomicU64::new(0);
+    assert!(charge_bytes(&LEDGER, 96, 96));
+    let mut destination = InitialCharge(96, &LEDGER);
+    let source = Mutex::new(Some(destination.split(32)));
+    assert!(take_landed_restore_source(&source, ||
+        failed_restore.source_landed(|| ([1, 0, 0], true))).is_none());
+    assert_eq!(LEDGER.load(Acquire), 96);
+    drop(take_landed_restore_source(&source, ||
+        failed_restore.source_landed(|| ([1, 1, 0], true))));
+    assert_eq!(LEDGER.load(Acquire), 64);
+    assert!(take_landed_restore_source(&source, || panic!("source already released")).is_none());
+    assert!(!failed_restore.source_landed(|| ([0, 1, 0], true)));
+    assert!(!failed_restore.source_landed(|| panic!("regressed predecessor")));
+    drop(destination);
+    assert_eq!(LEDGER.load(Acquire), 0);
 }
 
 /// No intermediate fence is a completion receipt for the whole chain.
@@ -1853,7 +2148,7 @@ impl RestoreQueueReceipt {
         self.phase.issue(|| {
             if let Some(handoff) = &self.handoff {
                 let separate = self.mapping_queue.as_raw() != handoff.restore_queue.as_raw();
-                send_restore_copy(|step| unsafe {
+                let sent = send_restore_copy(|step| unsafe {
                     let target = match restore_queue_role(step, separate) {
                         RestoreQueueRole::Prepare => &self.mapping_queue,
                         RestoreQueueRole::Copy => &handoff.queue,
@@ -1873,7 +2168,18 @@ impl RestoreQueueReceipt {
                         RestoreCopyStep::SignalComplete => target.Signal(&self.final_fence, 1)?,
                     }
                     Ok::<(), windows::core::Error>(())
-                }).is_ok()
+                });
+                if let Err((step, _)) = &sent {
+                    if let (Some(drain), Some(prefix)) = (&self.failed_handoff, restore_failed_prefix(*step, separate)) {
+                        let target = match prefix.target {
+                            RestoreQueueRole::Prepare => &self.mapping_queue,
+                            RestoreQueueRole::Copy => &handoff.queue,
+                            RestoreQueueRole::Restore => &handoff.restore_queue,
+                        };
+                        drain.issue(prefix, &self.device, target);
+                    }
+                }
+                sent.is_ok()
             } else {
                 unsafe {
                     self.mapping_queue.ExecuteCommandLists(&[Some(self.command.list.clone())]);
@@ -1904,6 +2210,10 @@ impl RestoreQueueReceipt {
 
     fn physical_seen(&self) -> u64 {
         if self.phase.failed() {
+            if let Some(handoff) = &self.handoff {
+                return self.failed_handoff.as_ref().map_or(u64::MAX, |drain|
+                    drain.seen(&self.device, [&handoff.prepared, &handoff.copied], Some(&self.final_fence)));
+            }
             return self.failed_direct.as_ref().map_or(u64::MAX, |drain| drain.seen(&self.device));
         }
         self.retirement_seen()
@@ -1911,10 +2221,15 @@ impl RestoreQueueReceipt {
 
     fn source_landed(&self) -> bool {
         let Some(handoff) = &self.handoff else { return self.physical_seen() == 1; };
+        if self.phase.failed() {
+            return self.physical_seen() == 1 || self.failed_handoff.as_ref().is_some_and(|drain|
+                drain.restore_source_landed(&self.device, [&handoff.prepared, &handoff.copied, &self.final_fence]));
+        }
         restore_source_landed(self.copy_signalled.load(Acquire),
             unsafe { handoff.prepared.GetCompletedValue() },
             unsafe { handoff.copied.GetCompletedValue() },
             unsafe { self.final_fence.GetCompletedValue() })
+            && unsafe { self.device.GetDeviceRemovedReason().is_ok() }
     }
 
     pub(crate) fn completed_fence(&self) -> Option<&ID3D12Fence> {
@@ -1969,7 +2284,7 @@ fn cpu_b99_in_place_copy_orders_mapping_activation_transfer_and_restoration() {
         assert_eq!(send_restore_copy(|step| {
             seen.push(step);
             if step == failed { Err(step) } else { Ok(()) }
-        }), Err(failed));
+        }), Err((failed, failed)));
         assert_eq!(seen.as_slice(), &expected[..=i]);
     }
     assert!(!IN_PLACE_COPY_QUEUE);
@@ -2329,14 +2644,15 @@ impl RestoreFlight {
     /// permit in quarantine until the collector lands this same chain.
     fn retire(mut self) -> Option<u32> {
         let seen = self.retirement_seen();
-        self.source.poll();
         if seen != 1 {
+            self.source.poll();
             let failed = !self.receipt.signalled() || seen == u64::MAX;
             if failed { INITIAL_DISABLED.store(true, Release); }
             self.permit.quarantine_transfer(failed);
             self.quarantine.take().expect("preissued quarantine slot").park(self);
             return None;
         }
+        self.source.release_proved();
         let coverage = self.permit.coverage();
         self.record_completed_contents(seen).then_some(coverage)
     }
@@ -3018,10 +3334,15 @@ impl InPlaceRestore {
         let failed_direct = if handoff.is_none() {
             FailedDirectDrain::create(&host.device, &final_fence)
         } else { None };
+        let failed_handoff = match &handoff {
+            Some(handoff) => Some(FailedHandoffDrain::create(&host.device,
+                &[&handoff.prepared, &handoff.copied, &final_fence])?),
+            None => None,
+        };
         let receipt = Arc::new(RestoreQueueReceipt {
             device: host.device.clone(), mapping_queue: queue.clone(), command, handoff,
             destination: copy.texture.clone(), before: permit.before(), coverage: permit.coverage(), copied,
-            failed_direct, final_fence, copy_signalled: AtomicBool::new(false), phase: RestoreIssuePhase::new(),
+            failed_direct, failed_handoff, final_fence, copy_signalled: AtomicBool::new(false), phase: RestoreIssuePhase::new(),
         });
         let quarantine = QuarantineSlot::reserve(&RESTORE_QUARANTINE)?;
         if INITIAL_DISABLED.load(Acquire)
@@ -3288,7 +3609,7 @@ fn cpu_b82_private_copy_never_sends_after_a_failed_predecessor() {
             seen.push(step);
             if step == steps[failed] { Err(step) } else { Ok(()) }
         });
-        assert_eq!(result, Err(steps[failed]));
+        assert_eq!(result, Err((steps[failed], steps[failed])));
         assert_eq!(seen, steps[..=failed]);
     }
     let mut seen = Vec::new();
