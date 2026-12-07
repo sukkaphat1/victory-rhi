@@ -7998,7 +7998,7 @@ impl<'a> Lower<'a> {
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
+                let (index, bounded) = self.qualified_heap_handle(src, index, sampler, props)?;
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
@@ -8051,7 +8051,7 @@ impl<'a> Lower<'a> {
             Source::Phi { block, args } => {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
-                let (index, bounded) = self.raw_twin(src, phi, sampler, props);
+                let (index, bounded) = self.qualified_heap_handle(src, phi, sampler, props)?;
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
             }
             Source::Select { scc, args } => {
@@ -8070,7 +8070,7 @@ impl<'a> Lower<'a> {
                 let set = self.heap_index(a, fa, sampler)?;
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
+                let (index, bounded) = self.qualified_heap_handle(src, index, sampler, props)?;
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
@@ -8078,10 +8078,33 @@ impl<'a> Lower<'a> {
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
+                let (index, bounded) = self.qualified_heap_handle(src, index, sampler, props)?;
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded))
             }
         }
+    }
+
+    /// Invalid direct leaves carry the permanent null sentinel through
+    /// their joins. Select a descriptor matching this actual operation
+    /// only after the raw-twin transformation. Valid table and direct
+    /// indices retain their existing address calculation.
+    fn qualified_heap_handle(&mut self, src: &Source, index: V, sampler: bool,
+        props: (u32, u32)) -> Result<(V, bool), Why> {
+        let (index, bounded) = self.raw_twin(src, index, sampler, props);
+        let Some(null) = super::shader::static_bound_null() else { return Ok((index, bounded)); };
+        if sampler || !src.leaves().iter().any(|leaf| {
+            let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else { return false; };
+            self.scalar.get(load).and_then(|a| self.x.native.layout.get(a.param))
+                .is_some_and(|p| p.root == RootType::ResourceHeap)
+        }) { return Ok((index, bounded)); }
+        let slot = super::guard_null_slot(null, props).ok_or("a guarded direct descriptor without a typed null")?;
+        let sentinel = if bounded { null | super::shader::raw_views() } else { null };
+        let sentinel = self.s.m.i32(sentinel);
+        let slot = self.s.m.i32(slot);
+        let invalid = self.s.m.cmp(self.cur, pred::EQ, index, sentinel);
+        let index = self.s.m.select(self.cur, invalid, slot, index);
+        self.s.m.tag(index, Tag::Clamp);
+        Ok((index, bounded))
     }
 
     /// The heap index to read descriptor `src` at, `index` being the title's:
@@ -14163,7 +14186,7 @@ mod tests {
         impl Drop for Restore {
             fn drop(&mut self) { STATIC_BOUND_NULL_HERE.set(self.0); }
         }
-        let _restore = Restore(STATIC_BOUND_NULL_HERE.replace(Some(999)));
+        let _restore = Restore(STATIC_BOUND_NULL_HERE.replace(Some(4095)));
         let count = |l: &Lowered| l.user_data.iter()
             .filter(|u| u.root == RootType::Other(USER_STATIC_VIEW_COUNT)).count();
         for words in [WATERFALL_FETCHED_WAVE32, WATERFALL_PICKED_WAVE32] {
@@ -14186,7 +14209,7 @@ mod tests {
             let legacy = lower_wave(words, direct, direct_used, false).unwrap();
             assert_eq!(count(&legacy), 0);
             assert_ne!(guarded.dxil, legacy.dxil);
-            STATIC_BOUND_NULL_HERE.set(Some(999));
+            STATIC_BOUND_NULL_HERE.set(Some(4095));
         }
     }
 

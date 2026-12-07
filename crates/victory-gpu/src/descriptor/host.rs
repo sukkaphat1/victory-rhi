@@ -3404,24 +3404,27 @@ impl HostHeap {
             victory_shader::emit::view_heap_limit()
         };
         let raw = if sampler { 0 } else { victory_shader::emit::raw_views() };
-        let extra = if sampler { 0 } else { dynamic_slots(count, null) };
+        let bank = (!sampler).then(victory_shader::emit::static_bound_bank_start).flatten();
+        let limit = bank.unwrap_or(null);
+        let extra = if sampler { 0 } else { dynamic_slots(count, limit) };
         let (heap, count, size) = if null == 0 {
-            match make(count + extra) {
-                Ok(heap) => (heap, count, count + extra),
+            let total = count.checked_add(extra)?;
+            match make(total) {
+                Ok(heap) => (heap, count, total),
                 Err(e) => {
                     tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
                     return None;
                 }
             }
         } else {
-            let size = if raw == 0 { null + 1 } else { 2 * raw };
-            let fitted = if count + extra <= null {
+            let size = if raw == 0 { null.checked_add(1)? } else { raw.checked_mul(2)? };
+            let fitted = if count.checked_add(extra).is_some_and(|end| end <= limit) {
                 count
             } else {
                 // shortcut: descriptors past the host's limit are left out; a title that reaches
                 // them needs remapping. They read the null slot instead.
                 tracing::warn!(count, "host view heap capped at {size}; views past it read a null slot");
-                null - extra
+                limit.checked_sub(extra)?
             };
             match make(size) {
                 Ok(heap) => (heap, fitted, size),
@@ -3526,10 +3529,35 @@ impl HostHeap {
         if let Err(e) = h.fill_null(kind, size) {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         } else {
-            h.null_initialized = true;
+            h.null_initialized = bank.is_none_or(|start| h.fill_guard_nulls(start));
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
         Some(h)
+    }
+
+    /// All slots are outside allocatable primary and twin extents.
+    /// These are native null views, not allocations of texture payload.
+    fn fill_guard_nulls(&self, start: u32) -> bool {
+        use victory_shader::emit::{GUARD_NULL_COUNT, guard_null_spec};
+        let Some(host) = host() else { return false; };
+        if self.sampler || self.count.checked_add(self.dynamic).is_none_or(|end| end > start)
+            || start.checked_add(GUARD_NULL_COUNT) != Some(victory_shader::emit::view_heap_limit()) {
+            return false;
+        }
+        for i in 0..GUARD_NULL_COUNT {
+            let Some(desc) = guard_null_spec(i).and_then(guard_native_null) else { return false; };
+            let at = self.cpu(start + i);
+            // SAFETY: the immutable bank is inside this live view heap;
+            // explicit descriptions construct native null descriptors.
+            unsafe {
+                match desc {
+                    GuardNativeNull::Srv(d) => host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&d), at),
+                    GuardNativeNull::Uav(d) => host.device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&d), at),
+                    GuardNativeNull::Cbv(d) => host.device.CreateConstantBufferView(Some(&d), at),
+                }
+            }
+        }
+        true
     }
 
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
@@ -3735,6 +3763,8 @@ impl HostHeap {
     pub(crate) fn static_bound_count(&self) -> Option<u32> {
         let null = victory_shader::emit::view_heap_limit();
         let raw = victory_shader::emit::raw_views();
+        let bank = victory_shader::emit::static_bound_bank_start()?;
+        if self.count.checked_add(self.dynamic)? > bank { return None; }
         guarded_static_count(self.null_initialized, self.sampler, self.count, self.dynamic,
             null, self.raw, raw)
     }
@@ -8937,6 +8967,128 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     let texture = crate::resource::texture_at(address, resource)?;
     crate::resource::want_level(texture, crate::resource::first_mip(desc));
     Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
+}
+
+enum GuardNativeNull {
+    Srv(D3D12_SHADER_RESOURCE_VIEW_DESC),
+    Uav(D3D12_UNORDERED_ACCESS_VIEW_DESC),
+    Cbv(D3D12_CONSTANT_BUFFER_VIEW_DESC),
+}
+
+/// Construct the exact resource class used by the translated operation.
+/// No native device is needed to validate the descriptor geometry.
+fn guard_native_null(spec: victory_shader::emit::GuardNull) -> Option<GuardNativeNull> {
+    let kind = spec.kind;
+    if kind == 13 {
+        return (!spec.uav).then_some(GuardNativeNull::Cbv(D3D12_CONSTANT_BUFFER_VIEW_DESC::default()));
+    }
+    let format = match (kind, spec.component) {
+        (11, 0) => DXGI_FORMAT_R32_TYPELESS,
+        (12, 0) => DXGI_FORMAT_UNKNOWN,
+        (_, 0x409) => DXGI_FORMAT_R32G32B32A32_FLOAT,
+        (_, 0x105) => DXGI_FORMAT_R32_UINT,
+        (_, 0x107) => DXGI_FORMAT_R32G32_UINT,
+        _ => return None,
+    };
+    if spec.uav {
+        let mut d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: format, ..Default::default() };
+        match kind {
+            1 => d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D,
+            2 => d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D,
+            4 => {
+                d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+                d.Anonymous.Texture3D = D3D12_TEX3D_UAV { WSize: 1, ..Default::default() };
+            }
+            6 => {
+                d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1DARRAY;
+                d.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_UAV { ArraySize: 1, ..Default::default() };
+            }
+            7 => {
+                d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+                d.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_UAV { ArraySize: 1, ..Default::default() };
+            }
+            10..=12 => {
+                d.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                d.Anonymous.Buffer = D3D12_BUFFER_UAV { NumElements: 1, StructureByteStride: spec.stride,
+                    Flags: if kind == 11 { D3D12_BUFFER_UAV_FLAG_RAW } else { D3D12_BUFFER_UAV_FLAG_NONE },
+                    ..Default::default() };
+            }
+            _ => return None,
+        }
+        return Some(GuardNativeNull::Uav(d));
+    }
+    let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: format,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, ..Default::default() };
+    match kind {
+        1 => {
+            d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+            d.Anonymous.Texture1D = D3D12_TEX1D_SRV { MipLevels: 1, ..Default::default() };
+        }
+        2 => {
+            d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            d.Anonymous.Texture2D = D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() };
+        }
+        4 => {
+            d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+            d.Anonymous.Texture3D = D3D12_TEX3D_SRV { MipLevels: 1, ..Default::default() };
+        }
+        5 => {
+            d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+            d.Anonymous.TextureCube = D3D12_TEXCUBE_SRV { MipLevels: 1, ..Default::default() };
+        }
+        6 => {
+            d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
+            d.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_SRV { MipLevels: 1, ArraySize: 1, ..Default::default() };
+        }
+        7 => {
+            d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            d.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: 1, ..Default::default() };
+        }
+        10..=12 => {
+            d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            d.Anonymous.Buffer = D3D12_BUFFER_SRV { NumElements: 1, StructureByteStride: spec.stride,
+                Flags: if kind == 11 { D3D12_BUFFER_SRV_FLAG_RAW } else { D3D12_BUFFER_SRV_FLAG_NONE },
+                ..Default::default() };
+        }
+        _ => return None,
+    }
+    Some(GuardNativeNull::Srv(d))
+}
+
+#[test]
+fn cpu_b198_guarded_null_native_geometry_covers_bank_without_allocatable_slots() {
+    use victory_shader::emit::{GUARD_NULL_COUNT, guard_null_spec, guard_null_bank_start};
+    let null = 999_999;
+    let start = guard_null_bank_start(null).unwrap();
+    for i in 0..GUARD_NULL_COUNT {
+        let spec = guard_null_spec(i).unwrap();
+        let native = guard_native_null(spec).unwrap();
+        assert!(!allocatable_descriptor(start - 16, 16, 0, start + i));
+        match native {
+            GuardNativeNull::Cbv(d) => {
+                assert_eq!(spec.kind, 13);
+                assert_eq!(d.BufferLocation, 0);
+            }
+            GuardNativeNull::Srv(d) => {
+                assert!(!spec.uav);
+                if (10..=12).contains(&spec.kind) {
+                    assert_eq!(d.ViewDimension, D3D12_SRV_DIMENSION_BUFFER);
+                    let b = unsafe { d.Anonymous.Buffer };
+                    assert_eq!(b.StructureByteStride, spec.stride);
+                    assert_eq!(b.Flags == D3D12_BUFFER_SRV_FLAG_RAW, spec.kind == 11);
+                }
+            }
+            GuardNativeNull::Uav(d) => {
+                assert!(spec.uav);
+                if (10..=12).contains(&spec.kind) {
+                    assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_BUFFER);
+                    let b = unsafe { d.Anonymous.Buffer };
+                    assert_eq!(b.StructureByteStride, spec.stride);
+                    assert_eq!(b.Flags == D3D12_BUFFER_UAV_FLAG_RAW, spec.kind == 11);
+                }
+            }
+        }
+    }
 }
 
 /// A null view of the kind `view` is, for a slot whose view the host

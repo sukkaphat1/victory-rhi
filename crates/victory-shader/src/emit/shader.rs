@@ -247,11 +247,18 @@ thread_local! {
 /// The shader fingerprint includes the source and this switch.
 pub(crate) fn static_bound_null() -> Option<u32> {
     #[cfg(test)]
-    if let Some(null) = STATIC_BOUND_NULL_HERE.get() { return (null != 0).then_some(null); }
+    if let Some(null) = STATIC_BOUND_NULL_HERE.get() {
+        return super::guard_null_bank_start(null).map(|_| null);
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| std::env::var_os("VICTORY_STATIC_HEAP_BOUNDS").is_some_and(|v| v == "1"));
     let null = view_heap_limit();
-    (on && null != 0).then_some(null)
+    (on && super::guard_null_bank_start(null).is_some()).then_some(null)
+}
+
+/// Exclusive allocation limit for a heap backing guarded shaders.
+pub fn static_bound_bank_start() -> Option<u32> {
+    static_bound_null().and_then(super::guard_null_bank_start)
 }
 
 /// Where the host's raw twins of its buffer views start in its view heaps (0: there are none).

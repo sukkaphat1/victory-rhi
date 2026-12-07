@@ -60,6 +60,7 @@
                       "descriptor::host::native_dynamic_cbv_extent_checks_padded_twin",
                       "descriptor::host::cpu_b195_card_constant_claim_rejects_recycled_slot_and_wrong_phase",
                       "descriptor::host::cpu_b196_static_heap_bound_excludes_dynamic_padding_and_null_writes",
+                      "descriptor::host::cpu_b198_guarded_null_native_geometry_covers_bank_without_allocatable_slots",
                       "descriptor::host::private_version74_tests::cpu_private74_invalid_spans_do_not_publish_versions",
                       "descriptor::host::private_version74_tests::cpu_private74_seal_is_exact_and_reuse_changes_version",
                       "descriptor::host::shared_use71_tests::cpu_static71_heap_destruction_and_replacement_are_independent",
@@ -825,6 +826,7 @@
         "tests":  [
                       "emit::stage_selection_tests::actual_combined_container_translates_each_requested_stage",
                       "emit::lower::tests::cpu_b196_static_bound_lowering_only_confines_direct_resource_leaves",
+                      "emit::guard_null::cpu_b198_guarded_null_bank_is_exact_for_every_supported_annotation",
                       "emit::stage_selection_tests::requested_stage_is_selected_from_multi_program_container",
                       "resource::sparse_read_contract_tests::a_shader_stage_without_descriptor_reads_has_a_complete_empty_proof",
                       "resource::sparse_read_contract_tests::sparse_read_contract_rejects_unbounded_sources_and_non_read_accesses",
