@@ -256,6 +256,7 @@ pub(crate) struct InitialQueueReceipt {
     failed_direct: Option<FailedDirectDrain>,
     failed_handoff: Option<FailedHandoffDrain>,
     phase: RestoreIssuePhase,
+    observation: Mutex<AcceptedPrivateFences>,
 }
 
 // SAFETY: D3D12 objects are free-threaded, command lists never reset,
@@ -271,6 +272,80 @@ fn private_fence_seen(seen: u64) -> u64 {
 
 fn private_retirement_seen(signalled: bool, seen: u64) -> u64 {
     if signalled { private_fence_seen(seen) } else { u64::MAX }
+}
+
+/// A successful Signal is necessary but not sufficient. Keep one
+/// monotonic observation per native occurrence, shared by publication
+/// and the earlier staging-source collector. Read native fences under
+/// this lock so concurrent polls cannot manufacture a regression by
+/// publishing their samples in reverse order.
+#[derive(Default)]
+struct AcceptedPrivateFences {
+    seen: u8,
+    invalid: bool,
+}
+
+impl AcceptedPrivateFences {
+    fn observe(&mut self, expected: u8, read: impl FnOnce() -> ([u64; 3], bool)) -> Option<u8> {
+        if self.invalid { return None; }
+        let (values, healthy) = read();
+        let mut seen = 0;
+        for (i, value) in values.into_iter().enumerate() {
+            let bit = 1 << i;
+            if value > 1 || (value == 1 && expected & bit == 0) {
+                self.invalid = true;
+                return None;
+            }
+            if value == 1 { seen |= bit; }
+        }
+        if !healthy || self.seen & !seen != 0 {
+            self.invalid = true;
+            return None;
+        }
+        self.seen = seen;
+        Some(seen)
+    }
+}
+
+/// Sample the final fence first, then its predecessor fences. A later
+/// observation of an accepted predecessor can only advance, not undo,
+/// the physical dependency. Device health is checked after the reads.
+fn observe_private_fences(observation: &Mutex<AcceptedPrivateFences>,
+    device: &ID3D12Device, fences: [Option<&ID3D12Fence>; 3]) -> Option<u8> {
+    let expected = fences.iter().enumerate().fold(0, |mask, (i, fence)|
+        mask | if fence.is_some() { 1 << i } else { 0 });
+    observation.lock().unwrap_or_else(|e| e.into_inner()).observe(expected, || unsafe {
+        let mut values = [0; 3];
+        for i in (0..3).rev() {
+            values[i] = fences[i].map_or(0, |fence| fence.GetCompletedValue());
+        }
+        (values, device.GetDeviceRemovedReason().is_ok())
+    })
+}
+
+#[test]
+fn cpu_b192_private_transfer_observation_shared_by_source_and_publication() {
+    let mut seen = AcceptedPrivateFences::default();
+    assert_eq!(seen.observe(7, || ([1, 0, 0], true)), Some(1));
+    assert_eq!(seen.observe(7, || ([1, 1, 0], true)), Some(3));
+    // Source can land independently, but publication needs all three.
+    assert_eq!(seen.observe(7, || ([1, 1, 1], true)), Some(7));
+    assert_eq!(seen.observe(7, || ([1, 0, 1], true)), None);
+    assert_eq!(seen.observe(7, || panic!("regression is terminal")), None);
+    for (expected, values, healthy) in [
+        (4, [0, 0, 1], false), (4, [1, 0, 1], true),
+        (5, [1, 0, u64::MAX], true), (7, [1, 2, 1], true),
+    ] {
+        let mut seen = AcceptedPrivateFences::default();
+        assert_eq!(seen.observe(expected, || (values, healthy)), None);
+        assert_eq!(seen.observe(expected, || panic!("invalid receipt remains terminal")), None);
+    }
+    let mut direct = AcceptedPrivateFences::default();
+    assert_eq!(direct.observe(4, || ([0, 0, 0], true)), Some(0));
+    assert_eq!(direct.observe(4, || ([0, 0, 1], true)), Some(4));
+    let mut initial = AcceptedPrivateFences::default();
+    assert_eq!(initial.observe(5, || ([1, 0, 0], true)), Some(1));
+    assert_eq!(initial.observe(5, || ([1, 0, 1], true)), Some(5));
 }
 
 // A failed final DIRECT signal cannot publish copied contents. A distinct
@@ -634,9 +709,11 @@ impl InitialQueueReceipt {
     }
     fn signalled(&self) -> bool { self.phase.signalled() }
     fn completion_seen(&self) -> u64 {
-        let copied = private_fence_seen(unsafe { self.final_fence.GetCompletedValue() });
-        self.handoff.as_ref().map_or(copied, |handoff|
-            initial_copy_completion(unsafe { handoff.mapped.GetCompletedValue() }, copied))
+        if !self.signalled() { return u64::MAX; }
+        let mapped = self.handoff.as_ref().map(|handoff| &handoff.mapped);
+        let expected = if mapped.is_some() { 5 } else { 4 };
+        observe_private_fences(&self.observation, &self.device, [mapped, None, Some(&self.final_fence)])
+            .map_or(u64::MAX, |seen| u64::from(seen == expected))
     }
     fn retirement_seen(&self) -> u64 {
         private_retirement_seen(self.signalled(), self.completion_seen())
@@ -1600,6 +1677,7 @@ impl InitialSparse {
             coverage, command,
             failed_direct: if handoff.is_none() { FailedDirectDrain::create(&host.device, &final_fence) } else { None },
             failed_handoff, handoff, final_fence, phase: RestoreIssuePhase::new(),
+            observation: Mutex::default(),
         });
         let source = Arc::new(PrivateUploadOwner {
             receipt: PrivateUploadReceipt::Initial(receipt.clone()),
@@ -1810,6 +1888,7 @@ pub(crate) struct RestoreQueueReceipt {
     failed_handoff: Option<FailedHandoffDrain>,
     copy_signalled: AtomicBool,
     phase: RestoreIssuePhase,
+    observation: Mutex<AcceptedPrivateFences>,
 }
 
 // SAFETY: all native objects are free-threaded and lists are closed,
@@ -2196,12 +2275,15 @@ impl RestoreQueueReceipt {
     }
 
     fn signalled(&self) -> bool { self.phase.signalled() }
+    fn accepted_fences(&self) -> Option<u8> {
+        if !self.signalled() { return None; }
+        let (prepared, copied) = self.handoff.as_ref().map_or((None, None), |handoff|
+            (Some(&handoff.prepared), Some(&handoff.copied)));
+        observe_private_fences(&self.observation, &self.device, [prepared, copied, Some(&self.final_fence)])
+    }
     fn completion_seen(&self) -> u64 {
-        let final_seen = private_fence_seen(unsafe { self.final_fence.GetCompletedValue() });
-        self.handoff.as_ref().map_or(final_seen, |handoff| {
-            restore_copy_completion(unsafe { handoff.prepared.GetCompletedValue() },
-                unsafe { handoff.copied.GetCompletedValue() }, final_seen)
-        })
+        let expected = if self.handoff.is_some() { 7 } else { 4 };
+        self.accepted_fences().map_or(u64::MAX, |seen| u64::from(seen == expected))
     }
 
     fn retirement_seen(&self) -> u64 {
@@ -2225,11 +2307,7 @@ impl RestoreQueueReceipt {
             return self.physical_seen() == 1 || self.failed_handoff.as_ref().is_some_and(|drain|
                 drain.restore_source_landed(&self.device, [&handoff.prepared, &handoff.copied, &self.final_fence]));
         }
-        restore_source_landed(self.copy_signalled.load(Acquire),
-            unsafe { handoff.prepared.GetCompletedValue() },
-            unsafe { handoff.copied.GetCompletedValue() },
-            unsafe { self.final_fence.GetCompletedValue() })
-            && unsafe { self.device.GetDeviceRemovedReason().is_ok() }
+        self.copy_signalled.load(Acquire) && self.accepted_fences().is_some_and(|seen| seen & 3 == 3)
     }
 
     pub(crate) fn completed_fence(&self) -> Option<&ID3D12Fence> {
@@ -3343,6 +3421,7 @@ impl InPlaceRestore {
             device: host.device.clone(), mapping_queue: queue.clone(), command, handoff,
             destination: copy.texture.clone(), before: permit.before(), coverage: permit.coverage(), copied,
             failed_direct, failed_handoff, final_fence, copy_signalled: AtomicBool::new(false), phase: RestoreIssuePhase::new(),
+            observation: Mutex::default(),
         });
         let quarantine = QuarantineSlot::reserve(&RESTORE_QUARANTINE)?;
         if INITIAL_DISABLED.load(Acquire)
@@ -3668,6 +3747,7 @@ fn cpu_b74_restore21_native_geometry_preserves_all_subresources() {
 /// ordinary prelude. The recording retains this owner through ordinary
 /// retirement, but the shared source slot has an independent COPY receipt.
 pub(crate) struct ReservedTransfer {
+    device: ID3D12Device,
     direct: ID3D12CommandQueue,
     copy: ID3D12CommandQueue,
     mapping_fence: ID3D12Fence,
@@ -3675,6 +3755,7 @@ pub(crate) struct ReservedTransfer {
     alias: ClosedTransferList,
     transfer: ClosedTransferList,
     phase: RestoreIssuePhase,
+    observation: Arc<Mutex<AcceptedPrivateFences>>,
     // Preallocated native-owner predecessor ledger slot. It is consumed
     // exactly once when the ordinary submission publishes this transfer.
     completion_claim: crate::tiles::ReservedCopyClaim,
@@ -3687,9 +3768,11 @@ pub(crate) struct ReservedTransfer {
 /// this must not retain the transfer, upload, or native destination:
 /// those already own the tile owner through the native resource.
 pub(crate) struct ReservedCopyCompletion {
+    device: ID3D12Device,
     mapped: ID3D12Fence,
     copied: ID3D12Fence,
     ordinary_after: u64,
+    observation: Arc<Mutex<AcceptedPrivateFences>>,
 }
 
 // SAFETY: private D3D12 fence interfaces are free-threaded.
@@ -3698,9 +3781,9 @@ unsafe impl Sync for ReservedCopyCompletion {}
 
 impl ReservedCopyCompletion {
     pub(crate) fn observation(&self) -> (u64, u64) {
-        (self.ordinary_after, initial_copy_completion(
-            unsafe { self.mapped.GetCompletedValue() },
-            unsafe { self.copied.GetCompletedValue() }))
+        (self.ordinary_after, observe_private_fences(&self.observation, &self.device,
+            [Some(&self.mapped), None, Some(&self.copied)])
+            .map_or(u64::MAX, |seen| u64::from(seen == 5)))
     }
 }
 
@@ -3808,8 +3891,9 @@ impl ReservedTransfer {
         let mut retained = upload.clone();
         retained.reserved_refresh = None;
         retained.reserved_mapping = None;
-        Some(Self { direct, copy, mapping_fence, copy_fence,
-            alias, transfer, phase: RestoreIssuePhase::new(), completion_claim, _upload: retained })
+        Some(Self { device: host.device.clone(), direct, copy, mapping_fence, copy_fence,
+            alias, transfer, phase: RestoreIssuePhase::new(), observation: Arc::new(Mutex::default()),
+            completion_claim, _upload: retained })
     }
 
     pub(crate) fn submitted(&self) -> bool {
@@ -3827,8 +3911,9 @@ impl ReservedTransfer {
             || fence.as_raw() == self.copy_fence.as_raw() {
             return None;
         }
-        Some((&self.completion_claim, ReservedCopyCompletion { mapped: self.mapping_fence.clone(),
-            copied: self.copy_fence.clone(), ordinary_after: after }))
+        Some((&self.completion_claim, ReservedCopyCompletion { device: self.device.clone(),
+            mapped: self.mapping_fence.clone(), copied: self.copy_fence.clone(),
+            ordinary_after: after, observation: self.observation.clone() }))
     }
 
     pub(super) fn register_source(self: &Arc<Self>) {
@@ -3840,9 +3925,10 @@ impl ReservedTransfer {
         // The receipt is private to this one immutable COPY occurrence.
         // The consumer wait and ordinary fence retain destination/list
         // ownership, but do not read any of these upload bytes.
-        drop(take_reserved_copy_source(source, self.phase.signalled(), || (
-            unsafe { self.mapping_fence.GetCompletedValue() },
-            unsafe { self.copy_fence.GetCompletedValue() })));
+        if !self.phase.signalled() { return; }
+        drop(take_landed_restore_source(source, ||
+            observe_private_fences(&self.observation, &self.device,
+                [Some(&self.mapping_fence), None, Some(&self.copy_fence)]) == Some(5)));
     }
 
     pub(super) fn matches_upload(&self, upload: &super::PreludeUpload) -> bool {

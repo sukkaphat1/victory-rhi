@@ -338,6 +338,7 @@
                       "texture::ahead::cpu_b187_failed_handoff_retires_only_exact_proved_prefix_without_publication",
                       "texture::ahead::cpu_b187_failed_handoff_rejects_unissued_regressed_and_removed_fences",
                       "texture::ahead::cpu_b187_failed_handoff_source_requires_accepted_copy_or_whole_drain",
+                      "texture::ahead::cpu_b192_private_transfer_observation_shared_by_source_and_publication",
                       "texture::ahead::cpu_b144_private_staging_checks_exact_rebased_extent",
                       "texture::ahead::cpu_b166_initial_receipt_requires_exact_destination_and_mapped_coverage",
                       "texture::ahead::cpu_b156_restore_completion_validates_only_exact_mapped_union",
