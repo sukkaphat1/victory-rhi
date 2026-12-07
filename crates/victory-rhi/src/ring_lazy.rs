@@ -456,11 +456,12 @@ enum RotationAttempt<T> {
     Rotated(T),
     Empty,
     NoNode,
+    SerialLanding,
     Refused,
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum RotationShortage { Pool, Node }
+enum RotationShortage { Pool, Node, Serial }
 
 fn rotation_pools(base:usize,lifetime:&PoolLifetime)->Option<[PoolIdentity;2]> {
     Some([unsafe {live_pool(base,lifetime,PoolClass::Graphics)}?,
@@ -488,7 +489,11 @@ fn retry_rotation<T>(mut probe:impl FnMut()->RotationAttempt<T>,
                 *assisted=true;
                 if !recover(RotationShortage::Node) {return None;}
             }
-            RotationAttempt::Empty|RotationAttempt::NoNode|RotationAttempt::Refused=>return None,
+            RotationAttempt::SerialLanding if !*assisted=>{
+                *assisted=true;
+                if !recover(RotationShortage::Serial) {return None;}
+            }
+            RotationAttempt::Empty|RotationAttempt::NoNode|RotationAttempt::SerialLanding|RotationAttempt::Refused=>return None,
         }
     }
 }
@@ -515,6 +520,7 @@ pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original
     let recovery_pools=std::cell::Cell::new(None::<[PoolIdentity;2]>);
     let (at,(bump,pool,res,lease,producer))=retry_rotation(|| {
       let mut empty=false;
+      let mut serial_landing=false;
       let result=crate::ring_handout::try_rotation(plan.ctx,|at|unsafe {
         if prepare_rotation(base,l,class)!=Some(plan) || at==plan.old
             || recovery_binding.get().is_some_and(|b|!scheduler_grant_still_ready(base,plan,b))
@@ -531,7 +537,16 @@ pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original
         if !writable(at,STRIDE) || !writable(record,RECORD) {return None;}
         // Complete native serial retirement, not merely a passed
         // node fence. No lifetime lease is held during this scan.
-        if !retire_before_rotation(at) {return None;}
+        if !retire_before_rotation(at) {
+            // The original selector found a fence-eligible block, but
+            // its actual serial chain can still be landing. Only an
+            // exact independently admitted receipt opens bounded retry.
+            // Discard the probe receipt; recovery will resnapshot under
+            // the original lock and wait outside every guard.
+            serial_landing=matches!(rotation_selected_chain(at,token),
+                crate::ring_handout::NodeAvailability::Wait(_));
+            return None;
+        }
         let lease=pool_lifetime().try_read().ok()?;
         let pool=live_pool(base,&lease,class)?;
         if recovery_pools.get().is_some_and(|p|rotation_pools(base,&lease)!=Some(p)) {return None;}
@@ -581,6 +596,7 @@ pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original
           crate::ring_handout::RotationSelection::Rotated(at,value)=>RotationAttempt::Rotated((at,value)),
           crate::ring_handout::RotationSelection::NoNode=>RotationAttempt::NoNode,
           crate::ring_handout::RotationSelection::Refused if empty=>RotationAttempt::Empty,
+          crate::ring_handout::RotationSelection::Refused if serial_landing=>RotationAttempt::SerialLanding,
           crate::ring_handout::RotationSelection::Refused=>RotationAttempt::Refused,
       }
     },|shortage| {
@@ -589,7 +605,7 @@ pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original
                 crate::ring_handout::recover_for_original_lazy(class);
                 pool_head(class)==PoolHead::Available
             }
-            RotationShortage::Node=>{
+            RotationShortage::Node|RotationShortage::Serial=>{
                 // A bounded wait is only for this exact nondefault
                 // current worker/context and its real existing grant.
                 let Some((binding,credit))=sample_scheduler_credit(base,plan) else {return false;};
@@ -1319,6 +1335,29 @@ mod tests {
         assert_eq!(attempts,1);
         assert_eq!(head.load(Acquire),0);
         assert_eq!(credit.load(Acquire),0x0200_0202);
+    }
+
+    #[test]
+    fn b198_serial_landing_uses_the_same_one_shot_assist_and_real_retry() {
+        let probes=std::cell::Cell::new(0);
+        let mut assisted=false;
+        let result=retry_rotation(|| {
+            probes.set(probes.get()+1);
+            if probes.get()==1 {RotationAttempt::SerialLanding}
+            else {RotationAttempt::Rotated(42)}
+        },|shortage| {
+            assert_eq!(shortage,RotationShortage::Serial);
+            assert_eq!(probes.get(),1);
+            true
+        },&mut assisted);
+        assert_eq!(result,Some(42));
+        assert_eq!(probes.get(),2);
+        assert!(assisted);
+        assert_eq!(retry_rotation::<u32>(||RotationAttempt::NoNode,
+            |_|panic!("serial recovery already spent the assist"),&mut assisted),None);
+        let mut assisted=false;
+        assert_eq!(retry_rotation::<u32>(||RotationAttempt::SerialLanding,
+            |_|false,&mut assisted),None);
     }
 
     #[test]

@@ -3022,3 +3022,55 @@ credit/reference transitions. It does not establish the ABI or
 ownership boundary of the standalone reset (0x2473090), guarantee
 quiescence for untracked native writers or raw aliases, replace arbitrary
 all-busy waits, or prove a physical backing relocation. No gate opens.
+
+### B198: bounded retirement of the actual fence-eligible rotation chain
+
+The B194 node-shortage recovery previously treated an already eligible
+node fence as sufficient progress. At the actual graphics and compute
+rotation claim, an independently landing allocator in that node's old
+serial chain instead caused a generic refusal, even with a supported
+completion obligation and a ready scheduler grant. This prevented
+recovery when node-fence completion and host allocator retirement
+landed at different times.
+
+The claim now distinguishes this serial-chain shortage from arbitrary
+refusal. Under the original shared ring lock, a second read-only probe
+requires the exact B197 node/chain/backing publication, ordinary passed
+node fence, and the independently admitted allocator epoch of every
+unretired sibling. An unknown, held or untracked sibling refuses the
+chain. The probe receipt conveys no ownership, and is discarded before
+entering the bounded assist. Partial independently successful prior
+slot retirements remain actual native pool returns.
+
+Each assist observation re-runs the native first-eligible selector and
+its traversal-index reserve. It checks the actual selected chain, not
+the third-or-later node which makes selection possible. If a fence
+becomes eligible during the reserve scan, the first eligible node is
+selected again before checking its serial chain. Once that chain is
+retireable, the same assist can independently replenish the exhausted
+class pool from another exact linked node without unlinking it. If an
+actual slot is still landing, only the existing exact class allocator
+or ordinary fence receipt can supply a further wait.
+
+Node-fence, selected-chain and class-slot waits share the existing
+single assist, two-wait/two-millisecond budget. The original ring and
+pool/ledger/slot guards are dropped before waiting; no additional
+lock spans a native continuation. The nondefault worker context,
+original scheduler grant, both pool generations and exact rotation
+plan are checked before observations, before waiting, and before the
+subsequent real selection/retirement/slot CAS. Neither the wait nor
+observed availability transfers ownership or invents a credit. If
+selection changes, only the newly selected node can be admitted.
+Generic refusal and unsupported states retain the original fallback.
+
+CPU fixtures cover the original first-node/reserve distinction,
+serial then independent class-slot landing under one budget, unknown
+chain refusal, withdrawn grant, third-wait refusal, and the single
+actual selection retry. The still-unproved boundary is arbitrary
+all-busy progress when no independent completion is admitted,
+including in-use/unsubmitted work, unknown outer-lock dependencies,
+default-context/scheduler parking, exceptional fence queues, and
+standalone reset/init lifetime. The true no-node scan also retains
+B194's conservative class-slot proof requirement when the pool is
+empty. Hardware execution and physical relocation remain unproved.
+The strict pressure gate remains false.

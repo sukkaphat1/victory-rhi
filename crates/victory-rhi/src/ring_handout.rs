@@ -109,7 +109,7 @@ pub(super) enum RotationSelection<T> {
     Refused,
 }
 
-enum NodeAvailability<T> { Ready, Wait(T), Refused }
+pub(super) enum NodeAvailability<T> { Ready, Wait(T), Refused }
 impl Ring {
     fn new(head: usize, table: usize, count: usize) -> Option<Self> {
         let end = table.checked_add(count.checked_mul(STRIDE)?)?;
@@ -296,14 +296,25 @@ impl Ring {
     /// cannot make a ring with no eligible third-or-later node selectable.
     /// No ownership writes occur on this scan.
     unsafe fn rotation_availability<T>(&self,mut done:impl FnMut(u64)->bool,
+        mut selected:impl FnMut(usize,u64)->NodeAvailability<T>,
         mut landing:impl FnMut(usize,u64)->Option<T>)->NodeAvailability<T> {
-        if unsafe {self.rotation_candidate(&mut done)}.is_some() {return NodeAvailability::Ready;}
+        // Fence eligibility is not serial-chain retirement. Always
+        // inspect the actual first node the original selector would
+        // return, not the later node which satisfies its reserve rule.
+        if let Some(at)=unsafe {self.rotation_candidate(&mut done)} {
+            return selected(at,unsafe {get(at+0x18)} as u64);
+        }
         let mut at=unsafe {get(self.head+8)};
         for index in 0..self.count {
             if at==self.head {break;}
             let token=unsafe {get(at+0x18)} as u64;
             if index>=2 && token>>56<=4 {
-                if done(token) {return NodeAvailability::Ready;}
+                if done(token) {
+                    return match unsafe {self.rotation_candidate(&mut done)} {
+                        Some(first)=>selected(first,unsafe {get(first+0x18)} as u64),
+                        None=>NodeAvailability::Refused,
+                    };
+                }
                 if let Some(wait)=landing(at,token) {return NodeAvailability::Wait(wait);}
             }
             at=unsafe {get(at+8)};
@@ -412,23 +423,57 @@ pub(super) fn recover_for_rotation(class:super::ring_provenance::PoolClass,
     if !provenance::bounded_landing_progress_enabled() {return false;}
     let base=BASE.load(Relaxed);
     let deadline=std::time::Instant::now()+std::time::Duration::from_millis(2);
-    for attempt in 0..=2 {
-        if !still_ready() {return false;}
-        let availability=unsafe {
-            let Some(_guard)=try_pressure_lock(base) else {return false;};
+    recover_rotation_progress(deadline,&mut still_ready,|| {
+        unsafe {
+            let Some(_guard)=try_pressure_lock(base) else {return NodeAvailability::Refused;};
             let count=((base+COUNT) as *const u32).read_unaligned() as usize;
-            let Some(ring)=Ring::new(base+HEAD,get(base+TABLE),count).filter(|r|r.validate()) else {return false;};
+            let Some(ring)=Ring::new(base+HEAD,get(base+TABLE),count).filter(|r|r.validate()) else {return NodeAvailability::Refused;};
             let need_slot=match provenance::pool_head(class) {
-                PoolHead::Available=>false,PoolHead::Empty=>true,PoolHead::Unknown=>return false,
+                PoolHead::Available=>false,PoolHead::Empty=>true,PoolHead::Unknown=>return NodeAvailability::Refused,
             };
             let done:Done=std::mem::transmute(base+FENCE_DONE);
-            ring.rotation_availability(|token|done(token)!=0,|at,token|
+            ring.rotation_availability(|token|done(token)!=0,
+                |at,token|provenance::rotation_selected_chain(at,token),|at,token|
                 provenance::rotation_landing_for_node(at,token,class,need_slot))
+        }
+    },|| {
+        // No selection guard survives this call. Independently return
+        // an exact ready slot even if it belongs to a different linked
+        // node than the first eligible block. Never unlink that node.
+        if provenance::pool_head(class)==PoolHead::Empty {
+            let _=replenish_for_lazy(class);
+        }
+        match provenance::pool_head(class) {
+            PoolHead::Available=>NodeAvailability::Ready,
+            PoolHead::Unknown=>NodeAvailability::Refused,
+            PoolHead::Empty=>find_pool_landing(class,true)
+                .map_or(NodeAvailability::Refused,NodeAvailability::Wait),
+        }
+    },|wait,deadline|wait.wait_until(deadline))
+}
+
+/// One budget for node-fence, actual selected serial-chain and independent
+/// class-slot pressure. Each observation returns after dropping its
+/// original ring/pool/ledger guards. The real pop and unlink still occur
+/// only in the subsequent checked selection transaction.
+fn recover_rotation_progress<W>(deadline:std::time::Instant,
+    mut still_ready:impl FnMut()->bool,
+    mut node:impl FnMut()->NodeAvailability<W>,
+    mut pool:impl FnMut()->NodeAvailability<W>,
+    mut wait:impl FnMut(W,std::time::Instant)->bool)->bool {
+    for attempt in 0..=2 {
+        if !still_ready() {return false;}
+        let availability=match node() {
+            NodeAvailability::Ready=>{
+                if !still_ready() {return false;}
+                pool()
+            }
+            other=>other,
         };
         match availability {
             NodeAvailability::Ready=>return still_ready(),
-            NodeAvailability::Wait(wait) if attempt<2 && std::time::Instant::now()<deadline=>{
-                if !still_ready() || !wait.wait_until(deadline) {return false;}
+            NodeAvailability::Wait(ticket) if attempt<2 && std::time::Instant::now()<deadline=>{
+                if !still_ready() || !wait(ticket,deadline) {return false;}
             }
             _=>return false,
         }
@@ -872,7 +917,7 @@ mod tests {
         assert!(matches!(unsafe {ring.rotate_attempt(7,|_|false,|_|panic!("no node"))},
             RotationSelection::<()>::NoNode));
         let mut sampled=Vec::new();
-        let waiting=unsafe {ring.rotation_availability(|_|false,|at,token| {
+        let waiting=unsafe {ring.rotation_availability(|_|false,|_,_|panic!("no selected node"),|at,token| {
             sampled.push((at,token));
             Some(token)
         })};
@@ -883,6 +928,7 @@ mod tests {
         // Independent completion only changes the actual fence predicate.
         // The earliest eligible node is now 11, not our waited node 13.
         assert!(matches!(unsafe {ring.rotation_availability(|t|t==11||t==13,
+            |at,token| {assert_eq!((at,token),(ring.table,11));NodeAvailability::Ready},
             |_,_|panic!("already selectable"))},NodeAvailability::<()>::Ready));
         assert!(matches!(unsafe {ring.rotate_attempt(7,|t|t==11||t==13,|at| {
             assert_eq!(at,ring.table);None::<()>
@@ -894,12 +940,61 @@ mod tests {
         assert!(unsafe {ring.validate()});
         let mut f=Fixture::new(&[11,12,IN_USE,5u64<<56|14]);
         let ring=f.ring();
-        assert!(matches!(unsafe {ring.rotation_availability(|_|false,
+        assert!(matches!(unsafe {ring.rotation_availability(|_|false,|_,_|panic!("no selected node"),
             |_,_|panic!("no ordinary eligible tail obligation"))},NodeAvailability::<()>::Refused));
         let mut f=Fixture::new(&[11,12]);
         let ring=f.ring();
-        assert!(matches!(unsafe {ring.rotation_availability(|_|false,
+        assert!(matches!(unsafe {ring.rotation_availability(|_|false,|_,_|panic!("no selected node"),
             |_,_|panic!("reserve cannot be restored"))},NodeAvailability::<()>::Refused));
+    }
+
+    #[test]
+    fn b198_fence_eligible_first_node_must_land_its_actual_serial_chain() {
+        let mut f=Fixture::new(&[11,12,13,14]);
+        let ring=f.ring();
+        let before=f.nodes.clone();
+        let head=*f.head;
+        let state=std::cell::Cell::new(0);
+        let scans=std::cell::Cell::new(0);
+        let ready=recover_rotation_progress(std::time::Instant::now()+std::time::Duration::from_secs(1),
+            ||true,|| {
+                scans.set(scans.get()+1);
+                unsafe {ring.rotation_availability(|t|t==11||t==13,|at,token| {
+                    assert_eq!((at,token),(ring.table,11));
+                    if state.get()==0 {NodeAvailability::Wait(11)} else {NodeAvailability::Ready}
+                },|_,_|panic!("the reserve node is not the selected chain"))}
+            },|| {
+                assert_ne!(state.get(),0);
+                if state.get()==1 {NodeAvailability::Wait(22)} else {NodeAvailability::Ready}
+            },|ticket,_| {
+                assert_eq!((ticket,state.get()),if state.get()==0 {(11,0)} else {(22,1)});
+                state.set(state.get()+1);
+                true
+            });
+        assert!(ready);
+        assert_eq!(state.get(),2);
+        assert_eq!(scans.get(),3);
+        assert_eq!(f.nodes,before);
+        assert_eq!(*f.head,head);
+        assert!(matches!(unsafe {ring.rotate_attempt(7,|t|t==11||t==13,|at| {
+            assert_eq!(at,ring.table);
+            Some(42)
+        })},RotationSelection::Rotated(at,42) if at==ring.table));
+    }
+
+    #[test]
+    fn b198_rotation_recovery_refuses_unknown_chain_changed_grant_and_third_wait() {
+        use std::cell::Cell;
+        let deadline=||std::time::Instant::now()+std::time::Duration::from_secs(1);
+        assert!(!recover_rotation_progress::<u32>(deadline(),||true,||NodeAvailability::Refused,
+            ||panic!("unknown selected chain"),|_,_|panic!("no admitted receipt")));
+        let grant=Cell::new(true);
+        assert!(!recover_rotation_progress(deadline(),||grant.get(),||NodeAvailability::Wait(11),
+            ||panic!("serials not ready"),|_,_| {grant.set(false);true}));
+        let waits=Cell::new(0);
+        assert!(!recover_rotation_progress(deadline(),||true,||NodeAvailability::Ready,
+            ||NodeAvailability::Wait(22),|_,_| {waits.set(waits.get()+1);true}));
+        assert_eq!(waits.get(),2);
     }
 
     #[test]

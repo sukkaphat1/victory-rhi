@@ -2413,6 +2413,32 @@ fn complete_chain_landing<T,W>(stamps:&[T],mut ready:impl FnMut(&T)->bool,
     Some(wait)
 }
 
+/// A fence-eligible node may still have an independently landing host
+/// allocator epoch. Distinguish that exact shortage from an unsupported
+/// chain or a generic retirement transaction refusal. The node remains
+/// linked; only a subsequent native selection can transfer ownership.
+pub(super) unsafe fn rotation_selected_chain(at:usize,token:u64)
+    ->super::ring_handout::NodeAvailability<super::ring_handout::PoolLanding> {
+    use super::ring_handout::{NodeAvailability,PoolLanding};
+    let mut wait=None;
+    let valid=unsafe {with_chain(at,|base,lifetime,_,_,stamps| {
+        if get(at+0x18) as u64!=token
+            || (token!=u64::MAX && !selected_fence_complete(base,token)) {return false;}
+        let Some(allocator)=complete_chain_landing(stamps,|s|ready(base,lifetime,s),|s| {
+            let slot=slot_for(base,lifetime,s)?;
+            if get(slot.at)!=s.com || slot.current()!=s.link.serial
+                || slot.completed().wrapping_add(1)!=s.link.serial
+                || serial_passed(slot.completed(),s.link.serial) {return None;}
+            s.epoch.bounded_landing_wait(s.com)
+        }) else {return false;};
+        wait=allocator.map(PoolLanding::Allocator);
+        true
+    })};
+    if !valid {NodeAvailability::Refused}
+    else if let Some(wait)=wait {NodeAvailability::Wait(wait)}
+    else {NodeAvailability::Ready}
+}
+
 /// Original linked node, complete serial chain and actual ordinary
 /// fence producer. Never infer completion from a queued packet number.
 /// If the requested allocator pool is empty, require a still-current
