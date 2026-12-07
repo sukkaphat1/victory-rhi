@@ -297,7 +297,8 @@ impl Ring {
     /// No ownership writes occur on this scan.
     unsafe fn rotation_availability<T>(&self,mut done:impl FnMut(u64)->bool,
         mut selected:impl FnMut(usize,u64)->NodeAvailability<T>,
-        mut landing:impl FnMut(usize,u64)->Option<T>)->NodeAvailability<T> {
+        mut landing:impl FnMut(usize,u64)->Option<T>,
+        mut reserve:impl FnMut(usize,u64)->Option<T>)->NodeAvailability<T> {
         // Fence eligibility is not serial-chain retirement. Always
         // inspect the actual first node the original selector would
         // return, not the later node which satisfies its reserve rule.
@@ -305,17 +306,37 @@ impl Ring {
             return selected(at,unsafe {get(at+0x18)} as u64);
         }
         let mut at=unsafe {get(self.head+8)};
+        let mut first=None;
         for index in 0..self.count {
             if at==self.head {break;}
             let token=unsafe {get(at+0x18)} as u64;
-            if index>=2 && token>>56<=4 {
-                if done(token) {
+            if token!=IN_USE && (token==FRESH || done(token)) {
+                if first.is_none() {first=Some((at,token));}
+                if index>=2 {
                     return match unsafe {self.rotation_candidate(&mut done)} {
                         Some(first)=>selected(first,unsafe {get(first+0x18)} as u64),
                         None=>NodeAvailability::Refused,
                     };
                 }
-                if let Some(wait)=landing(at,token) {return NodeAvailability::Wait(wait);}
+            } else if index>=2 && token>>56<=4 {
+                if let Some((early,early_token))=first {
+                    // This tail is only the traversal reserve witness.
+                    // Its allocator chain/class is irrelevant to the
+                    // earlier actual selected node. Require the latter's
+                    // complete exact proof, plus the tail's real fence
+                    // producer, without retiring either here.
+                    let actual=selected(early,early_token);
+                    if matches!(actual,NodeAvailability::Refused) {
+                        return NodeAvailability::Refused;
+                    }
+                    if let Some(ticket)=reserve(at,token) {
+                        return NodeAvailability::Wait(ticket);
+                    }
+                    // Do not treat a missing reserve producer as a
+                    // completed fence, or skip the earlier selection.
+                } else {
+                    if let Some(wait)=landing(at,token) {return NodeAvailability::Wait(wait);}
+                }
             }
             at=unsafe {get(at+8)};
         }
@@ -434,7 +455,8 @@ pub(super) fn recover_for_rotation(class:super::ring_provenance::PoolClass,
             let done:Done=std::mem::transmute(base+FENCE_DONE);
             ring.rotation_availability(|token|done(token)!=0,
                 |at,token|provenance::rotation_selected_chain(at,token),|at,token|
-                provenance::rotation_landing_for_node(at,token,class,need_slot))
+                provenance::rotation_landing_for_node(at,token,class,need_slot),|at,token|
+                provenance::rotation_reserve_landing(at,token))
         }
     },|| {
         // No selection guard survives this call. Independently return
@@ -641,8 +663,15 @@ fn find_pool_landing(
 /// independently admitted landing make progress for a bounded interval.
 /// No record allocation, slot reservation, or title credit is fabricated.
 pub(super) fn recover_for_original_lazy(class: super::ring_provenance::PoolClass) {
+    recover_for_original_lazy_while(class,||true);
+}
+
+/// Rotation's existing pool-only assist can retain its exact caller
+/// proof without changing the original lazy fallback or adding a wait.
+pub(super) fn recover_for_original_lazy_while(class: super::ring_provenance::PoolClass,
+    mut still_ready:impl FnMut()->bool) {
     use super::ring_provenance::{self as provenance, PoolHead};
-    if replenish_for_lazy(class) || !provenance::bounded_landing_progress_enabled() {
+    if !still_ready() || replenish_for_lazy(class) || !provenance::bounded_landing_progress_enabled() {
         return;
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2);
@@ -652,21 +681,22 @@ pub(super) fn recover_for_original_lazy(class: super::ring_provenance::PoolClass
     // only after the guard and all pool/ledger guards have been dropped.
     let mut waits = 0;
     for _ in 0..if retry_queued { 8 } else { 2 } {
-        if std::time::Instant::now() >= deadline || provenance::pool_head(class) != PoolHead::Empty {
+        if !still_ready() || std::time::Instant::now() >= deadline || provenance::pool_head(class) != PoolHead::Empty {
             break;
         }
         let Some(wait) = find_pool_landing(class, true) else {
             // A successful early drain transferred an actual range, but
             // the consumer may not yet have published a landing receipt.
             // A bounded resnapshot is not proof of a reusable slot.
-            if !retry_queued { break; }
+            if !retry_queued || !still_ready() { break; }
             std::thread::yield_now();
+            if !still_ready() { return; }
             if replenish_for_lazy(class) { return; }
             continue;
         };
-        if waits == 2 { break; }
+        if waits == 2 || !still_ready() { break; }
         waits += 1;
-        if !wait.wait_until(deadline) {
+        if !wait.wait_until(deadline) || !still_ready() {
             break;
         }
         if replenish_for_lazy(class) {
@@ -675,7 +705,7 @@ pub(super) fn recover_for_original_lazy(class: super::ring_provenance::PoolClass
     }
     // A completion racing the deadline still deserves a final exact
     // nonblocking scan. Availability never substitutes for the pop.
-    if provenance::pool_head(class) == PoolHead::Empty {
+    if still_ready() && provenance::pool_head(class) == PoolHead::Empty {
         let _ = replenish_for_lazy(class);
     }
 }
@@ -920,7 +950,7 @@ mod tests {
         let waiting=unsafe {ring.rotation_availability(|_|false,|_,_|panic!("no selected node"),|at,token| {
             sampled.push((at,token));
             Some(token)
-        })};
+        },|_,_|panic!("no earlier eligible node"))};
         assert!(matches!(waiting,NodeAvailability::Wait(13)));
         assert_eq!(sampled,[(ring.table+2*STRIDE,13)]);
         assert_eq!(f.nodes,before);
@@ -929,7 +959,7 @@ mod tests {
         // The earliest eligible node is now 11, not our waited node 13.
         assert!(matches!(unsafe {ring.rotation_availability(|t|t==11||t==13,
             |at,token| {assert_eq!((at,token),(ring.table,11));NodeAvailability::Ready},
-            |_,_|panic!("already selectable"))},NodeAvailability::<()>::Ready));
+            |_,_|panic!("already selectable"),|_,_|panic!("already selectable"))},NodeAvailability::<()>::Ready));
         assert!(matches!(unsafe {ring.rotate_attempt(7,|t|t==11||t==13,|at| {
             assert_eq!(at,ring.table);None::<()>
         })},RotationSelection::Refused));
@@ -941,11 +971,77 @@ mod tests {
         let mut f=Fixture::new(&[11,12,IN_USE,5u64<<56|14]);
         let ring=f.ring();
         assert!(matches!(unsafe {ring.rotation_availability(|_|false,|_,_|panic!("no selected node"),
-            |_,_|panic!("no ordinary eligible tail obligation"))},NodeAvailability::<()>::Refused));
+            |_,_|panic!("no ordinary eligible tail obligation"),|_,_|panic!("no ordinary reserve"))},NodeAvailability::<()>::Refused));
         let mut f=Fixture::new(&[11,12]);
         let ring=f.ring();
         assert!(matches!(unsafe {ring.rotation_availability(|_|false,|_,_|panic!("no selected node"),
-            |_,_|panic!("reserve cannot be restored"))},NodeAvailability::<()>::Refused));
+            |_,_|panic!("reserve cannot be restored"),|_,_|panic!("reserve cannot be restored"))},NodeAvailability::<()>::Refused));
+    }
+
+    #[test]
+    fn b199_early_selection_waits_only_for_later_reserve_fence_and_independent_slot() {
+        use std::cell::Cell;
+        let mut f=Fixture::new(&[11,12,13,14]);
+        let ring=f.ring();
+        let before=f.nodes.clone();
+        let head=*f.head;
+        let state=Cell::new(0);
+        let ready=recover_rotation_progress(std::time::Instant::now()+std::time::Duration::from_secs(1),
+            ||true,||unsafe {ring.rotation_availability(|t|t==11 || (state.get()>0 && t==13),
+                |at,token| {
+                    assert_eq!((at,token),(ring.table,11));
+                    NodeAvailability::Ready
+                },|_,_|panic!("reserve witness need not own an allocator"),
+                |at,token| {
+                    assert_eq!((at,token),(ring.table+2*STRIDE,13));
+                    Some(13)
+                })},
+            ||if state.get()==1 {NodeAvailability::Wait(22)} else {NodeAvailability::Ready},
+            |ticket,_| {
+                assert_eq!((ticket,state.get()),if state.get()==0 {(13,0)} else {(22,1)});
+                state.set(state.get()+1);
+                true
+            });
+        assert!(ready);
+        assert_eq!(state.get(),2);
+        // Neither scan nor the two admitted completion observations
+        // select/unlink, advance the generation or mutate serials.
+        assert_eq!(f.nodes,before);
+        assert_eq!(*f.head,head);
+        assert!(matches!(unsafe {ring.rotate_attempt(7,|t|t==11||t==13,|at| {
+            assert_eq!(at,ring.table);
+            Some(42)
+        })},RotationSelection::Rotated(at,42) if at==ring.table));
+        assert_eq!(f.nodes[2],before[2]);
+        assert_eq!(f.nodes[3],before[3]);
+        assert!(unsafe {ring.validate()});
+    }
+
+    #[test]
+    fn b199_reserve_only_never_skips_unknown_selected_chain_or_unproved_fence() {
+        let mut f=Fixture::new(&[11,12,13,14]);
+        let ring=f.ring();
+        let before=f.nodes.clone();
+        let head=*f.head;
+        assert!(matches!(unsafe {ring.rotation_availability(|t|t==11,
+            |at,token| {
+                assert_eq!((at,token),(ring.table,11));
+                NodeAvailability::Refused
+            },|_,_|panic!("cannot skip first eligible node"),
+            |_,_|panic!("unknown first selected chain"))},NodeAvailability::<()>::Refused));
+        assert!(matches!(unsafe {ring.rotation_availability(|t|t==11,
+            |_,_|NodeAvailability::Ready,
+            |_,_|panic!("tail serials are not the obligation"),
+            |_,_|None::<()>)},NodeAvailability::Refused));
+        assert_eq!(f.nodes,before);
+        assert_eq!(*f.head,head);
+        // With no earlier eligible node, a third-or-later candidate
+        // must itself have the complete chain proof.
+        assert!(matches!(unsafe {ring.rotation_availability(|_|false,
+            |_,_|panic!("no selected node"),|at,token| {
+                assert_eq!((at,token),(ring.table+2*STRIDE,13));
+                Some(token)
+            },|_,_|panic!("no earlier selected node"))},NodeAvailability::Wait(13)));
     }
 
     #[test]
@@ -962,7 +1058,8 @@ mod tests {
                 unsafe {ring.rotation_availability(|t|t==11||t==13,|at,token| {
                     assert_eq!((at,token),(ring.table,11));
                     if state.get()==0 {NodeAvailability::Wait(11)} else {NodeAvailability::Ready}
-                },|_,_|panic!("the reserve node is not the selected chain"))}
+                },|_,_|panic!("the reserve node is not the selected chain"),
+                |_,_|panic!("already selectable"))}
             },|| {
                 assert_ne!(state.get(),0);
                 if state.get()==1 {NodeAvailability::Wait(22)} else {NodeAvailability::Ready}

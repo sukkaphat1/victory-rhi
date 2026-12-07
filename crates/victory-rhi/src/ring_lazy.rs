@@ -518,6 +518,9 @@ pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original
     if unsafe {prepare_rotation(base,l,class)}!=Some(plan) {return None;}
     let recovery_binding=std::cell::Cell::new(deficit);
     let recovery_pools=std::cell::Cell::new(None::<[PoolIdentity;2]>);
+    // A retry must not turn a pool replacement during the initial
+    // selection into an unrelated allocation epoch.
+    let initial_pools=sample_rotation_pools(base);
     let (at,(bump,pool,res,lease,producer))=retry_rotation(|| {
       let mut empty=false;
       let mut serial_landing=false;
@@ -600,27 +603,30 @@ pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original
           crate::ring_handout::RotationSelection::Refused=>RotationAttempt::Refused,
       }
     },|shortage| {
-        match shortage {
-            RotationShortage::Pool=>{
-                crate::ring_handout::recover_for_original_lazy(class);
-                pool_head(class)==PoolHead::Available
-            }
-            RotationShortage::Node|RotationShortage::Serial=>{
-                // A bounded wait is only for this exact nondefault
-                // current worker/context and its real existing grant.
-                let Some((binding,credit))=sample_scheduler_credit(base,plan) else {return false;};
-                if scheduler_credit_state(credit)!=Some(true)
-                    || recovery_binding.get().is_some_and(|old|old!=binding) {return false;}
-                let Some(pools)=sample_rotation_pools(base) else {return false;};
-                recovery_binding.set(Some(binding));
-                recovery_pools.set(Some(pools));
-                crate::ring_handout::recover_for_rotation(class,||scheduler_grant_still_ready(base,plan,binding)
-                    && sample_rotation_pools(base)==Some(pools)
-                    && unsafe {prepare_rotation(base,l,class)}==Some(plan))
-                    && scheduler_grant_still_ready(base,plan,binding)
-                    && unsafe {prepare_rotation(base,l,class)}==Some(plan)
-            }
+        let Some(pools)=initial_pools else {return false;};
+        let same_plan=||sample_rotation_pools(base)==Some(pools)
+            && unsafe {prepare_rotation(base,l,class)}==Some(plan);
+        if !same_plan() {return false;}
+        recovery_pools.set(Some(pools));
+        // Source map §12.4: the worker releases the scheduler queue
+        // lock before binding the job's contexts. Extend the existing
+        // nondefault grant-qualified recovery to a genuine pool shortage,
+        // not just missing nodes or old serials. This is still bounded;
+        // it does not prove absence of arbitrary transitive outer locks.
+        if let Some((binding,credit))=sample_scheduler_credit(base,plan) {
+            if scheduler_credit_state(credit)!=Some(true)
+                || recovery_binding.get().is_some_and(|old|old!=binding) {return false;}
+            recovery_binding.set(Some(binding));
+            let still_ready=||same_plan() && scheduler_grant_still_ready(base,plan,binding);
+            return crate::ring_handout::recover_for_rotation(class,still_ready)
+                && still_ready();
         }
+        // Default/otherwise unbound contexts gain no new node/serial
+        // waiting path. Preserve only the earlier pool-only assist,
+        // with the same plan and both pool identities rechecked.
+        if shortage!=RotationShortage::Pool || recovery_binding.get().is_some() {return false;}
+        crate::ring_handout::recover_for_original_lazy_while(class,same_plan);
+        same_plan() && pool_head(class)==PoolHead::Available
     },assisted)?;
     unsafe {
         if at!=bump.node.at || node_at(base,at)!=Some(bump.node) || get(at+0x40)!=plan.ctx

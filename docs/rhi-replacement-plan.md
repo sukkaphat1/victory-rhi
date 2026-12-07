@@ -3074,3 +3074,56 @@ standalone reset/init lifetime. The true no-node scan also retains
 B194's conservative class-slot proof requirement when the pool is
 empty. Hardware execution and physical relocation remain unproved.
 The strict pressure gate remains false.
+
+### B199: distinguish a reserve-only fence from the selected block's retirement
+
+Source map §11.2 records the original selector's first eligible node
+and traversal reserve. B194/B198 required a complete retireable
+serial chain and, when the requested pool was empty, a still-current
+allocator of that class on a later ordinary-token node. That is
+necessary when this node may itself be the selected block, but
+unnecessarily couples unrelated lifetimes when an earlier node already
+passes the fence predicate and only a later reserve witness is missing.
+
+The actual no-node assist now identifies an earlier fence-eligible
+candidate, revalidates its full B197/B198 chain readiness or independent
+landing proof, and obtains only the later node's exact ordinary pending
+fence receipt. The later node must be in the validated original linked
+list, owner-free and zero-reference, with the current backing and
+pool lifetime, matching token and independently admitted fence
+producer. Its serial chain is not reset, reused or treated as complete.
+If no earlier candidate exists, the existing complete later-candidate
+proof remains necessary. Unknown first-selected ownership or absent
+reserve-fence evidence does not skip the first candidate or manufacture
+a completion. A new actual selection is required after the wait; the
+reserve node stays linked unless it really becomes the first eligible
+node and independently satisfies the full selection contract.
+
+The reserve fence, actual selected serial chain and separate class
+slot retirement still share B198's two-wait/two-millisecond budget.
+There is no added native scheduler call or wait with the original
+ring, pool, ledger or slot guards retained. The independent class
+pool may return a slot from a different linked node. Neither that
+observation nor a reserve fence grants a node or an allocator.
+
+The genuine empty-pool rotation retry now also uses the existing
+nondefault TLS worker/job-credit binding when that source-backed
+contract is available. Both pool generations are sampled before
+the initial selection and must match through the recovery, retry
+and actual slot claim. The complete rotation plan and valid
+published scheduler grant are checked before observation/wait and
+retry. Default or otherwise unbound contexts receive no new
+node/serial recovery; the pre-existing pool-only assist additionally
+checks the same rotation plan and pool identities before scans,
+waits and retry. No new outer-lock ownership is inferred.
+
+Concrete missing proof: §12.4 establishes the original worker
+queue unlock before job context binding, but not the full manager
+lock ordering at every lazy caller, global-spare debit/A-C grant
+publication order, simultaneous parked-waiter representation,
+or an acyclic close/submit dependency when a context close itself
+requires a lazy allocation. Without these, forced closure of held
+or unsubmitted lists, unbounded parking, default-context node
+recovery and arbitrary all-busy progress remain unsupported.
+Exceptional fence queues, standalone reset/init ABI and physical
+relocation remain unproved. This batch changes no admission gate.

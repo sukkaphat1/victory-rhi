@@ -2478,6 +2478,23 @@ fn ordinary_fence_landing(base:usize,token:u64)->Option<victory_gpu::FenceLandin
     victory_gpu::pending_fence_landing(fence,|value|ordinary_fence_passed(token,value))
 }
 
+/// A later ordinary linked node may satisfy the original traversal
+/// reserve without being selected. Its actual fence alone is the
+/// dependency, not the serial chain which will remain untouched.
+/// Caller owns the validated original ring lock. Snapshot only an
+/// exact native token and independently admitted host fence producer.
+pub(super) unsafe fn rotation_reserve_landing(at:usize,token:u64)
+    ->Option<super::ring_handout::PoolLanding> {
+    let mut wait=None;
+    let valid=unsafe {with_linked_chain(at,|base,_,_,_,_,_| {
+        if token>>56>4 || get(at+0x18) as u64!=token
+            || selected_fence_complete(base,token) {return false;}
+        wait=ordinary_fence_landing(base,token);
+        true
+    })};
+    valid.then_some(wait).flatten().map(super::ring_handout::PoolLanding::Fence)
+}
+
 /// A completed allocator epoch can still be behind the original node's
 /// deferred fence signal. Wait for that exact signal only for a validated
 /// chain containing a still-current, otherwise retireable slot of this
