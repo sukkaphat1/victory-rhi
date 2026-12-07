@@ -60,6 +60,14 @@ pub(super) unsafe fn flush_tracker_overflow(obj: usize) -> bool {
 }
 pub(super) use barrier_recording::TrackerFlush;
 
+pub(super) fn resolver_groups_valid(obj: usize) -> Option<u32> {
+    barrier_recording::tracker_group_count(obj, true)
+}
+
+pub(super) fn resolver_append_site() -> &'static Site {
+    &BARRIER_ADD.site.site
+}
+
 pub(super) fn job_final_flush_ready(obj: usize, list: usize) -> bool {
     barrier_recording::job_final_flush_ready(obj, list)
 }

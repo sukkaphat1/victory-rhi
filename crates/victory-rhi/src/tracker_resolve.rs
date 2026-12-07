@@ -34,9 +34,11 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static TLS_INDEX: AtomicUsize = AtomicUsize::new(usize::MAX);
 static NODE_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static STATE_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static EMIT_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static NODES_REPLACED: AtomicUsize = AtomicUsize::new(0);
 static NODES_FALLBACK: AtomicUsize = AtomicUsize::new(0);
 static STATES_REPLACED: AtomicUsize = AtomicUsize::new(0);
+static EMITS_REPLACED: AtomicUsize = AtomicUsize::new(0);
 
 static A: Shadow = Shadow::new("TRACK_RESOLVE_A", ShadowSite {
     site: Site {
@@ -353,6 +355,11 @@ fn state_step_layout(base: usize, default: usize, count: usize, table: usize,
 struct NativeStateEffects { base: usize, context: usize, texture: usize }
 impl StateEffects for NativeStateEffects {
     fn emit(&mut self, old: u32, new: u32, range: Range) {
+        if EMIT_SUPPORTED.load(Relaxed)
+            && super::layer_tracker::resolver_try_emit(self.context, self.texture, old, new, range) {
+            EMITS_REPLACED.fetch_add(1, Relaxed);
+            return;
+        }
         // Same checked entry and list-relative signature as t_emit_gfx.
         let f: extern "win64" fn(usize, usize, u32, u32, *const u8) =
             unsafe { std::mem::transmute(self.base + EMIT_GFX) };
@@ -518,6 +525,8 @@ pub(super) fn install(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
                 let node_ok = node_dependencies(base, size);
                 NODE_SUPPORTED.store(node_ok, Relaxed);
                 STATE_SUPPORTED.store(node_ok && super::layer_tracker::resolver_native_leaves(base, size), Relaxed);
+                EMIT_SUPPORTED.store(STATE_SUPPORTED.load(Relaxed)
+                    && super::layer_tracker::resolver_emit_supported(base,size), Relaxed);
                 if !node_ok {
                     eprintln!("VIctory: TRACK_RESOLVE_A node dependencies mismatched; retaining original node resolver");
                 }
@@ -538,8 +547,9 @@ pub(super) fn summary() -> Option<String> {
         .map(|s| format!("{} replaced={} fallback={}", s.name,
             s.stats.matches.load(Relaxed), s.stats.skipped.load(Relaxed))).collect();
     if A.stats.installed.load(Relaxed) {
-        lines.push(format!("TRACK_RESOLVE_A nodes replaced={} fallback={} sealed_state_steps={}",
-            NODES_REPLACED.load(Relaxed), NODES_FALLBACK.load(Relaxed), STATES_REPLACED.load(Relaxed)));
+        lines.push(format!("TRACK_RESOLVE_A nodes replaced={} fallback={} sealed_state_steps={} sealed_emits={}",
+            NODES_REPLACED.load(Relaxed), NODES_FALLBACK.load(Relaxed), STATES_REPLACED.load(Relaxed),
+            EMITS_REPLACED.load(Relaxed)));
     }
     (!lines.is_empty()).then(|| lines.join("; "))
 }

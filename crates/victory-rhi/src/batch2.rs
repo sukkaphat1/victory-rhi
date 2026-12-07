@@ -537,6 +537,10 @@ static RANGE_PACK: Shadow = Shadow::new(
         jump: Jump::Near5,
     },
 );
+
+pub(super) fn resolver_emit_sites() -> [&'static Site; 3] {
+    [&USAGE_SYNC.site.site, &USAGE_ACCESS.site.site, &RANGE_PACK.site.site]
+}
 /// `0x4DBE170 (range in*, range out*, texture)`: `RANGE_PACK` when `word[tex + 0x10] & 0x1F80 == 0x980`, else
 /// `RANGE_DEFAULT`.
 static RANGE_SELECT: Shadow = Shadow::new(

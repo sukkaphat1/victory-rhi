@@ -1257,6 +1257,10 @@ pub(super) fn resolver_native_leaves(base: usize, size: usize) -> bool {
         })
 }
 
+#[path = "tracker_resolver_emit.rs"]
+mod resolver_emit;
+pub(super) use resolver_emit::{emit_supported as resolver_emit_supported, try_emit as resolver_try_emit};
+
 /// The summary line figures (none when the layer is not installed).
 #[cfg(feature = "diagnostics")]
 pub(super) fn summary() -> Option<String> {

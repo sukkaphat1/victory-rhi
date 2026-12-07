@@ -839,6 +839,24 @@ pub fn emit_texture<H: Host>(
         return;
     }
     let mode = h.r8(ctx + CTX_MODE);
+    let dual = h.r8(tex + 0xE) & 0x40 != 0
+        && matches!(h.r8(tex + 0x3F), 0x14 | 0x76);
+    let (p0, p1, passes, planes) = texture_values(mode, old, new, dual);
+    let discard = u32::from(from == 0x1C && to != 0x1D && to != 0x1E);
+    let packed = range_pack(h, tex, range);
+    if passes == 1 && range.w2 > 0xEFFF {
+        append_texture_whole(h, fl, ctx, l, &p0, tex, discard);
+        return;
+    }
+    for i in 0..passes {
+        let v = if i == 0 { &p0 } else { &p1 };
+        append_texture_range(h, fl, ctx, l, v, i, tex, packed, passes, planes, discard);
+    }
+}
+
+/// The exact shared plane split for emission and callback-free admission.
+pub(super) fn texture_values(mode: u8, old: u32, new: u32, dual: bool)
+    -> (Six, Six, u32, u32) {
     let dl = mode != 0;
     let (old16, new16) = (old as u16, new as u16);
     let p0 = Six {
@@ -852,31 +870,19 @@ pub fn emit_texture<H: Host>(
     let mut passes = 1u32;
     let mut planes = 1u32;
     let mut p1 = Six::default();
-    if h.r8(tex + 0xE) & 0x40 != 0 {
-        let fmt = h.r8(tex + 0x3F);
-        if fmt == 0x14 || fmt == 0x76 {
-            p1 = Six {
-                sync_b: batch2::usage_sync(old16, dl, true),
-                sync_a: batch2::usage_sync(new16, dl, true),
-                acc_b: batch2::usage_access(old16, true),
-                acc_a: batch2::usage_access(new16, true),
-                lay_b: layout(old16, 1),
-                lay_a: layout(new16, 1),
-            };
-            planes = 2;
-            passes = if p0 == p1 { 1 } else { 2 };
-        }
+    if dual {
+        p1 = Six {
+            sync_b: batch2::usage_sync(old16, dl, true),
+            sync_a: batch2::usage_sync(new16, dl, true),
+            acc_b: batch2::usage_access(old16, true),
+            acc_a: batch2::usage_access(new16, true),
+            lay_b: layout(old16, 1),
+            lay_a: layout(new16, 1),
+        };
+        planes = 2;
+        passes = if p0 == p1 { 1 } else { 2 };
     }
-    let discard = u32::from(from == 0x1C && to != 0x1D && to != 0x1E);
-    let packed = range_pack(h, tex, range);
-    if passes == 1 && range.w2 > 0xEFFF {
-        append_texture_whole(h, fl, ctx, l, &p0, tex, discard);
-        return;
-    }
-    for i in 0..passes {
-        let v = if i == 0 { &p0 } else { &p1 };
-        append_texture_range(h, fl, ctx, l, v, i, tex, packed, passes, planes, discard);
-    }
+    (p0, p1, passes, planes)
 }
 
 /// The alias branch of the emit (the old state is `0x1C`): every other texture of the alias group moves to the

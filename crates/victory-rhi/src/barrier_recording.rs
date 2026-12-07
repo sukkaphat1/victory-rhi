@@ -134,7 +134,7 @@ pub(super) unsafe fn prepare_flush(obj: usize) -> Option<Flush> {
 /// Type zero is forwarded opaquely to the same original list ABI: we
 /// do not infer its storage layout, copy its payload or lower it here.
 /// Texture/buffer records still require exact fixed-array coverage.
-fn tracker_group_count(obj: usize, allow_empty: bool) -> Option<u32> {
+pub(super) fn tracker_group_count(obj: usize, allow_empty: bool) -> Option<u32> {
     use crate::tracker_close::{read, writable};
     use crate::tracker_model::{L_BUF_BARRIERS, L_TEX_BARRIERS};
     if obj == 0 { return None; }

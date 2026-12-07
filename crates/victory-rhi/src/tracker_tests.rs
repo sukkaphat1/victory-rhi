@@ -324,6 +324,134 @@ fn column(f: &Fake, rec: usize, nsub: usize) -> Vec<(u32, u32)> {
         .collect()
 }
 
+// Exercise the real resolver append with in-process list storage. Compare
+// the entire context (including unwritten bytes) against the existing
+// tracker model, not a second barrier encoder.
+struct ResolverEmitFixture {
+    ctx: Vec<u8>,
+    tex: Box<[u8;0x44]>,
+}
+impl ResolverEmitFixture {
+    fn new() -> Self {
+        let mut ctx = vec![0xcd; LIST_GFX+L_GROUP_COUNT+24];
+        ctx[CTX_MODE] = 2;
+        ctx[CTX_FLAGS] = 0x84;
+        ctx[LIST_GFX+L_GROUP_COUNT..LIST_GFX+L_GROUP_COUNT+24].fill(0);
+        let mut tex = Box::new([0u8;0x44]);
+        tex[0x20..0x28].copy_from_slice(&0x123456789abcu64.to_le_bytes());
+        tex[0x3c..0x3e].copy_from_slice(&1u16.to_le_bytes());
+        tex[0x3e] = 2;
+        tex[0x3f] = 1;
+        tex[0x42] = 1;
+        Self { ctx, tex }
+    }
+    fn ctx(&self) -> usize { self.ctx.as_ptr() as usize }
+    fn list(&self) -> usize { self.ctx()+LIST_GFX }
+    fn count(&self, off: usize) -> u32 {
+        u32::from_le_bytes(self.ctx[LIST_GFX+off..LIST_GFX+off+4].try_into().unwrap())
+    }
+    fn put32(&mut self, off: usize, value: u32) {
+        self.ctx[LIST_GFX+off..LIST_GFX+off+4].copy_from_slice(&value.to_le_bytes());
+    }
+    fn put64(&mut self, off: usize, value: u64) {
+        self.ctx[LIST_GFX+off..LIST_GFX+off+8].copy_from_slice(&value.to_le_bytes());
+    }
+    fn shape(&mut self, levels: u8, slices: u16, dual: bool) {
+        self.tex[0x10..0x12].copy_from_slice(&0x980u16.to_le_bytes());
+        self.tex[0x3c..0x3e].copy_from_slice(&slices.to_le_bytes());
+        self.tex[0x42] = levels;
+        self.tex[0x0e] = if dual {0x40} else {0};
+        self.tex[0x3f] = if dual {0x14} else {1};
+    }
+    fn emit(&mut self, old:u32,new:u32,range:Range) -> bool {
+        crate::layer_tracker::resolver_try_emit(self.ctx(),self.tex.as_ptr() as usize,old,new,range)
+    }
+    fn compare(&mut self, old:u32,new:u32,range:Range) {
+        let ctx = self.ctx();
+        let tex = self.tex.as_ptr() as usize;
+        let mut fake = Fake::default();
+        fake.put(ctx,&self.ctx);
+        fake.put(tex,self.tex.as_slice());
+        emit_texture(&mut fake,GFX,self.list(),tex,old,new,range);
+        assert!(fake.effects.is_empty(),"fixture must need no original callback");
+        let mut expected = self.ctx.clone();
+        for (address, value) in fake.wrote {
+            expected[address-ctx] = value;
+        }
+        assert!(self.emit(old,new,range));
+        assert!(self.ctx == expected, "live bytes differ at {:?}",
+            self.ctx.iter().zip(&expected).position(|(a,b)| a != b));
+    }
+    fn seed_texture_count(&mut self,count:u32) {
+        self.put32(L_GROUP_COUNT,1);
+        self.put32(L_TEX_COUNT,count);
+        self.put32(L_GROUPS,1);
+        self.put32(L_GROUPS+4,count);
+        self.put64(L_GROUPS+8,(self.list()+L_TEX_BARRIERS+64) as u64);
+    }
+    fn refuse(&mut self,old:u32,new:u32,range:Range) {
+        let before = self.ctx.clone();
+        assert!(!self.emit(old,new,range));
+        assert!(self.ctx == before, "fallback must precede all writes");
+    }
+}
+
+#[test]
+fn b195_resolver_emit_matches_model_buffer_texture_and_plane_appends() {
+    let mut f = ResolverEmitFixture::new();
+    f.compare(1,5,FULL);
+    f.compare(5,5,FULL); // same UAV state is not a no-op
+    assert_eq!((f.count(L_GROUP_COUNT),f.count(L_BUF_COUNT)),(1,2));
+    f.shape(1,1,false);
+    f.compare(1,2,FULL);
+    assert_eq!((f.count(L_GROUP_COUNT),f.count(L_TEX_COUNT)),(2,1));
+    f.shape(2,2,true);
+    let range = Range {w0:0x21,w1:0x21,w2:0x2000};
+    assert_eq!(texture_values(2,17,18,true).2,2);
+    f.compare(17,18,range);
+    assert_eq!((f.count(L_GROUP_COUNT),f.count(L_TEX_COUNT)),(2,3));
+    f.compare(1,2,range);
+    assert_eq!(f.count(L_TEX_COUNT),4);
+    assert_eq!(f.ctx[CTX_FLAGS],0x86);
+}
+
+#[test]
+fn b195_resolver_emit_refuses_pressure_before_either_plane_and_accepts_exact_capacity() {
+    let mut f = ResolverEmitFixture::new();
+    f.shape(1,1,true);
+    f.seed_texture_count(MAX_BARRIERS-1);
+    f.refuse(17,18,FULL);
+    // Coalesced two-plane transition needs only one record.
+    assert_eq!(texture_values(2,1,2,true).2,1);
+    f.compare(1,2,FULL);
+    assert_eq!(f.count(L_TEX_COUNT),MAX_BARRIERS);
+    f.refuse(5,5,FULL);
+    let before = f.ctx.clone();
+    assert!(f.emit(1,0x10000001,FULL));
+    assert!(f.ctx == before);
+}
+
+#[test]
+fn b195_resolver_emit_refuses_malformed_groups_and_unsupported_inputs() {
+    let mut f = ResolverEmitFixture::new();
+    f.shape(1,1,false);
+    f.seed_texture_count(1);
+    f.put64(L_GROUPS+8,0x1234);
+    f.refuse(1,2,FULL);
+    f.seed_texture_count(1);
+    f.put32(L_TEX_COUNT,2);
+    f.refuse(1,2,FULL);
+    f.seed_texture_count(1);
+    f.put32(L_GROUP_COUNT+4,1);
+    f.refuse(1,2,FULL);
+    f.put32(L_GROUP_COUNT+4,0);
+    f.refuse(0x1c,2,FULL);
+    f.refuse(1,2,Range {w0:0,w1:0x22,w2:0x1000});
+    f.tex[0x20..0x28].fill(0);
+    f.refuse(1,2,FULL);
+    assert!(crate::layer_tracker::resolver_try_emit(0,0,1,0x10000001,FULL));
+}
+
 #[test]
 fn b194_resolver_state_leaf_matches_existing_tracker_core_on_single_entries() {
     // Use the model's virtual emitter to observe its actual range and
