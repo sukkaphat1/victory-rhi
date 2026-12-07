@@ -349,8 +349,24 @@ impl<B: Clone> Pool<B> {
         // Apply return watermarks before taking a piece. Trimming here
         // could release the only suitable block just before this handout.
         self.mature_returns(now, finished);
+        self.cut_existing(len, align)
+    }
+
+    fn cut_existing(&mut self, len: u64, align: u64) -> Option<(Piece, B, bool)> {
+        // Pack staging into blocks that already contain live/resting
+        // ranges before consuming a wholly free block. This leaves whole
+        // owners available for pressure retirement, without a second
+        // free-byte ledger or sorting/allocation on the hot path.
+        if self.staging && let Some(taken) = self.cut_existing_pass(len, align, true) {
+            return Some(taken);
+        }
+        self.cut_existing_pass(len, align, false)
+    }
+
+    fn cut_existing_pass(&mut self, len: u64, align: u64, partial_only: bool) -> Option<(Piece, B, bool)> {
         for (i, slot) in self.blocks.iter_mut().enumerate() {
             let Some(block) = slot else { continue; };
+            if partial_only && block.free.whole(BLOCK) { continue; }
             let Some(start) = block.free.take(len, align) else { continue; };
             let again = start < block.used_to;
             block.used_to = block.used_to.max(start + len);
@@ -651,6 +667,109 @@ impl<B: Clone> Pool<B> {
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
+}
+
+/// Staging is one permanently mapped buffer per block, so its fence/age
+/// qualified slices may be reused without placed-resource alias barriers.
+/// Do not hold the pool mutex across native upload creation or mapping.
+fn take_staging<B: Clone>(pool: &Mutex<Pool<B>>, len: u64,
+    clock: impl Fn() -> (u64, u64), make: impl FnOnce() -> Growth<B>) -> Option<(Piece, B, bool)> {
+    const ALIGN: u64 = 512;
+    if len == 0 || len > BLOCK / 2 { return None; }
+    {
+        let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let (tick, finished) = clock();
+        let matured = p.mature_returns(tick, finished);
+        let found = p.cut_existing(len, ALIGN);
+        let limit = p.published_spares();
+        p.trim_empty(limit, matured);
+        if found.is_some() { return found; }
+        if tick < p.retry_growth_at { return None; }
+    }
+    // Actual commit reservation remains at the native allocation boundary.
+    // Concurrent callers may grow independently; no capacity is promised
+    // until a block or an existing completed slice is handed out.
+    let mut growth = make();
+    let taken = {
+        let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let (tick, finished) = clock();
+        if matches!(&growth, Growth::Failed) {
+            p.retry_growth_at = p.retry_growth_at.max(tick.saturating_add(500));
+        }
+        let matured = p.mature_returns(tick, finished);
+        // A return or another growth may have supplied room while the
+        // driver ran. Reuse it, rather than retain redundant 64 MiB
+        // backing. The unused new owner is dropped after releasing p.
+        let mut found = p.cut_existing(len, ALIGN);
+        if found.is_none() && let Growth::Made(memory) = std::mem::replace(&mut growth, Growth::Deferred) {
+            let i = p.add(memory, crate::host::submissions().0);
+            let block = p.blocks[i].as_mut().expect("new staging block");
+            let start = block.free.take(len, ALIGN).expect("validated staging range");
+            block.used_to = start + len;
+            found = Some((Piece { block: i, start, len }, block.memory.clone(), false));
+        }
+        let limit = p.published_spares();
+        p.trim_empty(limit, matured);
+        found
+    };
+    if let Growth::Made(memory) = growth {
+        drop(memory);
+        crate::residency::note_host_commit_changed();
+    }
+    taken
+}
+
+#[test]
+fn cpu_b196_staging_growth_rechecks_completed_ranges_without_pool_lock() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    #[derive(Clone)]
+    struct Owner(u8, Option<Arc<AtomicUsize>>);
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            if let Some(count) = &self.1 { count.fetch_add(1, Ordering::Relaxed); }
+        }
+    }
+    let pool = Mutex::new(Pool::new_staging());
+    let len = BLOCK / 2;
+    let (first, _, _) = take_staging(&pool, len, || (0, 0),
+        || Growth::Made(Owner(1, None))).unwrap();
+    let (second, _, _) = take_staging(&pool, len, || (0, 0),
+        || panic!("existing staging must be used")).unwrap();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let (reused, owner, again) = take_staging(&pool, len, || (REST, 7), || {
+        let mut locked = pool.try_lock().expect("native growth must not own the allocator lock");
+        locked.give_after(first, 0, 7);
+        locked.give_after(second, 0, 8);
+        Growth::Made(Owner(2, Some(dropped.clone())))
+    }).unwrap();
+    assert_eq!((reused, owner.0, again), (first, 1, true));
+    assert_eq!(dropped.load(Ordering::Relaxed), 1);
+    assert_eq!(pool.lock().unwrap().blocks(), 1);
+    assert!(take_staging(&pool, len, || (REST, 7), || Growth::Deferred).is_none());
+    assert_eq!(pool.lock().unwrap().retry_growth_at, 0);
+    let (ready, owner, _) = take_staging(&pool, len, || (REST, 8),
+        || panic!("completed slice must be reused")).unwrap();
+    assert_eq!((ready, owner.0), (second, 1));
+}
+
+#[test]
+fn cpu_b196_staging_packs_live_block_before_empty_backing() {
+    let mut p = Pool::new_staging();
+    p.add(1u8, 0);
+    p.add(2u8, 0);
+    // Keep a live second block with a valid half remaining. No range
+    // from the first block has ever been handed out.
+    let block = p.blocks[1].as_mut().unwrap();
+    let len = BLOCK / 2;
+    assert_eq!(block.free.take(len, 512), Some(0));
+    block.used_to = len;
+    let pool = Mutex::new(p);
+    let (piece, backing, again) = take_staging(&pool, len, || (0, 0),
+        || panic!("existing capacity")).unwrap();
+    assert_eq!((piece.block, piece.start, backing, again), (1, len, 2, false));
+    assert_eq!(try_retire_idle_backing(&pool, 0, 0), BLOCK);
+    assert_eq!(pool.lock().unwrap().blocks(), 1);
 }
 
 /// A mapped upload buffer's memory.
@@ -1271,14 +1390,13 @@ fn staging_inner(host: &crate::host::Host, bytes: u64, reuse_only: bool) -> Opti
         return None;
     }
     // Copies from a buffer begin at multiples of 512.
-    let bytes = bytes.next_multiple_of(512);
+    let bytes = bytes.checked_next_multiple_of(512)?;
     let speculative = !reuse_only && crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
     let (piece, memory, again) = if reuse_only {
         lock(&STAGING).take_existing(bytes, 512, now(), crate::host::submissions().1)?
     } else {
-        let mut staging = lock(&STAGING);
         if speculative && crate::tiles::optional_allocation_paused() { return None; }
-        staging.take_ripe_with(bytes, 512, now(), Ripe::ALL, || {
+        crate::residency::staging_attempt(|| take_staging(&STAGING, bytes, || (now(), crate::host::submissions().1), || {
             // Only gate speculative bindless prefetch on staging-pool growth
             // headroom; table-bound textures and decoration bakes are sampled
             // immediately and would otherwise read uninitialized/reused VRAM.
@@ -1294,7 +1412,7 @@ fn staging_inner(host: &crate::host::Host, bytes: u64, reuse_only: bool) -> Opti
                 Growth::Deferred => Growth::Deferred,
                 Growth::Failed => Growth::Failed,
             }
-        })?
+        }))?
     };
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.

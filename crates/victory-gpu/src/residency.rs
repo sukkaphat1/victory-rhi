@@ -235,6 +235,40 @@ pub(crate) fn take_staging_deferred() -> bool {
     STAGING_DEFERRED.replace(false)
 }
 
+/// A native growth refusal is not a failed staging handout if a completed
+/// pool range became available in the meantime. Preserve any earlier
+/// deferral on this thread, but do not report this satisfied request as due.
+pub(crate) fn staging_attempt<T>(attempt: impl FnOnce() -> Option<T>) -> Option<T> {
+    let previous = STAGING_DEFERRED.get();
+    let result = attempt();
+    if result.is_some() || previous {
+        STAGING_DEFERRED.set(previous);
+    }
+    result
+}
+
+#[test]
+fn cpu_b196_staging_attempt_preserves_prior_deferral_only() {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { STAGING_DEFERRED.set(self.0); }
+    }
+    let _restore = Restore(take_staging_deferred());
+    assert_eq!(staging_attempt(|| {
+        note_staging_deferred();
+        Some(1)
+    }), Some(1));
+    assert!(!take_staging_deferred());
+    assert_eq!(staging_attempt(|| {
+        note_staging_deferred();
+        None::<u8>
+    }), None);
+    assert!(take_staging_deferred());
+    note_staging_deferred();
+    assert_eq!(staging_attempt(|| Some(2)), Some(2));
+    assert!(take_staging_deferred());
+}
+
 pub(crate) fn upload_refused() -> bool {
     COMMIT.refused(crate::host::coarse_ms())
 }
