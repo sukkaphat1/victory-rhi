@@ -113,6 +113,7 @@ pub(crate) struct Shadow {
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64, bool)>,
     /// Exact physical extent retained by this section placement.
     section: Option<crate::inplace::SectionBytes>,
+    ring_occurrence: Option<crate::port::RingOccurrence>,
     /// Retains the virtual address exclusion for raw windows and native
     /// buffer copies even after their guest wrapper leaves the registry.
     _alias_span: Option<Arc<crate::resource::alias_ownership::SpanOwner>>,
@@ -4940,6 +4941,15 @@ impl Shadow {
         self.section?.subrange(offset, len as u64)
     }
 
+    pub(crate) fn ring_occurrence(&self)->Option<crate::port::RingOccurrence> {
+        self.ring_occurrence
+    }
+
+    fn ring_recording_current(&self)->bool {
+        self.section.is_none_or(|bytes|crate::port::ring_shadow_current(
+            self.start,self.len,bytes,self.ring_occurrence))
+    }
+
     /// Descriptor bounds remain those of the guest view, even when the
     /// native resource covers the entire physical section.
     pub(crate) fn view_width(&self) -> u64 {
@@ -4986,6 +4996,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.section = placed.section;
+        shadow.ring_occurrence=placed.ring_occurrence;
         shadow.place = Some((placed.heap, placed.bias, placed.section_backed));
         shadow
     }
@@ -5079,6 +5090,7 @@ impl Shadow {
             _native_owner: None,
             place: None,
             section: None,
+            ring_occurrence: None,
         }
     }
 
@@ -7320,7 +7332,8 @@ fn make_section_shadow(key: BufferKey, entry: &mut Entry) -> Option<Arc<Shadow>>
         let placed = crate::port::place_for(key.start, len, false)?;
         entry.shadow = Some(Arc::new(Shadow::placed(placed, key.start, len, false)));
     }
-    entry.shadow.as_ref().filter(|shadow| shadow.place.as_ref().is_some_and(|place| place.2)).cloned()
+    entry.shadow.as_ref().filter(|shadow| shadow.place.as_ref().is_some_and(|place| place.2)
+        && shadow.ring_recording_current()).cloned()
 }
 
 fn buffer_owner(map: &BTreeMap<(u64, usize), Entry>, address: u64, end: u64, root: bool) -> Option<BufferKey> {
@@ -7411,6 +7424,34 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     n
 }
 
+/// A fresh original renderer publication must not inherit old canonical
+/// Shadows, even when it reuses the same section/VA and native COM
+/// resource. This removes address-cache entries only; lists/descriptors
+/// retaining them still own the old immutable stamp and physical buffer.
+pub(crate) fn invalidate_ring_placements(section:crate::inplace::RingSection,
+    occurrence:crate::port::RingOccurrence) {
+    let stale=|shadow:&Shadow|shadow.section.is_some_and(|bytes|
+        (section.owns_bytes(bytes) || section.overlaps(shadow.start as usize,
+            shadow.start.saturating_add(shadow.len) as usize))
+        && shadow.ring_occurrence!=Some(occurrence));
+    let mut gone=Vec::new();
+    {
+        let mut map=LOOSE.write().unwrap_or_else(|e|e.into_inner());
+        let keys:Vec<_>=map.iter().filter(|(_,s)|stale(s)).map(|(&key,_)|key).collect();
+        gone.extend(keys.into_iter().filter_map(|key|map.remove(&key)));
+    }
+    {
+        // Invalidate the thread-local weak lookup cache as well.
+        let mut map=buffers();
+        for entry in map.values_mut() {
+            if entry.shadow.as_ref().is_some_and(|s|stale(s)) {
+                gone.extend(entry.shadow.take());
+            }
+        }
+    }
+    for shadow in gone {crate::host::retire(shadow);}
+}
+
 /// For the in-place census (`crate::inplace`): the title buffers (start,
 /// bytes, false) and the windows outside buffers that have a copy (start,
 /// bytes, true).
@@ -7443,7 +7484,9 @@ pub(crate) fn find_bound(key: Option<BufferKey>, address: u64, len: u64, any: bo
         if entry.end < end
             || !owned_entry(entry)
         { return None; }
-        if let Some(shadow) = &entry.shadow { return Some(shadow.clone()); }
+        if let Some(shadow) = &entry.shadow {
+            return shadow.ring_recording_current().then(||shadow.clone());
+        }
     }
     let mut map = buffers();
     let entry = map.get_mut(&key)?;
@@ -7490,7 +7533,8 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
             .filter(|s| s.native_owner_matches(&owner)),
         crate::resource::NativeRange::Conflict => None,
         crate::resource::NativeRange::Unknown => map.range(..=(address, usize::MAX)).rev().take(64)
-            .find(|(_, e)| e.end >= end && e.native.is_none()).and_then(|(_, e)| e.shadow.clone()),
+            .find(|(_, e)| e.end >= end && e.native.is_none()).and_then(|(_, e)| e.shadow.clone())
+            .filter(|s|s.ring_recording_current()),
     }
 }
 
@@ -7524,7 +7568,9 @@ pub(crate) fn explicit_copy_shadow(resource: usize, start: u64, address: u64, le
         let map = buffers_read();
         let entry = map.get(&key)?;
         if end > entry.end || native_only && entry.native.is_none() { return None; }
-        if let Some(shadow) = &entry.shadow { return Some(shadow.clone()); }
+        if let Some(shadow) = &entry.shadow {
+            return shadow.ring_recording_current().then(||shadow.clone());
+        }
     }
     let mut map = buffers();
     let entry = map.get_mut(&key)?;
@@ -7542,6 +7588,7 @@ pub(crate) fn pin_copy_endpoint(resource: usize, start: u64, address: u64, len: 
     let map = buffers_read();
     let Some(entry) = map.get(&(start, resource)) else { return false; };
     entry.end >= end && owned_entry(entry)
+        && shadow.ring_recording_current()
         && entry.shadow.as_ref().is_some_and(|held| Arc::ptr_eq(held, shadow))
         && unsafe { crate::object::try_add_live_ref(resource as crate::object::This) }
 }
@@ -7564,7 +7611,7 @@ fn section_source(map: &BTreeMap<(u64, usize), Entry>, resource: usize, start: u
     let entry = map.get(&(start, resource))?;
     let shadow = entry.shadow.as_ref()?;
     if entry.end < end || shadow.start != start || shadow.len != entry.end.checked_sub(start)? ||
-        !shadow.place.as_ref().is_some_and(|p| p.2) {
+        !shadow.place.as_ref().is_some_and(|p| p.2) || !shadow.ring_recording_current() {
         return None;
     }
     Some(shadow.clone())
@@ -7590,7 +7637,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     }
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
-        return (!shadow.direct_title()).then_some(shadow);
+        return (!shadow.direct_title() && shadow.ring_recording_current()).then_some(shadow);
     }
     {
         let map = buffers_read();
@@ -7598,6 +7645,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             // The copy is made already (nearly always).
             Some((_, Entry { native: Some(_), .. })) => return None,
             Some((_, Entry { shadow: Some(shadow), .. })) => {
+                if !shadow.ring_recording_current() {return None;}
                 if quick {
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
@@ -7628,6 +7676,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 }
 
 fn make_buffer_shadow(key: (u64, usize), entry: &mut Entry) -> Option<Arc<Shadow>> {
+    if entry.shadow.as_ref().is_some_and(|s|!s.ring_recording_current()) {return None;}
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
         if let Some(native) = entry.native.clone() {
@@ -7966,6 +8015,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         if let Some(shadow) = map.get(&named) {
+            if !shadow.ring_recording_current() {return None;}
             note(shadow);
             return Some(shadow.clone());
         }
@@ -7984,6 +8034,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         named
     };
     if let Some(shadow) = map.get(&(start, len)) {
+        if !shadow.ring_recording_current() {return None;}
         note(shadow);
         return Some(shadow.clone());
     }

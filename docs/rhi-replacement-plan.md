@@ -2560,3 +2560,55 @@ unchanged. CPU fixtures cover real five-view Win32 mapping/retirement,
 resource extent and stale generation rejection, exact descriptor split,
 low-address geometry and indirect record extent. No GPU execution or
 performance claim is made.
+
+### B188: retain the exact original ring publication through native issue
+
+Physical allocation generation is not a renderer reset generation. A
+retained recording can name the same canonical COM buffer and exact
+physical bytes after the original renderer republishes an identical
+five-view layout. B187's physical comparison alone would admit it.
+
+Under the existing default-off shared-backing mode, the port now assigns
+a non-wrapping publication serial to each successful registration after
+retirement. The actual canonical placement and its immutable Shadow
+carry that serial; it is separate from SectionBytes and does not change
+physical alias/conflict comparisons. Live idempotent registration keeps
+the same serial. An old or untagged pre-publication Shadow cannot be
+restamped to match a newer registered ring. Fresh registration removes
+old placed address-cache entries (including same-section aliases) via
+the established retirement path; retained list/descriptor owners are
+not modified or destroyed. New cached lookups check the serial.
+
+The existing Deferred section checks at CPU preparation and native
+issue compare physical bytes, exact canonical COM identity and the
+recorded publication serial. Raw canonical producer/consumer pairing
+requires the same serial. For the normal synchronous section issue
+path, after its mapping lease is acquired, a short nonblocking ring
+issue reader excludes publication/retirement until ExecuteCommandLists
+and its Signal return. The final check is repeated under that reader.
+Original init/shutdown retirement and actual primary mapping removal
+or section closure retire the serial before a new publication can
+qualify. RHI's current receipt also requires the live port registration.
+The retirement writer is not held across shadow-cache invalidation,
+original code, callbacks or a GPU fence wait. The new stamped ring
+route refuses the combined reserved-map callback case rather than
+assuming its issue ordering; other section routes retain the baseline
+behavior.
+
+CPU-only evidence exercises an actual low-address five-view section and
+secondary mapping owner notice. It checks same-physical same-owner reset,
+nonwrapping serials, stale and untagged recording rejection, exact
+alias admission, a concurrent retirement writer excluded by the issue
+reader, actual remap retirement and surviving retained owner. The COM
+identity comparator is exercised with the CPU owner notice's identity,
+not a fabricated D3D12 resource or GPU queue.
+
+This is an exact recorded section dependency, not universal relocation:
+only consumers with the existing retained section Refresh/GpuWrite
+steps participate in the submission proof. Standalone original reset
+ABI, arbitrary raw writes and untracked consumers, the startup path
+before the first publication, and mutation after native issue but before
+GPU landing still depend on the original lifecycle. A refused retained
+section recording is terminal at the existing submission boundary; no
+speculative replay or rebinding is introduced. No title address is moved
+and all hard admission gates remain unchanged.

@@ -123,10 +123,30 @@ static REGIONS: Mutex<Vec<Region>> = Mutex::new(Vec::new());
 struct RingRegistration {
     section: crate::inplace::RingSection,
     live: bool,
+    occurrence: RingOccurrence,
 }
+
+/// Physical section identity alone is insufficient: the original
+/// renderer can reset and publish the same section at the same VA.
+/// This stamp names a renderer publication, not a physical byte range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RingOccurrence(u64);
 
 static RING_REGISTRATION: Mutex<Option<RingRegistration>>=Mutex::new(None);
 static RING_REGISTERED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+// Only native issue + Signal holds a reader. Original reset/retirement
+// excludes that short CPU interval, never waits for a GPU fence, and
+// releases the writer before touching any shadow registry or original code.
+static RING_ISSUE:std::sync::RwLock<()>=std::sync::RwLock::new(());
+
+fn next_ring_registration(old:Option<RingRegistration>,section:crate::inplace::RingSection)
+    ->Option<RingRegistration> {
+    if let Some(old)=old {
+        if old.live {return (old.section==section).then_some(old);}
+    }
+    let serial=old.map_or(0,|r|r.occurrence.0).checked_add(1)?;
+    Some(RingRegistration {section,live:true,occurrence:RingOccurrence(serial)})
+}
 
 /// Publish only after the complete original renderer initialization.
 /// No native allocation or guest pointer rewrite occurs here.
@@ -134,45 +154,108 @@ pub fn register_ring_section(section:crate::inplace::RingSection)->bool {
     if !ordering() {return false;}
     let Some(_mapping)=crate::watch::title_memory_reading_now() else {return false;};
     if !crate::inplace::ring_section_current(section) {return false;}
+    let Ok(issue)=RING_ISSUE.try_write() else {return false;};
     let Ok(mut registered)=RING_REGISTRATION.try_lock() else {return false;};
-    if registered.is_some_and(|r|r.live && r.section!=section) {return false;}
-    *registered=Some(RingRegistration {section,live:true});
+    let Some(next)=next_ring_registration(*registered,section) else {return false;};
+    let changed=registered.is_none_or(|r|r.occurrence!=next.occurrence);
+    *registered=Some(next);
     RING_REGISTERED.store(true,Ordering::Release);
+    drop(registered);
+    drop(issue);
+    drop(_mapping);
+    if changed {
+        // Clear only old address-cache owners. Already recorded lists
+        // and descriptors retain their immutable old occurrence stamps.
+        crate::shadow::invalidate_ring_placements(section,next.occurrence);
+    }
     true
 }
 
 /// Called before the native renderer resets or tears down its ring.
 /// Never drop actual native resource owners here.
 pub fn retire_ring_section() {
-    if let Some(registration)=RING_REGISTRATION.lock().unwrap_or_else(|e|e.into_inner()).as_mut() {
-        registration.live=false;
-    }
+    retire_ring_where(|_|true);
 }
 
-fn ring_admitted(registration:Option<RingRegistration>,at:usize,end:usize,
+fn retire_ring_where(predicate:impl Fn(crate::inplace::RingSection)->bool) {
+    if !RING_REGISTERED.load(Ordering::Acquire) {return;}
+    // Unrelated mappings must not queue behind the renderer's issue
+    // interval. Release this probe before taking the leaf writer.
+    if !RING_REGISTRATION.lock().unwrap_or_else(|e|e.into_inner())
+        .is_some_and(|r|r.live && predicate(r.section)) {return;}
+    let _issue=RING_ISSUE.write().unwrap_or_else(|e|e.into_inner());
+    if let Some(registration)=RING_REGISTRATION.lock().unwrap_or_else(|e|e.into_inner()).as_mut()
+        && predicate(registration.section) {registration.live=false;}
+}
+
+/// RHI preflight also needs the registration, not only the section
+/// geometry (which could disappear and be recreated unchanged).
+pub fn registered_ring_section_live(section:crate::inplace::RingSection)->bool {
+    let Some(_mapping)=crate::watch::title_memory_reading_now() else {return false;};
+    let Ok(registered)=RING_REGISTRATION.try_lock() else {return false;};
+    registered.is_some_and(|r|r.live && r.section==section)
+        && crate::inplace::ring_section_current(section)
+}
+
+/// The host already owns its existing mapping lease. No extra lock if
+/// this candidate has never published; no waits on the submission side.
+pub(crate) fn ring_issue_guard()->Option<Option<std::sync::RwLockReadGuard<'static,()>>> {
+    // Also exclude the first publication while an earlier untagged
+    // recording is issuing under the requested mode.
+    static REQUESTED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    if !RING_REGISTERED.load(Ordering::Acquire)
+        && !*REQUESTED.get_or_init(||std::env::var_os("VICTORY_RING_SHARED_BACKING").is_some_and(|v|v=="1")) {
+        return Some(None);
+    }
+    RING_ISSUE.try_read().ok().map(Some)
+}
+
+fn ring_admission(registration:Option<RingRegistration>,at:usize,end:usize,
     first:usize,bytes:usize,identity:SectionIdentity,offset:u64,
-    current:impl FnOnce(crate::inplace::RingSection)->bool)->bool {
-    let Some(registration)=registration else {return true;};
+    current:impl FnOnce(crate::inplace::RingSection)->bool)->Option<Option<RingOccurrence>> {
+    let Some(registration)=registration else {return Some(None);};
     let touches=registration.section.overlaps(at,end);
-    if !touches && !registration.section.owns_identity(identity) {return true;}
+    if !touches && !registration.section.owns_identity(identity) {return Some(None);}
     // A separate VA alias of this same section may reuse the canonical
     // physical buffer by its checked section offset, but it cannot
     // resurrect a retired original backing. Only the primary original
     // range requires the exact five-view extent.
-    registration.live && (!touches || registration.section.matches_backing(first,bytes,identity,offset))
-        && current(registration.section)
+    (registration.live && (!touches || registration.section.matches_backing(first,bytes,identity,offset))
+        && current(registration.section)).then_some(Some(registration.occurrence))
 }
 
 // Called only with the mapping lease already held. Copy the registration
 // before consulting the view registry; no additional lock is retained
 // through native heap opening, list recording or any original callback.
-fn ring_import_admitted(at:usize,end:usize,first:usize,bytes:usize,
-    identity:SectionIdentity,offset:u64)->bool {
-    if !RING_REGISTERED.load(Ordering::Acquire) {return true;}
-    let Ok(registration)=RING_REGISTRATION.try_lock() else {return false;};
+fn ring_import_receipt(at:usize,end:usize,first:usize,bytes:usize,
+    identity:SectionIdentity,offset:u64)->Option<Option<RingOccurrence>> {
+    if !RING_REGISTERED.load(Ordering::Acquire) {return Some(None);}
+    let registration=RING_REGISTRATION.try_lock().ok()?;
     let registered=*registration;
     drop(registration);
-    ring_admitted(registered,at,end,first,bytes,identity,offset,crate::inplace::ring_section_current)
+    ring_admission(registered,at,end,first,bytes,identity,offset,crate::inplace::ring_section_current)
+}
+
+#[cfg(test)]
+fn ring_import_admitted(at:usize,end:usize,first:usize,bytes:usize,
+    identity:SectionIdentity,offset:u64)->bool {
+    ring_import_receipt(at,end,first,bytes,identity,offset).is_some()
+}
+
+/// Cheap recording-cache check. The actual section/COM mapping is
+/// re-resolved at submission, under the existing title mapping lease.
+/// A stale stamped Shadow must never be downgraded to an ordinary copy.
+pub(crate) fn ring_shadow_current(at:u64,len:u64,bytes:crate::inplace::SectionBytes,
+    occurrence:Option<RingOccurrence>)->bool {
+    if !RING_REGISTERED.load(Ordering::Acquire) {return occurrence.is_none();}
+    let Ok(registration)=RING_REGISTRATION.try_lock() else {return false;};
+    let Some(r)=*registration else {return occurrence.is_none();};
+    let Some(end)=at.checked_add(len) else {return false;};
+    if r.section.overlaps(at as usize,end as usize) || r.section.owns_bytes(bytes) {
+        r.live && r.section.owns_bytes(bytes) && occurrence==Some(r.occurrence)
+    } else {
+        occurrence.is_none()
+    }
 }
 
 /// Physical conflict metadata is independent of the address lookup
@@ -464,9 +547,10 @@ fn place_current(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, 
     let Some((first, bytes, section, offset)) = native_section_backing(at as usize, (end - at) as usize) else {
         return Err((3, format!("not one stretch of a section: {:?}", cover(at as usize, (end - at) as usize))));
     };
-    if ordering() && !ring_import_admitted(at as usize,end as usize,first,bytes,section,offset) {
-        return Err((3,"original ring backing changed or retired".to_owned()));
-    }
+    let ring_occurrence=if ordering() {
+        ring_import_receipt(at as usize,end as usize,first,bytes,section,offset)
+            .ok_or_else(||(3,"original ring backing changed or retired".to_owned()))?
+    } else {None};
     let layout = region_layout(first as u64, bytes as u64, offset, at, end)
         .ok_or_else(|| (3, "stretch does not hold the aligned extent".to_owned()))?;
     let asked_offset = offset.checked_add(at - first as u64)
@@ -478,7 +562,7 @@ fn place_current(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, 
         let bias = section_bias(asked_offset, start - at, len, capacity)
             .ok_or_else(|| (3, "invalid whole-section extent".to_owned()))?;
         if let Some(region) = regions.iter().find(|r| r.section == section && r.canonical.is_some()) {
-            return canonical_placement(region, bias, len, capacity);
+            return canonical_placement(region, bias, len, capacity,ring_occurrence);
         }
         // Do not open a second heap on an already published allocation.
         // Initial admission needs the entire contiguous original low
@@ -495,7 +579,7 @@ fn place_current(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, 
         let resource = crate::inplace::place_owned(device, &region.heap, 0, capacity)
             .map_err(|e| (6, format!("no whole-section buffer: {e}")))?;
         region.canonical = Some(resource);
-        let placed = canonical_placement(&region, bias, len, capacity)?;
+        let placed = canonical_placement(&region, bias, len, capacity,ring_occurrence)?;
         // The heap is already registered, but do not permanently mark
         // ordered execution used until a real canonical resource exists.
         // Both publications precede returning any native view.
@@ -539,7 +623,8 @@ fn section_bias(aligned_offset: u64, intra_page: u64, len: u64, capacity: u64) -
     (bias.checked_add(len)? <= capacity).then_some(bias)
 }
 
-fn canonical_placement(region: &Region, bias: u64, len: u64, capacity: u64) -> Result<Placed, (usize, String)> {
+fn canonical_placement(region: &Region, bias: u64, len: u64, capacity: u64,
+    ring_occurrence:Option<RingOccurrence>) -> Result<Placed, (usize, String)> {
     let invalid = || (6, "invalid canonical section placement".to_owned());
     let buffer = region.canonical.as_ref().ok_or_else(invalid)?;
     if region.offset != 0 || region.end - region.start != capacity
@@ -551,7 +636,7 @@ fn canonical_placement(region: &Region, bias: u64, len: u64, capacity: u64) -> R
         .ok_or_else(invalid)?;
     let section = crate::inplace::SectionBytes::with_identity(region.section, bias, len).ok_or_else(invalid)?;
     Ok(Placed { buffer: buffer.clone(), heap: region.heap.clone(), gpu, bias,
-        section_backed: true, section: Some(section) })
+        section_backed: true, section: Some(section),ring_occurrence })
 }
 
 /// Re-resolve an exact, already admitted canonical range. The caller
@@ -560,12 +645,12 @@ fn canonical_placement(region: &Region, bias: u64, len: u64, capacity: u64) -> R
 pub(crate) fn existing_canonical_view(at: usize, len: usize) -> Option<Placed> {
     if !ordering_used() || !wanted(at as u64, len as u64) { return None; }
     let (first, bytes, section, offset) = native_section_backing(at, len)?;
-    if !ring_import_admitted(at,at.checked_add(len)?,first,bytes,section,offset) {return None;}
+    let ring_occurrence=ring_import_receipt(at,at.checked_add(len)?,first,bytes,section,offset)?;
     let capacity = crate::inplace::section_capacity(section)?;
     let bias = exact_section_offset(at, len, first, bytes, offset, capacity)?;
     let regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     let region = regions.iter().find(|r| r.section == section && r.canonical.is_some())?;
-    canonical_placement(region, bias, len as u64, capacity).ok()
+    canonical_placement(region, bias, len as u64, capacity,ring_occurrence).ok()
 }
 
 fn exact_section_offset(at: usize, len: usize, first: usize, bytes: usize, offset: u64, capacity: u64) -> Option<u64> {
@@ -578,15 +663,23 @@ fn exact_section_offset(at: usize, len: usize, first: usize, bytes: usize, offse
 /// A retained GPU resource is still the exact current section, including
 /// when a numeric section handle or guest VA has been reused.
 pub(crate) fn canonical_view_matches(at: usize, len: usize,
-    expected: crate::inplace::SectionBytes, buffer: &ID3D12Resource) -> bool {
+    expected: crate::inplace::SectionBytes, buffer: &ID3D12Resource,
+    occurrence:Option<RingOccurrence>) -> bool {
     existing_canonical_view(at, len).is_some_and(|placed|
-        canonical_identity_matches(placed.section, placed.buffer.as_raw() as usize,
-            expected, buffer.as_raw() as usize))
+        canonical_recording_matches(placed.section, placed.buffer.as_raw() as usize,placed.ring_occurrence,
+            expected, buffer.as_raw() as usize,occurrence))
 }
 
 fn canonical_identity_matches(current: Option<crate::inplace::SectionBytes>, current_buffer: usize,
     expected: crate::inplace::SectionBytes, expected_buffer: usize) -> bool {
     current == Some(expected) && current_buffer != 0 && current_buffer == expected_buffer
+}
+
+fn canonical_recording_matches(current:Option<crate::inplace::SectionBytes>,current_buffer:usize,
+    current_occurrence:Option<RingOccurrence>,expected:crate::inplace::SectionBytes,
+    expected_buffer:usize,expected_occurrence:Option<RingOccurrence>)->bool {
+    current_occurrence==expected_occurrence
+        && canonical_identity_matches(current,current_buffer,expected,expected_buffer)
 }
 
 fn place_region(device: &ID3D12Device, region: &Region, start: u64, at: u64, end: u64)
@@ -601,7 +694,7 @@ fn place_region(device: &ID3D12Device, region: &Region, start: u64, at: u64, end
         region.section, region.offset.checked_add(start - region.start)
             .ok_or_else(|| (6, "section offset overflow".to_owned()))?, end - start,
     ).ok_or_else(|| (6, "invalid section placement extent".to_owned()))?;
-    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias, section_backed: true, section: Some(section) })
+    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias, section_backed: true, section: Some(section),ring_occurrence:None })
 }
 
 fn translate_gpu(base: u64, start: u64, at: u64, end: u64) -> Option<(u64, u64)> {
@@ -877,6 +970,9 @@ fn bounds(regions: &[Region]) {
 pub(crate) fn forget(at: usize, len: usize) {
     let (at, end) = (at as u64, (at as u64).saturating_add(len as u64));
     if at >= end { return; }
+    // Even a remap of the exact same physical bytes ends this original
+    // publication. A later registration must receive a different stamp.
+    retire_ring_where(|section|section.overlaps(at as usize,end as usize));
     // The canonical resource owns the actual physical section, not the
     // virtual mapping that first found it. A changed VA invalidates the
     // corresponding Shadows, but cannot create a second resource over
@@ -887,6 +983,7 @@ pub(crate) fn forget(at: usize, len: usize) {
 /// A physical section's numeric handle is about to be closed. Its cached
 /// regions cannot be reused if that handle value is handed out again.
 pub(crate) fn forget_section(section: usize) {
+    retire_ring_where(|ring|ring.handle()==section);
     forget_where(|r| r.section.handle == section);
 }
 
@@ -969,6 +1066,25 @@ mod tests {
             assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
             return;
         }
+        real_ring_fixture(false);
+    }
+
+    #[test]
+    fn cpu_b188_same_section_republication_refuses_old_recorded_owner() {
+        const CHILD:&str="VICTORY_TEST_B188_RING_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","port::tests::cpu_b188_same_section_republication_refuses_old_recorded_owner","--nocapture"])
+                .env(CHILD,"1").env("VICTORY_PORT_CONSTANTS","1")
+                .env("VICTORY_PORT_SECTION_ORDER","1").env("VICTORY_RING_SHARED_BACKING","1")
+                .output().unwrap();
+            assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        real_ring_fixture(true);
+    }
+
+    fn real_ring_fixture(occurrences:bool) {
         use windows_sys::Win32::Foundation::{CloseHandle,INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         use crate::inplace::{title_memory_section,title_memory_section_gone,title_memory_view,
@@ -1023,6 +1139,77 @@ mod tests {
         assert!(admit(ring,ring+k,identity));
         // A same-section alias may reuse the real canonical allocation.
         assert!(admit(start+5*k,start+6*k,identity));
+        if occurrences {
+            // Retain a real independent mapping with the same IUnknown
+            // notice mechanism used by the canonical host heap. No D3D
+            // resource or queue is fabricated or executed by this test.
+            let (secondary,charge)=crate::inplace::map_native_section(identity,0,(5*k) as u64).unwrap();
+            let mut view=unsafe {owner::View::from_raw(secondary)}.with_section_charge(charge);
+            let lifetime=view.track_lifetime();
+            let notice=view.into_notice();
+            let recorded=notice.clone();
+            let owner=notice.as_raw() as usize;
+            let bytes=crate::inplace::SectionBytes::with_identity(identity,(2*k) as u64,k as u64).unwrap();
+            let receipt=||{
+                let _mapping=crate::watch::title_memory_reading_now().unwrap();
+                ring_import_receipt(ring,ring+k,start,5*k,identity,0).flatten()
+            };
+            let old=receipt().unwrap();
+            let registration=(*RING_REGISTRATION.lock().unwrap()).unwrap();
+            assert!(next_ring_registration(Some(RingRegistration {live:false,
+                occurrence:RingOccurrence(u64::MAX),..registration}),section).is_none());
+            assert!(register_ring_section(section));
+            assert_eq!(receipt(),Some(old),"idempotent live publication");
+            assert!(ring_shadow_current(ring as u64,k as u64,bytes,Some(old)));
+            assert!(ring_shadow_current((start+5*k) as u64,k as u64,bytes,Some(old)));
+            assert!(!ring_shadow_current(ring as u64,k as u64,bytes,None),"startup shadow cannot be restamped");
+            assert!(ring_shadow_current((start+5*k) as u64,k as u64,
+                crate::inplace::SectionBytes::new(0x918,0,k as u64).unwrap(),None));
+            assert!(canonical_recording_matches(Some(bytes),owner,Some(old),bytes,owner,Some(old)));
+            // The native-issue reader excludes a real concurrent
+            // retirement writer until the CPU issue interval ends.
+            let issue=ring_issue_guard().unwrap().unwrap();
+            let (tx,rx)=std::sync::mpsc::sync_channel(0);
+            let worker=std::thread::spawn(move ||{
+                assert!(RING_ISSUE.try_write().is_err());
+                tx.send(()).unwrap();
+                retire_ring_section();
+            });
+            rx.recv().unwrap();
+            assert!(registered_ring_section_live(section));
+            assert_eq!(receipt(),Some(old));
+            drop(issue);
+            worker.join().unwrap();
+            assert!(!registered_ring_section_live(section));
+            assert!(receipt().is_none());
+            assert!(!ring_shadow_current(ring as u64,k as u64,bytes,Some(old)));
+            assert!(register_ring_section(section));
+            let fresh=receipt().unwrap();
+            assert_ne!(fresh,old);
+            assert!(!canonical_recording_matches(Some(bytes),owner,Some(fresh),bytes,owner,Some(old)));
+            assert!(!canonical_recording_matches(Some(bytes),owner,Some(fresh),bytes,owner,None));
+            assert!(canonical_recording_matches(Some(bytes),owner,Some(fresh),bytes,owner,Some(fresh)));
+            assert!(bytes.overlaps(bytes),"physical exclusion is independent of occurrence");
+            assert!(!ring_shadow_current(ring as u64,k as u64,bytes,Some(old)));
+            assert!(ring_shadow_current(ring as u64,k as u64,bytes,Some(fresh)));
+            // The real remapping path calls forget even if the exact
+            // same five physical views will subsequently be restored.
+            forget(ring,k);
+            assert!(ring_section_live(section));
+            assert!(!registered_ring_section_live(section));
+            assert!(receipt().is_none());
+            assert!(register_ring_section(section));
+            assert_ne!(receipt(),Some(fresh));
+            // Invalidating admission never frees a recorded owner.
+            drop(notice);
+            owner::collect();
+            assert!(lifetime.upgrade().is_some());
+            unsafe {(ring as *mut u8).write_volatile(0x59)};
+            assert_eq!(unsafe {((secondary+2*k) as *const u8).read_volatile()},0x59);
+            drop(recorded);
+            owner::collect();
+            assert!(lifetime.upgrade().is_none());
+        }
         retire_ring_section();
         assert!(!admit(ring,ring+k,identity));
         assert!(!admit(start+5*k,start+6*k,identity));
@@ -1045,8 +1232,9 @@ mod tests {
         assert!(!ring_section_live(section));
         let (_,_,next_identity,_)=native_section_backing(ring,k).unwrap();
         assert!(!admit(ring,ring+k,next_identity));
-        assert!(!register_ring_section(next),"must retire old publication before replacing");
-        retire_ring_section();
+        // Closing the old physical section now retires the publication
+        // automatically, even before RHI sees a new init.
+        assert!(!registered_ring_section_live(section));
         assert!(register_ring_section(next));
         assert!(admit(ring,ring+k,next_identity));
         // Metadata alone is insufficient when an actual native view is absent.

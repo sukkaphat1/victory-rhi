@@ -156,7 +156,7 @@ fn current(base:usize)->Option<Published> {
         (life.epoch,life.published?)
     };
     if p.base!=base || snapshot(base)!=Some(p.geometry)
-        || !victory_gpu::ring_section_live(p.section)
+        || !victory_gpu::registered_ring_section_live(p.section)
         || !unsafe {p.section.buffer_matches(p.geometry.resource,p.geometry.gpu)} {return None;}
     let life=LIFE.try_lock().ok()?;
     (life.epoch==epoch && life.published==Some(p)).then_some(p)

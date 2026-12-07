@@ -117,6 +117,9 @@ pub(crate) struct Placed {
     /// Captured under the mapping lock when the heap is opened. A raw
     /// guest address alone cannot identify physical aliases.
     pub(crate) section: Option<SectionBytes>,
+    /// Original renderer publication that admitted this canonical view.
+    /// Never use this in physical alias comparisons.
+    pub(crate) ring_occurrence: Option<crate::port::RingOccurrence>,
 }
 
 /// A checked half-open extent in a title physical section. The owning
@@ -205,7 +208,7 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     }
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at, section_backed: false, section: None })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, section_backed: false, section: None, ring_occurrence: None })
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
@@ -457,6 +460,12 @@ impl RingSection {
     pub(crate) fn owns_identity(self,identity:SectionIdentity)->bool {
         self.identity==identity
     }
+
+    pub(crate) fn owns_bytes(self,bytes:SectionBytes)->bool {
+        self.owns_identity(bytes.section)
+    }
+
+    pub(crate) fn handle(self)->usize { self.identity.handle }
 
     pub(crate) fn matches_backing(self, first: usize, bytes: usize,
         identity: SectionIdentity, offset: u64) -> bool {

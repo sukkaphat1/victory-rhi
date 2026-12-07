@@ -842,6 +842,7 @@ impl HostList {
             raw_section_union(wanted, || deferred.copies.iter().filter_map(|step| {
                 let Step::GpuWrite(shadow, from, count) = step else { return None; };
                 if !shadow.ordered_section()
+                    || shadow.ring_occurrence()!=placed.ring_occurrence
                     || !raw_section_producer_emitted(
                         &deferred.raw_section_producers,
                         (std::sync::Arc::as_ptr(shadow) as usize, *from, *count),
@@ -849,7 +850,8 @@ impl HostList {
                 { return None; }
                 let produced = shadow.section_bytes(*from, *count)?;
                 if !produced.overlaps(wanted)
-                    || !crate::port::canonical_view_matches(*from, *count, produced, &shadow.buffer)
+                    || !crate::port::canonical_view_matches(*from, *count, produced, &shadow.buffer,
+                        shadow.ring_occurrence())
                 { return None; }
                 Some(produced)
             }))

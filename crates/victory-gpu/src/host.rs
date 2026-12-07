@@ -3000,6 +3000,13 @@ impl Deferred {
         })
     }
 
+    fn original_ring_access(&self)->bool {
+        self.copies.iter().any(|step|match step {
+            Step::Refresh(shadow,..)|Step::GpuWrite(shadow,..)=>shadow.ring_occurrence().is_some(),
+            _=>false,
+        })
+    }
+
     /// Validate the current guest-to-physical identity of every retained
     /// section read/write under the title mapping read guard. Merely
     /// retaining the resource cannot validate a remapped raw address.
@@ -3008,7 +3015,8 @@ impl Deferred {
             Step::Refresh(shadow, at, len) | Step::GpuWrite(shadow, at, len)
                 if shadow.ordered_section() && *len != 0 =>
                     shadow.section_bytes(*at, *len).is_some_and(|expected|
-                        crate::port::canonical_view_matches(*at, *len, expected, &shadow.buffer)),
+                        crate::port::canonical_view_matches(*at, *len, expected, &shadow.buffer,
+                            shadow.ring_occurrence())),
             _ => true,
         })
     }
@@ -6811,6 +6819,7 @@ impl Host {
 
     fn submit_with_landing<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool, synchronous_receipt: Option<&mut Option<Landing>>, synchronous_owner: Option<&crate::list::Detached>) -> Submitted<'a> {
         let section_access = runs.iter().any(|run| run.deferred().section_access());
+        let ring_access = section_access && runs.iter().any(|run|run.deferred().original_ring_access());
         let exact_store = runs.iter().any(|run| run.deferred().writes.iter().any(DeferredStore::exact));
         let strict_boundary = runs.iter().any(|run| late_landing::strict_boundary(run));
         if strict_boundary && (late || runs.len() != 1) {
@@ -7197,6 +7206,11 @@ impl Host {
             }
         }
         split.part(15);
+        // The original ring issue exclusion is a leaf lock. Do not
+        // carry it into arbitrary reserved-mapping callbacks.
+        if ring_access && !reserved_maps.is_empty() {
+            fail(format_args!("original ring recording and reserved mappings have no combined issue contract"));
+        }
         // Reserved mapping callbacks have a separate lock/ownership
         // contract. Retain the original preflight for that combination;
         // the ordinary section path below holds the checked lease through
@@ -7350,6 +7364,18 @@ impl Host {
                 }
                 Some(crate::descriptor::host::PrivateIssueLease::section(reading))
             } else { None };
+            // A renderer reset need not change the title mapping epoch.
+            // Exclude original-ring retirement between the final exact
+            // stamp/COM check and actual queue issue. Mapping lease came
+            // first; the new leaf is never held across reserved callbacks.
+            let ring_issue=if section_access && issue_mapping.is_some() && reserved_maps.is_empty() {
+                let lease=crate::port::ring_issue_guard()
+                    .unwrap_or_else(||fail(format_args!("original ring backing retirement in progress")));
+                if lease.is_some() && runs.iter().any(|run|!run.deferred().section_mappings_current()) {
+                    fail(format_args!("original ring publication changed before native issue"));
+                }
+                lease
+            } else {None};
             *submitted += 1;
             let started = std::time::Instant::now();
             let issue_epoch = crate::watch::changes();
@@ -7377,6 +7403,7 @@ impl Host {
                     cpu_write_epoch = epoch.issued_group(groups.len(), !picked.written.is_empty(),
                         !reserved_maps.is_empty(), section_epoch.is_some(), issue_epoch, crate::watch::changes());
                 }
+                drop(ring_issue);
                 drop(issue_mapping);
                 // Clock creation and its locks are outside the new leaf
                 // alias exclusion. This matches the late private path.
