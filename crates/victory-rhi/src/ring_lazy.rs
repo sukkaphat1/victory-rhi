@@ -254,6 +254,9 @@ fn reserve_bump_ledger(bump: PressureBump) -> bool {
 struct Rotation {
     ctx:usize,
     old:usize,
+    old_node:Option<Node>,
+    cursor:usize,
+    room:u32,
     credit:usize,
     mark_tail:usize,
 }
@@ -391,18 +394,20 @@ unsafe fn prepare_rotation_state(base:usize,l:usize,class:PoolClass)->Option<Rot
     let old=read::<usize>(l+0x88)?;
     let cursor=read::<usize>(l+0x90)?;
     let room=read::<u32>(l+0x98)?;
-    if old==0 {
+    let old_node=if old==0 {
         if cursor!=0 || room!=0 {return None;}
+        None
     } else {
         let node=unsafe {node_at(base,old)}?;
         // Only a genuine native bump failure, not failure of one of
         // B183's other preflight checks, is eligible for rotation.
         if !rotation_bump_exhausted(read(base+BLOCK_BASE)?,node,cursor,room)
             || !crate::ring_owner_release::can_rotate_release(table,ctx,old,l+0x80) {return None;}
-    }
+        Some(node)
+    };
     let mark_tail=read::<usize>(ctx+0x121f8)?;
     if !rotation_mark_tail(table,l,ctx,mark_tail) {return None;}
-    Some(Rotation {ctx,old,credit,mark_tail})
+    Some(Rotation {ctx,old,old_node,cursor,room,credit,mark_tail})
 }
 
 unsafe fn prepare_rotation(base:usize,l:usize,class:PoolClass)->Option<Rotation> {
@@ -437,22 +442,40 @@ unsafe fn publish_rotation(l:usize,plan:Rotation,bump:PressureBump,release:impl 
 enum RotationAttempt<T> {
     Rotated(T),
     Empty,
+    NoNode,
     Refused,
 }
 
-/// Retry only a real count-sentinel observation after dropping the
-/// entire first selection transaction. The same per-lazy assist budget
-/// is shared with current-bump and original fallback recovery.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum RotationShortage { Pool, Node }
+
+fn rotation_pools(base:usize,lifetime:&PoolLifetime)->Option<[PoolIdentity;2]> {
+    Some([unsafe {live_pool(base,lifetime,PoolClass::Graphics)}?,
+        unsafe {live_pool(base,lifetime,PoolClass::Compute)}?])
+}
+
+fn sample_rotation_pools(base:usize)->Option<[PoolIdentity;2]> {
+    let lifetime=pool_lifetime().try_read().ok()?;
+    rotation_pools(base,&lifetime)
+}
+
+/// Retry only a real count-sentinel or native node exhaustion after
+/// dropping the entire first selection transaction. The same per-lazy
+/// assist budget is shared with current-bump and original fallback.
 fn retry_rotation<T>(mut probe:impl FnMut()->RotationAttempt<T>,
-    mut recover:impl FnMut()->bool,assisted:&mut bool)->Option<T> {
+    mut recover:impl FnMut(RotationShortage)->bool,assisted:&mut bool)->Option<T> {
     loop {
         match probe() {
             RotationAttempt::Rotated(value)=>return Some(value),
             RotationAttempt::Empty if !*assisted=>{
                 *assisted=true;
-                if !recover() {return None;}
+                if !recover(RotationShortage::Pool) {return None;}
             }
-            RotationAttempt::Empty|RotationAttempt::Refused=>return None,
+            RotationAttempt::NoNode if !*assisted=>{
+                *assisted=true;
+                if !recover(RotationShortage::Node) {return None;}
+            }
+            RotationAttempt::Empty|RotationAttempt::NoNode|RotationAttempt::Refused=>return None,
         }
     }
 }
@@ -475,11 +498,14 @@ pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original
         Some(recover_scheduler_deficit(base,plan,credit)?)
     };
     if unsafe {prepare_rotation(base,l,class)}!=Some(plan) {return None;}
+    let recovery_binding=std::cell::Cell::new(deficit);
+    let recovery_pools=std::cell::Cell::new(None::<[PoolIdentity;2]>);
     let (at,(bump,pool,res,lease,producer))=retry_rotation(|| {
       let mut empty=false;
       let result=crate::ring_handout::try_rotation(plan.ctx,|at|unsafe {
         if prepare_rotation(base,l,class)!=Some(plan) || at==plan.old
-            || deficit.is_some_and(|b|!scheduler_grant_still_ready(base,plan,b)) {return None;}
+            || recovery_binding.get().is_some_and(|b|!scheduler_grant_still_ready(base,plan,b))
+            || recovery_pools.get().is_some_and(|p|sample_rotation_pools(base)!=Some(p)) {return None;}
         let node=node_at(base,at)?;
         let token=read::<u64>(at+0x18)?;
         if token!=u64::MAX && !selected_fence_complete(base,token) {return None;}
@@ -492,6 +518,7 @@ pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original
         if !retire_before_rotation(at) {return None;}
         let lease=pool_lifetime().try_read().ok()?;
         let pool=live_pool(base,&lease,class)?;
+        if recovery_pools.get().is_some_and(|p|rotation_pools(base,&lease)!=Some(p)) {return None;}
         let mut held=ledger().try_lock().ok()?;
         // Retirement dropped its read lease; re-prove every old serial
         // against the now-retained lifetime before claiming a new slot.
@@ -516,9 +543,9 @@ pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original
         // Exact credit check at the native selection position. The
         // original B charge occurs after the ring lock is released.
         if !rotation_credit_ready((&*(plan.credit as *const AtomicU32)).load(Acquire))
-            || deficit.is_some_and(|b|!scheduler_grant_still_ready(base,plan,b)) {return None;}
+            || recovery_binding.get().is_some_and(|b|!scheduler_grant_still_ready(base,plan,b)) {return None;}
         let (res,producer)=match reserve_live_slot_if(pool,base+class.head(),||
-            deficit.is_none_or(|b|scheduler_grant_still_ready(base,plan,b))) {
+            recovery_binding.get().is_none_or(|b|scheduler_grant_still_ready(base,plan,b))) {
             Pop::Reserved(pair)=>pair,
             Pop::Empty=>{empty=true; return None;},
             Pop::LostPublication=>fault("rotation lost committed allocator ownership"),
@@ -532,13 +559,33 @@ pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original
       // No pool lifetime, owner or original ring lock survived an
       // empty attempt. Independently retired prior slots remain real.
       match result {
-          Some(value)=>RotationAttempt::Rotated(value),
-          None if empty=>RotationAttempt::Empty,
-          None=>RotationAttempt::Refused,
+          crate::ring_handout::RotationSelection::Rotated(at,value)=>RotationAttempt::Rotated((at,value)),
+          crate::ring_handout::RotationSelection::NoNode=>RotationAttempt::NoNode,
+          crate::ring_handout::RotationSelection::Refused if empty=>RotationAttempt::Empty,
+          crate::ring_handout::RotationSelection::Refused=>RotationAttempt::Refused,
       }
-    },|| {
-        crate::ring_handout::recover_for_original_lazy(class);
-        pool_head(class)==PoolHead::Available
+    },|shortage| {
+        match shortage {
+            RotationShortage::Pool=>{
+                crate::ring_handout::recover_for_original_lazy(class);
+                pool_head(class)==PoolHead::Available
+            }
+            RotationShortage::Node=>{
+                // A bounded wait is only for this exact nondefault
+                // current worker/context and its real existing grant.
+                let Some((binding,credit))=sample_scheduler_credit(base,plan) else {return false;};
+                if scheduler_credit_state(credit)!=Some(true)
+                    || recovery_binding.get().is_some_and(|old|old!=binding) {return false;}
+                let Some(pools)=sample_rotation_pools(base) else {return false;};
+                recovery_binding.set(Some(binding));
+                recovery_pools.set(Some(pools));
+                crate::ring_handout::recover_for_rotation(class,||scheduler_grant_still_ready(base,plan,binding)
+                    && sample_rotation_pools(base)==Some(pools)
+                    && unsafe {prepare_rotation(base,l,class)}==Some(plan))
+                    && scheduler_grant_still_ready(base,plan,binding)
+                    && unsafe {prepare_rotation(base,l,class)}==Some(plan)
+            }
+        }
     },assisted)?;
     unsafe {
         if at!=bump.node.at || node_at(base,at)!=Some(bump.node) || get(at+0x40)!=plan.ctx {
@@ -1100,7 +1147,7 @@ mod tests {
                 let block=256;
                 let table=Table::test_table(old,2,start,block);
                 let credit=AtomicU32::new(0x42030102);
-                let plan=Rotation {ctx,old,credit:&credit as *const _ as usize,mark_tail:old+0x30};
+                let plan=Rotation {ctx,old,old_node:None,cursor:0,room:0,credit:&credit as *const _ as usize,mark_tail:old+0x30};
                 let node=Node {at:new,generation:9,start:start+block,size:block};
                 let (record,remaining)=pressure_bump_geometry(start,node,node.start+block,block as u32).unwrap();
                 let bump=PressureBump {node,previous:0,record,remaining};
@@ -1149,7 +1196,7 @@ mod tests {
             let ctx=0x20000+class.index()*0x80000;
             let credit=AtomicU32::new(0x0202_0202);
             let spare=AtomicU32::new(3);
-            let plan=Rotation {ctx,old:0x9000,credit:&credit as *const _ as usize,
+            let plan=Rotation {ctx,old:0x9000,old_node:None,cursor:0,room:0,credit:&credit as *const _ as usize,
                 mark_tail:0xa000};
             let binding=scheduler_binding(plan,0x1000,0x2000,ctx,2,plan.credit).unwrap();
             let sample=||Some((binding,credit.load(Acquire)));
@@ -1184,7 +1231,7 @@ mod tests {
 
     #[test]
     fn b186_scheduler_deficit_refuses_default_foreign_phase_and_timeout() {
-        let plan=Rotation {ctx:0x20000,old:0x9000,credit:0x30000,mark_tail:0xa000};
+        let plan=Rotation {ctx:0x20000,old:0x9000,old_node:None,cursor:0,room:0,credit:0x30000,mark_tail:0xa000};
         let binding=scheduler_binding(plan,0x1000,0x2000,plan.ctx,1,plan.credit).unwrap();
         for (default_ctx,default_credit,ctx,worker,credit) in [
             (plan.ctx,0x2000,plan.ctx,1,plan.credit),
@@ -1238,6 +1285,35 @@ mod tests {
     }
 
     #[test]
+    fn b194_rotation_node_shortage_shares_single_assist_and_retries_real_selection() {
+        for class in PoolClass::ALL {
+            let probes=std::cell::Cell::new(0);
+            let grant=std::cell::Cell::new(false);
+            let mut assisted=false;
+            let result=retry_rotation(|| {
+                probes.set(probes.get()+1);
+                if grant.get() {RotationAttempt::Rotated(class)} else {RotationAttempt::NoNode}
+            },|shortage| {
+                assert_eq!(shortage,RotationShortage::Node);
+                assert_eq!(probes.get(),1);
+                grant.set(true);
+                true
+            },&mut assisted);
+            assert_eq!(result,Some(class));
+            assert_eq!(probes.get(),2);
+            assert!(assisted);
+            assert_eq!(retry_rotation::<u32>(||RotationAttempt::Empty,
+                |_|panic!("node assist already spent"),&mut assisted),None);
+        }
+        let mut assisted=false;
+        let mut probes=0;
+        assert_eq!(retry_rotation::<u32>(||{probes+=1;RotationAttempt::NoNode},
+            |shortage| {assert_eq!(shortage,RotationShortage::Node);false},&mut assisted),None);
+        assert_eq!(probes,1);
+        assert!(assisted);
+    }
+
+    #[test]
     fn b186_rotation_retries_only_real_empty_pool_once_after_recovery() {
         for class in PoolClass::ALL {
             let head=AtomicU64::new(1);
@@ -1260,7 +1336,8 @@ mod tests {
                 };
                 in_selection.set(false);
                 result
-            },|| {
+            },|shortage| {
+                assert_eq!(shortage,RotationShortage::Pool);
                 assert!(!in_selection.get());
                 recoveries.set(recoveries.get()+1);
                 assert_eq!(head.load(Acquire),1);
@@ -1275,15 +1352,15 @@ mod tests {
             assert!(assisted);
             assert_eq!(head.load(Acquire),0x200000001);
             assert_eq!(retry_rotation::<u32>(||RotationAttempt::Empty,
-                ||panic!("second assist must not run"),&mut assisted),None);
+                |_|panic!("second assist must not run"),&mut assisted),None);
         }
         let mut assisted=false;
         assert_eq!(retry_rotation::<u32>(||RotationAttempt::Refused,
-            ||panic!("unknown state is not empty"),&mut assisted),None);
+            |_|panic!("unknown state is not empty"),&mut assisted),None);
         assert!(!assisted);
         let mut probes=0;
         assert_eq!(retry_rotation::<u32>(|| {probes+=1;RotationAttempt::Empty},
-            ||false,&mut assisted),None);
+            |_|false,&mut assisted),None);
         assert_eq!(probes,1);
         assert!(assisted);
     }

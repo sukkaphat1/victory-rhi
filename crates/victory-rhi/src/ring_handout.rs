@@ -100,6 +100,16 @@ struct Ring {
     count: usize,
     end: usize,
 }
+
+/// Distinguish actual native node exhaustion from a refused ownership
+/// transaction. Only the former can enter the bounded landing assist.
+pub(super) enum RotationSelection<T> {
+    Rotated(usize,T),
+    NoNode,
+    Refused,
+}
+
+enum NodeAvailability<T> { Ready, Wait(T), Refused }
 impl Ring {
     fn new(head: usize, table: usize, count: usize) -> Option<Self> {
         let end = table.checked_add(count.checked_mul(STRIDE)?)?;
@@ -265,12 +275,40 @@ impl Ring {
     /// The caller's callback must have completed every fallible proof
     /// and its actual slot CAS before returning Some. No unlink occurs
     /// on refusal; after success, no second selection or original replay.
+    #[cfg(test)]
     unsafe fn rotate<T>(&self,ctx:usize,done:impl FnMut(u64)->bool,
         claim:impl FnOnce(usize)->Option<T>) -> Option<(usize,T)> {
-        let at=unsafe { self.rotation_candidate(done) }?;
-        let claimed=claim(at)?;
+        match unsafe {self.rotate_attempt(ctx,done,claim)} {
+            RotationSelection::Rotated(at,value)=>Some((at,value)),
+            _=>None,
+        }
+    }
+
+    unsafe fn rotate_attempt<T>(&self,ctx:usize,done:impl FnMut(u64)->bool,
+        claim:impl FnOnce(usize)->Option<T>)->RotationSelection<T> {
+        let Some(at)= (unsafe {self.rotation_candidate(done)}) else {return RotationSelection::NoNode;};
+        let Some(claimed)=claim(at) else {return RotationSelection::Refused;};
         unsafe { self.unlink(at,ctx); }
-        Some((at,claimed))
+        RotationSelection::Rotated(at,claimed)
+    }
+
+    /// Preserve the exact traversal-index reserve. An early busy node
+    /// cannot make a ring with no eligible third-or-later node selectable.
+    /// No ownership writes occur on this scan.
+    unsafe fn rotation_availability<T>(&self,mut done:impl FnMut(u64)->bool,
+        mut landing:impl FnMut(usize,u64)->Option<T>)->NodeAvailability<T> {
+        if unsafe {self.rotation_candidate(&mut done)}.is_some() {return NodeAvailability::Ready;}
+        let mut at=unsafe {get(self.head+8)};
+        for index in 0..self.count {
+            if at==self.head {break;}
+            let token=unsafe {get(at+0x18)} as u64;
+            if index>=2 && token>>56<=4 {
+                if done(token) {return NodeAvailability::Ready;}
+                if let Some(wait)=landing(at,token) {return NodeAvailability::Wait(wait);}
+            }
+            at=unsafe {get(at+8)};
+        }
+        NodeAvailability::Refused
     }
 }
 
@@ -353,16 +391,49 @@ fn try_pressure_lock(base: usize) -> Option<Locked> {
 /// lock. No pool lease is held while acquiring the lock. The caller
 /// validates and retires the selected chain before committing its
 /// free-slot reservation; unlock before context publication/ResetX.
-pub(super) fn try_rotation<T>(ctx:usize,claim:impl FnOnce(usize)->Option<T>) -> Option<(usize,T)> {
+pub(super) fn try_rotation<T>(ctx:usize,claim:impl FnOnce(usize)->Option<T>) -> RotationSelection<T> {
     let base=BASE.load(Relaxed);
-    if ctx==0 || !super::ring_provenance::pressure_progress_enabled() { return None; }
+    if ctx==0 || !super::ring_provenance::pressure_progress_enabled() { return RotationSelection::Refused; }
     unsafe {
-        let _guard=try_pressure_lock(base)?;
+        let Some(_guard)=try_pressure_lock(base) else {return RotationSelection::Refused;};
         let count=((base+COUNT) as *const u32).read_unaligned() as usize;
-        let ring=Ring::new(base+HEAD,get(base+TABLE),count).filter(|r|r.validate())?;
+        let Some(ring)=Ring::new(base+HEAD,get(base+TABLE),count).filter(|r|r.validate()) else {return RotationSelection::Refused;};
         let done:Done=std::mem::transmute(base+FENCE_DONE);
-        ring.rotate(ctx,|token|done(token)!=0,claim)
+        ring.rotate_attempt(ctx,|token|done(token)!=0,claim)
     }
+}
+
+/// Bounded optional recovery for native node exhaustion, distinct from
+/// allocator pool exhaustion. Reacquire the actual original lock for
+/// each observation; never wait with ring/pool/ledger locks retained.
+pub(super) fn recover_for_rotation(class:super::ring_provenance::PoolClass,
+    mut still_ready:impl FnMut()->bool)->bool {
+    use super::ring_provenance::{self as provenance,PoolHead};
+    if !provenance::bounded_landing_progress_enabled() {return false;}
+    let base=BASE.load(Relaxed);
+    let deadline=std::time::Instant::now()+std::time::Duration::from_millis(2);
+    for attempt in 0..=2 {
+        if !still_ready() {return false;}
+        let availability=unsafe {
+            let Some(_guard)=try_pressure_lock(base) else {return false;};
+            let count=((base+COUNT) as *const u32).read_unaligned() as usize;
+            let Some(ring)=Ring::new(base+HEAD,get(base+TABLE),count).filter(|r|r.validate()) else {return false;};
+            let need_slot=match provenance::pool_head(class) {
+                PoolHead::Available=>false,PoolHead::Empty=>true,PoolHead::Unknown=>return false,
+            };
+            let done:Done=std::mem::transmute(base+FENCE_DONE);
+            ring.rotation_availability(|token|done(token)!=0,|at,token|
+                provenance::rotation_landing_for_node(at,token,class,need_slot))
+        };
+        match availability {
+            NodeAvailability::Ready=>return still_ready(),
+            NodeAvailability::Wait(wait) if attempt<2 && std::time::Instant::now()<deadline=>{
+                if !still_ready() || !wait.wait_until(deadline) {return false;}
+            }
+            _=>return false,
+        }
+    }
+    false
 }
 
 /// Locate a real candidate from the exact range being drained. The
@@ -787,6 +858,45 @@ mod tests {
             .unwrap()
         }
     }
+    #[test]
+    fn b194_rotation_waits_only_for_real_tail_reserve_and_reselects() {
+        let mut f=Fixture::new(&[11,12,13,IN_USE,5u64<<56|14]);
+        let ring=f.ring();
+        let before=f.nodes.clone();
+        let old_head=*f.head;
+        assert!(matches!(unsafe {ring.rotate_attempt(7,|_|false,|_|panic!("no node"))},
+            RotationSelection::<()>::NoNode));
+        let mut sampled=Vec::new();
+        let waiting=unsafe {ring.rotation_availability(|_|false,|at,token| {
+            sampled.push((at,token));
+            Some(token)
+        })};
+        assert!(matches!(waiting,NodeAvailability::Wait(13)));
+        assert_eq!(sampled,[(ring.table+2*STRIDE,13)]);
+        assert_eq!(f.nodes,before);
+        assert_eq!(*f.head,old_head);
+        // Independent completion only changes the actual fence predicate.
+        // The earliest eligible node is now 11, not our waited node 13.
+        assert!(matches!(unsafe {ring.rotation_availability(|t|t==11||t==13,
+            |_,_|panic!("already selectable"))},NodeAvailability::<()>::Ready));
+        assert!(matches!(unsafe {ring.rotate_attempt(7,|t|t==11||t==13,|at| {
+            assert_eq!(at,ring.table);None::<()>
+        })},RotationSelection::Refused));
+        assert_eq!(f.nodes,before);
+        assert!(matches!(unsafe {ring.rotate_attempt(7,|t|t==11||t==13,|at| {
+            assert_eq!(at,ring.table);Some(42)
+        })},RotationSelection::Rotated(at,42) if at==ring.table));
+        assert!(unsafe {ring.validate()});
+        let mut f=Fixture::new(&[11,12,IN_USE,5u64<<56|14]);
+        let ring=f.ring();
+        assert!(matches!(unsafe {ring.rotation_availability(|_|false,
+            |_,_|panic!("no ordinary eligible tail obligation"))},NodeAvailability::<()>::Refused));
+        let mut f=Fixture::new(&[11,12]);
+        let ring=f.ring();
+        assert!(matches!(unsafe {ring.rotation_availability(|_|false,
+            |_,_|panic!("reserve cannot be restored"))},NodeAvailability::<()>::Refused));
+    }
+
     #[test]
     fn b184_rotation_claim_precedes_unlink_and_preserves_first_eligible() {
         let mut f=Fixture::new(&[FRESH,IN_USE,17,23]);

@@ -2822,3 +2822,56 @@ mutable texture occurrences, reserved mappings, sparse recovery, worker
 capture, arbitrary title writes and post-issue ring mutation remain
 outside the demonstrated contract. Original backing relocation and
 strict ring pressure remain incomplete.
+
+### B194: bounded original node-exhaustion rotation recovery
+
+The B186 checked rotation could recover a class allocator count
+sentinel after selecting a native ring node, but a genuinely exhausted
+native selector itself returned the same `None` as a failed ownership
+proof. Therefore it could never retry when all linked blocks were still
+waiting for their packet fences. `try_rotation` now reports distinct
+native selection exhaustion, refusal, and committed rotation outcomes.
+The checked graphics and compute lazy slow path uses its existing
+single assist budget for either a real allocator sentinel or a real
+node shortage, never for a generic refused transaction.
+
+On node shortage, preserve the original traversal-index reserve: the
+first two linked nodes alone cannot supply a selection. Only an actual
+third-or-later ordinary-token node may supply a completion obligation.
+Use the validated original linked-list lock, exact complete serial
+chain, original node generation/reference/owner checks, and live
+graphics/compute pool identities. Every allocator in the chain must be
+already retireable or have an exact independently admitted bounded
+landing receipt; an unknown/held sibling refuses even if another
+allocator could land. If the requested pool is also empty, require a
+still-current unretired serial from that exact class. After allocator
+landing, the existing ordinary fence-table path can capture the actual
+relay-admitted fence producer. Neither a packet number nor a successful
+wait grants node or slot ownership. The shared ordinary fence capture
+also excludes the removed-device sentinel.
+
+Only the exact nondefault TLS recording context and its independently
+published ready scheduler credit can enter this assist. Snapshot both
+pool generations and the current rotation plan, including the old
+node's generation and bump cursor/room. Drop all ring, pool, ledger
+and slot locks before waiting, use at most two receipt waits in one
+two-millisecond budget, and recheck the same worker/context, phase,
+grant, pool identities and plan before each wait/rescan and retry.
+Retry the real original first-eligible selector under its lock, not the
+node whose fence happened to land. All existing chain retirement,
+native slot CAS and credit revalidation rules still apply; a replaced
+pool, invalidated grant, malformed or incomplete chain, failed CAS or
+timeout does not claim any node or fabricate a completion. After a
+precommit refusal the existing original lazy fallback remains available.
+
+CPU fixtures exercise the actual selector and traversal reserve with
+busy linked nodes, ordinary/exceptional tokens, a changed first
+eligible node and refused ownership claim without mutation; the
+complete-chain landing decision refuses missing mixed-class siblings,
+and the one-shot retry shares the pool assist budget. This is bounded
+progress on a proven independently landing case, not a general
+replacement for original scheduler waits. Unlinked/in-use blocks,
+held/unsubmitted work, default-context resolver pressure, unsupported
+fence queues, arbitrary outer-lock dependencies, scheduler parked
+deficit/global grant and backing relocation remain incomplete. No
+pressure admission gate is opened.

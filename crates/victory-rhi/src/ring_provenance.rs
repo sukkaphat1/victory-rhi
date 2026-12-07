@@ -1312,6 +1312,18 @@ unsafe fn retire_slot_transaction(
 mod tests {
     use super::*;
     #[test]
+    fn b194_complete_rotation_chain_requires_every_exact_landing_owner() {
+        // Class-zero and class-two serial owners may share a node. The
+        // ready/landing predicates are the production complete-chain
+        // decision; a missing sibling blocks even a valid first wait.
+        let stamps=[(PoolClass::Graphics,1),(PoolClass::Compute,2),(PoolClass::Graphics,3)];
+        assert_eq!(complete_chain_landing(&stamps,|s|s.1==1,|s|Some(*s)),Some(Some(stamps[1])));
+        assert_eq!(complete_chain_landing(&stamps,|s|s.1==1,|s|
+            (s.1==2).then_some(*s)),None);
+        assert_eq!(complete_chain_landing(&stamps,|_|true,|_|panic!("already retired")),Some(None::<(PoolClass,u32)>));
+        assert_eq!(complete_chain_landing(&stamps,|s|s.1!=1,|_|None::<()>),None);
+    }
+    #[test]
     fn b158_selected_retirement_requires_exact_handoff_fence_and_chain_record() {
         let old = Node { at: 0x1000, generation: u32::MAX, start: 0x2000, size: 0x1000 };
         let live = Node { generation: 0, ..old };
@@ -2150,6 +2162,61 @@ pub(super) unsafe fn landing_for_pool(
     valid.then_some(wait).flatten()
 }
 
+/// A node can only become a new bump block when *all* its recorded
+/// allocator epochs can retire, not just the exhausted class's slot.
+/// Retain one exact wait, but refuse if any sibling has no independently
+/// admitted completion. A successful wait is not a retirement receipt.
+fn complete_chain_landing<T,W>(stamps:&[T],mut ready:impl FnMut(&T)->bool,
+    mut landing:impl FnMut(&T)->Option<W>)->Option<Option<W>> {
+    let mut wait=None;
+    for stamp in stamps {
+        if !ready(stamp) {
+            let next=landing(stamp)?;
+            if wait.is_none() {wait=Some(next);}
+        }
+    }
+    Some(wait)
+}
+
+/// Original linked node, complete serial chain and actual ordinary
+/// fence producer. Never infer completion from a queued packet number.
+/// If the requested allocator pool is empty, require a still-current
+/// serial of that exact class among this node's proven owners as well.
+pub(super) unsafe fn rotation_landing_for_node(at:usize,token:u64,class:PoolClass,need_slot:bool)
+    ->Option<super::ring_handout::PoolLanding> {
+    use super::ring_handout::PoolLanding;
+    let mut wait=None;
+    let valid=unsafe {with_chain(at,|base,lifetime,stamps| {
+        if token>>56>4 || get(at+0x18) as u64!=token || stamps.is_empty() {return false;}
+        if need_slot && !stamps.iter().any(|s|s.pool.class==class && slot_for(base,lifetime,s).is_some_and(|slot|
+            get(slot.at)==s.com && slot.current()==s.link.serial
+            && slot.completed().wrapping_add(1)==s.link.serial
+            && !serial_passed(slot.completed(),s.link.serial))) {return false;}
+        let Some(allocator)=complete_chain_landing(stamps,|s|ready(base,lifetime,s),|s| {
+            let slot=slot_for(base,lifetime,s)?;
+            if get(slot.at)!=s.com || slot.current()!=s.link.serial
+                || slot.completed().wrapping_add(1)!=s.link.serial
+                || serial_passed(slot.completed(),s.link.serial) {return None;}
+            s.epoch.bounded_landing_wait(s.com)
+        }) else {return false;};
+        // An allocator can land independently first. The next scan
+        // still requires the exact native node fence, and vice versa.
+        wait=allocator.map(PoolLanding::Allocator).or_else(||
+            ordinary_fence_landing(base,token).map(PoolLanding::Fence));
+        true
+    })};
+    valid.then_some(wait).flatten()
+}
+
+fn ordinary_fence_landing(base:usize,token:u64)->Option<victory_gpu::FenceLandingWait> {
+    let queue=(token>>56) as usize;
+    if queue>4 {return None;}
+    let record=super::tracker_close::read::<usize>(base.checked_add(0x68929D0+queue*8)?)?;
+    if record==0 {return None;}
+    let fence=super::tracker_close::read::<usize>(record.checked_add(0x10)?)?;
+    victory_gpu::pending_fence_landing(fence,|value|ordinary_fence_passed(token,value))
+}
+
 /// A completed allocator epoch can still be behind the original node's
 /// deferred fence signal. Wait for that exact signal only for a validated
 /// chain containing a still-current, otherwise retireable slot of this
@@ -2177,16 +2244,7 @@ pub(super) unsafe fn fence_landing_for_pool(
             {
                 return false;
             }
-            let Some(record) = super::tracker_close::read::<usize>(base + 0x68929D0 + queue * 8) else {
-                return false;
-            };
-            let Some(fence) = record.checked_add(0x10).filter(|_| record != 0)
-                .and_then(super::tracker_close::read::<usize>) else {
-                return false;
-            };
-            wait = victory_gpu::pending_fence_landing(fence, |value| {
-                (value.wrapping_sub(token) >> 55) & 1 == 0
-            });
+            wait = ordinary_fence_landing(base,token);
             true
         })
     };
