@@ -13,7 +13,7 @@ const CLOSE_SIZE: usize = 0x6050;
 const CLOSE_TABLE: usize = 0x68929d0;
 static DYNAMIC_RINGS_CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct CloseRing {
     pub(super) at: usize,
     pub(super) kind: u8,
@@ -235,26 +235,43 @@ trait PressureQueue: consumer::PendingFifo {
 // previously published graphics packet range with no deferred callback
 // may leave before the recursive resolver. No close, flush helper,
 // packet credit acquisition or native queue callback is executed here.
-fn pressure_drain(host: &mut impl PressureQueue, base: usize, ring: CloseRing) -> bool {
+struct PressureCandidate {
+    args: Submission,
+    next: u32,
+    packets: consumer::PressurePackets,
+}
+
+fn capture_pressure(host: &impl PressureQueue, base: usize, ring: CloseRing) -> Option<PressureCandidate> {
     let first = host.dword(ring.at + 0x5038);
     let next = host.dword(ring.at + 0x503c);
     let serial = host.word(ring.at + 0x30);
     if ring.kind != 0 || ring.at != base + CLOSE || first >= 256 || next >= 256
         || first == next || serial > MASK || host.byte(ring.at + 0x5048) != 1
         || host.dword(ring.at + 0x504c) != 0 {
-        return false;
+        return None;
     }
     let args = Submission::new(ring.queue, 0, ring.at + 0x38, 256, first,
         occupancy(first, next), ring.at + 0x5040, ring.fence, ring.at + 0x28, serial);
     if !args.supported(ring) || ring.queue == 0 || ring.fence == 0 {
-        return false;
+        return None;
     }
     // Restrict the early handoff to ordinary closed command-list
     // packets. Special operations and failed-Close conversion keep
     // their exact original drain boundaries.
-    let Some(keys)=consumer::pressure_packets(host,args) else {return false;};
+    let packets=consumer::pressure_packets(host,args)?;
+    Some(PressureCandidate {args,next,packets})
+}
+
+#[cfg(test)]
+fn pressure_drain(host: &mut impl PressureQueue, base: usize, ring: CloseRing) -> bool {
+    let Some(candidate)=capture_pressure(host,base,ring) else {return false;};
+    pressure_drain_candidate(host,base,ring,&candidate)
+}
+
+fn pressure_drain_candidate(host: &mut impl PressureQueue, base: usize, ring: CloseRing,
+    candidate:&PressureCandidate) -> bool {
     if !host.try_lock() { return false; }
-    let submitted = pressure_drain_locked(host, base, ring, args, next,&keys);
+    let submitted = pressure_drain_locked(host, base, ring, candidate);
     host.unlock();
     // Match the native enqueue's ownership handoff. The record and
     // producer serial are committed before releasing the mutex, then
@@ -285,7 +302,9 @@ fn pressure_queue_tail(head: u32, tail: u32, count: u32) -> Option<u32> {
 }
 
 fn pressure_drain_locked(host: &mut impl PressureQueue, base: usize,
-    ring: CloseRing, args: Submission, next: u32,keys:&consumer::ReturnKeys) -> bool {
+    ring: CloseRing, candidate:&PressureCandidate) -> bool {
+    let args=candidate.args;
+    let next=candidate.next;
     let count = host.dword(base + COUNT);
     let head = host.dword(base + HEAD);
     let Some(tail) = pressure_queue_tail(head, host.dword(base + TAIL), count) else { return false; };
@@ -302,7 +321,21 @@ fn pressure_drain_locked(host: &mut impl PressureQueue, base: usize,
     // consumer also withdraws its admission before popping termination
     // under this mutex. Check the actual FIFO, including wrapped slots.
     let first = next_submit_index(head).expect("validated head");
-    if !consumer::pressure_pending_disjoint(host,base,args,keys,first,count) {return false;}
+    if !consumer::pressure_pending_disjoint(host,base,args,candidate.packets.keys(),first,count) {return false;}
+    // ACTIVE may have been withdrawn by the consumer between the
+    // original writer's snapshot and its FIFO try-lock. Its
+    // absence is not proof that the pre-lock candidate is unchanged.
+    // Check the same range and exact occurrence bindings after the
+    // collision scan, before taking any native credit. No receipt
+    // lock is retained here, and no callback or wait is invoked.
+    if host.close_ring(ring.kind)!=Some(ring)
+        || host.dword(ring.at+0x5038)!=args.first
+        || host.dword(ring.at+0x503c)!=next
+        || host.word(ring.at+0x30)!=args.serial
+        || host.byte(ring.at+0x5048)!=1
+        || host.dword(ring.at+0x504c)!=0
+        || !candidate.packets.current(host,args)
+        || !host.consumer_live() {return false;}
     // A competing producer can take the observed free credit without
     // the mutex. The one-shot CAS is the admission boundary; on a loss
     // no packet/serial or queue metadata has changed.
@@ -457,25 +490,6 @@ impl PressureQueue for Live {
     }
 }
 
-/// The original close writer still owns these packets. A cache-only
-/// handoff must actually contain the exact embedded owner and the
-/// original cache entry naming that packet's list. The full existing
-/// pressure_drain preflight remains mandatory for every packet.
-fn pending_cache_return(host:&impl Memory,at:usize,first:u32,next:u32,serial:u64,owner:usize,
-    mut entry_list:impl FnMut(usize)->Option<usize>)->bool {
-    if first>=256 || next>=256 || first==next || serial>MASK || owner==0 {return false;}
-    for i in 0..occupancy(first,next) {
-        let packet=at+0x38+((first+i)%256) as usize*0x50;
-        if host.word(packet+0x18) as usize!=owner {continue;}
-        let list=host.word(packet+8) as usize;
-        let entry=host.word(packet+0x10) as usize;
-        if host.byte(packet)==0 && host.byte(packet+1)&1==0
-            && host.word(packet+0x20)==serial && list!=0 && entry!=0
-            && entry_list(entry)==Some(list) {return true;}
-    }
-    false
-}
-
 pub(super) fn try_pressure_drain(base: usize, at: usize, pool_empty:bool,
     cache:Option<super::ring_provenance::CachePressureTarget>)
     -> (bool, Option<super::ring_provenance::PressureTarget>,Option<super::ring_provenance::CachePressureTarget>) {
@@ -488,23 +502,15 @@ pub(super) fn try_pressure_drain(base: usize, at: usize, pool_empty:bool,
     }
     let Some(ring) = live_close_ring(base, 0).filter(|r| r.at == at) else { return (false,None,None); };
     let mut host=Live(base);
-    let first=host.dword(at+0x5038);
-    let next=host.dword(at+0x503c);
-    let serial=host.word(at+0x30);
-    let cache=cache.filter(|target|pending_cache_return(&host,at,first,next,serial,target.owner(),read::<usize>));
+    let Some(candidate)=capture_pressure(&host,base,ring) else {return (false,None,None);};
+    let cache=cache.filter(|target|candidate.packets.names_owner(target.owner()));
     if !pool_empty && cache.is_none() {return (false,None,None);}
-    // Capture the actual closed list identities before the consumer
-    // can recycle them. This is the existing exclusive close writer.
-    let target=if pool_empty && first<256 && next<256 && first!=next && serial<=MASK {
-        let mut lists=[0usize;256];
-        let n=occupancy(first,next) as usize;
-        for (i,list) in lists[..n].iter_mut().enumerate() {
-            let packet=at+0x38+((first as usize+i)%256)*0x50;
-            *list=host.word(packet+8) as usize;
-        }
-        super::ring_handout::pressure_target(serial,&lists[..n])
+    // Both optional recovery targets refer to this same captured
+    // candidate. Do not take another packet snapshot before admission.
+    let target=if pool_empty {
+        super::ring_handout::pressure_target(candidate.args.serial,candidate.packets.lists())
     } else { None };
-    let drained=pressure_drain(&mut host,base,ring);
+    let drained=pressure_drain_candidate(&mut host,base,ring,&candidate);
     (drained,if drained {target} else {None},if drained {cache} else {None})
 }
 
@@ -903,15 +909,22 @@ mod tests {
         f.put_word(packet+8,list as u64);
         f.put_word(entry,list as u64);
         f.put_word(owner,0x400000);
-        let lookup=|at|if at==entry {Some(list)} else {None};
-        assert!(!pending_cache_return(&f,CLOSE,254,1,MASK,owner+8,lookup));
-        assert!(!pending_cache_return(&f,CLOSE,254,1,MASK,owner,|_|Some(list+8)));
-        assert!(!pending_cache_return(&f,CLOSE,254,0,MASK,owner,lookup));
-        assert!(!pending_cache_return(&f,CLOSE,254,1,MASK-1,owner,lookup));
+        let candidate=capture_pressure(&f,0,ring).unwrap();
+        assert!(!candidate.packets.names_owner(owner+8));
+        assert!(candidate.packets.names_owner(owner));
+        f.put_word(entry,(list+8) as u64);
+        assert!(capture_pressure(&f,0,ring).is_none());
+        f.put_word(entry,list as u64);
+        f.put_dword(CLOSE+0x503c,0);
+        assert!(!capture_pressure(&f,0,ring).unwrap().packets.names_owner(owner));
+        f.put_dword(CLOSE+0x503c,1);
+        f.put_word(CLOSE+0x30,MASK-1);
+        assert!(capture_pressure(&f,0,ring).is_none());
+        f.put_word(CLOSE+0x30,MASK);
         f.put_byte(packet+1,1);
-        assert!(!pending_cache_return(&f,CLOSE,254,1,MASK,owner,lookup));
+        assert!(capture_pressure(&f,0,ring).is_none());
         f.put_byte(packet+1,0);
-        assert!(pending_cache_return(&f,CLOSE,254,1,MASK,owner,lookup));
+        assert!(capture_pressure(&f,0,ring).unwrap().packets.names_owner(owner));
         // Matching cache identity is not sufficient for the handoff:
         // an unrelated unsafe packet or missing FIFO credit still refuses.
         f.put_byte(CLOSE+0x38+254*0x50+1,1);
@@ -922,7 +935,61 @@ mod tests {
         assert_eq!(f.slots.len(),1);
         assert_eq!(f.slots[0].1.first,254);
         assert_eq!(f.slots[0].1.count,3);
-        assert!(!pending_cache_return(&f,CLOSE,1,1,MASK,owner,lookup));
+        assert!(capture_pressure(&f,0,ring).is_none());
+    }
+
+    #[test]
+    fn b200_pressure_recheck_refuses_stale_occurrences_before_free_credit() {
+        // Model the interval after the producer captured its candidate
+        // and an active callback retired before the FIFO collision scan.
+        // No remaining active keys conflict, but the old snapshot is
+        // not permission to publish a different or rebound occurrence.
+        for hazard in 0..13 {
+            let (mut f,ring)=pressure_fixture();
+            let candidate=capture_pressure(&f,0,ring).unwrap();
+            let first=CLOSE+0x38+254*0x50;
+            let wrapped=CLOSE+0x38;
+            match hazard {
+                0=>f.put_word(0x200000,0xdead000), // same packet, rebound entry
+                1=>f.put_word(0x400000,0x500008), // callback changed
+                2=>{
+                    f.put_word(first+8,0x100800);
+                    f.put_word(first+0x10,0x200800);
+                    f.put_word(0x200800,0x100800); // valid replacement, still refuse
+                }
+                3=>{
+                    // Same sorted key sets, different ordered occurrences.
+                    f.put_word(first+8,0x100200); f.put_word(first+0x10,0x200200);
+                    f.put_word(wrapped+8,0x100000); f.put_word(wrapped+0x10,0x200000);
+                }
+                4=>{
+                    f.put_word(first+0x18,0x300800); f.put_word(0x300800,0x400000);
+                }
+                5=>f.put_word(first+0x20,MASK-1),
+                6=>f.put_byte(first+1,1),
+                7=>f.put_dword(CLOSE+0x5038,255),
+                8=>f.put_dword(CLOSE+0x503c,0),
+                9=>f.put_word(CLOSE+0x30,MASK-1),
+                10=>f.put_byte(CLOSE+0x5048,0),
+                11=>f.put_dword(CLOSE+0x504c,1),
+                _=>f.put_word(CLOSE+0x10,16),
+            }
+            let before=f.bytes.clone();
+            let (free,ready)=(f.free(),f.ready());
+            assert!(!pressure_drain_candidate(&mut f,0,ring,&candidate),"hazard {hazard}");
+            assert_eq!(f.bytes,before);
+            assert_eq!((f.free(),f.ready()),(free,ready));
+            assert_eq!(f.trace,["lock","unlock"]);
+            assert!(f.slots.is_empty() && !f.locked);
+        }
+        let (mut f,ring)=pressure_fixture();
+        let candidate=capture_pressure(&f,0,ring).unwrap();
+        // Consumer's own serial receipt is not writer state: it can
+        // legitimately advance after capture without invalidating it.
+        f.put_word(CLOSE+0x28,MASK-1);
+        assert!(pressure_drain_candidate(&mut f,0,ring,&candidate));
+        assert_eq!(f.trace,["lock","pressure_claim","write","unlock","pressure_signal"]);
+        assert_eq!(f.word(CLOSE+0x28),MASK-1);
     }
     #[test]
     fn b178_pressure_drain_refuses_held_credit_callback_and_packet_hazards() {

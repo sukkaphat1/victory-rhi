@@ -132,7 +132,7 @@ trait Receiver: PendingFifo {
 /// Identity of one still-owned packet occurrence. The stamp is deliberately
 /// not captured: the original retry reads it again after cache callbacks.
 /// A changed list, owner, argument or class serial is not such a retry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Occurrence {
     at: usize,
     kind: u8,
@@ -296,21 +296,55 @@ fn pending_disjoint(host:&impl PendingFifo, base:usize, args:Submission,
 /// or a repeated return argument, then discover it on the submit thread.
 /// The caller still exclusively owns the close-ring writer; this proof
 /// is not a new lifetime or credit acquisition mechanism.
-pub(super) fn pressure_packets(host: &impl PacketOwnership, args: Submission) -> Option<ReturnKeys> {
+pub(super) struct PressurePackets {
+    keys: ReturnKeys,
+    occurrences: [Occurrence; MAX_LISTS],
+}
+
+impl PressurePackets {
+    pub(super) fn keys(&self)->&ReturnKeys { &self.keys }
+    pub(super) fn lists(&self)->&[usize] { &self.keys.lists[..self.keys.len] }
+    pub(super) fn names_owner(&self,owner:usize)->bool {
+        owner!=0 && self.occurrences[..self.keys.len].iter().any(|o|o.owner==owner)
+    }
+
+    /// Compare the ordered occurrences, not merely the unordered sets
+    /// of return addresses. The exclusive close writer still protects
+    /// packet storage. Reject changed raw fields before following any
+    /// entry or owner pointer; also recheck their captured bindings.
+    pub(super) fn current(&self,host:&impl PacketOwnership,args:Submission)->bool {
+        self.keys.len==args.count as usize && self.occurrences[..self.keys.len].iter()
+            .enumerate().all(|(i,o)| {
+                args.packet(i as u32)==Some(o.at)
+                    && ordinary(*o,args)
+                    && host.byte(o.at)==o.kind && host.byte(o.at+1)&1==0
+                    && host.word(o.at+8) as usize==o.list
+                    && host.word(o.at+0x10) as usize==o.argument
+                    && host.word(o.at+0x18) as usize==o.owner
+                    && host.word(o.at+0x20)==o.serial
+                    && host.entry_list(o.argument)==Some(o.list)
+                    && host.cache_return(o.owner)==Some(o.callback)
+            })
+    }
+}
+
+pub(super) fn pressure_packets(host: &impl PacketOwnership, args: Submission) -> Option<PressurePackets> {
     // The pressure caller may own the outer graphics lock. Do not
     // introduce a heap allocation or a second lock into that graph.
     if args.count as usize > MAX_LISTS { return None; }
     let mut keys=ReturnKeys::new();
+    let mut occurrences=[Occurrence::default();MAX_LISTS];
     for i in 0..args.count {
         let at=args.packet(i)?;
         let occurrence=Occurrence::read(host,at)?;
         if !ordinary(occurrence,args) || host.byte(at+1)&1!=0 { return None; }
+        occurrences[i as usize]=occurrence;
         keys.push(occurrence);
     }
     keys.sort();
     if keys.lists[..keys.len].windows(2).any(|w|w[0]==w[1])
         || keys.entries[..keys.len].windows(2).any(|w|w[0]==w[1]) {return None;}
-    Some(keys)
+    Some(PressurePackets {keys,occurrences})
 }
 
 /// Compare the exclusively writer-owned candidate under the FIFO

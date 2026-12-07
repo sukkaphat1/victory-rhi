@@ -810,6 +810,7 @@
                       "tracker_submit::tests::producer_claims_then_publishes_under_lock_and_signals_after_unlock",
                       "tracker_submit::tests::b178_pressure_drain_transfers_wrapped_range_once_with_consumer_race",
                       "tracker_submit::tests::b185_cache_only_handoff_names_exact_wrapped_packet_owner_and_entry",
+                      "tracker_submit::tests::b200_pressure_recheck_refuses_stale_occurrences_before_free_credit",
                       "tracker_submit::tests::b178_pressure_drain_refuses_held_credit_callback_and_packet_hazards",
                       "tracker_submit::tests::b179_idle_or_sleeping_submit_consumer_gets_one_real_credit_after_unlock",
                       "tracker_submit::tests::b179_signal_preflight_requires_exact_operand_and_initialized_thread_epoch",
