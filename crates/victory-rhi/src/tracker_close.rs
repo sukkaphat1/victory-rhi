@@ -826,7 +826,7 @@ extern "win64" fn publish_node(node: usize) {
         unsafe { std::mem::transmute(PUBLISH_NODE.site.original()) };
     execute(
         &PUBLISH_NODE,
-        Table::global(base).and_then(|t| {
+        (!super::tracker_dispatch::original_chain_scope()).then(|| Table::global(base)).flatten().and_then(|t| {
             plan_node(
                 t,
                 base + model::USAGE_STATE,
@@ -843,7 +843,7 @@ extern "win64" fn publish_range(idx: u32, epoch: u32, tex: usize, range: usize, 
         unsafe { std::mem::transmute(PUBLISH_RANGE.site.original()) };
     execute(
         &PUBLISH_RANGE,
-        Table::global(base)
+        (!super::tracker_dispatch::original_chain_scope()).then(|| Table::global(base)).flatten()
             .and_then(|t| plan_range(t, base + model::USAGE_STATE, idx, epoch, tex, range, usage)),
         || orig(idx, epoch, tex, range, usage),
     );

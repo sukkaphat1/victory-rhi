@@ -217,6 +217,53 @@ fn prepare(root: usize, arena: usize, token: u64) -> Option<Section> {
     Some(section)
 }
 
+/// Read-only receipt for the dispatcher that still owns this unmarked
+/// section. Unlike a retirement receipt this never marks or advances it.
+pub(super) struct DispatchSection {
+    section: Section,
+    root: usize,
+    arena: usize,
+}
+
+impl DispatchSection {
+    pub(super) fn read(root: usize) -> Option<Self> {
+        let [arena, token] = read::<[u64; 2]>(root)?;
+        let arena = arena as usize;
+        Some(Self { section: prepare(root, arena, token)?, root, arena })
+    }
+
+    pub(super) fn current(&self) -> bool {
+        let s = &self.section;
+        if !(read::<[u64; 2]>(self.root) == Some([self.arena as u64, s.token])
+            && read::<usize>(self.arena) == Some(s.base)
+            && read::<u32>(self.arena + 8) == Some(s.cap as u32)
+            && read::<u32>(s.base + s.start) == Some(s.length)) {
+            return false;
+        }
+        let state = snapshot(s.cell);
+        let age = state.relative(s.token);
+        let frontier = state.head as u32 as usize;
+        if frontier & 3 != 0 || frontier.checked_add(4).is_none_or(|end| end > s.cap)
+            || age < 0 || ((age == 0) != (state.head == s.token))
+            || (age != 0 && frontier == s.start) { return false; }
+        let preceding = if s.start >= frontier { s.start - frontier }
+            else { s.cap - frontier + s.start };
+        (age as usize).checked_mul(4).is_some_and(|distance| distance <= preceding)
+    }
+
+    // Return circular position, while requiring each allocation itself
+    // to be contiguous and completely inside the sealed section.
+    pub(super) fn occupied(&self, at: usize, len: usize) -> Option<usize> {
+        let s = &self.section;
+        let offset = at.checked_sub(s.base)?;
+        if at & 7 != 0 || offset.checked_add(len)? > s.cap { return None; }
+        let distance = if offset >= s.start { offset - s.start }
+            else { s.cap - s.start + offset };
+        (distance >= 4 && distance.checked_add(len)? <= s.length as usize)
+            .then_some(distance)
+    }
+}
+
 /// The only irreversible operation before the tagged CAS is marking
 /// the uniquely owned section. No native replay after this point.
 /// A test-only closure can arrange real competing CAS operations.

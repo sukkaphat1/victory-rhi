@@ -105,6 +105,30 @@ fn walk(mut node: usize, mut visit: impl FnMut(usize), next: impl Fn(usize) -> u
     }
 }
 
+fn walk_live(base: usize, mut node: usize, phase: super::tracker_dispatch::Phase,
+    mut visit: impl FnMut(usize)) {
+    use super::tracker_dispatch::{resolver_scoped, resolver_step, resolver_after, resolver_end};
+    if !resolver_scoped() {
+        walk(node, visit, next);
+        return;
+    }
+    // The surrounding dispatcher has already performed its admission.
+    // Neither native replay nor skipping a rebound node is valid after
+    // that dispatch may have emitted a fix-up or acquired credit.
+    while node != 0 {
+        if !resolver_step(base, phase, node) { stop_rebound_chain(); }
+        visit(node);
+        if !resolver_after(base, phase, node) { stop_rebound_chain(); }
+        node = read::<usize>(node).unwrap_or_else(|| stop_rebound_chain());
+    }
+    if !resolver_end(phase) { stop_rebound_chain(); }
+}
+
+fn stop_rebound_chain() -> ! {
+    eprintln!("VIctory: TRACK_RESOLVE stopped: admitted chain occurrence changed");
+    std::process::abort()
+}
+
 unsafe fn with_tls_context(slot: *mut usize, context: usize, f: impl FnOnce()) {
     // The original helpers access this same thread-local cell, so an
     // exclusive Rust reference must not remain alive across their calls.
@@ -321,17 +345,26 @@ extern "win64" fn resolve_a(head: usize) {
     let base = BASE.load(Relaxed);
     let stats = &A.stats;
     stats.calls.fetch_add(1, Relaxed);
+    if super::tracker_dispatch::original_chain_scope() {
+        stats.skip(); original(&A, head); return;
+    }
     if head == 0 {
         match read::<u8>(base + FIXUP_PENDING) {
             Some(1) => {},
-            Some(_) => { stats.matches.fetch_add(1, Relaxed); return; },
+            Some(_) => {
+                if !super::tracker_dispatch::resolver_end(super::tracker_dispatch::Phase::Resolve) {
+                    stop_rebound_chain();
+                }
+                stats.matches.fetch_add(1, Relaxed); return;
+            },
             None => { stats.skip(); original(&A, head); return; },
         }
     }
     let Some(context) = read::<usize>(base + DEFAULT_CONTEXT).filter(|&x| x != 0) else {
         stats.skip(); original(&A, head); return;
     };
-    let Some(slot) = tls_slot().filter(|_| supported_chain(head, read::<usize>)) else {
+    let Some(slot) = tls_slot().filter(|_| super::tracker_dispatch::resolver_scoped()
+        || supported_chain(head, read::<usize>)) else {
         stats.skip(); original(&A, head); return;
     };
     if NODE_SUPPORTED.load(Relaxed) && !writable(base + FIXUP_PENDING, 1) {
@@ -341,7 +374,7 @@ extern "win64" fn resolve_a(head: usize) {
     // packets. Retain its original callback and caller-owned ordering.
     unsafe {
         with_tls_context(slot as *mut usize, context, || {
-            walk(head, |node| resolve_node(base, node), next);
+            walk_live(base, head, super::tracker_dispatch::Phase::Resolve, |node| resolve_node(base, node));
             finish_fixup(base, context);
         });
     }
@@ -350,11 +383,15 @@ extern "win64" fn resolve_a(head: usize) {
 
 extern "win64" fn resolve_b(head: usize) {
     B.stats.calls.fetch_add(1, Relaxed);
-    if !supported_chain(head, read::<usize>) {
+    if super::tracker_dispatch::original_chain_scope() {
         B.stats.skip(); original(&B, head); return;
     }
-    let publish = child(BASE.load(Relaxed), PUBLISH_NODE);
-    walk(head, |node| publish(node), next);
+    if !super::tracker_dispatch::resolver_scoped() && !supported_chain(head, read::<usize>) {
+        B.stats.skip(); original(&B, head); return;
+    }
+    let base = BASE.load(Relaxed);
+    let publish = child(base, PUBLISH_NODE);
+    walk_live(base, head, super::tracker_dispatch::Phase::Publish, |node| publish(node));
     B.stats.matches.fetch_add(1, Relaxed);
 }
 

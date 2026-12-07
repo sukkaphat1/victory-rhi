@@ -10,6 +10,11 @@ use super::{
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Relaxed, SeqCst}};
 mod producer;
 mod arena_retire;
+mod resolver_owner;
+use resolver_owner::{Proof, WalkScope};
+pub(super) use resolver_owner::{Phase, after as resolver_after, end as resolver_end,
+    scoped as resolver_scoped, step as resolver_step};
+use std::rc::Rc;
 pub(super) fn install_arena_retire_leaf(base: usize, size: usize) {
     arena_retire::install_leaf(base, size);
 }
@@ -60,7 +65,20 @@ thread_local! {
     static PRESSURE_DRAIN_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PRESSURE_TARGET: std::cell::RefCell<Option<super::ring_provenance::PressureTarget>> = const { std::cell::RefCell::new(None) };
     static PRESSURE_CACHE: std::cell::Cell<Option<super::ring_provenance::CachePressureTarget>> = const { std::cell::Cell::new(None) };
+    static ORIGINAL_CHAIN_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+// If the dispatch receipt was refused, the original dispatcher must
+// also reach its original A/B resolver leaves even when their separate
+// replacement switches are on. Recursive native dispatch inherits it.
+struct OriginalChainScope(bool);
+impl OriginalChainScope {
+    fn enter() -> Self { Self(ORIGINAL_CHAIN_SCOPE.with(|scope| scope.replace(true))) }
+}
+impl Drop for OriginalChainScope {
+    fn drop(&mut self) { ORIGINAL_CHAIN_SCOPE.with(|scope| scope.set(self.0)); }
+}
+pub(super) fn original_chain_scope() -> bool { ORIGINAL_CHAIN_SCOPE.with(|scope| scope.get()) }
 
 struct PressureDrainScope(bool,Option<super::ring_provenance::PressureTarget>,
     Option<Option<super::ring_provenance::CachePressureTarget>>);
@@ -119,14 +137,17 @@ trait Host {
     fn pause(&mut self) { std::hint::spin_loop(); }
     fn flush(&mut self);
     fn resolve(&mut self, head: usize);
-    fn resolve_with_pressure(&mut self, head: usize, _eligible: bool) {
+    fn resolve_with_pressure(&mut self, head: usize, _eligible: bool,
+        _index: usize, _packet: usize) -> Result<(), &'static str> {
         self.resolve(head);
+        Ok(())
     }
-    fn publish(&mut self, head: usize);
+    fn publish(&mut self, head: usize, index: usize);
     fn stamp(&mut self, owner: usize) -> u32;
     fn attach(&mut self, owner: usize, retirement: usize, serial: u64);
     fn invoke(&mut self, callback: usize, arg: usize);
     fn release(&mut self, root: usize);
+    fn verify_packet(&self, _index: usize, _packet: usize, _phase: Phase) -> bool { true }
 }
 
 fn has_credit(value: u64) -> bool {
@@ -173,7 +194,7 @@ fn acquire(host: &mut impl Host) {
     }
 }
 
-fn dispatch(host: &mut impl Host, root: usize) {
+fn dispatch(host: &mut impl Host, root: usize) -> Result<(), &'static str> {
     let base = host.base();
     let depth = host.byte(base + DEPTH);
     host.put_byte(base + DEPTH, depth.wrapping_add(1));
@@ -191,7 +212,11 @@ fn dispatch(host: &mut impl Host, root: usize) {
     }
     let mut packet = host.word(root + 0x58) as usize;
     let mut prior_flags = 0u8;
+    let mut index = 0;
     while packet != 0 {
+        if !host.verify_packet(index, packet, Phase::Packet) {
+            return Err("packet occurrence changed before dispatch");
+        }
         let flags = host.byte(packet + 1);
         let kind = host.byte(packet);
         if prior_flags & 1 != 0 && flags & 1 == 0 {
@@ -200,15 +225,34 @@ fn dispatch(host: &mut impl Host, root: usize) {
         if depth == 0 {
             // May recursively dispatch a fix-up list; it must appear before
             // the packet that needs it. Re-read ring state after this call.
+            if !host.verify_packet(index, packet, Phase::Resolve) {
+                return Err("first-use chain owner changed before resolve");
+            }
             let head = host.word(packet + 0x50) as usize;
-            host.resolve_with_pressure(head, head != 0 && kind == 0 && (prior_flags | flags) & 1 == 0);
+            host.resolve_with_pressure(head, head != 0 && kind == 0 && (prior_flags | flags) & 1 == 0,
+                index, packet)?;
+        }
+        if !host.verify_packet(index, packet, Phase::Packet) {
+            return Err("packet occurrence changed during resolve");
         }
         acquire(host);
+        if !host.verify_packet(index, packet, Phase::Packet) {
+            return Err("packet occurrence changed while acquiring credit");
+        }
         let owner = host.word(packet + 0x60) as usize;
         let stamp = host.stamp(owner);
+        if !host.verify_packet(index, packet, Phase::Packet) {
+            return Err("packet occurrence changed during owner stamp");
+        }
         let retirement = host.word(packet + 0x68) as usize;
         let serial = host.word(base + SERIAL) & SERIAL_MASK;
         host.attach(owner, retirement, serial);
+        if !host.verify_packet(index, packet, Phase::Packet) {
+            return Err("packet occurrence changed during attachment");
+        }
+        if !host.verify_packet(index, packet, Phase::Publish) {
+            return Err("final-state chain owner changed before enqueue");
+        }
         let slot = host.dword(base + WRITE_INDEX);
         let dest = base + RING + 0x38 + slot as usize * PACKET_SIZE;
         host.copy_packet(packet, dest);
@@ -223,8 +267,15 @@ fn dispatch(host: &mut impl Host, root: usize) {
         host.put_byte(base + PENDING, 1);
         // Publication happens only after the slot is visible, preserving
         // final usage ordering for the next packet and nested resolver.
-        host.publish(host.word(packet + 0x58) as usize);
+        if !host.verify_packet(index, packet, Phase::Publish) {
+            return Err("final-state chain owner changed before publication");
+        }
+        host.publish(host.word(packet + 0x58) as usize, index);
+        if !host.verify_packet(index, packet, Phase::Packet) {
+            return Err("packet occurrence changed during publication");
+        }
         packet = host.word(packet + 0x70) as usize;
+        index += 1;
         prior_flags = flags;
     }
     let write = host.dword(base + WRITE_INDEX);
@@ -240,7 +291,7 @@ fn dispatch(host: &mut impl Host, root: usize) {
             host.invoke(callback, arg);
             host.release(root);
             host.put_byte(base + DEPTH, host.byte(base + DEPTH).wrapping_sub(1));
-            return;
+            return Ok(());
         }
         host.put_word(base + CALLBACKS + count as usize * 8, callback as u64);
         host.put_word(base + CALLBACK_ARGS + count as usize * 8, arg as u64);
@@ -249,6 +300,7 @@ fn dispatch(host: &mut impl Host, root: usize) {
     if flush { host.flush(); }
     host.release(root);
     host.put_byte(base + DEPTH, host.byte(base + DEPTH).wrapping_sub(1));
+    Ok(())
 }
 
 // All live access goes through the existing title-owned objects. No Rust
@@ -277,7 +329,7 @@ fn dispatch_class(host: &mut impl Host, ring: usize, root: usize, class:u8) {
     host.release(root);
 }
 
-struct Live(usize,usize,u8);
+struct Live(usize,usize,u8,Option<Rc<Proof>>);
 impl Live {
     fn get<T: Copy>(&self, at: usize) -> T {
         unsafe { (at as *const T).read_unaligned() }
@@ -290,6 +342,9 @@ impl Live {
     }
 }
 impl Host for Live {
+    fn verify_packet(&self, index: usize, packet: usize, phase: Phase) -> bool {
+        self.3.as_ref().is_none_or(|proof| proof.current(self.0, index, packet, phase))
+    }
     fn base(&self) -> usize { self.0 }
     fn byte(&self, at: usize) -> u8 { self.get(at) }
     fn dword(&self, at: usize) -> u32 { self.get(at) }
@@ -318,7 +373,8 @@ impl Host for Live {
         let f: extern "win64" fn(usize) = unsafe { std::mem::transmute(self.0 + 0x2474f80) };
         f(head);
     }
-    fn resolve_with_pressure(&mut self, head: usize, eligible: bool) {
+    fn resolve_with_pressure(&mut self, head: usize, eligible: bool,
+        index: usize, packet: usize) -> Result<(), &'static str> {
         use super::ring_provenance::{self as provenance, PoolClass, PoolHead};
         let (drained,target,cache) = if eligible && provenance::bounded_landing_progress_enabled() {
             let pool=provenance::pool_head(PoolClass::Graphics);
@@ -331,9 +387,15 @@ impl Host for Live {
             } else {(false,None,None)}
         } else { (false,None,None) };
         let _scope = PressureDrainScope::with_target(drained,target,cache);
+        if !self.verify_packet(index, packet, Phase::Resolve) {
+            return Err("first-use chain owner changed during pressure progress");
+        }
+        let _walk = WalkScope::enter(self.3.as_ref(), index, Phase::Resolve);
         self.resolve(head);
+        Ok(())
     }
-    fn publish(&mut self, head: usize) {
+    fn publish(&mut self, head: usize, index: usize) {
+        let _walk = WalkScope::enter(self.3.as_ref(), index, Phase::Publish);
         let f: extern "win64" fn(usize) = unsafe { std::mem::transmute(self.0 + 0x4da9930) };
         f(head);
     }
@@ -372,7 +434,7 @@ fn chain_count(mut node: usize, next: usize, extent: usize) -> Option<usize> {
     Some(count)
 }
 
-fn preflight(base: usize, root: usize) -> Option<()> {
+fn preflight(base: usize, root: usize) -> Option<Option<Proof>> {
     read::<[u8; 0x60]>(root)?;
     let pool: usize = read(root)?;
     if pool == 0 || !writable(base + RING, 0x6050) ||
@@ -388,20 +450,27 @@ fn preflight(base: usize, root: usize) -> Option<()> {
         if !writable(cursor, count) { return None; }
         read::<u64>(base + INDEX_BASE)?;
     }
-    chain_count(read(root + 0x58)?, 0x70, 0x78)?;
-    Some(())
+    let count = chain_count(read(root + 0x58)?, 0x70, 0x78)?;
+    Proof::admit(base, root, count)
 }
 
 extern "win64" fn replace(root: usize) {
     let base = BASE.load(Relaxed);
     DISPATCH.stats.calls.fetch_add(1, Relaxed);
-    if preflight(base, root).is_none() {
+    let proof = if original_chain_scope() { None } else { preflight(base, root) };
+    let Some(proof) = proof else {
         DISPATCH.stats.skip();
         let original: extern "win64" fn(usize) = unsafe { std::mem::transmute(DISPATCH.original()) };
+        let _scope = OriginalChainScope::enter();
         original(root);
         return;
+    };
+    if let Err(reason) = dispatch(&mut Live(base,base+RING,0,proof.map(Rc::new)), root) {
+        // A recursive fix-up or credit acquisition may already have
+        // committed work. Never replay the original dispatcher here.
+        eprintln!("VIctory: TRACK_DISPATCH stopped: {reason}");
+        std::process::abort();
     }
-    dispatch(&mut Live(base,base+RING,0), root);
     DISPATCH.stats.matches.fetch_add(1, Relaxed);
 }
 
@@ -418,7 +487,7 @@ extern "win64" fn replace_class(ring:usize,root:usize){
     let base=BASE.load(Relaxed);
     ALTERNATE.stats.calls.fetch_add(1,Relaxed);
     if let Some(class)=class_preflight(base,ring,root){
-        dispatch_class(&mut Live(base,ring,class),ring,root,class);
+        dispatch_class(&mut Live(base,ring,class,None),ring,root,class);
         ALTERNATE.stats.matches.fetch_add(1,Relaxed);
     } else {
         ALTERNATE.stats.skip();
@@ -505,7 +574,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     #[derive(Default)]
-    struct Fake { data: BTreeMap<usize,u8>, credits: u64, trace: Vec<(&'static str,u64)>, fail_cas: bool, pressure_probe: bool }
+    struct Fake { data: BTreeMap<usize,u8>, credits: u64, trace: Vec<(&'static str,u64)>, fail_cas: bool, pressure_probe: bool, reject_publication: bool }
     impl Host for Fake {
         fn base(&self) -> usize { 0 }
         fn byte(&self, at: usize) -> u8 { *self.data.get(&at).unwrap_or(&0) }
@@ -529,15 +598,20 @@ mod tests {
         fn wait_credit(&mut self, _: &mut u64) -> bool { self.trace.push(("wait",1)); true }
         fn flush(&mut self) { self.trace.push(("flush",0)); }
         fn resolve(&mut self, n: usize) { self.trace.push(("resolve",n as u64)); }
-        fn resolve_with_pressure(&mut self, n: usize, eligible: bool) {
+        fn resolve_with_pressure(&mut self, n: usize, eligible: bool,
+            _index: usize, _packet: usize) -> Result<(), &'static str> {
             if eligible && self.pressure_probe { self.trace.push(("pressure_probe",n as u64)); }
             self.resolve(n);
+            Ok(())
         }
-        fn publish(&mut self, n: usize) { self.trace.push(("publish",n as u64)); assert_eq!(self.byte(PENDING),1); }
+        fn publish(&mut self, n: usize, _index: usize) { self.trace.push(("publish",n as u64)); assert_eq!(self.byte(PENDING),1); }
         fn stamp(&mut self, n: usize) -> u32 { self.trace.push(("stamp",n as u64)); 0x1234 }
         fn attach(&mut self, _: usize, n: usize, serial: u64) { self.trace.push(("attach",n as u64)); self.put_word(0x900,serial); }
         fn invoke(&mut self, n: usize, _: usize) { self.trace.push(("invoke",n as u64)); }
         fn release(&mut self, root: usize) { self.trace.push(("release",self.word(root))); }
+        fn verify_packet(&self, _index: usize, _packet: usize, phase: Phase) -> bool {
+            !(self.reject_publication && matches!(phase, Phase::Publish) && self.byte(PENDING) == 1)
+        }
     }
     #[test]
     fn b178_pressure_probe_only_precedes_outer_unflagged_resolver() {
@@ -546,7 +620,7 @@ mod tests {
             let mut f=Fake{credits:ONE_CREDIT,pressure_probe:true,..Fake::default()};
             f.put_byte(DEPTH,depth);f.put_word(0x1000+0x58,0x2000);
             f.put_byte(0x2000,kind);f.put_byte(0x2001,flags);f.put_word(0x2050,head);
-            dispatch(&mut f,0x1000);
+            dispatch(&mut f,0x1000).unwrap();
             assert_eq!(f.trace.iter().any(|x|x.0=="pressure_probe"),expected);
             if expected { assert_eq!(&f.trace[..3],&[("pressure_probe",7),("resolve",7),("credit",1)]); }
         }
@@ -593,7 +667,7 @@ mod tests {
         f.put_word(b+0x60,23); f.put_word(b+0x68,24);
         f.put_dword(READ_INDEX,255); f.put_dword(WRITE_INDEX,255);
         f.put_word(SERIAL,0xff00_0000_0000_0042);
-        dispatch(&mut f,root);
+        dispatch(&mut f,root).unwrap();
         assert_eq!(f.trace,vec![("resolve",11),("credit",1),("stamp",13),("attach",14),("copy",a as u64),("publish",12),
                                ("flush",0),("resolve",21),("credit",1),("stamp",23),("attach",24),("copy",b as u64),("publish",22),("release",0x99)]);
         assert_eq!(f.dword(WRITE_INDEX),1);
@@ -603,12 +677,28 @@ mod tests {
         assert_eq!(f.byte(DEPTH),0);
     }
     #[test]
+    fn b193_dispatcher_refuses_rebound_final_state_after_enqueue_without_replay_or_release() {
+        let mut f = Fake { credits: 2 * ONE_CREDIT, reject_publication: true, ..Fake::default() };
+        let root = 0x1000;
+        let packet = 0x2000;
+        f.put_word(root + 0x58, packet as u64);
+        f.put_word(packet + 0x50, 11);
+        f.put_word(packet + 0x58, 12);
+        f.put_word(packet + 0x60, 13);
+        f.put_word(packet + 0x68, 14);
+        f.put_word(packet + 0x70, 0x3000);
+        assert_eq!(dispatch(&mut f, root), Err("final-state chain owner changed before publication"));
+        assert_eq!(f.trace, [("resolve", 11), ("credit", 1), ("stamp", 13), ("attach", 14), ("copy", packet as u64)]);
+        assert_eq!(f.dword(WRITE_INDEX), 1);
+        assert_eq!(f.credits, ONE_CREDIT);
+    }
+    #[test]
     fn dispatcher_nested_skip_and_callback_overflow_use_original_helpers() {
         let mut f=Fake {credits:ONE_CREDIT,..Fake::default()};
         f.put_byte(DEPTH,1); f.put_word(0x1000,0x99);
         f.put_word(0x1000+0x58,0x2000); f.put_word(0x1000+0x18,0x88);
         f.put_dword(CALLBACK_COUNT,256);
-        dispatch(&mut f,0x1000);
+        dispatch(&mut f,0x1000).unwrap();
         assert!(!f.trace.iter().any(|x| x.0=="resolve"));
         assert_eq!(&f.trace[f.trace.len()-3..],&[("flush",0),("invoke",0x88),("release",0x99)]);
         assert_eq!(f.byte(DEPTH),1);
@@ -627,7 +717,7 @@ mod tests {
         f.put_word(0x2000+0x28,0x3000); f.put_dword(0x2000+0x50,0x108);
         f.put_dword(0x3000+0x50,0x120); f.put_word(INDEX_BASE,0x100);
         f.put_word(INDEX_CURSOR,0x4000); f.put_dword(WRITE_INDEX,32);
-        dispatch(&mut f,0x1000);
+        dispatch(&mut f,0x1000).unwrap();
         assert_eq!(f.byte(0x4000),1); assert_eq!(f.byte(0x4001),4);
         assert_eq!(f.word(INDEX_CURSOR),0x4002);
         assert_eq!(f.trace,vec![("flush",0),("release",0x99)]);
