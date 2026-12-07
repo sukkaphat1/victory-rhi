@@ -151,6 +151,7 @@ impl ContextBacking {
     }
 
     pub(super) fn block_base(self)->usize {self.published.geometry.block}
+    pub(super) fn epoch(self)->u64 {self.epoch}
 
     pub(super) fn range_matches(self,at:usize,len:usize)->bool {
         self.published.geometry.translate(at,len).is_some()
@@ -378,6 +379,31 @@ pub(super) fn ready(base:usize,l:usize,compute:bool)->bool {
 pub(super) fn indirect_ready(base:usize,resource:usize,offset:u64,bytes:usize)->bool {
     !requested() || current(base).is_some_and(|(_,p)|
         p.geometry.indirect_fits(resource,offset,bytes))
+}
+
+/// A linked or selected node must belong to the same live publication
+/// as its recorded block. The original ring lock/recording owner still
+/// owns node memory; this is not a pin across native waits or Reset.
+pub(super) fn node_backing_epoch(base:usize,at:usize,start:usize,size:usize)->Option<Option<u64>> {
+    if !requested() {return Some(None);}
+    let (epoch,p)=current(base)?;
+    (p.geometry.node_start(at)==Some(start) && p.geometry.size as usize==size)
+        .then_some(Some(epoch))
+}
+
+/// Finite synthetic epoch/slot publication only; no original function,
+/// native Reset, or wait inside the closure.
+pub(super) fn with_node_epoch(base:usize,at:usize,start:usize,size:usize,epoch:Option<u64>,
+    commit:impl FnOnce()->bool)->bool {
+    if !requested() {return epoch.is_none() && commit();}
+    let Some(epoch)=epoch else {return false;};
+    let Ok(life)=LIFE.try_read() else {return false;};
+    let Some(p)=life.published else {return false;};
+    life.active==0 && life.epoch==epoch && p.base==base
+        && p.geometry.node_start(at)==Some(start) && p.geometry.size as usize==size
+        && snapshot(base)==Some(p.geometry)
+        && victory_gpu::registered_ring_section_live(p.section)
+        && commit()
 }
 
 /// The default-disabled path keeps the original consumer contract.

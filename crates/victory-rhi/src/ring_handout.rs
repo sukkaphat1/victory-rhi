@@ -646,6 +646,10 @@ extern "win64" fn replace(ctx: usize) -> usize {
             }
             return original(ctx);
         }
+        if super::ring_backing::context_backing(base,ctx).is_none() {
+            FALLBACK.fetch_add(1,Relaxed);
+            return original(ctx);
+        }
         let lock: Lock = std::mem::transmute(base + TAKE_LOCK);
         let unlock: Lock = std::mem::transmute(base + DROP_LOCK);
         let done: Done = std::mem::transmute(base + FENCE_DONE);
@@ -695,6 +699,7 @@ extern "win64" fn replace(ctx: usize) -> usize {
             } else {
                 ring.handout(ctx, |token| done(token) != 0)
             };
+            if node!=0 {super::ring_provenance::record_selected(ctx,node);}
             drop(guard);
             if node == 0 {
                 NO_NODE.fetch_add(1, Relaxed);

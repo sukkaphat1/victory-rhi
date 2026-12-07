@@ -192,17 +192,22 @@ fn run(p: &Path, l: usize, base_out: usize, room_out: usize) -> usize {
         let serial: Serial = std::mem::transmute(base + SERIAL);
         let orig: Original = std::mem::transmute(p.site.original());
         let before = std::cell::RefCell::new(None);
+        let selected=std::cell::Cell::new(None);
         let result = block(
             l,
             p.offset,
             base_out,
             room_out,
-            |ctx| select(ctx),
+            |ctx| {
+                let (node,receipt)=super::ring_provenance::select_with_receipt(ctx,||select(ctx));
+                selected.set(receipt);
+                node
+            },
             |node, link, a, s| {
                 // With the separately gated selector, every old record
                 // already retired before unlink. Do not reset it again.
                 if !super::ring_provenance::active()
-                    && !super::ring_provenance::retire_selected(l - p.offset, node, link, a, s) {
+                    && !super::ring_provenance::retire_selected(selected.get(),l - p.offset, node, link, a, s) {
                     wait(a, s);
                 }
             },

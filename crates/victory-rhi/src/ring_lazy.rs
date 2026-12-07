@@ -252,7 +252,9 @@ pub(super) fn recover_embedded_cache(l:usize,class:PoolClass) {
 fn reserve_bump_ledger(bump: PressureBump) -> bool {
     let Ok(mut held)=ledger().try_lock() else { return false; };
     let Some(chain)=held.0.get_mut(&bump.node.at) else { return false; };
-    chain.node==bump.node && exact_chain(bump.node,bump.previous,chain)
+    chain.node==bump.node && chain.revision!=0
+        && chain.backing==Some(bump.backing.map(|b|b.epoch()))
+        && exact_chain(bump.node,bump.previous,chain)
         && chain.links.len()<MAX_RECORDS && chain.links.try_reserve(1).is_ok()
 }
 
@@ -538,8 +540,9 @@ pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original
         // against the now-retained lifetime before claiming a new slot.
         if PoolClass::ALL.into_iter().any(|c|live_pool(base,&lease,c).is_none()) {return None;}
         let head=get(at+0x48);
+        let backing=Some(plan.backing.map(|b|b.epoch()));
         if let Some(chain)=held.0.get(&at) {
-            if chain.node!=node || !exact_chain(node,head,chain)
+            if chain.node!=node || chain.revision==0 || chain.backing!=backing || !exact_chain(node,head,chain)
                 || !chain.links.iter().all(|s|slot_for(base,&lease,s).is_some_and(|slot|
                     serial_passed(slot.completed(),s.link.serial) && s.epoch.retired())) {return None;}
         } else {
@@ -549,11 +552,13 @@ pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original
             // Allocate the map entry before the irrevocable slot CAS.
             // This is a verified fresh original generation, not a
             // promise that the new block has been selected.
-            held.empty(node);
+            held.empty(node,backing);
         }
         let next=Node {generation:node.generation.wrapping_add(1),..node};
         let mut links=Vec::new();
         links.try_reserve(1).ok()?;
+        let revision=next_chain_revision();
+        if revision==0 {return None;}
         // Exact credit check at the native selection position. The
         // original B charge occurs after the ring lock is released.
         if !rotation_credit_ready((&*(plan.credit as *const AtomicU32)).load(Acquire))
@@ -567,7 +572,7 @@ pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original
         };
         // Old chain is retired and no other ring user can select this
         // node until unlink. Establish the new generation's empty ledger.
-        *held.0.get_mut(&at).expect("preallocated rotation ledger")=Chain {node:next,links,complete:true};
+        *held.0.get_mut(&at).expect("preallocated rotation ledger")=Chain {node:next,links,complete:true,revision,backing};
         Some((PressureBump {node:next,previous:0,record,remaining,backing:plan.backing},pool,res,lease,producer))
       });
       // No pool lifetime, owner or original ring lock survived an
@@ -718,7 +723,7 @@ unsafe fn finish_current_bump(base: usize,l: usize,original: Original,bump: Pres
         // replay of the already consumed producer; the actual chain
         // check will reject the stale ledger.
         if let Ok(mut held)=ledger().try_lock() {
-            held.publish(bump.node,Some(stamp),false);
+            held.publish(bump.node,Some(stamp),false,Some(bump.backing.map(|b|b.epoch())));
             CAPTURED.fetch_add(1,Relaxed);
         } else { MISSING.fetch_add(1,Relaxed); }
         drop(lease);

@@ -373,7 +373,9 @@ pub(super) fn retained_open_slot(class: PoolClass, l: usize, at: usize, allocato
         || unsafe { slot.current() != captured.serial || slot.completed().wrapping_add(1) != captured.serial }
     { return false; }
     let Ok(ledger) = ledger().try_lock() else { return false; };
+    let backing=node_publication(node);
     ledger.0.get(&at).is_some_and(|chain| chain.node == node && chain.complete
+        && chain.revision!=0 && backing.is_some() && chain.backing==backing
         && chain.links.first().is_some_and(|stamp| stamp.link == link
             && stamp.com == captured.com && stamp.pool == captured.pool
             && stamp.epoch.same_epoch(&captured.epoch)))
@@ -550,6 +552,21 @@ struct Chain {
     node: Node,
     links: Vec<Stamp>, // head first
     complete: bool,
+    revision:u64,
+    // None means that the publisher lacked an admitted backing;
+    // Some(None) is the ordinary, shared-backing-disabled path.
+    backing:Option<Option<u64>>,
+}
+
+fn node_publication(node:Node)->Option<Option<u64>> {
+    super::ring_backing::node_backing_epoch(BASE.load(Relaxed),node.at,node.start,node.size)
+}
+
+// Never recycle a ledger publication identity, even across native
+// initializer clears or a wrapping original node generation.
+fn next_chain_revision()->u64 {
+    static NEXT:AtomicU64=AtomicU64::new(1);
+    NEXT.fetch_update(Relaxed,Relaxed,|n|n.checked_add(1)).unwrap_or(0)
 }
 
 /// The concrete, sole closed recording in an actual pending graphics
@@ -559,6 +576,8 @@ pub(super) struct PressureTarget {
     node: Node,
     stamp: Stamp,
     token: u64,
+    revision:u64,
+    backing:Option<u64>,
 }
 
 impl PressureTarget {
@@ -582,7 +601,9 @@ impl Chain {
 #[derive(Default)]
 struct Ledger(BTreeMap<usize, Chain>);
 impl Ledger {
-    fn publish(&mut self, node: Node, stamp: Option<Stamp>, initial: bool) {
+    fn publish(&mut self, node: Node, stamp: Option<Stamp>, initial: bool,
+        backing:Option<Option<u64>>) {
+        let revision=next_chain_revision();
         if initial {
             self.0.remove(&node.at);
         }
@@ -592,29 +613,36 @@ impl Ledger {
         let chain = self.0.entry(node.at).or_insert_with(|| Chain {
             node,
             links: Vec::new(),
-            complete: initial,
+            complete: initial && backing.is_some(),
+            revision,
+            backing,
         });
-        if chain.node != node {
+        if chain.node != node || chain.backing!=backing {
             *chain = Chain {
                 node,
                 links: Vec::new(),
                 complete: false,
+                revision,
+                backing,
             };
         }
         match stamp {
             Some(stamp) => chain.append(stamp),
             None => chain.complete = false,
         }
+        chain.revision=revision;
     }
 
-    fn empty(&mut self, node: Node) {
+    fn empty(&mut self, node: Node,backing:Option<Option<u64>>) {
         if self.0.contains_key(&node.at) || self.0.len() < MAX_NODES {
             self.0.insert(
                 node.at,
                 Chain {
                     node,
                     links: Vec::new(),
-                    complete: true,
+                    complete: backing.is_some(),
+                    revision:next_chain_revision(),
+                    backing,
                 },
             );
         }
@@ -695,7 +723,10 @@ unsafe fn sample_locked(lifetime: &PoolLifetime, l: usize, allocator: usize) -> 
     })
 }
 
-fn publish(node: Node, stamp: Option<Stamp>, initial: bool) {
+fn publish(node: Node, stamp: Option<Stamp>, initial: bool,backing:Option<Option<u64>>) {
+    // Do not re-label a record observed under an earlier publication.
+    let backing=backing.filter(|_|node_publication(node)==backing);
+    let stamp=stamp.filter(|_|backing.is_some());
     if stamp.is_some() {
         CAPTURED.fetch_add(1, Relaxed);
     } else {
@@ -704,7 +735,7 @@ fn publish(node: Node, stamp: Option<Stamp>, initial: bool) {
     ledger()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .publish(node, stamp, initial);
+        .publish(node, stamp, initial,backing);
 }
 
 /// Called by the actual checked block publisher, before its head becomes
@@ -724,6 +755,7 @@ pub(super) unsafe fn initial(
     let Some(node) = (unsafe { node_at(base, at) }) else {
         return;
     };
+    let backing=node_publication(node);
     let stamp = (|| {
         let Captured {
             com,
@@ -751,7 +783,7 @@ pub(super) unsafe fn initial(
             pool,
         })
     })();
-    publish(node, stamp, true);
+    publish(node, stamp, true,backing);
 }
 
 pub(super) unsafe fn initial_empty(at: usize) {
@@ -759,10 +791,11 @@ pub(super) unsafe fn initial_empty(at: usize) {
         return;
     }
     if let Some(node) = unsafe { node_at(BASE.load(Relaxed), at) } {
+        let backing=node_publication(node);
         ledger()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .empty(node);
+            .empty(node,backing);
     }
 }
 
@@ -789,6 +822,7 @@ unsafe fn lazy_after_locked(l: usize, lifetime: &PoolLifetime, expected: Option<
     let Some(node) = (unsafe { node_at(base, at) }) else {
         return false;
     };
+    let backing=node_publication(node);
     let stamp = (|| {
         let head = unsafe { get(at + 0x48) };
         let link = unsafe { read_link(node, head) }?;
@@ -823,15 +857,15 @@ unsafe fn lazy_after_locked(l: usize, lifetime: &PoolLifetime, expected: Option<
         })
     })();
     if expected.is_none() {
-        let captured = stamp.is_some();
-        publish(node, stamp, false);
+        let captured = stamp.is_some() && backing.is_some() && node_publication(node)==backing;
+        publish(node, stamp, false,backing);
         return captured;
     }
     // Strict producer still owns its logical reservation. Do not block
     // on a ledger potentially used by a caller holding other title locks.
     let Ok(mut ledger) = ledger().try_lock() else { return false; };
-    if stamp.is_none() { return false; }
-    ledger.publish(node, stamp, false);
+    if stamp.is_none() || backing.is_none() || node_publication(node)!=backing { return false; }
+    ledger.publish(node, stamp, false,backing);
     let complete = ledger.0.get(&node.at).is_some_and(|chain| chain.node == node && chain.complete);
     if complete { CAPTURED.fetch_add(1, Relaxed); }
     complete
@@ -1228,14 +1262,24 @@ unsafe fn ready(base: usize, lifetime: &PoolLifetime, stamp: &Stamp) -> bool {
         && (unsafe { slot.completed() }).wrapping_add(1) == stamp.link.serial
         && stamp.epoch.ready_to_retire(stamp.com)
 }
-unsafe fn retire(base: usize, lifetime: &PoolLifetime, stamp: &Stamp) -> bool {
-    unsafe { retire_outcome(base, lifetime, stamp) == Retirement::Done }
+unsafe fn retire(base: usize, lifetime: &PoolLifetime, node:Node, backing:Option<u64>, stamp: &Stamp) -> bool {
+    match unsafe { retire_outcome(base, lifetime, node,backing,stamp) } {
+        Retirement::Done=>true,
+        Retirement::Refused=>false,
+        Retirement::LostPublication=>{
+            // All callers can subsequently enter the original wait,
+            // selection or lazy publisher. After an actual epoch reset
+            // failed to publish its native slot, that is not safe.
+            eprintln!("VIctory: ring retirement lost native publication; refusing original replay");
+            std::process::abort();
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Retirement { Refused, Done, LostPublication }
 
-unsafe fn retire_outcome(base: usize, lifetime: &PoolLifetime, stamp: &Stamp) -> Retirement {
+unsafe fn retire_outcome(base: usize, lifetime: &PoolLifetime, node:Node,backing:Option<u64>,stamp: &Stamp) -> Retirement {
     let Some(slot) = (unsafe { slot_for(base, lifetime, stamp) }) else {
         return Retirement::Refused;
     };
@@ -1250,12 +1294,13 @@ unsafe fn retire_outcome(base: usize, lifetime: &PoolLifetime, stamp: &Stamp) ->
             stamp.link.serial,
             unlock,
             || stamp.epoch.retired(),
-            |publish| (get(slot.at) == stamp.com) && stamp.epoch.try_retire_with(stamp.com, || {
+            |publish| (get(slot.at) == stamp.com) && super::ring_backing::with_node_epoch(
+                base,node.at,node.start,node.size,backing,||stamp.epoch.try_retire_with(stamp.com, || {
                 // Host epoch changed before this callback. A refused
                 // publication is no longer a pre-mutation refusal.
                 attempted = true;
                 publish()
-            }),
+            })),
         )
     };
     if done { Retirement::Done } else if attempted { Retirement::LostPublication } else { Retirement::Refused }
@@ -1312,6 +1357,80 @@ unsafe fn retire_slot_transaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn b197_chain_republication_invalidates_identical_node_and_head_receipt() {
+        let previous=Node {at:0x1000,generation:u32::MAX,start:0x2000,size:0x1000};
+        let current=Node {generation:0,..previous};
+        let mut ledger=Ledger::default();
+        ledger.empty(previous,Some(Some(8)));
+        let revision=ledger.0[&previous.at].revision;
+        let pools=[PoolIdentity {class:PoolClass::Graphics,start:0x4000,count:2,generation:3},
+            PoolIdentity {class:PoolClass::Compute,start:0x5000,count:2,generation:4}];
+        let receipt=SelectedReceipt {ctx:7,previous,current,token:19,head:0x2000,
+            revision,pools,backing:None};
+        assert!(receipt.matches(7,previous,current,19,0x2000,revision,pools));
+        assert!(!receipt.matches(7,previous,current,20,0x2000,revision,pools));
+        assert!(!receipt.matches(7,previous,current,19,0x2018,revision,pools));
+        assert!(!receipt.matches(8,previous,current,19,0x2000,revision,pools));
+        let changed=[PoolIdentity {generation:5,..pools[0]},pools[1]];
+        assert!(!receipt.matches(7,previous,current,19,0x2000,revision,changed));
+        ledger.empty(previous,Some(Some(8)));
+        assert_ne!(ledger.0[&previous.at].revision,revision);
+        assert!(!receipt.matches(7,previous,current,19,0x2000,ledger.0[&previous.at].revision,pools));
+        ledger.publish(previous,None,false,Some(Some(9)));
+        assert_eq!(ledger.0[&previous.at].backing,Some(Some(9)));
+        assert!(!ledger.0[&previous.at].complete);
+        ledger.0.clear();
+        ledger.empty(previous,None);
+        assert!(!ledger.0[&previous.at].complete);
+        ledger.empty(previous,Some(None));
+        assert!(ledger.0[&previous.at].complete);
+        assert_ne!(ledger.0[&previous.at].revision,revision);
+    }
+
+    #[test]
+    fn b197_scoped_selector_receipt_cannot_leak_or_follow_original_fallback() {
+        let previous=Node {at:0x1000,generation:1,start:0x2000,size:0x1000};
+        let current=Node {generation:2,..previous};
+        let receipt=SelectedReceipt {ctx:7,previous,current,token:19,head:0x2000,
+            revision:1,pools:[PoolIdentity {class:PoolClass::Graphics,start:0x4000,count:2,generation:3},
+            PoolIdentity {class:PoolClass::Compute,start:0x5000,count:2,generation:4}],backing:None};
+        let node=current.at;
+        // The normal original selection is still returned if no checked
+        // receipt is captured at its own exact handout boundary.
+        assert_eq!(select_scoped(7,Some(None),||node),(node,None));
+        assert_eq!(select_scoped(7,Some(None),|| {
+            record_selection(7,|b| {assert!(b.is_none());Some(receipt)});
+            node
+        }),(node,Some(receipt)));
+        assert_eq!(select_scoped(7,Some(None),|| {
+            record_selection(7,|_|Some(receipt));
+            record_selection(7,|_|panic!("duplicate selection must refuse"));
+            node
+        }),(node,None));
+        assert_eq!(select_scoped(7,Some(None),|| {
+            record_selection(8,|_|panic!("foreign selection must refuse"));
+            node
+        }),(node,None));
+        assert_eq!(select_scoped(7,None,|| {
+            record_selection(7,|_|panic!("unpublished backing must refuse"));
+            node
+        }),(node,None));
+        assert_eq!(select_scoped(7,Some(None),|| {
+            record_selection(7,|_|Some(receipt));
+            node+0x58
+        }),(node+0x58,None));
+        assert_eq!(select_scoped(7,Some(None),|| {
+            let inner=select_scoped(7,Some(None),|| {
+                record_selection(7,|_|Some(receipt));node
+            });
+            assert_eq!(inner,(node,Some(receipt)));
+            node
+        }),(node,None));
+        record_selection(7,|_|panic!("no enclosing selector"));
+        assert!(SELECTING.with(|s|s.get().is_none()));
+    }
+
     #[test]
     fn b194_complete_rotation_chain_requires_every_exact_landing_owner() {
         // Class-zero and class-two serial owners may share a node. The
@@ -1789,9 +1908,10 @@ mod tests {
 /// the provenance and pool guards are held.
 unsafe fn with_linked_chain(
     at: usize,
-    check: impl FnOnce(usize, &PoolLifetime, Node, usize, Option<&Chain>) -> bool,
+    check: impl FnOnce(usize, &PoolLifetime, Node, usize, Option<u64>, Option<&Chain>) -> bool,
 ) -> bool {
     let base = BASE.load(Relaxed);
+    if POOL_QUARANTINED.load(Acquire) {return false;}
     let Ok(lifetime) = pool_lifetime().try_read() else {
         return false;
     };
@@ -1804,6 +1924,7 @@ unsafe fn with_linked_chain(
     let Some(node) = (unsafe { node_at(base, at) }) else {
         return false;
     };
+    let Some(backing)=node_publication(node) else {return false;};
     if unsafe { get32(at + 0x20) } != 0
         || unsafe { get(at + 0x40) } != 0
         || unsafe { *((base + WAIT_DISABLED) as *const u8) } & 1 != 0
@@ -1815,8 +1936,8 @@ unsafe fn with_linked_chain(
     };
     let head = unsafe { get(at + 0x48) };
     let chain = held.0.get(&at);
-    if chain.is_some_and(|chain| chain.node != node) { return false; }
-    check(base, &lifetime, node, head, chain) && !POOL_QUARANTINED.load(Acquire)
+    if chain.is_some_and(|chain| chain.node != node || chain.revision==0 || chain.backing!=Some(backing)) { return false; }
+    check(base, &lifetime, node, head, backing,chain) && !POOL_QUARANTINED.load(Acquire)
 }
 
 fn exact_chain(node: Node, mut head: usize, chain: &Chain) -> bool {
@@ -1865,13 +1986,13 @@ unsafe fn partial_chain_stamps<'a>(base: usize, lifetime: &PoolLifetime, node: N
 /// empty generation-zero nodes are initialized by checked 0x247AC20.
 unsafe fn with_chain(
     at: usize,
-    check: impl FnOnce(usize, &PoolLifetime, &[Stamp]) -> bool,
+    check: impl FnOnce(usize, &PoolLifetime, Node,Option<u64>,&[Stamp]) -> bool,
 ) -> bool {
-    unsafe { with_linked_chain(at, |base, lifetime, node, head, chain| {
+    unsafe { with_linked_chain(at, |base, lifetime, node, head,backing, chain| {
         let Some(chain) = chain else {
             return node.generation == 0 && head == 0 && get(at + 0x18) == usize::MAX;
         };
-        exact_chain(node, head, chain) && check(base, lifetime, &chain.links)
+        exact_chain(node, head, chain) && check(base, lifetime,node,backing, &chain.links)
     }) }
 }
 
@@ -1881,17 +2002,17 @@ unsafe fn with_chain(
 /// receipt capture and actual retirement use the same proof.
 unsafe fn with_pool_records(
     at: usize,
-    check: impl FnOnce(usize, &PoolLifetime, &mut dyn Iterator<Item = &Stamp>) -> bool,
+    check: impl FnOnce(usize, &PoolLifetime, Node,Option<u64>,u64, &mut dyn Iterator<Item = &Stamp>) -> bool,
 ) -> bool {
-    unsafe { with_linked_chain(at, |base, lifetime, node, head, chain| {
+    unsafe { with_linked_chain(at, |base, lifetime, node, head,backing, chain| {
         let Some(chain) = chain else { return false; };
         if chain.complete {
             if !exact_chain(node, head, chain) { return false; }
-            return check(base, lifetime, &mut chain.links.iter());
+            return check(base, lifetime,node,backing, chain.revision, &mut chain.links.iter());
         }
         let Some(admitted) = partial_chain_stamps(base, lifetime, node, head, chain)
             else { return false; };
-        check(base, lifetime, &mut admitted.into_iter())
+        check(base, lifetime,node,backing, chain.revision, &mut admitted.into_iter())
     }) }
 }
 
@@ -1901,9 +2022,8 @@ unsafe fn with_pool_records(
 pub(super) unsafe fn pressure_target_for_node(at: usize, token: u64, lists: &[usize]) -> Option<PressureTarget> {
     let mut target = None;
     if !PRESSURE_LAZY_CHECKED.load(Acquire) { return None; }
-    let valid = unsafe { with_pool_records(at, |base, lifetime, stamps| {
+    let valid = unsafe { with_pool_records(at, |base, lifetime,node,backing, revision, stamps| {
         if get(at+0x18) as u64 != token || token >> 56 != 0 { return false; }
-        let Some(node) = node_at(base, at) else { return false; };
         for stamp in stamps.filter(|s| s.pool.class == PoolClass::Graphics) {
             let Some(slot) = slot_for(base, lifetime, stamp) else { continue; };
             if get(slot.at) != stamp.com || slot.current() != stamp.link.serial
@@ -1911,7 +2031,7 @@ pub(super) unsafe fn pressure_target_for_node(at: usize, token: u64, lists: &[us
             if lists.iter().any(|&list| list != 0
                 && lists.iter().filter(|&&other| other == list).count() == 1
                 && stamp.epoch.sole_closed_list(stamp.com, list)) {
-                target=Some(PressureTarget { node, stamp: stamp.clone(), token });
+                target=Some(PressureTarget { node, stamp: stamp.clone(), token,revision,backing });
                 break;
             }
         }
@@ -1939,15 +2059,18 @@ unsafe fn claim_pressure_target(target: &PressureTarget,
             || node_at(base,destination.at) != Some(destination)
             || get(destination.at+0x48) != previous { return None; }
         let dest_chain=held.0.get_mut(&destination.at)?;
-        if dest_chain.node != destination || !exact_chain(destination,previous,dest_chain)
+        if dest_chain.node != destination || dest_chain.backing!=Some(target.backing)
+            || !exact_chain(destination,previous,dest_chain)
             || dest_chain.links.len() >= MAX_RECORDS { return None; }
         dest_chain.links.try_reserve(1).ok()?;
         if node_at(base,target.node.at) != Some(target.node)
             || get(target.node.at+0x18) as u64 != target.token
             || get32(target.node.at+0x20) != 0 || get(target.node.at+0x40) != 0
             || *((base+WAIT_DISABLED) as *const u8)&1 != 0 { return None; }
+        if super::ring_backing::node_backing_epoch(base,target.node.at,target.node.start,target.node.size)
+            !=Some(target.backing) || !selected_fence_complete(base,target.token) {return None;}
         let chain=held.0.get(&target.node.at)?;
-        if chain.node != target.node { return None; }
+        if chain.node != target.node || chain.revision!=target.revision || chain.backing!=Some(target.backing) { return None; }
         let head=get(target.node.at+0x48);
         let matches=|s: &&Stamp| s.link == target.stamp.link
             && s.com == target.stamp.com && s.pool == target.stamp.pool
@@ -1974,7 +2097,7 @@ unsafe fn claim_pressure_target(target: &PressureTarget,
 }
 pub(super) unsafe fn eligible(at: usize) -> bool {
     unsafe {
-        with_chain(at, |base, pool, stamps| {
+        with_chain(at, |base, pool, _,_,stamps| {
             stamps.iter().all(|s| ready(base, pool, s))
         })
     }
@@ -1984,9 +2107,10 @@ pub(super) unsafe fn retire_before_unlink(at: usize) -> bool {
     // linked and its bytes untouched; each successful slot retirement
     // is real and the next attempt sees its passed serial.
     let ok = unsafe {
-        with_chain(at, |base, pool, stamps| {
-            stamps.iter().all(|s| ready(base, pool, s))
-                && stamps.iter().all(|s| retire(base, pool, s))
+        with_chain(at, |base, pool,node,backing, stamps| {
+            (stamps.is_empty() || selected_fence_complete(base,get(at+0x18) as u64))
+                && stamps.iter().all(|s| ready(base, pool, s))
+                && stamps.iter().all(|s| retire(base, pool,node,backing,s))
         })
     };
     if !ok {
@@ -2000,16 +2124,10 @@ pub(super) unsafe fn retire_before_unlink(at: usize) -> bool {
 /// failed to publish its native slot: the original would reset/reuse
 /// the already advanced owner. Keep that outcome terminal.
 unsafe fn retire_before_rotation(at:usize)->bool {
-    unsafe { with_chain(at, |base,lifetime,stamps| {
-        stamps.iter().all(|s|ready(base,lifetime,s))
-            && stamps.iter().all(|s|match retire_outcome(base,lifetime,s) {
-                Retirement::Done=>true,
-                Retirement::Refused=>false,
-                Retirement::LostPublication=>{
-                    eprintln!("VIctory: rotation retirement lost native publication; refusing original replay");
-                    std::process::abort();
-                }
-            })
+    unsafe { with_chain(at, |base,lifetime,node,backing,stamps| {
+        (stamps.is_empty() || selected_fence_complete(base,get(at+0x18) as u64))
+            && stamps.iter().all(|s|ready(base,lifetime,s))
+            && stamps.iter().all(|s|retire(base,lifetime,node,backing,s))
     }) }
 }
 
@@ -2019,7 +2137,8 @@ unsafe fn retire_before_rotation(at:usize)->bool {
 /// unrelated sibling does not prevent returning a proven allocator.
 pub(super) unsafe fn retire_for_pool(at: usize, class: PoolClass) -> bool {
     unsafe {
-        with_pool_records(at, |base, lifetime, stamps| {
+        with_pool_records(at, |base, lifetime,node,backing, _, stamps| {
+            if !selected_fence_complete(base,get(at+0x18) as u64) {return false;}
             let Some(pool) = live_pool(base, lifetime, class) else {
                 return false;
             };
@@ -2027,7 +2146,7 @@ pub(super) unsafe fn retire_for_pool(at: usize, class: PoolClass) -> bool {
                 stamps,
                 || pool_head_in(base, pool),
                 |stamp| stamp.pool.class == class && ready(base, lifetime, stamp),
-                |stamp| retire(base, lifetime, stamp),
+                |stamp| retire(base, lifetime,node,backing,stamp),
             )
         })
     }
@@ -2043,6 +2162,113 @@ fn selected_identity(previous: Node, current: Node, owner: usize, ctx: usize,
         && previous.at == current.at && previous.start == current.start
         && previous.size == current.size
         && previous.generation.wrapping_add(1) == current.generation
+}
+
+/// The actual checked selector publishes this receipt while it still
+/// owns the original ring lock, after the exact unlink/generation bump.
+/// No receipt from an unrelated handout or native fallback is accepted.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) struct SelectedReceipt {
+    ctx:usize,
+    previous:Node,
+    current:Node,
+    token:u64,
+    head:usize,
+    revision:u64,
+    pools:[PoolIdentity;2],
+    backing:Option<super::ring_backing::ContextBacking>,
+}
+
+impl SelectedReceipt {
+    fn matches(self,ctx:usize,previous:Node,current:Node,token:u64,head:usize,revision:u64,
+        pools:[PoolIdentity;2])->bool {
+        self.ctx==ctx && self.previous==previous && self.current==current
+            && self.token==token && self.head==head && revision!=0 && self.revision==revision
+            && self.pools==pools
+    }
+}
+
+#[derive(Clone,Copy)]
+struct SelectionFrame {
+    ctx:usize,
+    backing:Option<Option<super::ring_backing::ContextBacking>>,
+    seen:bool,
+    receipt:Option<SelectedReceipt>,
+}
+
+thread_local! {
+    static SELECTING:std::cell::Cell<Option<SelectionFrame>>=const {std::cell::Cell::new(None)};
+}
+
+struct RestoreSelection(Option<SelectionFrame>);
+impl Drop for RestoreSelection {
+    fn drop(&mut self) {let _=SELECTING.try_with(|slot|slot.set(self.0));}
+}
+
+/// Scope the real selector call in both checked block consumers. The
+/// receipt cannot survive this call or attach to another selection.
+pub(super) fn select_with_receipt(ctx:usize,select:impl FnOnce()->usize)
+    ->(usize,Option<SelectedReceipt>) {
+    if !SELECTED_RETIRE_ACTIVE.load(Acquire) {return (select(),None);}
+    select_scoped(ctx,super::ring_backing::context_backing(BASE.load(Relaxed),ctx),select)
+}
+
+fn select_scoped(ctx:usize,backing:Option<Option<super::ring_backing::ContextBacking>>,
+    select:impl FnOnce()->usize)->(usize,Option<SelectedReceipt>) {
+    let frame=SelectionFrame {ctx,backing,seen:false,receipt:None};
+    let Ok(previous)=SELECTING.try_with(|slot|slot.replace(Some(frame))) else {
+        return (select(),None);
+    };
+    let _restore=RestoreSelection(previous);
+    let node=select();
+    let receipt=SELECTING.try_with(|slot|slot.get()).ok().flatten()
+        .and_then(|frame|frame.receipt).filter(|receipt|receipt.current.at==node);
+    (node,receipt)
+}
+
+fn selected_pools(base:usize,lifetime:&PoolLifetime)->Option<[PoolIdentity;2]> {
+    Some([unsafe {live_pool(base,lifetime,PoolClass::Graphics)}?,
+        unsafe {live_pool(base,lifetime,PoolClass::Compute)}?])
+}
+
+/// Called only from the actual replacement selector, before unlock.
+pub(super) unsafe fn record_selected(ctx:usize,at:usize) {
+    record_selection(ctx,|backing| {
+        let base=BASE.load(Relaxed);
+        if super::ring_backing::context_backing(base,ctx)!=Some(backing)
+            || POOL_QUARANTINED.load(Acquire) {return None;}
+        let lifetime=pool_lifetime().try_read().ok()?;
+        let pools=selected_pools(base,&lifetime)?;
+        let held=ledger().try_lock().ok()?;
+        let current=unsafe {node_at(base,at)}?;
+        let chain=held.0.get(&at)?;
+        let token=unsafe {get(at+0x18)} as u64;
+        let head=unsafe {get(at+0x48)};
+        if chain.revision==0 || chain.backing!=Some(backing.map(|b|b.epoch())) || token>>56>4 || head==0
+            || backing.is_some_and(|b|!b.node_matches(at,current.start,current.size))
+            || !selected_identity(chain.node,current,unsafe {get(at+0x40)},ctx,
+                unsafe {get32(at+0x20)},[unsafe {get(at)},unsafe {get(at+8)}],token) {
+            return None;
+        }
+        Some(SelectedReceipt {ctx,previous:chain.node,current,token,head,
+            revision:chain.revision,pools,backing})
+    });
+}
+
+fn record_selection(ctx:usize,
+    capture:impl FnOnce(Option<super::ring_backing::ContextBacking>)->Option<SelectedReceipt>) {
+    let _=SELECTING.try_with(|slot| {
+        let Some(mut frame)=slot.get() else {return;};
+        if frame.seen || frame.ctx!=ctx {
+            frame.seen=true;
+            frame.receipt=None;
+            slot.set(Some(frame));
+            return;
+        }
+        frame.seen=true;
+        frame.receipt=frame.backing.and_then(capture);
+        slot.set(Some(frame));
+    });
 }
 
 fn ordinary_fence_passed(token: u64, cached: u64) -> bool {
@@ -2082,12 +2308,15 @@ fn selected_chain_index(mut head: usize, links: impl Iterator<Item = Link>, reco
 /// an idle epoch. The old serial chain is intact until this call returns.
 /// If the exact nonblocking reset/publication cannot be admitted, the
 /// existing original serial wait remains authoritative.
-pub(super) unsafe fn retire_selected(ctx: usize, at: usize, record: usize,
+pub(super) unsafe fn retire_selected(receipt:Option<SelectedReceipt>,ctx: usize, at: usize, record: usize,
     allocator: usize, serial: u32) -> bool {
     if !SELECTED_RETIRE_ACTIVE.load(Acquire) || POOL_QUARANTINED.load(Acquire) {
         return false;
     }
     let base = BASE.load(Relaxed);
+    let Some(receipt)=receipt else {return false;};
+    if receipt.ctx!=ctx || receipt.current.at!=at
+        || super::ring_backing::context_backing(base,ctx)!=Some(receipt.backing) {return false;}
     if base == 0 || unsafe { *((base + WAIT_DISABLED) as *const u8) } & 1 != 0 {
         return false;
     }
@@ -2096,13 +2325,18 @@ pub(super) unsafe fn retire_selected(ctx: usize, at: usize, record: usize,
     let Some(current) = (unsafe { node_at(base, at) }) else { return false; };
     let Some(chain) = ledger.0.get(&at) else { return false; };
     let token = unsafe { get(at + 0x18) as u64 };
+    let head = unsafe { get(at + 0x48) };
+    let Some(pools)=selected_pools(base,&lifetime) else {return false;};
+    let backing=receipt.backing.map(|b|b.epoch());
+    if chain.backing!=Some(backing) || !receipt.matches(ctx,chain.node,current,token,head,chain.revision,pools) {
+        return false;
+    }
     if !selected_identity(chain.node, current,
         unsafe { get(at + 0x40) }, ctx, unsafe { get32(at + 0x20) },
         [unsafe { get(at) }, unsafe { get(at + 8) }],
         token) || !selected_fence_complete(base, token) {
         return false;
     }
-    let head = unsafe { get(at + 0x48) };
     let stamp = if chain.complete {
         let Some(index) = selected_chain_index(head,
             chain.links.iter().map(|s| s.link), record, allocator, serial,
@@ -2121,7 +2355,7 @@ pub(super) unsafe fn retire_selected(ctx: usize, at: usize, record: usize,
         stamp
     };
     if POOL_QUARANTINED.load(Acquire) { return false; }
-    match unsafe { retire_outcome(base, &lifetime, stamp) } {
+    match unsafe { retire_outcome(base, &lifetime,current,backing,stamp) } {
         Retirement::Done => {
             SELECTED_RETIREMENTS.fetch_add(1, Relaxed);
             true
@@ -2146,7 +2380,7 @@ pub(super) unsafe fn landing_for_pool(
 ) -> Option<victory_gpu::list::AllocatorLandingWait> {
     let mut wait = None;
     let valid = unsafe {
-        with_pool_records(at, |base, lifetime, stamps| {
+        with_pool_records(at, |base, lifetime, _,_,_,stamps| {
             wait = stamps.filter(|s| s.pool.class == class).find_map(|s| {
                 let slot = slot_for(base, lifetime, s)?;
                 if get(slot.at) != s.com || slot.current() != s.link.serial
@@ -2187,7 +2421,7 @@ pub(super) unsafe fn rotation_landing_for_node(at:usize,token:u64,class:PoolClas
     ->Option<super::ring_handout::PoolLanding> {
     use super::ring_handout::PoolLanding;
     let mut wait=None;
-    let valid=unsafe {with_chain(at,|base,lifetime,stamps| {
+    let valid=unsafe {with_chain(at,|base,lifetime,_,_,stamps| {
         if token>>56>4 || get(at+0x18) as u64!=token || stamps.is_empty() {return false;}
         if need_slot && !stamps.iter().any(|s|s.pool.class==class && slot_for(base,lifetime,s).is_some_and(|slot|
             get(slot.at)==s.com && slot.current()==s.link.serial
@@ -2230,7 +2464,7 @@ pub(super) unsafe fn fence_landing_for_pool(
 ) -> Option<victory_gpu::FenceLandingWait> {
     let mut wait = None;
     let valid = unsafe {
-        with_pool_records(at, |base, lifetime, stamps| {
+        with_pool_records(at, |base, lifetime, _,_,_,stamps| {
             let queue = (token >> 56) as usize;
             // The public map establishes queues 0..4. Other queue-table
             // extents and the exceptional 5..10 path are not proved.

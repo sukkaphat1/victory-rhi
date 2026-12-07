@@ -2980,3 +2980,45 @@ required; if the actual original initialization does not follow this
 sequence, the candidate refuses and the original path remains in use.
 This is a checked publication prerequisite, not proof of physical
 relocation, arbitrary standalone reset, or GPU parity.
+
+### B197: exact original handout and recorded node retirement lifetime
+
+The checked graphics and compute block consumers now bracket their
+actual call to the original selector (0x5C280) with a thread-local
+receipt scope. The checked selector supplies the selected node's
+previous/current generation, original fence token, unchanged old serial
+chain head, exact ledger publication revision and both native pool
+generations while still owning the original ring lock, after the actual
+unlink. A missing, duplicate, foreign or mismatched receipt cannot
+authorize replacement of the later original serial wait. Nested
+selection scopes restore their caller's state. No receipt is exported
+from a fallback selector or retained across a later selection.
+
+Each recorded chain now has a unique, nonwrapping publication revision.
+In shared-backing mode it also retains the actual B196 backing epoch at
+record publication. A new chain, even at the same address and wrapping
+node generation, cannot inherit old selected-node or queued pressure
+proof. Unknown backing never becomes a complete chain by observation.
+The checked handout declines the replacement before native selection
+if its context backing is unavailable. Linked-node pressure, direct
+slot transfer, rotation and both selected serial consumers revalidate
+the exact recorded backing, node and allocator lifetimes. Actual
+ordinary fence completion remains required before a recorded slot can
+be retired; exceptional token classes retain the original path.
+
+The synthetic allocator epoch advance and native serial/free-head
+publication run under a finite shared backing read leaf, with the
+original slot lock already held. This excludes the installed
+initializer/shutdown retirement during that commit. The leaf is dropped
+before the original unlock callback; no native call or fence wait is
+performed inside it. Failed pre-commit proof returns to the original
+serial wait or allocator path. A failed native publication after actual
+epoch advance is terminal in all pressure retirement paths, as it
+already was in selected retirement and rotation; it must not become an
+ordinary refusal followed by an original reset of the advanced owner.
+
+This retains the original selection reserve, serial chain, and genuine
+credit/reference transitions. It does not establish the ABI or
+ownership boundary of the standalone reset (0x2473090), guarantee
+quiescence for untracked native writers or raw aliases, replace arbitrary
+all-busy waits, or prove a physical backing relocation. No gate opens.

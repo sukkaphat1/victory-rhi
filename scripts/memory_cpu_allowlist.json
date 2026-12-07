@@ -662,6 +662,8 @@
                       "ring_provenance::tests::pressure44_class_zero_head_uses_real_count_sentinel",
                       "ring_provenance::tests::pressure44_completed_slot_returns_while_other_serial_is_busy",
                       "ring_provenance::tests::b194_complete_rotation_chain_requires_every_exact_landing_owner",
+                      "ring_provenance::tests::b197_chain_republication_invalidates_identical_node_and_head_receipt",
+                      "ring_provenance::tests::b197_scoped_selector_receipt_cannot_leak_or_follow_original_fallback",
                       "ring_provenance::tests::pressure44_unknown_head_never_attempts_reset",
                       "ring_provenance::tests::serial43_invalid_head_never_resets_or_publishes",
                       "ring_provenance::tests::serial40_failed_reset_preserves_serials_and_pool",
