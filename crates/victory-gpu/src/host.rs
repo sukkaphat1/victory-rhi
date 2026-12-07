@@ -2733,6 +2733,7 @@ enum Step {
     /// A copy into title memory (destination, source, bytes): the title's
     /// buffer copies, which later refreshes must see.
     Copy(usize, usize, usize),
+    CommittedCopy(usize, usize, usize),
     /// A copy of title memory into the list's own upload memory, and how
     /// the card could bring the bytes instead.
     Fill(usize, usize, usize, Option<card_steps::FillTo>),
@@ -2988,6 +2989,7 @@ impl Deferred {
                     false
                 }
                 Step::Copy(dst, src, len) => reads(*src, *len) || writes(*dst, *len),
+                Step::CommittedCopy(dst, src, len) => earlier.unknown_cpu_conflicts() || reads(*src, *len) || writes(*dst, *len),
                 Step::Fill(_, src, len, _) => reads(*src, *len),
                 Step::Plane((at, len), _) => reads(*at, *len),
                 Step::Host(_, (from, to)) => reads(*from, to.saturating_sub(*from)),
@@ -4033,7 +4035,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         return Some(WHY_READ);
                     }
                 }
-                Step::Run(_) => return Some(WHY_RUN),
+                Step::Run(_) | Step::CommittedCopy(..) => return Some(WHY_RUN),
                 Step::Placed(p) => match p.waits(written) {
                     place::Waits::No => {}
                     place::Waits::ForReaders => placed.push((p.dst, p.dst + p.len)),
@@ -4143,7 +4145,7 @@ fn joins_asked() -> (usize, usize) {
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
 pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
-    if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
+    if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::CommittedCopy(..) | Step::Run(_)))) {
         return false;
     }
     let ahead: Vec<&HostList> = ahead.collect();
@@ -10096,17 +10098,7 @@ impl HostList {
         self.hudless.swap(0, Ordering::Relaxed)
     }
 
-    /// Runs `work` when the list is submitted, in order with its copies.
-    /// `work` may write title memory (refreshes after it copy again).
-    pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
-        let mut deferred = self.deferred();
-        deferred.copies.push(Step::Run(Box::new(work)));
-        deferred.title_written_range(None);
-        drop(deferred);
-        self.changed_something();
-    }
-
-    /// As [`HostList::defer`], for work that writes only host memory.
+    /// Defer work that writes only host memory.
     pub(crate) fn defer_host(&self, work: impl Fn() + Send + 'static) {
         self.deferred().copies.push(Step::Host(Box::new(work), (0, 0)));
     }
@@ -10679,7 +10671,7 @@ impl HostList {
             match step {
                 Step::Copy(dst, _, len) => crate::texture::invalidate_committed_host_written_range(*dst, *len),
                 Step::Placed(p) => crate::texture::invalidate_committed_host_written_range(p.dst, p.len),
-                Step::Run(_) => crate::texture::invalidate_committed_all_host_written(),
+                Step::Run(_) | Step::CommittedCopy(..) => crate::texture::invalidate_committed_all_host_written(),
                 _ => {}
             }
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
@@ -10764,11 +10756,11 @@ impl HostList {
                     batch.add(shadow, *address, *len);
                     continue;
                 }
-                Step::Run(work) | Step::Host(work, _) => {
+                Step::Run(_) | Step::Host(..) | Step::CommittedCopy(..) => {
                     batch.fill();
                     #[cfg(feature = "diagnostics")]
                     let started = std::time::Instant::now();
-                    if matches!(step, Step::Run(_)) {
+                    if !matches!(step, Step::Host(..)) {
                         batch.title_written();
                         // (It may write anywhere, a heap's records too.)
                         if crate::heap_marks::on() {
@@ -10776,10 +10768,14 @@ impl HostList {
                         }
                     }
                     let _step = crate::timeline::span("a step of ours");
-                    work();
+                    match step {
+                        Step::Run(work) | Step::Host(work, _) => work(),
+                        &Step::CommittedCopy(dst, src, len) => deferred.run_committed_copy(dst, src, len),
+                        _ => unreachable!(),
+                    }
                     // It wrote title memory, where is not known here: the
                     // submission's one asking ends, later refreshes ask anew.
-                    if matches!(step, Step::Run(_)) {
+                    if !matches!(step, Step::Host(..)) {
                         crate::watch::ask_once_end();
                     }
                     #[cfg(feature = "diagnostics")]
@@ -11617,7 +11613,7 @@ impl Batch {
                     }
                     Step::GpuWrite(shadow, ..) => Touch::Write(std::sync::Arc::as_ptr(shadow) as usize),
                     Step::Copy(..) if taken(list, i) => Touch::Nothing,
-                    Step::Copy(..) | Step::Run(_) | Step::Placed(_) => break 'steps,
+                    Step::Copy(..) | Step::CommittedCopy(..) | Step::Run(_) | Step::Placed(_) => break 'steps,
                     _ => Touch::Nothing,
                 });
             }

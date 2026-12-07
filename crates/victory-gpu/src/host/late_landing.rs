@@ -89,7 +89,7 @@ impl Deferred {
             // Some host-only callbacks have dynamic title reads; an empty
             // annotation is not a proof that they read no title memory.
             Step::Host(_, (from, to)) => from >= to || overlaps(*from, to - from),
-            Step::Run(_) => true,
+            Step::Run(_) | Step::CommittedCopy(..) => true,
         })
     }
 
@@ -231,7 +231,7 @@ fn requires_exact_landing(deferred: &Deferred, picked: bool) -> bool {
     deferred.has_cpu_landing() || picked
         || !deferred.before_submit.is_empty() || !deferred.after_submit.is_empty()
         || !deferred.recorded_host_writes.is_empty()
-        || deferred.copies.iter().any(|step| matches!(step, Step::GpuWrite(..) | Step::Run(..) | Step::Host(..)))
+        || deferred.copies.iter().any(|step| matches!(step, Step::GpuWrite(..) | Step::CommittedCopy(..) | Step::Run(..) | Step::Host(..)))
 }
 
 /// A recorded readback buffer captures the bytes at its own GPU copy

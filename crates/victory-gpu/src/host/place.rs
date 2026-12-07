@@ -172,7 +172,7 @@ pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bo
     join_ranges(&mut ranges, []);
     runs.iter().any(|list| {
         list.deferred().copies.iter().any(|step| match step {
-            &Step::Copy(_, src, len) | &Step::Fill(_, src, len, _) => touches(&ranges, src, src + len),
+            &Step::Copy(_, src, len) | &Step::CommittedCopy(_, src, len) | &Step::Fill(_, src, len, _) => touches(&ranges, src, src + len),
             Step::Texture(staging) => {
                 let (at, len) = staging.memory();
                 touches(&ranges, at, at + len)
@@ -959,7 +959,7 @@ impl HostList {
                     Step::Copy(dst, _, len) => Some(Span::new(*dst, *len)),
                     Step::Placed(p) => Some(Span::new(p.dst, p.len)),
                     Step::GpuWrite(_, at, len) => Some(Span::new(*at, *len)),
-                    Step::Run(_) => Some(None),
+                    Step::Run(_) | Step::CommittedCopy(..) => Some(None),
                     _ => None,
                 });
                 let offset = copy.ticket.source_offset(

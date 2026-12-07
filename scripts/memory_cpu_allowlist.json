@@ -404,6 +404,8 @@
                       "tiles::tests::cpu_b182_copy_claim_drop_returns_exact_unissued_capacity",
                       "host::upload_ring::tests::cpu_b180_frozen_direct_fallback_pin_preserves_independent_replay_ranges",
                       "host::upload_ring::cpu_b199_strict_upload_ring_reuse_never_initializes_or_overlaps",
+                      "host::ring_fills::cpu_b200_committed_copy_preserves_whole_range_and_overlap",
+                      "host::ring_fills::cpu_b200_committed_copy_records_and_runs_both_endpoints",
                       "texture::ahead::cpu_sparse_initial_publication_requires_completed_exact_current_source",
                       "texture::ahead::tests::cpu_b78_predictive_array_worker_requires_opt_in_and_supported_shape",
                       "texture::ahead::tests::cpu_b196_ahead_dequeue_observes_live_promotion_and_keeps_priority_batches_separate",

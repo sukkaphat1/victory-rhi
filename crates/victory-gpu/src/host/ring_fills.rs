@@ -1,7 +1,43 @@
 //! Exact deferred section and original ring source ownership.
-use super::{Deferred, Step, fail};
+use super::{Deferred, HostList, Step, fail};
+
+impl HostList {
+    pub(crate) fn defer_committed_copy(&self,dst:usize,src:usize,len:usize) {
+        if len==0 {return;}
+        let mut deferred=self.deferred();
+        deferred.record_committed_copy(dst,src,len);
+        drop(deferred);
+        self.changed_something();
+    }
+}
 
 impl Deferred {
+    /// The CopyMemoryToMemoryX CPU fallback is a whole committed-range
+    /// memmove, not the ordinary partial-memory copy. Record both actual
+    /// endpoints without allowing the card-step planner to take it.
+    fn record_committed_copy(&mut self,dst:usize,src:usize,len:usize) {
+        if dst==0 || src==0 || dst.checked_add(len).is_none() || src.checked_add(len).is_none() {
+            fail(format_args!("invalid committed copy {src:#x}->{dst:#x}+{len:#x}"));
+        }
+        self.hold_ring_copy(dst,src,len);
+        self.hold_native_range(dst,len);
+        self.hold_native_range(src,len);
+        self.copies.push(Step::CommittedCopy(dst,src,len));
+        self.title_written_range(Some((dst,len)));
+    }
+
+    pub(super) fn run_committed_copy(&self,dst:usize,src:usize,len:usize) {
+        committed_copy_if(dst,src,len,|at,n|crate::texture::committed(at as *const u8,n),
+            || {
+                if !self.copy_ring_ranges(dst,src,len) {
+                    // Preserve the preexisting legacy committed-memory
+                    // path, including overlap. Tracked endpoints never
+                    // fall through to this raw pointer operation.
+                    unsafe {std::ptr::copy(src as *const u8,dst as *mut u8,len);}
+                }
+            });
+    }
+
     pub(super) fn section_access(&self) -> bool {
         !self.ring_fills.is_empty() || crate::port::ordering_used() && self.copies.iter().any(|step| match step {
             Step::Refresh(shadow, ..) | Step::GpuWrite(shadow, ..) => shadow.ordered_section(),
@@ -38,7 +74,7 @@ impl Deferred {
         let mut later_write=false;
         for step in self.copies.iter().rev() {
             match step {
-                Step::Copy(..)|Step::Placed(_)|Step::Run(_)=>later_write=true,
+                Step::Copy(..)|Step::CommittedCopy(..)|Step::Placed(_)|Step::Run(_)=>later_write=true,
                 Step::Texture(staging) if later_write && staging.late_source_capture()
                     && self.ring_fills.contains_key(&staging.memory())=>return false,
                 _=>{},
@@ -146,6 +182,56 @@ impl Deferred {
         self.ring_fills.get(&(at,len)).is_some_and(|range|range.conflicts(spans))
     }
 
+}
+
+fn committed_copy_if(dst:usize,src:usize,len:usize,mut committed:impl FnMut(usize,usize)->bool,copy:impl FnOnce()) {
+    if len!=0 && committed(src,len) && committed(dst,len) {copy();}
+}
+
+#[cfg(test)]
+#[test]
+fn cpu_b200_committed_copy_preserves_whole_range_and_overlap() {
+    let mut bytes=[1u8,2,3,4,5,6];
+    let src=bytes.as_mut_ptr() as usize;
+    let dst=src+1;
+    let mut checks=Vec::new();
+    committed_copy_if(dst,src,4,|at,n|{checks.push((at,n));at==src},||panic!("incomplete destination"));
+    assert_eq!(checks,[(src,4),(dst,4)]);
+    assert_eq!(bytes,[1,2,3,4,5,6]);
+    committed_copy_if(dst,src,4,|_,_|false,||panic!("incomplete source"));
+    committed_copy_if(dst,src,0,|_,_|panic!("empty copy"),||panic!("empty copy"));
+    committed_copy_if(dst,src,4,|_,_|true,||unsafe{std::ptr::copy(src as *const u8,dst as *mut u8,4)});
+    assert_eq!(bytes,[1,1,2,3,4,6]);
+}
+
+#[test]
+fn cpu_b200_committed_copy_records_and_runs_both_endpoints() {
+    const CHILD:&str="VICTORY_TEST_B200_COMMITTED_COPY_CHILD";
+    let Some(mode)=std::env::var_os(CHILD) else {
+        for mode in ["0","1"] {
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","host::ring_fills::cpu_b200_committed_copy_records_and_runs_both_endpoints","--nocapture"])
+                .env(CHILD,mode).env("VICTORY_PORT_CONSTANTS","1")
+                .env("VICTORY_PORT_SECTION_ORDER","1").env("VICTORY_RING_SHARED_BACKING",mode)
+                .output().unwrap();
+            assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+        }
+        return;
+    };
+    let mut bytes=[1u8,2,3,4,5,6];
+    let src=bytes.as_mut_ptr() as usize;
+    let dst=src+1;
+    let mut deferred=Deferred::default();
+    deferred.record_committed_copy(dst,src,4);
+    assert_eq!(deferred.ring_fills.len(),if mode=="1" {2} else {0});
+    assert!(!deferred.synchronous_replayable());
+    assert!(matches!(deferred.copies.as_slice(),[Step::CommittedCopy(d,s,4)] if (*d,*s)==(dst,src)));
+    bytes[0]=7;
+    let &Step::CommittedCopy(d,s,n)=&deferred.copies[0] else {unreachable!()};
+    deferred.run_committed_copy(d,s,n);
+    assert_eq!(bytes,[7,7,2,3,4,6]);
+    assert_eq!(std::mem::take(&mut deferred).ring_fills.len(),if mode=="1" {2} else {0});
+    assert!(deferred.ring_fills.is_empty());
 }
 
 /// Execute a host-only transform of a recorded title range. The legacy
