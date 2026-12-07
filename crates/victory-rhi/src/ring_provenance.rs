@@ -578,11 +578,14 @@ pub(super) struct PressureTarget {
     token: u64,
     revision:u64,
     backing:Option<u64>,
+    active_fence:Option<usize>,
 }
 
 impl PressureTarget {
     pub(super) fn node(&self) -> usize { self.node.at }
     pub(super) fn token(&self) -> u64 { self.token }
+    pub(super) fn class(&self) -> PoolClass { self.stamp.pool.class }
+    pub(super) fn active_fence(&self) -> Option<usize> { self.active_fence }
 }
 impl Chain {
     fn append(&mut self, stamp: Stamp) {
@@ -2020,24 +2023,79 @@ unsafe fn with_pool_records(
 /// pending range leaves the close ring. A node token alone cannot name
 /// the list whose actual execution will retire this allocator.
 pub(super) unsafe fn pressure_target_for_node(at: usize, token: u64, lists: &[usize]) -> Option<PressureTarget> {
+    if token>>56!=0 {return None;}
+    unsafe {pressure_target_for_class(at,token,lists,PoolClass::Graphics,None)}
+}
+
+/// Capture an exact sole closed recording while the actual packet
+/// occurrence is still protected by its native range credits.
+/// Queue class and allocator class are distinct: the stamp proves
+/// the latter, not the token's high byte.
+pub(super) unsafe fn pressure_target_for_class(at:usize,token:u64,lists:&[usize],class:PoolClass,
+    active_fence:Option<usize>)
+    ->Option<PressureTarget> {
     let mut target = None;
     if !PRESSURE_LAZY_CHECKED.load(Acquire) { return None; }
     let valid = unsafe { with_pool_records(at, |base, lifetime,node,backing, revision, stamps| {
-        if get(at+0x18) as u64 != token || token >> 56 != 0 { return false; }
-        for stamp in stamps.filter(|s| s.pool.class == PoolClass::Graphics) {
+        if get(at+0x18) as u64 != token || token >> 56 > 4 { return false; }
+        if active_fence.is_some_and(|expected|
+            ordinary_fence_state(base,token).is_none_or(|(fence,cached)|fence!=expected || cached==u64::MAX)) {return false;}
+        for stamp in stamps.filter(|s| s.pool.class == class) {
             let Some(slot) = slot_for(base, lifetime, stamp) else { continue; };
             if get(slot.at) != stamp.com || slot.current() != stamp.link.serial
                 || slot.completed().wrapping_add(1) != stamp.link.serial { continue; }
             if lists.iter().any(|&list| list != 0
                 && lists.iter().filter(|&&other| other == list).count() == 1
                 && stamp.epoch.sole_closed_list(stamp.com, list)) {
-                target=Some(PressureTarget { node, stamp: stamp.clone(), token,revision,backing });
+                target=Some(PressureTarget { node, stamp: stamp.clone(), token,revision,backing,active_fence });
                 break;
             }
         }
         true
     }) };
     valid.then_some(target).flatten()
+}
+
+/// Exact active-popped target observation. A captured sole closed
+/// list is not a landing producer. Pending means only a bounded
+/// resnapshot may be useful; Wait requires existing independent host
+/// evidence. Revalidate every native lifetime field and the recorded
+/// host epoch, never follow a recycled packet/list address.
+pub(super) unsafe fn active_target_progress(target:&PressureTarget)
+    ->super::ring_handout::ActiveProgress<super::ring_handout::PoolLanding> {
+    use super::ring_handout::{ActiveProgress,PoolLanding};
+    let mut progress=ActiveProgress::Refused;
+    let valid=unsafe {with_pool_records(target.node.at,|base,lifetime,node,backing,revision,stamps| {
+        if node!=target.node || backing!=target.backing || revision!=target.revision
+            || get(node.at+0x18) as u64!=target.token {return false;}
+        let Some((fence,cached))=ordinary_fence_state(base,target.token) else {return false;};
+        if target.active_fence!=Some(fence) || cached==u64::MAX {return false;}
+        let passed=ordinary_fence_passed(target.token,cached);
+        let landing=||victory_gpu::pending_fence_landing(fence,
+            |value|ordinary_fence_passed(target.token,value));
+        let Some(stamp)=stamps.filter(|s|s.link==target.stamp.link
+            && s.pool==target.stamp.pool && s.com==target.stamp.com
+            && s.epoch.same_epoch(&target.stamp.epoch)).next() else {return false;};
+        let Some(slot)=slot_for(base,lifetime,stamp) else {return false;};
+        if get(slot.at)!=stamp.com || slot.current()!=stamp.link.serial
+            || slot.completed().wrapping_add(1)!=stamp.link.serial
+            || serial_passed(slot.completed(),stamp.link.serial) || stamp.epoch.retired() {return false;}
+        progress=if ready(base,lifetime,stamp) {
+            if passed {ActiveProgress::Ready}
+            else if let Some(fence)=landing() {
+                ActiveProgress::Wait(PoolLanding::Fence(fence))
+            } else {ActiveProgress::Pending}
+        } else if let Some(wait)=stamp.epoch.bounded_landing_wait(stamp.com) {
+            // Do not turn a pre-execute receipt into a wait for the
+            // submit thread's signal. Require its own admitted fence
+            // too (or an already passed native token).
+            if passed || landing().is_some() {
+                ActiveProgress::Wait(PoolLanding::Allocator(wait))
+            } else {ActiveProgress::Pending}
+        } else {ActiveProgress::Pending};
+        true
+    })};
+    if valid {progress} else {ActiveProgress::Refused}
 }
 
 /// Revalidate the target's generation, node, original serial and exact
@@ -2278,15 +2336,18 @@ fn ordinary_fence_passed(token: u64, cached: u64) -> bool {
 /// The original selector has polled the fence already. Refuse the
 /// exceptional/missing queue path, removed-device sentinel, or cached
 /// token that does not actually cover this ordinary queue serial.
-fn selected_fence_complete(base: usize, token: u64) -> bool {
+fn ordinary_fence_state(base:usize,token:u64)->Option<(usize,u64)> {
     use super::tracker_close::read;
     let queue = (token >> 56) as usize;
-    if queue > 4 { return false; }
-    let Some(record) = base.checked_add(0x68929D0 + queue * 8).and_then(read::<usize>)
-        .filter(|&r| r != 0) else { return false; };
-    let Some(fence) = record.checked_add(0x10).and_then(read::<usize>) else { return false; };
-    fence != 0 && record.checked_add(0x18).and_then(read::<u64>)
-        .is_some_and(|cached| ordinary_fence_passed(token, cached))
+    if queue>4 {return None;}
+    let record=base.checked_add(0x68929D0+queue*8).and_then(read::<usize>).filter(|&r|r!=0)?;
+    let fence=record.checked_add(0x10).and_then(read::<usize>).filter(|&f|f!=0)?;
+    let cached=record.checked_add(0x18).and_then(read::<u64>)?;
+    Some((fence,cached))
+}
+
+fn selected_fence_complete(base: usize, token: u64) -> bool {
+    ordinary_fence_state(base,token).is_some_and(|(_,cached)|ordinary_fence_passed(token,cached))
 }
 
 fn selected_chain_index(mut head: usize, links: impl Iterator<Item = Link>, record: usize,

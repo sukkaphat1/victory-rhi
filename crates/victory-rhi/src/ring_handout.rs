@@ -110,6 +110,7 @@ pub(super) enum RotationSelection<T> {
 }
 
 pub(super) enum NodeAvailability<T> { Ready, Wait(T), Refused }
+pub(super) enum ActiveProgress<T> { Ready, Wait(T), Pending, Refused }
 impl Ring {
     fn new(head: usize, table: usize, count: usize) -> Option<Self> {
         let end = table.checked_add(count.checked_mul(STRIDE)?)?;
@@ -597,6 +598,66 @@ pub(super) fn pressure_target(serial: u64, lists: &[usize]) -> Option<super::rin
     }
 }
 
+/// Called by the single submit consumer before dequeue, with the FIFO
+/// unlocked and the actual admitted packet range still protected.
+/// Do not acquire the original ring lock from the FIFO lock graph.
+pub(super) fn active_pressure_targets(base:usize,token:u64,fence:usize,lists:&[usize])
+    ->[Option<super::ring_provenance::PressureTarget>;2] {
+    use super::ring_provenance::{self as provenance,PoolClass,PoolHead};
+    let mut targets=[None,None];
+    if !provenance::bounded_landing_progress_enabled() || !installed()
+        || BASE.load(Relaxed)!=base || token>>56>4 || fence==0 {return targets;}
+    // Do not walk the shared ring on every ordinary submission.
+    // Only classes genuinely exhausted at the protected capture point
+    // need this optional correlation. Later exhaustion can still use
+    // the established independent landing path.
+    let needed=PoolClass::ALL.map(|class|provenance::pool_head(class)==PoolHead::Empty);
+    if !needed.iter().any(|&empty|empty) {return targets;}
+    unsafe {
+        let Some(_guard)=try_pressure_lock(base) else {return targets;};
+        let count=((base+COUNT) as *const u32).read_unaligned() as usize;
+        let Some(ring)=Ring::new(base+HEAD,get(base+TABLE),count).filter(|r|r.validate()) else {return targets;};
+        let mut at=get(ring.head+8);
+        for _ in 0..ring.count {
+            if at==ring.head {break;}
+            if get(at+0x18) as u64==token {
+                for (i,class) in PoolClass::ALL.into_iter().enumerate() {
+                    if needed[i] && targets[i].is_none()
+                        && provenance::pool_head(class)==PoolHead::Empty {
+                        targets[i]=provenance::pressure_target_for_class(at,token,lists,class,Some(fence));
+                    }
+                }
+            }
+            if targets.iter().enumerate().all(|(i,target)|!needed[i] || target.is_some()) {break;}
+            at=get(at+8);
+        }
+    }
+    targets
+}
+
+fn observe_active_target(target:&super::ring_provenance::PressureTarget,class:super::ring_provenance::PoolClass)
+    ->ActiveProgress<PoolLanding> {
+    use super::ring_provenance as provenance;
+    let base=BASE.load(Relaxed);
+    if target.class()!=class || !provenance::bounded_landing_progress_enabled() {return ActiveProgress::Refused;}
+    unsafe {
+        let Some(_guard)=try_pressure_lock(base) else {return ActiveProgress::Refused;};
+        let count=((base+COUNT) as *const u32).read_unaligned() as usize;
+        let Some(ring)=Ring::new(base+HEAD,get(base+TABLE),count).filter(|r|r.validate()) else {return ActiveProgress::Refused;};
+        let mut at=get(ring.head+8);
+        for _ in 0..ring.count {
+            if at==ring.head {break;}
+            if at==target.node() && get(at+0x18) as u64==target.token() {
+                let done:Done=std::mem::transmute(base+FENCE_DONE);
+                done(target.token());
+                return provenance::active_target_progress(target);
+            }
+            at=get(at+8);
+        }
+    }
+    ActiveProgress::Refused
+}
+
 /// Wait-free admission attempt: the actual native node token must
 /// pass, and the target must still be a member of the original list.
 /// Never keep the shared ring lock across the subsequent lazy tail.
@@ -748,37 +809,74 @@ pub(super) fn recover_for_original_lazy_while(class: super::ring_provenance::Poo
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2);
     let retry_queued = super::tracker_dispatch::pressure_drain_in_scope(class);
-    // At most two exact receipt waits, e.g. allocator then fence.
-    // Both are re-snapshotted under the original lock. Waiting occurs
-    // only after the guard and all pool/ledger guards have been dropped.
-    let mut waits = 0;
-    for _ in 0..if retry_queued { 8 } else { 2 } {
-        if !still_ready() || std::time::Instant::now() >= deadline || provenance::pool_head(class) != PoolHead::Empty {
-            break;
-        }
-        let Some(wait) = find_pool_landing(class, true) else {
-            // A successful early drain transferred an actual range, but
-            // the consumer may not yet have published a landing receipt.
-            // A bounded resnapshot is not proof of a reusable slot.
-            if !retry_queued || !still_ready() { break; }
-            std::thread::yield_now();
-            if !still_ready() { return; }
-            if replenish_for_lazy(class) { return; }
-            continue;
-        };
-        if waits == 2 || !still_ready() { break; }
-        waits += 1;
-        if !wait.wait_until(deadline) || !still_ready() {
-            break;
-        }
-        if replenish_for_lazy(class) {
-            return;
-        }
-    }
+    // Only a genuinely popped range with an exact pre-dequeue
+    // correlation permits the extra observations without a new drain.
+    // The snapshot releases FIFO/ACTIVE before any ring acquisition.
+    recover_pool_progress(deadline,retry_queued,&mut still_ready,
+        ||provenance::pool_head(class)==PoolHead::Empty,
+        ||find_pool_landing(class,true),
+        ||super::tracker_submit::active_pressure_target(BASE.load(Relaxed),class),
+        |target|observe_active_target(target,class),
+        ||replenish_for_lazy(class),
+        |wait,deadline|wait.wait_until(deadline));
     // A completion racing the deadline still deserves a final exact
     // nonblocking scan. Availability never substitutes for the pop.
     if still_ready() && provenance::pool_head(class) == PoolHead::Empty {
         let _ = replenish_for_lazy(class);
+    }
+}
+
+/// Preserve the prior independently landing scan first. Only on its
+/// absence can an exact active-popped target open additional bounded
+/// observations. Once captured, never substitute another occurrence.
+/// No new waits on consumer execution or a receipt lock; only existing
+/// independent tickets may consume the shared two-wait budget.
+fn recover_pool_progress<T,W>(deadline:std::time::Instant,retry_queued:bool,
+    mut still_ready:impl FnMut()->bool,mut empty:impl FnMut()->bool,
+    mut landing:impl FnMut()->Option<W>,mut capture:impl FnMut()->Option<T>,
+    mut observe:impl FnMut(&T)->ActiveProgress<W>,
+    mut replenish:impl FnMut()->bool,mut wait:impl FnMut(W,std::time::Instant)->bool) {
+    let mut active=None;
+    let mut waits=0;
+    for attempt in 0..8 {
+        if !still_ready() || std::time::Instant::now()>=deadline || !empty() {break;}
+        if attempt>=2 && !retry_queued && active.is_none() {break;}
+        let ticket=if let Some(target)=active.as_ref() {
+            match observe(target) {
+                ActiveProgress::Wait(ticket)=>Some(ticket),
+                ActiveProgress::Pending=>None,
+                ActiveProgress::Ready=>{
+                    if still_ready() {let _=replenish();}
+                    break;
+                }
+                ActiveProgress::Refused=>break,
+            }
+        } else if let Some(ticket)=landing() {Some(ticket)}
+        else if retry_queued {None}
+        else {
+            if !still_ready() {break;}
+            let Some(target)=capture() else {break;};
+            active=Some(target);
+            match observe(active.as_ref().unwrap()) {
+                ActiveProgress::Wait(ticket)=>Some(ticket),
+                ActiveProgress::Pending=>None,
+                ActiveProgress::Ready=>{
+                    if still_ready() {let _=replenish();}
+                    break;
+                }
+                ActiveProgress::Refused=>break,
+            }
+        };
+        if !still_ready() || std::time::Instant::now()>=deadline {break;}
+        if let Some(ticket)=ticket {
+            if waits==2 {break;}
+            waits+=1;
+            if !wait(ticket,deadline) {break;}
+        } else {
+            // A bounded resnapshot is not a completion or slot credit.
+            std::thread::yield_now();
+        }
+        if !still_ready() || replenish() {break;}
     }
 }
 
@@ -1114,6 +1212,62 @@ mod tests {
                 assert_eq!((at,token),(ring.table+2*STRIDE,13));
                 Some(token)
             },|_,_|panic!("no earlier selected node"))},NodeAvailability::Wait(13)));
+    }
+
+    #[test]
+    fn b202_active_popped_observation_does_not_wait_until_exact_landing() {
+        use std::cell::Cell;
+        let state=Cell::new(0);
+        let captures=Cell::new(0);
+        let waits=Cell::new(0);
+        let head=Cell::new(false);
+        recover_pool_progress(std::time::Instant::now()+std::time::Duration::from_secs(1),
+            false,||true,||!head.get(),||None,
+            ||{captures.set(captures.get()+1);Some(73)},
+            |target| {
+                assert_eq!(*target,73);
+                match state.get() {
+                    0=>ActiveProgress::Pending,
+                    1=>ActiveProgress::Wait(17),
+                    2=>ActiveProgress::Wait(23),
+                    3=>ActiveProgress::Ready,
+                    _=>panic!("unexpected observation"),
+                }
+            },|| {
+                if state.get()==0 {state.set(1);return false;}
+                if state.get()==3 {head.set(true);true} else {false}
+            },|ticket,_| {
+                assert_eq!((ticket,state.get()),if waits.get()==0 {(17,1)} else {(23,2)});
+                assert!(!head.get());
+                waits.set(waits.get()+1);
+                state.set(state.get()+1);
+                true
+            });
+        assert_eq!((captures.get(),waits.get(),head.get()),(1,2,true));
+    }
+
+    #[test]
+    fn b202_active_popped_refuses_stale_target_and_bounds_nonlanding_rescans() {
+        use std::cell::Cell;
+        let observations=Cell::new(0);
+        let rescans=Cell::new(0);
+        for stale in [true,false] {
+            observations.set(0);rescans.set(0);
+            recover_pool_progress::<u32,u32>(std::time::Instant::now()+std::time::Duration::from_secs(1),
+                false,||true,||true,||None,||Some(73),
+                |target| {
+                    assert_eq!(*target,73);
+                    observations.set(observations.get()+1);
+                    if stale && observations.get()==2 {ActiveProgress::Refused}
+                    else {ActiveProgress::Pending}
+                },||{rescans.set(rescans.get()+1);false},
+                |_,_|panic!("no independently admitted landing"));
+            assert_eq!((observations.get(),rescans.get()),if stale {(2,1)} else {(8,8)});
+        }
+        // Existing independently landing path never needs ACTIVE.
+        recover_pool_progress::<u32,u32>(std::time::Instant::now()+std::time::Duration::from_secs(1),
+            false,||true,||true,||Some(5),||panic!("existing ticket"),
+            |_|panic!("existing ticket"),||true,|ticket,_|{assert_eq!(ticket,5);true});
     }
 
     #[test]

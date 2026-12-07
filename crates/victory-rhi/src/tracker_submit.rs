@@ -490,6 +490,24 @@ impl PressureQueue for Live {
     }
 }
 
+/// Read an already-popped exact target using the same checked
+/// uncontended FIFO acquisition and initialized native wake leaf as
+/// optional pressure enqueue. No credit is acquired or returned and
+/// neither the FIFO nor ACTIVE lock survives the observation.
+pub(super) fn active_pressure_target(base:usize,class:super::ring_provenance::PoolClass)
+    ->Option<super::ring_provenance::PressureTarget> {
+    if !PRESSURE_DRAIN_CHECKED.load(Relaxed) || BASE.load(Relaxed)!=base
+        || !DRAIN.stats.installed.load(Relaxed) || !ENQUEUE.stats.installed.load(Relaxed)
+        || !consumer::CONSUMER.stats.installed.load(Relaxed)
+        || !consumer::pressure_live() || !pressure_signal_initialized(base)
+        || !writable(base+SUBMIT,0x1b40) {return None;}
+    let mut host=Live(base);
+    if !PressureQueue::try_lock(&mut host) {return None;}
+    let target=consumer::active_target(base,class);
+    PressureQueue::unlock(&mut host);
+    target
+}
+
 pub(super) fn try_pressure_drain(base: usize, at: usize, pool_empty:bool,
     cache:Option<super::ring_provenance::CachePressureTarget>)
     -> (bool, Option<super::ring_provenance::PressureTarget>,Option<super::ring_provenance::CachePressureTarget>) {

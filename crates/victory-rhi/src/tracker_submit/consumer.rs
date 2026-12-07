@@ -115,7 +115,10 @@ trait Receiver: PendingFifo {
     fn unlock(&mut self);
     fn pressure_active(&self) -> bool;
     fn stop_pressure(&mut self);
-    fn publish_active(&mut self, base:usize, args:Submission, keys:ReturnKeys)->bool;
+    fn capture_active_targets(&self,base:usize,token:u64,fence:usize,lists:&[usize])
+        ->[Option<super::super::ring_provenance::PressureTarget>;2];
+    fn publish_active(&mut self, base:usize, args:Submission, keys:ReturnKeys,
+        targets:[Option<super::super::ring_provenance::PressureTarget>;2])->bool;
     fn finish_active(&mut self, args:Submission)->bool;
     fn credit(&mut self, address: usize, count: u32);
     fn execute(&mut self, queue: usize, lists: &[usize]);
@@ -234,6 +237,7 @@ struct ActiveRecord {
     base:usize,
     args:Submission,
     keys:ReturnKeys,
+    targets:[Option<super::super::ring_provenance::PressureTarget>;2],
 }
 impl ActiveRecord {
     fn disjoint(&self,base:usize,args:Submission,keys:&ReturnKeys)->bool {
@@ -247,6 +251,19 @@ impl ActiveRecord {
     }
 }
 static ACTIVE:std::sync::Mutex<Option<ActiveRecord>>=std::sync::Mutex::new(None);
+
+/// Caller holds the checked original FIFO mutex. This is the same
+/// lock order as publish_active/active_disjoint, so an optional reader
+/// cannot contend with the mandatory pre-dequeue publication.
+pub(super) fn active_target(base:usize,class:super::super::ring_provenance::PoolClass)
+    ->Option<super::super::ring_provenance::PressureTarget> {
+    if !pressure_live() {return None;}
+    let active=ACTIVE.try_lock().ok()?;
+    let record=active.as_ref().filter(|r|r.base==base)?;
+    let token=(u64::from(record.args.kind)<<56)|record.args.serial;
+    record.targets.iter().flatten().find(|t|t.class()==class && t.token()==token
+        && t.active_fence()==Some(record.args.fence)).cloned()
+}
 
 /// The submit mutex protects the actual pending FIFO slots; their
 /// close-ring range credits have not yet been returned by the single
@@ -360,6 +377,16 @@ struct Admitted {
     active:bool,
 }
 
+/// Only ordinary fenced close-ring ranges can be correlated with the
+/// original node token. Direct packets, failed Close and marker-only
+/// ranges do not establish a producer for a specific allocator.
+fn active_capture_token(args:Submission,occurrences:&[Occurrence])->Option<u64> {
+    if args.capacity!=256 || args.kind>4 || args.fence==0 || args.serial>MASK
+        || occurrences.len()!=args.count as usize || occurrences.is_empty()
+        || !occurrences.iter().all(|&o|ordinary(o,args)) {return None;}
+    Some((u64::from(args.kind)<<56)|args.serial)
+}
+
 fn admit_packets(host: &impl Receiver, args: Submission, base: usize) -> Option<Admitted> {
     let direct=if args.queue==0 || args.capacity==1 {host.direct()} else {Direct::default()};
     if !args.consumer_supported(base,host.close_ring(args.kind),direct) { return None; }
@@ -462,6 +489,15 @@ fn receive(host: &mut impl Receiver, base: usize) -> Receive {
     let mut keys=ReturnKeys::new();
     for &occurrence in &admitted.occurrences { keys.push(occurrence); }
     keys.sort();
+    // The ready claim and unadvanced head protect this occurrence,
+    // its range credits protect all packet bytes, and the consumer
+    // has not executed any list or callback. Capture exact closed
+    // epochs here, with FIFO unlocked. Absence is optional, not a
+    // reason to refuse otherwise valid consumption.
+    let targets=if host.pressure_active() && admitted.occurrences.iter().all(|o|host.byte(o.at+1)&1==0) {
+        active_capture_token(args,&admitted.occurrences).map_or([None,None],|token|
+            host.capture_active_targets(base,token,args.fence,&keys.lists[..keys.len]))
+    } else {[None,None]};
     host.lock();
     let count=host.dword(base+COUNT);
     if count==0 || host.dword(base+HEAD)!=head
@@ -496,7 +532,7 @@ fn receive(host: &mut impl Receiver, base: usize) -> Receive {
         // Publish under the same FIFO mutex, before the record can
         // disappear from the pending scan. No native call or callback
         // occurs with this receipt lock held.
-        if !host.publish_active(base,args,keys) {
+        if !host.publish_active(base,args,keys,targets) {
             host.unlock();
             return Receive::Invalid;
         }
@@ -718,10 +754,15 @@ impl Receiver for Live {
     fn unlock(&mut self) { Queue::unlock(self); }
     fn pressure_active(&self) -> bool { pressure_live() }
     fn stop_pressure(&mut self) { stop_pressure(); }
-    fn publish_active(&mut self,base:usize,args:Submission,keys:ReturnKeys)->bool {
+    fn capture_active_targets(&self,base:usize,token:u64,fence:usize,lists:&[usize])
+        ->[Option<super::super::ring_provenance::PressureTarget>;2] {
+        super::super::ring_handout::active_pressure_targets(base,token,fence,lists)
+    }
+    fn publish_active(&mut self,base:usize,args:Submission,keys:ReturnKeys,
+        targets:[Option<super::super::ring_provenance::PressureTarget>;2])->bool {
         let Ok(mut active)=ACTIVE.try_lock() else {return false;};
         if active.is_some() || base!=self.0 {return false;}
-        *active=Some(ActiveRecord {base,args,keys});
+        *active=Some(ActiveRecord {base,args,keys,targets});
         true
     }
     fn finish_active(&mut self,args:Submission)->bool {
@@ -823,11 +864,12 @@ mod tests {
     struct Fake { mem:BTreeMap<usize,u8>, record:Submission, events:Vec<(String,u64)>, locked:bool,
         retire_mutation:Option<(usize,u8)>, relock_mutation:Option<(usize,u64)>,
         pending:BTreeMap<u32,Submission>, relock_append:Option<(u32,Submission)>,
-        active:Option<ActiveRecord> }
+        active:Option<ActiveRecord>, capture:std::cell::RefCell<Vec<(u64,usize,Vec<usize>)>> }
     impl Fake {
         fn new(record:Submission)->Self {
             let mut f=Self {mem:BTreeMap::new(),record,events:Vec::new(),locked:false,retire_mutation:None,
-                relock_mutation:None,pending:BTreeMap::new(),relock_append:None,active:None};
+                relock_mutation:None,pending:BTreeMap::new(),relock_append:None,active:None,
+                capture:std::cell::RefCell::new(Vec::new())};
             if record.capacity==256 {
                 let at=record.packets-0x38;
                 f.put_word(CLOSE_TABLE+usize::from(record.kind)*8,at as u64);
@@ -902,10 +944,19 @@ mod tests {
         fn unlock(&mut self){assert!(self.locked);self.locked=false;self.event("unlock",0);}
         fn pressure_active(&self)->bool{true}
         fn stop_pressure(&mut self){self.event("pressure_stop",u64::from(self.locked));}
-        fn publish_active(&mut self,base:usize,args:Submission,keys:ReturnKeys)->bool {
+        fn capture_active_targets(&self,_base:usize,token:u64,fence:usize,lists:&[usize])
+            ->[Option<crate::ring_provenance::PressureTarget>;2] {
+            assert!(!self.locked);
+            assert!(self.dword(COUNT)>0 && self.active.is_none());
+            assert!(!self.events.iter().any(|(name,_)|name==&format!("credit:{FREE}")));
+            self.capture.borrow_mut().push((token,fence,lists.to_vec()));
+            [None,None]
+        }
+        fn publish_active(&mut self,base:usize,args:Submission,keys:ReturnKeys,
+            targets:[Option<crate::ring_provenance::PressureTarget>;2])->bool {
             assert!(self.locked);
             if self.active.is_some() {return false;}
-            self.active=Some(ActiveRecord {base,args,keys});
+            self.active=Some(ActiveRecord {base,args,keys,targets});
             true
         }
         fn finish_active(&mut self,args:Submission)->bool {
@@ -950,6 +1001,35 @@ mod tests {
         consume_admitted(&mut f,admitted).unwrap();
         assert!(f.active.is_none());
         assert!(pressure_pending_disjoint(&f,0,other,&keys,0,0));
+    }
+    #[test]
+    fn b202_active_target_capture_is_predequeue_optional_and_only_ordinary_fenced() {
+        for hazard in 0..4 {
+            let mut args=record(2);
+            if hazard==1 {args.fence=0;args.fence_argument=0;args.serial=0;}
+            let mut f=Fake::new(args);
+            f.packet(0,0,0);f.packet(1,if hazard==2 {1} else {0},0);
+            if hazard==2 {
+                // Valid marker-only packet, not a closed-list target.
+                let at=args.packet(1).unwrap();
+                f.put_word(at+8,0);f.put_word(at+0x10,0);f.put_word(at+0x18,0);
+            }
+            if hazard==3 {f.put_byte(args.packet(1).unwrap()+1,1);}
+            // The unfenced record still needs the ring's live fence
+            // identity, but does not itself carry a fence operation.
+            if hazard==1 {f.put_word(SECONDARY+0x10,15);}
+            f.fifo(95,1);
+            let Receive::Record(admitted)=receive(&mut f,0) else {panic!("valid consumer record")};
+            if hazard==0 {
+                assert_eq!(*f.capture.borrow(),vec![(2u64<<56|17,15,vec![10,11])]);
+            } else {assert!(f.capture.borrow().is_empty());}
+            // Optional capture failure cannot change the actual active
+            // collision receipt or original credit and callback order.
+            assert!(f.active.as_ref().unwrap().targets.iter().all(Option::is_none));
+            assert_eq!(f.dword(COUNT),0);
+            consume_admitted(&mut f,admitted).unwrap();
+            assert!(f.active.is_none());
+        }
     }
     #[test]
     fn consumer_wrap_retirement_and_distinct_credits() {
