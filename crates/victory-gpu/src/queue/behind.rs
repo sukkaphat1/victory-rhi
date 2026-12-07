@@ -46,7 +46,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel, Relaxed}};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::{This, WaitingPin};
@@ -82,6 +82,9 @@ pub(super) trait Work: Send {
     {
         Err(next)
     }
+    /// Whether the consumer may even inspect/unfold a following entry
+    /// before this one issues.
+    fn may_join(&self) -> bool { true }
     /// Does it. `forced`: its wait was not met.
     fn go(self, forced: bool);
     /// A mark taken when an entry that runs is put in the line (by the thread
@@ -124,6 +127,13 @@ struct State<W> {
     /// The queue whose entry is being done now (it is no longer in `items`;
     /// what that queue is given stays behind it all the same).
     running: Option<usize>,
+    /// A caller-driven consumer owns the lane, not its mutex, while
+    /// executing jobs. Reentrant wakeups request another pass.
+    manual_active: bool,
+    /// Exact live caller recording identities presently being detached.
+    /// Claimed atomically with the strict reservation; no lock is retained
+    /// while the caller moves the actual recording owners.
+    captures: Vec<usize>,
     /// Times a look at the line was asked for, and the last of them that a
     /// whole look has followed.
     asked: u64,
@@ -166,6 +176,8 @@ impl<W: Work> Lane<W> {
                 items: VecDeque::new(),
                 next: 0,
                 running: None,
+                manual_active: false,
+                captures: Vec::new(),
                 asked: 0,
                 served: 0,
                 presents: 0,
@@ -254,6 +266,15 @@ impl<W: Work> Lane<W> {
         }
     }
 
+    /// Strict waits may deliberately keep a present blocked. Backpressure
+    /// cannot demand an operation that the caller has not yet supplied.
+    fn wait_ready_presents(&self, most: usize) {
+        let mut state = self.lock();
+        while state.presents > most && state.served < state.asked {
+            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     /// Waits until at most `most` submissions are in the line, or what is
     /// left of it stands at something.
     pub(super) fn wait_runs(&self, most: usize) {
@@ -297,14 +318,36 @@ impl<W: Work> Lane<W> {
         while self.step(limit) {}
     }
 
+    /// The strict synchronous consumer uses the same queue ordering as
+    /// the background consumer. Never wait for another caller to finish:
+    /// it may be inside a host callback that reenters this very lane.
+    fn look_manual(&self) {
+        let mut state = self.lock();
+        state.asked += 1;
+        if state.manual_active { return; }
+        state.manual_active = true;
+        loop {
+            let (asked, limit) = (state.asked, state.next);
+            drop(state);
+            self.look(limit);
+            state = self.lock();
+            state.served = state.served.max(asked);
+            if state.asked == asked {
+                state.manual_active = false;
+                drop(state);
+                self.moved.notify_all();
+                return;
+            }
+        }
+    }
+
     /// The parts of `entry`, which stands for them, in place `at`.
-    fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
-        let began = Instant::now();
-        let (number, queue, runs, mark) = (entry.number, entry.queue, usize::from(entry.what.runs()), entry.mark);
-        let parts = entry.what.unfold();
-        STATS[UNFOLDING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    fn insert_parts(state: &mut State<W>, at: usize, number: u64, queue: usize,
+        runs: usize, shows: bool, mark: u64, parts: Vec<W>) {
         state.runs -= runs;
         state.runs += parts.iter().filter(|p| p.runs()).count();
+        state.presents -= usize::from(shows);
+        state.presents += parts.iter().filter(|p| p.shows()).count();
         for (i, what) in parts.into_iter().enumerate() {
             state.items.insert(at + i, Entry { number, queue, what, mark });
         }
@@ -375,17 +418,23 @@ impl<W: Work> Lane<W> {
             // Its parts take its place: behind everything before it, before
             // everything after it (they share its number; the first of them
             // is found first).
+            let began = Instant::now();
+            let (number, queue, mark) = (entry.number, entry.queue, entry.mark);
+            // Keep running set while translating or moving recording
+            // ownership, but release the lane mutex before doing that work.
+            let parts = entry.what.unfold();
+            STATS[UNFOLDING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             let mut state = self.lock();
+            let at = state.items.iter().position(|e| e.number >= number).unwrap_or(state.items.len());
+            Self::insert_parts(&mut state, at, number, queue, runs, shows, mark, parts);
             state.running = None;
-            let at = state.items.iter().position(|e| e.number > entry.number).unwrap_or(state.items.len());
-            Self::unfold(&mut state, at, entry);
             drop(state);
             self.moved.notify_all();
             return true;
         }
         // What follows it in its queue, if that can go with it. (Nobody else
         // takes anything out, and what comes in goes to the end.)
-        while runs > 0 && !forced {
+        while runs > 0 && !forced && entry.what.may_join() {
             let next = {
                 let mut state = self.lock();
                 let at = state.items.iter().position(|e| e.queue == entry.queue && e.number < limit);
@@ -397,12 +446,15 @@ impl<W: Work> Lane<W> {
             // (Back where it was: parts of one submission share a number.)
             if next.what.folded() {
                 let free = next.what.ask().is_none_or(|ask| W::met(&ask));
-                let mut state = self.lock();
                 if free {
-                    Self::unfold(&mut state, at, next);
+                    let began = Instant::now();
+                    let (number, queue, mark, runs, shows) = (next.number, next.queue, next.mark, usize::from(next.what.runs()), next.what.shows());
+                    let parts = next.what.unfold();
+                    STATS[UNFOLDING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+                    Self::insert_parts(&mut self.lock(), at, number, queue, runs, shows, mark, parts);
                     continue;
                 }
-                state.items.insert(at, next);
+                self.lock().items.insert(at, next);
                 break;
             }
             let Entry { number, queue, what, mark: theirs } = next;
@@ -439,9 +491,13 @@ impl<W: Work> Lane<W> {
 }
 
 type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>;
+type ReservedJobs = Arc<Mutex<Option<Vec<Job>>>>;
 
 /// What the title's queues put in the line.
 enum Job {
+    /// A queue call has been admitted, but its exact detached owners are
+    /// still being prepared. Later calls must not pass this slot.
+    Reserved(WaitingPin, ReservedJobs, bool),
     /// The queue waits for the fence (its address) to reach the value.
     Wait(WaitingPin, crate::fence::FenceRef, u64),
     /// A part of a submission to the queue (its address) waits for a memory
@@ -458,6 +514,9 @@ enum Job {
     Joined(WaitingPin, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(crate::fence::FenceRef, u64)>),
     /// A signal of the queue's.
     Signal(WaitingPin, crate::fence::FenceRef, u64),
+    /// Strict signals publish only after all earlier exact native receipts
+    /// on this title queue have landed.
+    StrictSignal(WaitingPin, crate::fence::FenceRef, u64),
     /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
     Present(
         WaitingPin,
@@ -473,9 +532,12 @@ enum Job {
 unsafe impl Send for Job {}
 
 enum Ask {
+    Reserved(ReservedJobs),
     Wait(WaitingPin, crate::fence::FenceRef, u64),
     Value(WaitingPin, crate::list::ValueWait),
     Landing(WaitingPin),
+    Signals(WaitingPin),
+    SignalAdmission(WaitingPin),
     Lists(Recordings),
 }
 
@@ -484,19 +546,31 @@ impl Work for Job {
 
     fn ask(&self) -> Option<Ask> {
         match self {
+            Job::Reserved(_, slot, _) => Some(Ask::Reserved(slot.clone())),
             Job::Wait(queue, fence, value) => Some(Ask::Wait(queue.clone(),fence.clone(), *value)),
             Job::Value(queue, wait) => Some(Ask::Value(queue.clone(),*wait)),
             Job::Lists(_, lists, _) => Some(Ask::Lists(lists.clone())),
             Job::Present(queue,..) if super::strict_wait_evidence()=>Some(Ask::Landing(queue.clone())),
+            Job::StrictSignal(queue,..) => Some(Ask::SignalAdmission(queue.clone())),
+            Job::Run(queue,..) | Job::Joined(queue,..) if super::strict_wait_evidence() =>
+                Some(Ask::Signals(queue.clone())),
             _ => None,
         }
     }
 
     fn folded(&self) -> bool {
-        matches!(self, Job::Lists(..))
+        matches!(self, Job::Lists(..) | Job::Reserved(..))
     }
 
     fn unfold(self) -> Vec<Self> {
+        if let Job::Reserved(_queue, slot, _) = self {
+            let jobs = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                .unwrap_or_else(|| crate::host::fail(format_args!("strict queue reservation unfolded without its exact payload")));
+            let count = jobs.iter().filter(|job| job.runs() || job.shows()).count() as u64;
+            QUEUED.fetch_add(count, AcqRel);
+            QUEUED.fetch_sub(1, AcqRel);
+            return jobs;
+        }
         let Job::Lists(queue, recordings, tickets) = self else {
             return vec![self];
         };
@@ -543,6 +617,9 @@ impl Work for Job {
     }
 
     fn raises(&self) -> bool {
+        if super::strict_wait_evidence() && !matches!(self, Job::Wait(..) | Job::Value(..)) {
+            return false;
+        }
         // (Without the switch no mark is taken: the memory is not read.)
         if !crate::heap_marks::on() {
             return true;
@@ -559,20 +636,27 @@ impl Work for Job {
 
     fn met(ask: &Ask) -> bool {
         match ask {
+            Ask::Reserved(slot) => slot.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
             Ask::Wait(queue,fence, value) => queue.prior_landed() && crate::fence::completed(fence.this()) >= *value,
             Ask::Value(queue,wait) => queue.prior_landed() && super::value_met(wait),
-            Ask::Landing(queue)=>queue.prior_landed(),
+            Ask::Landing(queue)=>super::queue(queue.0).prior_landed_for(true),
+            Ask::Signals(queue) => queue.prior_signals_landed(),
+            Ask::SignalAdmission(queue) => queue.prior_signals_landed()
+                && ((crate::host::relay() && crate::host::late())
+                    || super::queue(queue.0).prior_landed_for(true)),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
         }
     }
 
     fn shows(&self) -> bool {
-        matches!(self, Job::Present(..))
+        matches!(self, Job::Present(..) | Job::Reserved(_, _, true))
     }
 
     fn runs(&self) -> bool {
-        matches!(self, Job::Run(..) | Job::Joined(..) | Job::Lists(..))
+        matches!(self, Job::Run(..) | Job::Joined(..) | Job::Lists(..) | Job::Reserved(_, _, false))
     }
+
+    fn may_join(&self) -> bool { !super::strict_wait_evidence() }
 
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
         // A value observed before the preceding recording runs is not
@@ -617,7 +701,7 @@ impl Work for Job {
                     return Err(next);
                 }
             }
-            Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(next),
+            Job::Joined(..) | Job::Present(..) | Job::Lists(..) | Job::Reserved(..) | Job::StrictSignal(..) => return Err(next),
         }
         let taken = std::mem::replace(self, Job::Run(queue, Vec::new(), Vec::new()));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
@@ -652,7 +736,7 @@ impl Work for Job {
             Job::Run(..) => "the line: a submission",
             Job::Joined(..) => "the line: submissions joined",
             Job::Present(..) => "the line: a present",
-            Job::Signal(..) => "the line: a signal",
+            Job::Signal(..) | Job::StrictSignal(..) => "the line: a signal",
             _ => "the line: a wait that is met",
         });
         if forced {
@@ -665,6 +749,7 @@ impl Work for Job {
         match self {
             // (A folded one is unfolded, never done.)
             Job::Wait(..) | Job::Lists(..) => {}
+            Job::Reserved(..) => crate::host::fail(format_args!("strict reservation executed without unfolding")),
             Job::Value(queue, wait) => {
                 if !forced && !super::strict_wait_evidence() {
                     crate::host::two_queues::value_passed(queue.key(), &wait);
@@ -712,6 +797,22 @@ impl Work for Job {
                 }
                 drop(queue);
             }
+            Job::StrictSignal(queue, fence, value) => {
+                // The lane still owns the queue position. Either observe
+                // all earlier effects or admit this exact fence signal to
+                // the independently progressing relay behind them.
+                if super::queue(queue.0).prior_landed_for(true) {
+                    crate::fence::set(fence.this(), value);
+                } else if let Some(receipt) = crate::host::late_signal_for_queue(&fence, value) {
+                    queue.record_signal(receipt);
+                } else if super::queue(queue.0).prior_landed_for(true) {
+                    // Landing may have won the race with relay admission.
+                    crate::fence::set(fence.this(), value);
+                } else {
+                    crate::host::fail(format_args!("strict signal lost exact predecessor/relay ownership"));
+                }
+                drop(queue);
+            }
             Job::Present(_,texture, overlay, shown) => {
                 if let Some((texture, state)) = texture {
                     // (Where its lists were not translated when the title
@@ -733,6 +834,63 @@ impl Work for Job {
 }
 
 static LANE: Lane<Job> = Lane::new();
+
+/// One exact queue call position, reserved before detaching the caller's
+/// recordings or resolving its present resource. The slot holds the
+/// actual detached jobs, not a guessed progress number.
+pub(super) struct Admission<'a> {
+    queue: WaitingPin,
+    slot: ReservedJobs,
+    lane: &'a Lane<Job>,
+    captures: Vec<usize>,
+}
+
+impl Admission<'static> {
+    pub(super) fn new(this: This, present: bool, lists: &[This]) -> Self {
+        Self::reserve(&LANE, this, present, lists)
+            .unwrap_or_else(|_| crate::host::fail(format_args!("strict submission overlaps another active recording capture")))
+    }
+}
+
+impl<'a> Admission<'a> {
+    fn reserve(lane: &'a Lane<Job>, this: This, present: bool, lists: &[This]) -> Result<Self, ()> {
+        let queue = WaitingPin::new(this);
+        let slot = Arc::new(Mutex::new(None));
+        // The title owns live list references for the duration of this
+        // call. Reject simultaneous mutation of any of those exact objects
+        // rather than aliasing their raw mutable recording storage.
+        let mut captures: Vec<_> = lists.iter().filter(|l| !l.is_null()).map(|&l| l as usize).collect();
+        captures.sort_unstable();
+        captures.dedup();
+        let mark = if present { 0 } else { Job::mark_now() };
+        let mut state = lane.lock();
+        if captures.iter().any(|at| state.captures.contains(at)) { return Err(()); }
+        state.captures.extend(captures.iter().copied());
+        // Retirement sees a pending obligation before ownership transfer.
+        QUEUED.fetch_add(1, AcqRel);
+        Lane::put(&mut state, queue.key(), Job::Reserved(queue.clone(), slot.clone(), present), mark);
+        state.asked += 1;
+        drop(state);
+        lane.work.notify_one();
+        ADMISSION_DEPTH.set(ADMISSION_DEPTH.get() + 1);
+        Ok(Self { queue, slot, lane, captures })
+    }
+
+    fn publish(self, jobs: Vec<Job>) {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() { crate::host::fail(format_args!("strict queue reservation published twice")); }
+        *slot = Some(jobs);
+        drop(slot);
+        self.lane.wake();
+    }
+}
+
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        self.lane.lock().captures.retain(|at| !self.captures.contains(at));
+        ADMISSION_DEPTH.set(ADMISSION_DEPTH.get() - 1);
+    }
+}
 
 /// Submissions and presents in the line that have not been given to the host
 /// yet.
@@ -783,12 +941,23 @@ fn number(name: &str) -> Option<usize> {
 thread_local! {
     /// This is the thread that does what is in the line.
     static OURS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ADMISSION_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether submissions are prepared by a thread of ours
 /// (`VICTORY_ASYNC_SUBMIT=1`; needs flights with the present sent ahead, as
 /// the relay has them, and lists cut at their waits).
 pub(super) fn on() -> bool {
+    // The strict consumer must never migrate between a background and a
+    // caller-driven lane while an exact reservation is live.
+    if super::strict_wait_evidence() {
+        static STRICT: OnceLock<bool> = OnceLock::new();
+        return *STRICT.get_or_init(requested);
+    }
+    requested()
+}
+
+fn requested() -> bool {
     // Diagnostics: on and off while the title runs (`crate::ab`).
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_ASYNC_SUBMIT") {
@@ -859,6 +1028,10 @@ pub(super) fn wake() {
     LANE.wake();
 }
 
+pub(super) fn strict_progress() {
+    if on() { LANE.wake(); } else { LANE.look_manual(); }
+}
+
 /// This thread does work the line waits for.
 pub(super) fn no_drain_here() {
     OURS.set(true);
@@ -868,7 +1041,7 @@ pub(super) fn no_drain_here() {
 /// are, as far as they are free to run. Not on our own thread, which is
 /// inside one of them.
 pub(super) fn drain() {
-    if OURS.get() {
+    if OURS.get() || (super::strict_wait_evidence() && ADMISSION_DEPTH.get() != 0) {
         return;
     }
     let began = Instant::now();
@@ -879,6 +1052,23 @@ pub(super) fn drain() {
 
 /// A submission of `lists` to queue `this`.
 pub(super) fn submit(this: This, lists: &[This]) {
+    if super::strict_wait_evidence() {
+        let admission = Admission::new(this, false, lists);
+        let queue = &admission.queue;
+        let jobs = if crate::list::thin::on() {
+            let (recordings, tickets) = crate::list::thin::submitted(lists);
+            if recordings.is_empty() { Vec::new() }
+            else { vec![Job::Lists(queue.clone(), recordings, tickets)] }
+        } else {
+            jobs_of(queue, lists)
+        };
+        let runs = jobs.iter().filter(|job| job.runs()).count() as u64;
+        STATS[RUNS].fetch_add(runs, Relaxed);
+        admission.publish(jobs);
+        strict_progress();
+        if on() && !OURS.get() && ADMISSION_DEPTH.get() == 0 { room(queued()); }
+        return;
+    }
     let queue = WaitingPin::new(this);
     if crate::list::thin::on() {
         let (recordings, tickets) = crate::list::thin::submitted(lists);
@@ -949,6 +1139,11 @@ fn jobs_of(queue: &WaitingPin, lists: &[This]) -> Vec<Job> {
 /// nothing, behind the flights in the air, or now.
 pub(super) fn signal(this: This, fence: This, value: u64) {
     let queue=WaitingPin::new(this);
+    if super::strict_wait_evidence() {
+        LANE.push(queue.key(), [Job::StrictSignal(queue, crate::fence::FenceRef::new(fence), value)]);
+        strict_progress();
+        return;
+    }
     LANE.push_behind(queue.key(), false, Job::Signal(queue,crate::fence::FenceRef::new(fence), value), || {
         if !crate::host::late_signal(fence as usize, value) {
             crate::fence::set(fence, value);
@@ -960,6 +1155,11 @@ pub(super) fn signal(this: This, fence: This, value: u64) {
 /// the fence is there already.
 pub(super) fn wait(this: This, fence: This, value: u64) {
     let queue=WaitingPin::new(this);
+    if super::strict_wait_evidence() {
+        LANE.push(queue.key(), [Job::Wait(queue, crate::fence::FenceRef::new(fence), value)]);
+        strict_progress();
+        return;
+    }
     let always = crate::fence::completed(fence) < value || !queue.prior_landed();
     LANE.push_behind(queue.key(), always, Job::Wait(queue,crate::fence::FenceRef::new(fence), value), || {});
 }
@@ -968,10 +1168,19 @@ pub(super) fn wait(this: This, fence: This, value: u64) {
 /// far leave it in.
 pub(super) fn present(
     this: This,
+    admission: Option<Admission<'static>>,
     texture: Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
     overlay: Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
     shown: super::Shown,
 ) {
+    if let Some(admission) = admission {
+        STATS[PRESENTS].fetch_add(1, Relaxed);
+        let queue = admission.queue.clone();
+        admission.publish(vec![Job::Present(queue, texture, overlay, shown)]);
+        strict_progress();
+        if on() && !OURS.get() && ADMISSION_DEPTH.get() == 0 { LANE.wait_ready_presents(frames_most()); }
+        return;
+    }
     QUEUED.fetch_add(1, AcqRel);
     STATS[PRESENTS].fetch_add(1, Relaxed);
     let queue=WaitingPin::new(this);
@@ -1011,6 +1220,134 @@ pub(super) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    fn test_queue() -> This {
+        let mut q = std::ptr::null();
+        let desc = super::super::QueueDesc { kind: 2, priority: 0, flags: 0, nodes: 0 };
+        assert_eq!(super::super::create(std::ptr::null(), &desc,
+            &super::super::QUEUE_IIDS[0], &mut q), crate::object::S_OK);
+        q
+    }
+
+    fn release_fence(f: usize) {
+        let f = f as This;
+        assert_eq!(crate::object::slot::<extern "system" fn(This)->u32>(f, 0x10)(f), 0);
+    }
+
+    #[test]
+    fn cpu_b190_exact_reservations_keep_wait_and_signal_behind_unpublished_call() {
+        let lane = Lane::<Job>::new();
+        let q = test_queue();
+        let other = test_queue();
+        let qpin = WaitingPin::new(q);
+        let opin = WaitingPin::new(other);
+        let f = fence();
+        let gate = fence();
+        let independent = fence();
+        // The first caller reserves before transferring its recording.
+        // A concurrent caller may publish first but cannot overtake it.
+        let first = Admission::reserve(&lane, q, false, &[]).unwrap();
+        let second = Admission::reserve(&lane, q, false, &[]).unwrap();
+        let signal = |pin: &WaitingPin, f: usize, v| Job::StrictSignal(
+            pin.clone(), crate::fence::FenceRef::new(f as This), v);
+        second.publish(vec![signal(&qpin, f, 2)]);
+        lane.push(qpin.key(), [
+            Job::Wait(qpin.clone(), crate::fence::FenceRef::new(gate as This), 1),
+            signal(&qpin, f, 3),
+        ]);
+        lane.push(opin.key(), [signal(&opin, independent, 7)]);
+        lane.look_manual();
+        assert_eq!(value(f), 0);
+        assert_eq!(value(independent), 7);
+        first.publish(vec![signal(&qpin, f, 1)]);
+        lane.look_manual();
+        assert_eq!(value(f), 2);
+        crate::fence::set(gate as This, 1);
+        lane.look_manual();
+        assert_eq!(value(f), 3);
+        assert!(lane.lock().items.is_empty());
+        assert_eq!(lane.lock().runs, 0);
+        drop(qpin);
+        drop(opin);
+        assert_eq!(super::super::release(q), 0);
+        assert_eq!(super::super::release(other), 0);
+        for f in [f, gate, independent] { release_fence(f); }
+    }
+
+    #[test]
+    fn cpu_b190_exact_signal_receipt_blocks_successor_until_actual_publication() {
+        let lane = Lane::<Job>::new();
+        let q = test_queue();
+        let pin = WaitingPin::new(q);
+        let f = fence();
+        let next = fence();
+        let fpin = crate::fence::FenceRef::new(f as This);
+        let (receipt, land) = crate::host::test_signal_receipt(&fpin, 5);
+        let (foreign, foreign_land) = crate::host::test_signal_receipt(&fpin, 5);
+        pin.record_signal(receipt);
+        assert!(!Job::met(&Ask::Signals(pin.clone())));
+        assert!(!Job::met(&Ask::Landing(pin.clone())));
+        lane.push(pin.key(), [Job::StrictSignal(pin.clone(),
+            crate::fence::FenceRef::new(next as This), 9)]);
+        // Equal numeric fence values do not prove this admitted signal.
+        foreign_land();
+        assert!(foreign.landed());
+        lane.look_manual();
+        assert_eq!(value(f), 5);
+        assert_eq!(value(next), 0);
+        land();
+        lane.look_manual();
+        assert_eq!(value(next), 9);
+        assert!(Job::met(&Ask::Signals(pin.clone())));
+        assert!(Job::met(&Ask::Landing(pin.clone())));
+        drop(foreign);
+        drop(fpin);
+        drop(pin);
+        assert_eq!(super::super::release(q), 0);
+        release_fence(f);
+        release_fence(next);
+    }
+
+    #[test]
+    fn cpu_b190_concurrent_capture_reservation_cannot_be_bypassed_or_aliased() {
+        let lane = Lane::<Job>::new();
+        let q = test_queue();
+        let pin = WaitingPin::new(q);
+        let f = fence();
+        // CPU-only opaque live object identity; the capture claim does
+        // not inspect the object or perform GPU list creation.
+        let identity = q as usize;
+        std::thread::scope(|scope| {
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (go_tx, go_rx) = std::sync::mpsc::channel();
+            let lane_ref = &lane;
+            scope.spawn(move || {
+                let q = identity as This;
+                let first = Admission::reserve(lane_ref, q, false, &[q]).unwrap();
+                ready_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                first.publish(vec![Job::StrictSignal(WaitingPin::new(q),
+                    crate::fence::FenceRef::new(f as This), 1)]);
+            });
+            ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(Admission::reserve(&lane, q, false, &[q]).is_err());
+            lane.push(pin.key(), [Job::StrictSignal(pin.clone(),
+                crate::fence::FenceRef::new(f as This), 2)]);
+            lane.look_manual();
+            assert_eq!(value(f), 0);
+            go_tx.send(()).unwrap();
+        });
+        lane.look_manual();
+        assert_eq!(value(f), 2);
+        assert!(lane.lock().captures.is_empty());
+        let next = Admission::reserve(&lane, q, false, &[q]).unwrap();
+        next.publish(Vec::new());
+        lane.look_manual();
+        assert!(lane.lock().items.is_empty());
+        drop(pin);
+        assert_eq!(super::super::release(q), 0);
+        release_fence(f);
+    }
 
     #[test]
     fn landing49_actual_wait_ask_retains_queue_and_fence(){
@@ -1052,6 +1389,7 @@ mod tests {
         Present(&'static str, Log),
         /// Takes others of its kind, waits that are met, and signals along.
         Group(Vec<&'static str>, Log, Vec<(usize, u64)>),
+        Reenter(Arc<Lane<T>>, Log, bool),
     }
 
     impl Work for T {
@@ -1069,7 +1407,19 @@ mod tests {
             matches!(self, T::Present(..))
         }
         fn runs(&self) -> bool {
-            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..))
+            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..) | T::Reenter(..))
+        }
+        fn folded(&self) -> bool { matches!(self, T::Reenter(_, _, true)) }
+        fn unfold(self) -> Vec<Self> {
+            match self {
+                T::Reenter(lane, log, true) => {
+                    log.lock().unwrap().push("unfold".into());
+                    lane.push(1, [T::Run("from unfold", log.clone())]);
+                    lane.look_manual();
+                    vec![T::Reenter(lane, log, false)]
+                }
+                other => vec![other],
+            }
         }
         fn take_along(&mut self, next: T) -> Result<bool, T> {
             let T::Group(names, _, signals) = self else {
@@ -1112,6 +1462,12 @@ mod tests {
                     for (fence, value) in signals {
                         crate::fence::set(fence as This, value);
                     }
+                }
+                T::Reenter(lane, log, _) => {
+                    log.lock().unwrap().push("begin".into());
+                    lane.push(1, [T::Run("from execute", log.clone())]);
+                    lane.look_manual();
+                    log.lock().unwrap().push("end".into());
                 }
             }
         }
@@ -1197,6 +1553,21 @@ mod tests {
     fn look(lane: &Lane<T>) {
         let limit = lane.lock().next;
         lane.look(limit);
+    }
+
+    #[test]
+    fn cpu_b190_manual_lane_unfold_and_execute_reenter_without_overtaking() {
+        let lane = Arc::new(Lane::new());
+        let log: Log = Default::default();
+        lane.push(1, [T::Reenter(lane.clone(), log.clone(), true)]);
+        lane.push(1, [T::Run("already queued", log.clone())]);
+        lane.look_manual();
+        assert_eq!(*log.lock().unwrap(),
+            ["unfold", "begin", "end", "already queued", "from unfold", "from execute"]);
+        let state = lane.lock();
+        assert!(!state.manual_active);
+        assert!(state.running.is_none());
+        assert_eq!((state.runs, state.items.len()), (0, 0));
     }
 
     /// A queue's order is kept, a wait for another queue's signal holds only

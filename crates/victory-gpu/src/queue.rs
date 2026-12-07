@@ -45,6 +45,8 @@ struct Queue {
     identity: usize,
     #[cfg(windows)]
     pending_landings: std::sync::Mutex<Vec<crate::host::Landing>>,
+    #[cfg(windows)]
+    pending_signals: std::sync::Mutex<Vec<crate::host::FenceLandingWait>>,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
@@ -93,6 +95,10 @@ impl WaitingPin {
     pub(super) fn record_landing(&self,receipt:Option<crate::host::Landing>){
         queue(self.0).record_landing(receipt);
     }
+    pub(super) fn prior_signals_landed(&self) -> bool { queue(self.0).prior_signals_landed() }
+    pub(super) fn record_signal(&self, receipt: crate::host::FenceLandingWait) {
+        queue(self.0).record_signal(receipt);
+    }
 }
 
 #[cfg(windows)]
@@ -109,7 +115,19 @@ impl Queue {
         if !strict { return true; }
         let mut pending = lock(&self.pending_landings);
         pending.retain(|receipt| !receipt.landed());
+        let native_done = pending.is_empty();
+        drop(pending);
+        native_done && self.prior_signals_landed()
+    }
+    fn prior_signals_landed(&self) -> bool {
+        let mut pending = lock(&self.pending_signals);
+        pending.retain(|receipt| !receipt.landed());
         pending.is_empty()
+    }
+    fn record_signal(&self, receipt: crate::host::FenceLandingWait) {
+        let mut pending = lock(&self.pending_signals);
+        pending.retain(|prior| !prior.landed());
+        if !receipt.landed() { pending.push(receipt); }
     }
     fn record_landing(&self,receipt:Option<crate::host::Landing>){
         if let Some(receipt)=receipt{
@@ -395,6 +413,10 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 /// one.
 #[cfg(windows)]
 pub(crate) fn release_held(all: bool) {
+    if strict_wait_evidence() {
+        behind::strict_progress();
+        return;
+    }
     let all = all && !strict_wait_evidence();
     if behind::on() {
         // What queues stand at is looked at by the thread that runs them.
@@ -611,6 +633,8 @@ pub(crate) extern "system" fn create(
         },
         #[cfg(windows)]
         pending_landings: Default::default(),
+        #[cfg(windows)]
+        pending_signals: Default::default(),
     });
     let made = object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out);
     #[cfg(windows)]
@@ -702,7 +726,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         if count != 0 && crate::list::allocator_tracking() && this.is_null() {
             crate::list::allocator_fault("tracked submission has no title queue");
         }
-        if behind::on() && !this.is_null() {
+        if (strict_wait_evidence() || behind::on()) && !this.is_null() {
             behind::submit(this, lists);
             return;
         }
@@ -836,7 +860,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _called = crate::timeline::span("the title's queue Signal");
     #[cfg(windows)]
-    if behind::on() && !this.is_null() {
+    if (strict_wait_evidence() || behind::on()) && !this.is_null() {
         behind::signal(this, fence, value);
         return S_OK;
     }
@@ -878,7 +902,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
-        if behind::on() && waits() {
+        if (strict_wait_evidence() || behind::on()) && waits() {
             behind::wait(this, fence, value);
             return S_OK;
         }
@@ -1033,6 +1057,8 @@ extern "system" fn present(
 ) -> HRESULT {
     #[cfg(not(windows))]
     let _ = this;
+    #[cfg(windows)]
+    let admission = (strict_wait_evidence() && !this.is_null()).then(|| behind::Admission::new(this, true, &[]));
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
     let called = crate::timeline::span("the title's Present");
@@ -1041,7 +1067,7 @@ extern "system" fn present(
     // Submissions sent to the card and not waited for are settled first,
     // and what that frees runs in its own order, before anything is forced.
     #[cfg(windows)]
-    if behind::on() {
+    if admission.is_some() || behind::on() {
         // The present goes into the line of what the queues were given.
     } else if crate::host::late() && !crate::host::late_free_present() {
         crate::host::settle_for_present();
@@ -1055,7 +1081,7 @@ extern "system" fn present(
     // shortcut: what a queue still holds at a present runs now, whatever
     // its fence: a wait is not kept across frames.
     #[cfg(windows)]
-    if !behind::on() {
+    if admission.is_none() && !behind::on() {
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1107,7 +1133,7 @@ extern "system" fn present(
         }
     }
     #[cfg(windows)]
-    if behind::on() && !this.is_null() {
+    if (admission.is_some() || behind::on()) && !this.is_null() {
         const COPY_SOURCE: u32 = 0x800;
         let base_res = if planes > 0
             // SAFETY: the title passes `planes` plane descriptions.
@@ -1146,6 +1172,7 @@ extern "system" fn present(
         let resource = texture.as_ref().map_or(0, |t| t.0);
         behind::present(
             this,
+            admission,
             texture.map(|(_, copy, state)| (copy, state)),
             overlay.map(|(_, copy, state)| (copy, state)),
             Shown { frame, resource },
