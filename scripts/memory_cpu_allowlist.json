@@ -229,6 +229,7 @@
                       "pool::cpu_b199_staging_trim_releases_outside_lock_and_resumes",
                       "pool::cpu_b200_native_retirement_rechecks_capacity_and_releases_before_growth",
                       "pool::cpu_b200_native_cap_counts_detached_owners_until_release",
+                      "pool::cpu_b204_native_growth_unlocked_reserved_and_rechecks_tail",
                       "pool::cpu_b200_texture_retirement_preserves_ripe_selection_and_resumes_sweep",
                       "pool::cpu_b202_large_staging_reuse_requires_exact_completed_capacity",
                       "pool::cpu_b202_private_and_reuse_only_returns_preserve_idle_sweep",

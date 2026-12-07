@@ -316,8 +316,9 @@ struct Pool<B> {
     // A bounded sweep or a return without a sweep left idle owners to
     // reconsider under the current spare policy.
     trim_pending: bool,
-    // Only capped native heap classes need to count detached owners
-    // until their Release returns. The counter lives outside the mutex.
+    // Capped native heap classes count detached owners and reserved
+    // in-flight creations until release or insertion into blocks.
+    // The shared counter lives outside the mutex.
     retiring: Option<&'static AtomicUsize>,
 }
 
@@ -430,26 +431,32 @@ impl<B: Clone> Pool<B> {
         self.take_fresh_reclaimed(len, align, now, limit, make)
     }
 
+    #[cfg(test)]
     fn take_fresh_reclaimed(&mut self, len: u64, align: u64, now: u64, limit: usize, mut make: impl FnMut() -> Growth<B>) -> Option<(Piece, B, bool)> {
         if !fresh_args_valid(len, align) { return None; }
-        let found = self.blocks.iter_mut().enumerate().find_map(|(i, b)| {
+        if let Some(found) = self.cut_fresh(len, align) { return Some(found); }
+        if self.charged_blocks() >= limit { return None; }
+        let memory = self.grow(now, &mut make)?;
+        Some(self.add_fresh(memory, len, align))
+    }
+
+    fn cut_fresh(&mut self, len: u64, align: u64) -> Option<(Piece, B, bool)> {
+        let (i, start) = self.blocks.iter_mut().enumerate().find_map(|(i, b)| {
             let b = b.as_mut()?;
             Some((i, b.free.take_from(len, align, b.used_to)?))
-        });
-        let (i, start) = match found {
-            Some(found) => found,
-            None => {
-                if self.charged_blocks() >= limit { return None; }
-                let memory = self.grow(now, &mut make)?;
-                let i = self.add(memory, crate::host::submissions().0);
-                (i, self.blocks[i].as_mut()?.free.take(len, align)?)
-            }
-        };
+        })?;
         let b = self.blocks[i].as_mut()?;
         b.used_to = start + len;
         Some((Piece { block: i, start, len }, b.memory.clone(), false))
     }
 
+    fn add_fresh(&mut self, memory: B, len: u64, align: u64) -> (Piece, B, bool) {
+        let i = self.add(memory, crate::host::submissions().0);
+        let b = self.blocks[i].as_mut().expect("new native heap");
+        let start = b.free.take(len, align).expect("validated native footprint");
+        b.used_to = start + len;
+        (Piece { block: i, start, len }, b.memory.clone(), false)
+    }
     /// A cheap lower-bound admission check before asking the driver for the
     /// exact footprint. Released holes cannot be used in a live native heap.
     fn fresh_room(&self, width: u64, now: u64, limit: usize) -> bool {
@@ -825,10 +832,64 @@ fn may_take_fresh_from<B: Clone>(pool: &Mutex<Pool<B>>, width: u64, limit: usize
 }
 
 fn take_fresh_from<B: Clone>(pool: &Mutex<Pool<B>>, len: u64, align: u64, limit: usize,
-    clock: impl Fn() -> (u64, u64), nonlocal: bool, make: impl FnMut() -> Growth<B>) -> Option<(Piece, B, bool)> {
+    clock: impl Fn() -> (u64, u64), nonlocal: bool, make: impl FnOnce() -> Growth<B>) -> Option<(Piece, B, bool)> {
     if !fresh_args_valid(len, align) { return None; }
     let mut p = reclaim_for_allocation(pool, &clock, Some(0), nonlocal, |_, _| false);
-    p.take_fresh_reclaimed(len, align, clock().0, limit, make)
+    if let Some(found) = p.cut_fresh(len, align) { return Some(found); }
+    if p.charged_blocks() >= limit || clock().0 < p.retry_growth_at { return None; }
+
+    // Adapt the unlock-before-native-growth policy from
+    // ToLIManl/VIctory-Hydra (GPL-3.0) @ 60d36c72792e60643b6905947444af4ea98c0c58,
+    // crates/victory-gpu/src/pool.rs take_from_with_growth. Unlike that
+    // uncapped allocator, reserve a slot in the existing unlinked-owner
+    // counter before unlock. No range or heap identity is promised yet.
+    let slot = NativeGrowthSlot::reserve(p.retiring);
+    drop(p);
+    let mut growth = make();
+    let taken = {
+        let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(&growth, Growth::Failed) {
+            p.retry_growth_at = p.retry_growth_at.max(clock().0.saturating_add(500));
+        }
+        // A concurrent creator may have supplied a never-issued tail.
+        // Use it even after refusal/failure; no old hole is eligible.
+        if let Some(found) = p.cut_fresh(len, align) {
+            Some(found)
+        } else if let Growth::Made(memory) = std::mem::replace(&mut growth, Growth::Deferred) {
+            let found = p.add_fresh(memory, len, align);
+            // Transfer the reserved slot to the linked owner while
+            // still serialized with every other growth decision.
+            drop(slot);
+            return Some(found);
+        } else {
+            None
+        }
+    };
+    if let Growth::Made(memory) = growth {
+        // Keep the slot charged until the redundant owner is released.
+        drop(memory);
+        if nonlocal { crate::residency::note_host_commit_changed(); }
+    }
+    drop(slot);
+    taken
+}
+
+// Shares the existing per-class detached-owner counter; the caller
+// reserves while holding the pool lock, and either transfers it under
+// that lock or releases the native owner before dropping the slot.
+struct NativeGrowthSlot(Option<&'static AtomicUsize>);
+
+impl NativeGrowthSlot {
+    fn reserve(counter: Option<&'static AtomicUsize>) -> Self {
+        if let Some(counter) = counter { counter.fetch_add(1, Ordering::AcqRel); }
+        Self(counter)
+    }
+}
+
+impl Drop for NativeGrowthSlot {
+    fn drop(&mut self) {
+        if let Some(counter) = self.0 { counter.fetch_sub(1, Ordering::AcqRel); }
+    }
 }
 
 /// Staging is one permanently mapped buffer per block, so its fence/age
@@ -1079,8 +1140,8 @@ static NATIVE_LOCALS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new_native(&NAT
 static NATIVE_TITLE: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new_native(&NATIVE_TITLE_RETIRING));
 // Unregistered windows and exact views must not starve registered buffers.
 static NATIVE_WINDOWS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new_native(&NATIVE_WINDOW_RETIRING));
-// Per-class bound on pool-owned 64 MiB heaps, including detached owners
-// until their native Release returns. This is not an OS residency bound
+// Per-class bound on pool-owned 64 MiB heaps, including reserved growth
+// and detached owners until native Release returns. Not an OS residency bound
 // on external COM references, committed fallback or driver retention.
 const NATIVE_BUFFER_BLOCKS: usize = 2;
 
@@ -1262,6 +1323,83 @@ fn cpu_b200_native_cap_counts_detached_owners_until_release() {
         assert_eq!(owner.0, 3);
         assert_eq!(pool.lock().unwrap().charged_blocks(), NATIVE_BUFFER_BLOCKS);
     }
+}
+
+#[test]
+fn cpu_b204_native_growth_unlocked_reserved_and_rechecks_tail() {
+    use std::sync::Arc;
+    static UNLINKED: AtomicUsize = AtomicUsize::new(0);
+    struct Owner(usize, Option<Box<dyn Fn()>>);
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            if let Some(release) = &self.1 { release(); }
+        }
+    }
+    assert_eq!(UNLINKED.load(Ordering::Acquire), 0);
+    let pool = Arc::new(Mutex::new(Pool::<Arc<Owner>>::new_native(&UNLINKED)));
+    let released = Arc::new(AtomicUsize::new(0));
+    let len = BLOCK / 4;
+    let (outer, owner, again) = take_fresh_from(&pool, len, 512, 2, || (REST, 7), true, || {
+        {
+            let p = pool.try_lock().expect("native creation must run unlocked");
+            assert_eq!((p.blocks(), p.charged_blocks()), (0, 1));
+        }
+        // Simulate a racing creator while the first native call runs.
+        let (inner, owner, again) = take_fresh_from(&pool, len, 512, 2, || (REST, 7), true, || {
+            let p = pool.try_lock().expect("second native creation must run unlocked");
+            assert_eq!((p.blocks(), p.charged_blocks()), (0, 2));
+            drop(p);
+            assert!(!may_take_fresh_from(&pool, len, 2, || (REST, 7), true));
+            assert!(take_fresh_from(&pool, len, 512, 2, || (REST, 7), true,
+                || panic!("third creation exceeds cap")).is_none());
+            Growth::Made(Arc::new(Owner(1, None)))
+        }).unwrap();
+        assert_eq!((inner.start, owner.0, again), (0, 1, false));
+        assert_eq!(UNLINKED.load(Ordering::Acquire), 1);
+        let weak = Arc::downgrade(&pool);
+        let released = released.clone();
+        Growth::Made(Arc::new(Owner(2, Some(Box::new(move || {
+            let pool = weak.upgrade().unwrap();
+            let p = pool.try_lock().expect("redundant release must run unlocked");
+            assert_eq!((p.blocks(), p.charged_blocks()), (1, 2));
+            assert_eq!(p.blocks[0].as_ref().unwrap().used_to, len * 2);
+            assert_eq!(UNLINKED.load(Ordering::Acquire), 1);
+            released.fetch_add(1, Ordering::Relaxed);
+        })))))
+    }).unwrap();
+    assert_eq!((outer.start, owner.0, again), (len, 1, false));
+    assert_eq!(released.load(Ordering::Relaxed), 1);
+    assert_eq!(UNLINKED.load(Ordering::Acquire), 0);
+    assert_eq!(pool.lock().unwrap().charged_blocks(), 1);
+
+    // Never-issued tails are usable despite a pending older return.
+    // Fill the rest, then require new growth; a policy refusal spends
+    // no slot and starts no cooldown, but an actual failure does.
+    let (tail, _, _) = take_fresh_from(&pool, BLOCK / 2, 512, 2, || (REST, 7), true,
+        || panic!("fresh tail")).unwrap();
+    assert_eq!(tail.start, len * 2);
+    pool.lock().unwrap().give_after(outer, REST, 8);
+    assert!(take_fresh_from(&pool, len, 512, 2, || (REST * 2, 8), true, || {
+        let p = pool.try_lock().unwrap();
+        assert_eq!(p.charged_blocks(), 2);
+        Growth::Deferred
+    }).is_none());
+    assert_eq!(pool.lock().unwrap().retry_growth_at, 0);
+    assert_eq!(UNLINKED.load(Ordering::Acquire), 0);
+    assert!(take_fresh_from(&pool, len, 512, 2, || (REST * 2, 8), true, || {
+        let p = pool.try_lock().unwrap();
+        assert_eq!(p.charged_blocks(), 2);
+        Growth::Failed
+    }).is_none());
+    assert_eq!(pool.lock().unwrap().retry_growth_at, REST * 2 + 500);
+    assert_eq!(UNLINKED.load(Ordering::Acquire), 0);
+    assert!(take_fresh_from(&pool, len, 512, 2, || (REST * 2 + 499, 8), true,
+        || panic!("driver failure cooldown")).is_none());
+    let (next, owner, again) = take_fresh_from(&pool, len, 512, 2, || (REST * 2 + 500, 8), true,
+        || Growth::Made(Arc::new(Owner(3, None)))).unwrap();
+    assert_ne!(next.block, outer.block);
+    assert_eq!((next.start, owner.0, again), (0, 3, false));
+    assert_eq!(pool.lock().unwrap().charged_blocks(), 2);
 }
 
 #[test]
@@ -1784,15 +1922,6 @@ impl NativeKind {
             Self::Local => &NATIVE_LOCALS,
             Self::Title => &NATIVE_TITLE,
             Self::Window => &NATIVE_WINDOWS,
-        }
-    }
-
-    fn retiring(self) -> &'static AtomicUsize {
-        match self {
-            Self::Upload => &NATIVE_UPLOAD_RETIRING,
-            Self::Local => &NATIVE_LOCAL_RETIRING,
-            Self::Title => &NATIVE_TITLE_RETIRING,
-            Self::Window => &NATIVE_WINDOW_RETIRING,
         }
     }
 
@@ -2412,7 +2541,6 @@ fn native_placed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, kind: Native
     if info.SizeInBytes == u64::MAX || info.SizeInBytes < desc.Width {
         return None;
     }
-    let mut failed_heap = None;
     let taken = take_fresh_from(kind.pool(), info.SizeInBytes, info.Alignment, NATIVE_BUFFER_BLOCKS, clock, nonlocal, || {
         // Account for fresh CPU-mapped backing, not every placed
         // suballocation. The actual upload allocation may be a whole
@@ -2436,21 +2564,20 @@ fn native_placed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, kind: Native
         let mut heap: Option<ID3D12Heap> = None;
         if let Err(error) = unsafe { device.CreateHeap(&heap_desc, &mut heap) } {
             crate::residency::allocation_error(&error);
-            failed_heap = heap.map(|heap| PoolRetirement::one(heap, Some(kind.retiring())));
+            // Native growth runs unlocked. Keep both the cap slot and
+            // OS permit live through release of any partial result.
+            drop(heap);
             return Growth::Failed;
         }
         let Some(heap) = heap else { return Growth::Failed; };
         kind.count(HEAPS, 1);
         if let Err(error) = crate::host::resident(device, &heap) {
             crate::residency::allocation_error(&error);
-            failed_heap = Some(PoolRetirement::one(heap, Some(kind.retiring())));
+            drop(heap);
             return Growth::Failed;
         }
         Growth::Made(heap)
     });
-    if let Some(heap) = failed_heap {
-        heap.release(nonlocal);
-    }
     let (piece, heap, _) = taken?;
     let mut buffer: Option<ID3D12Resource> = None;
     let made = unsafe {
