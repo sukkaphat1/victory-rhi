@@ -137,6 +137,13 @@ trait Memory {
     fn put_dword(&mut self, at: usize, value: u32);
     fn put_word(&mut self, at: usize, value: u64);
 }
+// The original cache entry names the actual list and its owner
+// provides the return callback. Producer and consumer must agree
+// on this exact identity before either transfers ownership.
+trait PacketOwnership: Memory {
+    fn entry_list(&self, entry: usize) -> Option<usize>;
+    fn cache_return(&self, owner: usize) -> Option<usize>;
+}
 trait Drain: Memory {
     fn submit(&mut self, args: Submission);
     fn callback(&mut self, func: usize, arg: usize);
@@ -213,7 +220,7 @@ fn enqueue(host: &mut impl Queue, base: usize, args: Submission) -> bool {
 // The native submit mutex is the counter at +8, not the recursive
 // scheduler/ring mutex. Claim only its uncontended zero state. The
 // original unlock services any waiter that arrives after this CAS.
-trait PressureQueue: Memory {
+trait PressureQueue: PacketOwnership {
     fn try_lock(&mut self) -> bool;
     fn unlock(&mut self);
     fn free(&self) -> u64;
@@ -245,13 +252,7 @@ fn pressure_drain(host: &mut impl PressureQueue, base: usize, ring: CloseRing) -
     // Restrict the early handoff to ordinary closed command-list
     // packets. Special operations and failed-Close conversion keep
     // their exact original drain boundaries.
-    for i in 0..args.count {
-        let Some(at) = args.packet(i) else { return false; };
-        if host.byte(at) != 0 || host.byte(at + 1) & 1 != 0 || host.word(at + 8) == 0 || host.word(at + 0x10) == 0
-            || host.word(at + 0x18) == 0 || host.word(at + 0x20) != serial {
-            return false;
-        }
-    }
+    if !consumer::pressure_packets(host,args) { return false; }
     if !host.try_lock() { return false; }
     let submitted = pressure_drain_locked(host, base, ring, args, next);
     host.unlock();
@@ -395,6 +396,14 @@ impl Memory for Live {
     fn put_byte(&mut self,at:usize,v:u8) { self.put(at,v) }
     fn put_dword(&mut self,at:usize,v:u32) { self.put(at,v) }
     fn put_word(&mut self,at:usize,v:u64) { self.put(at,v) }
+}
+impl PacketOwnership for Live {
+    fn entry_list(&self, entry: usize) -> Option<usize> { read(entry) }
+    fn cache_return(&self, owner: usize) -> Option<usize> {
+        let table = read::<usize>(owner)?;
+        if table == 0 { return None; }
+        read(table)
+    }
 }
 impl Drain for Live {
     fn submit(&mut self,args:Submission) { args.call(unsafe { std::mem::transmute(self.0+0x1f6330) }); }
@@ -743,6 +752,15 @@ mod tests {
         fn write_slot(&mut self,i:u32,s:Submission){assert!(self.locked);self.slots.push((i,s));self.trace.push("write");}
         fn signal(&mut self){assert!(!self.locked);self.trace.push("signal");}
     }
+    impl PacketOwnership for Fake {
+        fn entry_list(&self, entry: usize) -> Option<usize> {
+            self.bytes.contains_key(&entry).then(|| self.word(entry) as usize)
+        }
+        fn cache_return(&self, owner: usize) -> Option<usize> {
+            let table=self.word(owner) as usize;
+            (table!=0).then(||self.word(table) as usize).filter(|&f|f!=0)
+        }
+    }
     impl PressureQueue for Fake {
         fn try_lock(&mut self)->bool {
             if self.locked { return false; }
@@ -801,10 +819,15 @@ mod tests {
         f.put_word(SUBMIT+0x10+95*0x48,9);
         f.pressure_free.store(95*CREDIT+0x17f,SeqCst);
         f.pressure_ready.store(CREDIT+0x27f,SeqCst);
-        for slot in [254,255,0] {
+        for (i,slot) in [254,255,0].into_iter().enumerate() {
             let at=CLOSE+0x38+slot*0x50;
-            f.put_word(at+8,1);f.put_word(at+0x10,2);
-            f.put_word(at+0x18,3);f.put_word(at+0x20,MASK);
+            let list=0x100000+i*0x100;
+            let entry=0x200000+i*0x100;
+            let owner=0x300000;
+            f.put_word(at+8,list as u64);f.put_word(at+0x10,entry as u64);
+            f.put_word(at+0x18,owner as u64);f.put_word(at+0x20,MASK);
+            f.put_word(entry,list as u64);
+            f.put_word(owner,0x400000);f.put_word(0x400000,0x500000);
         }
         (f,ring)
     }
@@ -841,6 +864,8 @@ mod tests {
         f.put_word(packet+0x18,owner as u64);
         f.put_word(packet+0x10,entry as u64);
         f.put_word(packet+8,list as u64);
+        f.put_word(entry,list as u64);
+        f.put_word(owner,0x400000);
         let lookup=|at|if at==entry {Some(list)} else {None};
         assert!(!pending_cache_return(&f,CLOSE,254,1,MASK,owner+8,lookup));
         assert!(!pending_cache_return(&f,CLOSE,254,1,MASK,owner,|_|Some(list+8)));
@@ -864,7 +889,7 @@ mod tests {
     }
     #[test]
     fn b178_pressure_drain_refuses_held_credit_callback_and_packet_hazards() {
-        for hazard in 0..14 {
+        for hazard in 0..18 {
             let (mut f,ring)=pressure_fixture();
             match hazard {
                 0=>f.locked=true,
@@ -880,7 +905,15 @@ mod tests {
                 10=>f.consumer_live=false,
                 11=>f.put_dword(HEAD,93),
                 12=>f.put_word(SUBMIT+0x10+95*0x48,0),
-                _=>f.pressure_ready.store(0xffff_ffff_0000_007f,SeqCst),
+                13=>f.pressure_ready.store(0xffff_ffff_0000_007f,SeqCst),
+                14=>f.put_word(0x200200,0x100000), // rebound entry
+                15=>{
+                    let p=CLOSE+0x38;
+                    f.put_word(p+8,0x100000);
+                    f.put_word(p+0x10,0x200000); // duplicate live return
+                },
+                16=>f.put_word(0x400000,0), // missing actual callback
+                _=>f.put_word(0x300000,0), // missing owner table
             }
             let before=f.bytes.clone();
             let ready=f.ready();let free=f.free();

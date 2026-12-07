@@ -103,7 +103,7 @@ impl Submission {
     }
 }
 
-trait Receiver: Memory {
+trait Receiver: PacketOwnership {
     fn close_ring(&self, kind:u8) -> Option<CloseRing>;
     fn direct(&self) -> Direct;
     fn claim_ready(&mut self);
@@ -114,8 +114,6 @@ trait Receiver: Memory {
     fn slot(&self, index: u32) -> Submission;
     fn credit(&mut self, address: usize, count: u32);
     fn execute(&mut self, queue: usize, lists: &[usize]);
-    fn entry_list(&self, entry: usize) -> Option<usize>;
-    fn cache_return(&self, owner: usize) -> Option<usize>;
     fn retire(&mut self, callback: usize, owner: usize, argument: usize);
     fn marker(&mut self, queue: usize, kind: u8);
     fn special(&mut self, queue: usize, kind: u8, packet: usize);
@@ -141,7 +139,7 @@ struct Occurrence {
 }
 
 impl Occurrence {
-    fn read(host: &impl Receiver, at: usize) -> Option<Self> {
+    fn read(host: &impl PacketOwnership, at: usize) -> Option<Self> {
         let kind = host.byte(at);
         if kind <= 1 {
             let list = host.word(at+8) as usize;
@@ -161,12 +159,50 @@ impl Occurrence {
             Some(Self { at, kind, list: 0, owner: 0, argument: 0, serial: 0, callback: 0 })
         }
     }
-    fn current(self, host: &impl Receiver) -> bool {
+    fn current(self, host: &impl PacketOwnership) -> bool {
         Self::read(host, self.at) == Some(self)
     }
-    fn require_current(self, host: &impl Receiver) -> Result<(), &'static str> {
+    fn require_current(self, host: &impl PacketOwnership) -> Result<(), &'static str> {
         self.current(host).then_some(()).ok_or("admitted packet occurrence changed before issue or callback")
     }
+}
+
+fn ordinary(occurrence: Occurrence, args: Submission) -> bool {
+    occurrence.kind == 0 && occurrence.list != 0 && occurrence.owner != 0
+        && occurrence.argument != 0
+        && occurrence.serial >> 56 == u64::from(args.kind)
+        && (args.fence == 0 || occurrence.serial & MASK == args.serial)
+}
+
+fn distinct(occurrence: Occurrence, prior: &[Occurrence]) -> bool {
+    occurrence.kind > 1 || occurrence.list == 0 || !prior.iter().any(|other|
+        other.kind <= 1 && other.list != 0
+            && return_conflict(occurrence,(other.list,other.argument)))
+}
+fn return_conflict(occurrence: Occurrence, prior: (usize,usize)) -> bool {
+    prior.0 == occurrence.list || prior.1 == occurrence.argument
+}
+
+/// The early pressure producer must transfer a range the actual
+/// consumer can own. Do not publish a nonzero but rebound cache entry
+/// or a repeated return argument, then discover it on the submit thread.
+/// The caller still exclusively owns the close-ring writer; this proof
+/// is not a new lifetime or credit acquisition mechanism.
+pub(super) fn pressure_packets(host: &impl PacketOwnership, args: Submission) -> bool {
+    // The pressure caller may own the outer graphics lock. Do not
+    // introduce a heap allocation or a second lock into that graph.
+    if args.count as usize > MAX_LISTS { return false; }
+    let mut returns = [(0usize,0usize); MAX_LISTS];
+    for i in 0..args.count {
+        let Some(at) = args.packet(i) else { return false; };
+        let Some(occurrence) = Occurrence::read(host, at) else { return false; };
+        if !ordinary(occurrence,args) || host.byte(at+1)&1 != 0
+            || returns[..i as usize].iter().any(|&prior| return_conflict(occurrence,prior)) {
+            return false;
+        }
+        returns[i as usize]=(occurrence.list,occurrence.argument);
+    }
+    true
 }
 
 struct Admitted {
@@ -177,7 +213,8 @@ struct Admitted {
 fn admit_packets(host: &impl Receiver, args: Submission, base: usize) -> Option<Admitted> {
     let direct=if args.queue==0 || args.capacity==1 {host.direct()} else {Direct::default()};
     if !args.consumer_supported(base,host.close_ring(args.kind),direct) { return None; }
-    let mut occurrences = Vec::with_capacity(args.count as usize);
+    let mut occurrences = Vec::new();
+    occurrences.try_reserve_exact(args.count as usize).ok()?;
     if args.queue == 0 { return Some(Admitted { args, occurrences }); }
     let mut pending = 0;
     let mut list_serial = None;
@@ -192,9 +229,7 @@ fn admit_packets(host: &impl Receiver, args: Submission, base: usize) -> Option<
                 // byte; the drain carries the corresponding low 56 bits.
                 // Neither a different class nor a stale fence serial is
                 // a valid occurrence of this published range.
-                if occurrence.list==0 || occurrence.owner==0 || occurrence.argument==0
-                    || occurrence.serial >> 56 != u64::from(args.kind)
-                    || (args.fence != 0 && occurrence.serial & MASK != args.serial) {
+                if !ordinary(occurrence,args) {
                     return None;
                 }
                 if list_serial.is_some_and(|prior| prior != occurrence.serial) { return None; }
@@ -224,10 +259,7 @@ fn admit_packets(host: &impl Receiver, args: Submission, base: usize) -> Option<
         // A still-owned range cannot return the same list or exact
         // cache-return argument twice. The original reuse path is not
         // inferred from a repeated address within one admitted range.
-        if occurrence.kind <= 1 && occurrence.list != 0
-            && occurrences.iter().any(|prior: &Occurrence| prior.kind <= 1 && prior.list != 0
-                && (prior.list == occurrence.list ||
-                    (prior.owner, prior.argument) == (occurrence.owner, occurrence.argument))) {
+        if !distinct(occurrence,&occurrences) {
             return None;
         }
         occurrences.push(occurrence);
@@ -280,7 +312,12 @@ fn receive(host: &mut impl Receiver, base: usize) -> Receive {
     }
     // Packet credits protect the range. If its identity nevertheless
     // changes before dequeue, no valid admitted ownership remains.
-    if !admitted.occurrences.iter().all(|occurrence| occurrence.current(host)) {
+    let direct=if args.queue==0 || args.capacity==1 {host.direct()} else {Direct::default()};
+    if !args.consumer_supported(base,host.close_ring(args.kind),direct)
+        || !admitted.occurrences.iter().all(|occurrence| occurrence.current(host)) {
+        // An initially unsupported record may hand off to the original
+        // loop; a rebound identity during its protected lifetime is a
+        // contradiction, not evidence of a new valid native owner.
         host.unlock();
         return Receive::Invalid;
     }
@@ -496,12 +533,6 @@ impl Receiver for Live {
             unsafe {std::mem::transmute(self.vtable(queue,0x118))};
         f(queue,lists.len() as u32,lists.as_ptr(),self.token(),3);
     }
-    fn entry_list(&self, entry: usize) -> Option<usize> { read(entry) }
-    fn cache_return(&self, owner: usize) -> Option<usize> {
-        let table = read::<usize>(owner)?;
-        if table == 0 { return None; }
-        read(table)
-    }
     fn retire(&mut self,callback:usize,owner:usize,arg:usize) {
         let f:extern "win64" fn(usize,usize)=unsafe {std::mem::transmute(callback)};
         f(owner,arg);
@@ -587,10 +618,11 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     struct Fake { mem:BTreeMap<usize,u8>, record:Submission, events:Vec<(String,u64)>, locked:bool,
-        retire_mutation:Option<(usize,u8)> }
+        retire_mutation:Option<(usize,u8)>, relock_mutation:Option<(usize,u64)> }
     impl Fake {
         fn new(record:Submission)->Self {
-            let mut f=Self {mem:BTreeMap::new(),record,events:Vec::new(),locked:false,retire_mutation:None};
+            let mut f=Self {mem:BTreeMap::new(),record,events:Vec::new(),locked:false,retire_mutation:None,
+                relock_mutation:None};
             if record.capacity==256 {
                 let at=record.packets-0x38;
                 f.put_word(CLOSE_TABLE+usize::from(record.kind)*8,at as u64);
@@ -626,21 +658,29 @@ mod tests {
         fn put_dword(&mut self,a:usize,v:u32) {for(i,b)in v.to_le_bytes().into_iter().enumerate(){self.put_byte(a+i,b);}}
         fn put_word(&mut self,a:usize,v:u64) {for(i,b)in v.to_le_bytes().into_iter().enumerate(){self.put_byte(a+i,b);}}
     }
+    impl PacketOwnership for Fake {
+        fn entry_list(&self, entry: usize) -> Option<usize> { Some(self.word(entry) as usize) }
+        fn cache_return(&self, owner: usize) -> Option<usize> { Some(0x300000 + owner) }
+    }
     impl Receiver for Fake {
         fn close_ring(&self,kind:u8)->Option<CloseRing>{
             close_ring_identity(0,kind,true,|a|Some(self.word(a) as usize),|a|Some(self.byte(a)))
         }
         fn direct(&self)->Direct {Direct {checked:true,queue:self.word(FRAME_QUEUE) as usize}}
         fn claim_ready(&mut self){self.event("claim",1);}
-        fn lock(&mut self){assert!(!self.locked);self.locked=true;self.event("lock",0);}
+        fn lock(&mut self){
+            assert!(!self.locked);
+            if self.events.iter().any(|(name,_)|name=="unlock") {
+                if let Some((at,value))=self.relock_mutation.take() {self.put_word(at,value);}
+            }
+            self.locked=true;self.event("lock",0);
+        }
         fn unlock(&mut self){assert!(self.locked);self.locked=false;self.event("unlock",0);}
         fn pressure_active(&self)->bool{true}
         fn stop_pressure(&mut self){self.event("pressure_stop",u64::from(self.locked));}
         fn slot(&self,_:u32)->Submission{assert!(self.locked);self.record}
         fn credit(&mut self,a:usize,n:u32){assert!(!self.locked);self.event(&format!("credit:{a}"),n as u64);}
         fn execute(&mut self,_:usize,lists:&[usize]){assert!(!self.locked);for &l in lists {self.event("execute",l as u64);}}
-        fn entry_list(&self, entry: usize) -> Option<usize> { Some(self.word(entry) as usize) }
-        fn cache_return(&self, owner: usize) -> Option<usize> { Some(0x300000 + owner) }
         fn retire(&mut self,callback:usize,owner:usize,_:usize){
             assert_eq!(callback, self.cache_return(owner).unwrap());
             self.event("retire",owner as u64);
@@ -683,6 +723,22 @@ mod tests {
         assert!(matches!(receive(&mut f,0),Receive::Invalid));
         assert_eq!(f.dword(HEAD),3);
         assert_eq!(f.events,vec![("claim".into(),1),("lock".into(),0),("unlock".into(),0)]);
+
+        // The record remains the exact FIFO occurrence even when the
+        // class binding or cache entry changes during unlocked admission.
+        // A broken lifetime is not an unsupported initial record:
+        // neither dequeue nor original replay is valid.
+        for hazard in [SECONDARY, SECONDARY+0x10, 0x200000] {
+            let mut f=Fake::new(record(1));
+            f.packet(0,0,0);
+            f.put_dword(HEAD,3);f.put_dword(COUNT,1);
+            f.relock_mutation=Some((hazard,99));
+            assert!(matches!(receive(&mut f,0),Receive::Invalid));
+            assert_eq!((f.dword(HEAD),f.dword(COUNT)),(3,1));
+            assert_eq!(f.events.last(),Some(&("unlock".into(),0)));
+            assert!(!f.events.iter().any(|(name,_)|name=="execute" || name=="retire"
+                || name==&format!("credit:{FREE}") || name==&format!("credit:{READY}")));
+        }
     }
     #[test]
     fn consumer_direct_frame_present_and_shutdown_contracts() {
