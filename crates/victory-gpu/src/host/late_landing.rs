@@ -314,6 +314,7 @@ fn cpu_b194_readback_issue_stays_pending_across_older_relay_prefix() {
     let next = (at + 32, at + 40);
     let flight = |number, range| Late::Run(Flight {
         number, fence: number, lists: Vec::new(), order: Vec::new(), card: None,
+        receipt: None, writes_count: 0,
         back: Vec::new(), write_epochs: FlightWriteEpochs::default(), own: None,
         texture_back_ranges: Vec::new(), cpu_landing_ranges: vec![range], private_reads: None,
     });
@@ -511,6 +512,7 @@ fn cpu_b183_landing_dependencies_cover_callbacks_and_relay_suffix() {
     // later appended flight remains pending when the drained prefix lands.
     let flight = |number, cpu_landing_ranges| Late::Run(Flight {
         number, fence: number, lists: Vec::new(), order: Vec::new(),
+        receipt: None, writes_count: 0,
         card: None, back: Vec::new(), write_epochs: FlightWriteEpochs::default(),
         own: None, texture_back_ranges: Vec::new(), cpu_landing_ranges,
         private_reads: None,

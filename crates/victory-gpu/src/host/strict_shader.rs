@@ -107,7 +107,7 @@ fn fetch_card(host: &Host, submitted: &mut u64,
             host.queue.Signal(&host.fence, target)?;
             *submitted = target;
             let was_working = super::working(false);
-            super::wait_for_submission(&host.fence, target, host.event);
+            super::wait_for_submission(&host.device, &host.fence, target, host.event, target - 1);
             super::stood(waiting);
             super::working(was_working);
             host.device.GetDeviceRemovedReason()?;

@@ -3382,31 +3382,10 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
     line.iter().position(|f| f.is_some_and(|f| f > completed)).unwrap_or(line.len())
 }
 
-/// An event alone cannot prove that the requested GPU work ran.
-fn completion_confirmed(target: u64, completed: u64, event_signalled: bool) -> bool {
-    event_signalled && completed != u64::MAX && completed >= target
-}
-
-/// Failure is terminal, as for a failed signal in an asynchronous submission.
-/// No caller may recycle lists, publish texture slots, or advance FINISHED
-/// after an unproved completion. The event belongs to the calling thread or
-/// is protected by the submission lock.
-fn wait_for_submission(fence: &ID3D12Fence, target: u64, event: HANDLE) {
-    // SAFETY: live fence and an event exclusively used by the caller.
-    unsafe {
-        if fence.GetCompletedValue() == u64::MAX {
-            fail(format_args!("device removed before waiting for host fence {target}"));
-        }
-        if let Err(e) = fence.SetEventOnCompletion(target, event) {
-            fail(format_args!("host fence {target} could not be armed ({e})"));
-        }
-        let waited = WaitForSingleObject(event, INFINITE);
-        let completed = fence.GetCompletedValue();
-        if !completion_confirmed(target, completed, waited == WAIT_OBJECT_0) {
-            fail(format_args!("host fence {target} completion unproved: wait {waited:?}, completed {completed}"));
-        }
-    }
-}
+mod native_landing;
+use native_landing::wait_for_submission;
+#[cfg(test)]
+use native_landing::completion_confirmed;
 
 /// For one plan of copies in the card's memory, with [`relay`]: `flags`
 /// holds, for every piece of every range of the plan, the copy, the
@@ -3490,6 +3469,8 @@ struct Flight {
     number: u64,
     /// The value signalled on the host's fence behind it.
     fence: u64,
+    receipt: Option<Landing>,
+    writes_count: usize,
     lists: Vec<crate::list::Detached>,
     order: Vec<usize>,
     card: Option<CardPlan>,
@@ -3650,6 +3631,7 @@ fn cpu_b176_late_writeback_selects_actual_flight_not_landing_item_count() {
     let epochs = FlightWriteEpochs { card: Some(8), cpu: Some(10) };
     let flight = |number, fence, write_epochs| Late::Run(Flight {
         number, fence, write_epochs, lists: Vec::new(), order: Vec::new(),
+        receipt: None, writes_count: 0,
         card: None, back: Vec::new(), own: None, texture_back_ranges: Vec::new(),
         cpu_landing_ranges: Vec::new(),
         private_reads: None,
@@ -4499,6 +4481,7 @@ fn relay_worker() {
         fail(format_args!("no event for the thread that lands submissions sent ahead (VICTORY_RELAY=1)"));
     };
     let mut fetch: Option<RelayFetch> = None;
+    let mut observed = 0;
     loop {
         let next = {
             let mut line = line();
@@ -4517,10 +4500,12 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
-                if completed == u64::MAX {
+                if !native_landing::healthy_progress(observed, completed,
+                    unsafe { host.device.GetDeviceRemovedReason() }.is_ok()) {
                     drop(line);
                     fail(format_args!("host device removed while waiting for relay submissions"));
                 }
+                observed = completed;
                 let n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -4542,12 +4527,12 @@ fn relay_worker() {
             }
         };
         match next {
-            Ok((items, completed)) => host.relay_land(items, &mut fetch, completed),
+            Ok((items, completed)) => observed = host.relay_land(items, &mut fetch, completed),
             Err(target) => {
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
-                wait_for_submission(&host.fence, target, event);
+                observed = wait_for_submission(&host.device, &host.fence, target, event, observed);
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
         }
@@ -5782,7 +5767,7 @@ impl Host {
         let Some((buffer, data, _)) = f.buffer.clone() else {
             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
         };
-        f.sent += 1;
+        f.sent = native_landing::next_fence(f.sent);
         let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
         let copy_queue = f.queue.clone();
         let waiting = std::time::Instant::now();
@@ -5811,7 +5796,7 @@ impl Host {
                     meanwhile();
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
-                    wait_for_submission(&fence, sent, event);
+                    wait_for_submission(&self.device, &fence, sent, event, sent - 1);
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -5825,7 +5810,7 @@ impl Host {
                 meanwhile();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
-                wait_for_submission(&fence, sent, event);
+                wait_for_submission(&self.device, &fence, sent, event, sent - 1);
                 Ok(after)
             })()
         };
@@ -5910,7 +5895,8 @@ impl Host {
     /// then, in the line's order, each flight's read-backs, its
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
-    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>, mut observed: u64) {
+    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>, mut observed: u64) -> u64 {
+        observed = native_landing::accept_prefix(self, &items, observed);
         let landing = std::time::Instant::now();
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         {
@@ -5956,7 +5942,9 @@ impl Host {
                     }
                 });
                 stage.next("landing: copies in the PC's memory");
+                observed = native_landing::recheck(self, observed);
                 hand_back.merge();
+                observed = native_landing::recheck(self, observed);
                 stage.next("landing: ranges done with");
                 let finishing = std::time::Instant::now();
                 // Only now, and flight by flight: a range another flight
@@ -5976,22 +5964,22 @@ impl Host {
         stage.next("landing: read-backs, telling the title");
         let mut last = 0;
         let mut landed: Vec<(Vec<crate::list::Detached>, Vec<usize>)> = Vec::new();
+        let mut retired = 0;
         let mut telling = std::time::Instant::now();
         for item in items {
             // The Run's immediately following deferred writes may still
             // touch title memory. Release its allocator only after those,
             // and before the next flight or title fence signal.
             if !matches!(&item, Late::Write(..)) {
-                if let Some((lists, _)) = landed.last_mut() {
-                    for detached in lists { detached.allocator_done(); }
-                }
+                native_landing::retire(self, &mut landed, &mut retired, &mut observed);
             }
+            observed = native_landing::recheck(self, observed);
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
                     let exact_readbacks = crate::queue::strict_wait_evidence() && !flight.cpu_landing_ranges.is_empty();
                     if exact_readbacks {
-                        observed = self.confirm_relay_readback(&flight, observed);
+                        observed = native_landing::confirm_readback(self, &flight, observed);
                     }
                     if let Some(mut reads) = flight.private_reads.take()
                         && !reads.land(&self.fence, flight.fence) {
@@ -6001,16 +5989,13 @@ impl Host {
                         read_backs(flight.lists[i].host());
                     }
                     if exact_readbacks {
-                        observed = self.confirm_relay_readback(&flight, observed);
+                        observed = native_landing::confirm_readback(self, &flight, observed);
                     }
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
                     if let Some(own) = flight.own {
                         own.landed();
-                    }
-                    for detached in &mut flight.lists {
-                        detached.release_tables();
                     }
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
@@ -6029,9 +6014,8 @@ impl Host {
                 }
             };
         }
-        if let Some((lists, _)) = landed.last_mut() {
-            for detached in lists { detached.allocator_done(); }
-        }
+        native_landing::retire(self, &mut landed, &mut retired, &mut observed);
+        observed = native_landing::recheck(self, observed);
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
             bury(last);
@@ -6081,16 +6065,7 @@ impl Host {
         LINE_MOVED.notify_all();
         LINE_LANDED.notify_all();
         crate::queue::landing_moved();
-    }
-
-    fn confirm_relay_readback(&self, flight: &Flight, observed: u64) -> u64 {
-        let completed = unsafe { self.fence.GetCompletedValue() };
-        if !late_landing::relay_readback_fence(flight.fence, observed, completed,
-            unsafe { self.device.GetDeviceRemovedReason() }.is_ok())
-            || crate::watch::soft().is_some() {
-            fail(format_args!("strict relay readback lost healthy native completion or private landing contract"));
-        }
-        completed
+        observed
     }
 
     /// After a submission ran, for copies in the card's memory: the pieces
@@ -6156,12 +6131,12 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
+                    *submitted = native_landing::next_fence(*submitted);
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent();
-                    *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
                     let was_working = working(false);
-                    wait_for_submission(&self.fence, *submitted, self.event);
+                    wait_for_submission(&self.device, &self.fence, *submitted, self.event, *submitted - 1);
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -6383,6 +6358,7 @@ impl Host {
             items.push(Late::Run(Flight {
                 number: sent.number,
                 fence: *target,
+                receipt: receipt.clone(), writes_count: sent.writes.len(),
                 lists,
                 order,
                 card: sent.card,
@@ -6452,6 +6428,7 @@ impl Host {
             items.push(Late::Run(Flight {
                 number,
                 fence: *target,
+                receipt: Some(receipt.clone()), writes_count: sent.writes.len(),
                 lists: Vec::new(),
                 order: Vec::new(),
                 card: sent.card,
@@ -6538,13 +6515,15 @@ impl Host {
                 LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
             }
             LATE_STATS[11].fetch_add(flights as u64, Ordering::Relaxed);
+            let mut observed = unsafe { self.fence.GetCompletedValue() };
             if flights > 0 {
                 submitting(2, flights);
                 let waiting = std::time::Instant::now();
                 working(false);
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(*submitted));
-                wait_for_submission(&self.fence, *submitted, self.event);
+                observed = wait_for_submission(&self.device, &self.fence, *submitted, self.event, observed);
+                observed = native_landing::accept_prefix(self, &items, observed);
                 stood(waiting);
                 working(true);
                 let gpu = waiting.elapsed();
@@ -6600,7 +6579,9 @@ impl Host {
                         }
                     }
                 }
+                observed = native_landing::recheck(self, observed.max(*submitted));
                 hand_back(&back, epochs.cpu, None);
+                observed = native_landing::recheck(self, observed);
                 for item in &items {
                     if let Late::Run(flight) = item {
                         for (shadow, ranges) in &flight.back {
@@ -6611,14 +6592,15 @@ impl Host {
                 COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
             // In the order given: what tells the title the card is done.
+            observed = native_landing::accept_prefix(self, &items, observed);
             let mut last = 0;
             let mut landed: Vec<(Vec<crate::list::Detached>, Vec<usize>)> = Vec::new();
+            let mut retired = 0;
             for item in items {
                 if !matches!(&item, Late::Write(..)) {
-                    if let Some((lists, _)) = landed.last_mut() {
-                        for detached in lists { detached.allocator_done(); }
-                    }
+                    native_landing::retire(self, &mut landed, &mut retired, &mut observed);
                 }
+                observed = native_landing::recheck(self, observed);
                 match item {
                     Late::Run(mut flight) => {
                         last = flight.number;
@@ -6632,9 +6614,6 @@ impl Host {
                         if let Some(card) = flight.card {
                             self.card_done(card);
                         }
-                        for detached in &mut flight.lists {
-                            detached.release_tables();
-                        }
                         landed.push((flight.lists, flight.order));
                     }
                     Late::Write(store) => store.land(),
@@ -6642,9 +6621,8 @@ impl Host {
                     Late::Complete(receipt) => receipt.complete(),
                 }
             }
-            if let Some((lists, _)) = landed.last_mut() {
-                for detached in lists { detached.allocator_done(); }
-            }
+            native_landing::retire(self, &mut landed, &mut retired, &mut observed);
+            native_landing::recheck(self, observed);
             if last > 0 {
                 FINISHED.store(last, Ordering::Release);
                 bury(last);
@@ -7151,7 +7129,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         if late {
-            *submitted += 1;
+            *submitted = native_landing::next_fence(*submitted);
             #[cfg(feature = "diagnostics")]
             if let Some([front, behind]) = self.span_lists() {
                 lists.insert(0, Some(front));
@@ -7259,6 +7237,7 @@ impl Host {
         submitting(2, runs.len());
         let mut card_write_epoch = None;
         let mut cpu_write_epoch = None;
+        let mut observed = 0;
         for (i, group) in groups.iter().enumerate() {
             // Section-backed occurrences run synchronously as one group.
             // With no reserved map callbacks, close the final check-to-send
@@ -7292,7 +7271,7 @@ impl Host {
                 }
                 lease
             } else {None};
-            *submitted += 1;
+            *submitted = native_landing::next_fence(*submitted);
             let started = std::time::Instant::now();
             let issue_epoch = crate::watch::changes();
             // SAFETY: closed lists; the fence and event are ours.
@@ -7355,7 +7334,7 @@ impl Host {
                 working(false);
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(*submitted));
-                wait_for_submission(&self.fence, *submitted, self.event);
+                observed = wait_for_submission(&self.device, &self.fence, *submitted, self.event, observed);
                 if let Some(reads) = private_reads.as_mut()
                     && !reads.land(&self.fence, *submitted) {
                     fail(format_args!("private static reader native completion unproved"));
@@ -7423,7 +7402,7 @@ impl Host {
                 last_notes(runs)
             ));
         }
-        if !exact_store && !strict_boundary {
+        if !exact_store && !strict {
             FINISHED.store(this_submission, Ordering::Release);
             bury(this_submission);
         }
@@ -7439,6 +7418,7 @@ impl Host {
         let back = crate::picked::with(declared, &picked.written);
         strict_shader::land(self, &mut submitted, exact_shader, card.as_ref(), &back,
             cpu_write_epoch, card_write_epoch, this_submission);
+        if strict || exact_store { observed = native_landing::recheck(self, observed.max(*submitted)); }
         if let Some(card) = card {
             self.card_done(card);
         }
@@ -7460,8 +7440,10 @@ impl Host {
             // Read backs first: a value written at the bottom of the pipe
             // may be what tells the title that they are there.
             read_backs(list);
+            if strict || exact_store { observed = native_landing::recheck(self, observed); }
             for store in &list.deferred().writes {
                 store.land();
+                if strict || exact_store { observed = native_landing::recheck(self, observed); }
             }
             // Fresh preludes are occurrence-owned. The synchronous fence
             // has completed, so a reusable main recording need not retain
@@ -7472,7 +7454,7 @@ impl Host {
         if sync_landing {
             deferred_store::finish_sync(this_submission);
         }
-        if exact_store || strict_boundary {
+        if exact_store || strict {
             FINISHED.store(this_submission, Ordering::Release);
             bury(this_submission);
         }

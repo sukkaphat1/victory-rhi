@@ -114,6 +114,8 @@
                       "host::cpu_b96_committed_trim_is_bounded_across_every_fallback_in_occurrence",
                       "host::cpu_b96_required_staging_growth_counts_aligned_attempts",
                       "host::landing49_completion_marker_follows_its_real_fence_and_writes",
+                      "host::native_landing::cpu_b197_healthy_wait_requires_monotonic_observation_and_device",
+                      "host::native_landing::cpu_b197_prefix_requires_exact_retained_receipt_and_all_writes",
                       "host::native_order::tests::completed_recording_resets_the_order_boundary",
                       "host::native_order::tests::b151_mixed_access_requires_exact_shadow_and_tracks_partial_ranges",
                       "host::native_order::tests::cpu_destination_cannot_overwrite_earlier_gpu_input",
