@@ -10620,7 +10620,7 @@ impl HostList {
         &self,
         size: u64,
         read: (usize, usize),
-        fill: impl Fn(usize) + Send + 'static,
+        fill: impl Fn(usize, Option<crate::port::RingFillSource>) + Send + 'static,
     ) -> Option<(ID3D12Resource, u64)> {
         static POOLED: OnceLock<bool> = OnceLock::new();
         if *POOLED.get_or_init(|| plane_switch_enabled(std::env::var_os("VICTORY_PLANE_POOL")))
@@ -10630,8 +10630,7 @@ impl HostList {
             let destination = data as usize;
             let mut deferred = self.deferred();
             deferred.plane_pieces.push(piece);
-            deferred.hold_native_range(read.0, read.1);
-            deferred.copies.push(Step::Plane(read, Box::new(move || fill(destination))));
+            deferred.record_plane_read(read,move |receipt| fill(destination,receipt));
             return Some((source, base));
         }
         let chunk = take_chunk(host()?, size)?;
@@ -10639,8 +10638,7 @@ impl HostList {
         let destination = chunk.data;
         let mut deferred = self.deferred();
         deferred.plane_uploads.push((chunk, size));
-        deferred.hold_native_range(read.0, read.1);
-        deferred.copies.push(Step::Plane(read, Box::new(move || fill(destination))));
+        deferred.record_plane_read(read,move |receipt| fill(destination,receipt));
         Some((source, 0))
     }
 

@@ -276,6 +276,17 @@ impl RingFillSource {
     }
 
     fn copy_title_prepared<G>(dst:Self,src:Self,prepare:impl FnOnce(usize,usize)->G)->Option<()> {
+        Self::copy_title_snapshot(dst,src,prepare,false).map(|_|())
+    }
+
+    /// Placed CPU mirror needs the same bytes for the upload and the
+    /// destination shadow reference. Return the single existing snapshot
+    /// only after verifying the actual destination under the same leaves.
+    pub(crate) fn copy_title_mirror(dst:Self,src:Self)->Option<Vec<u8>> {
+        Self::copy_title_snapshot(dst,src,crate::watch::kernel_writing,true)
+    }
+
+    fn copy_title_snapshot<G>(dst:Self,src:Self,prepare:impl FnOnce(usize,usize)->G,verify:bool)->Option<Vec<u8>> {
         // A full private snapshot handles even overlapping physical
         // aliases. Bound the scratch for this experimental CPU route;
         // do not guess direction for scattered/unknown ordinary views.
@@ -303,11 +314,22 @@ impl RingFillSource {
             // callbacks after these checks. A failed source read cannot
             // modify any title bytes. A failed kernel destination write
             // is terminal, never retried against a new mapping.
-            crate::host::read_private_landing(&mapping,src.at,&mut bytes)
-                && crate::host::write_private_landing(&mapping,dst.at,&bytes)
+            if !crate::host::read_private_landing(&mapping,src.at,&mut bytes)
+                || !crate::host::write_private_landing(&mapping,dst.at,&bytes) {return None;}
+            if verify {
+                // Do not allocate a second payload just to verify the
+                // mirror. The kernel may have written a prefix on error.
+                let mut there=[0u8;4096];
+                for (i,piece) in bytes.chunks(there.len()).enumerate() {
+                    let at=dst.at.checked_add(i.checked_mul(there.len())?)?;
+                    let out=&mut there[..piece.len()];
+                    if !crate::host::read_private_landing(&mapping,at,out) || out!=piece {return None;}
+                }
+            }
+            true
         };
         drop(writer);
-        copied.then_some(())
+        copied.then_some(bytes)
     }
 
     /// The caller already owns the title mapping lease (and, at native
@@ -330,18 +352,26 @@ impl RingFillSource {
         let mut bytes=Vec::new();
         bytes.try_reserve_exact(self.len).ok()?;
         bytes.resize(self.len,0u8);
+        self.with_host_scratch(&mut bytes,work)
+    }
+
+    /// Read a prefix of the *whole* recorded source into caller-owned
+    /// private storage. Linear planes can use their upload directly;
+    /// detiling reuses the existing per-thread capture scratch.
+    pub(crate) fn with_host_scratch<R>(self,bytes:&mut [u8],work:impl FnOnce(&[u8])->R)->Option<R> {
+        if bytes.len()>self.len {return None;}
         let (epoch,stamp)={
             let mapping=crate::watch::title_memory_reading_now()?;
             let _issue=ring_issue_guard()?;
             if !self.current() {return None;}
             let stamp=ring_publication_stamp()?;
-            if !crate::host::read_private_landing(&mapping,self.at,&mut bytes) {return None;}
+            if !crate::host::read_private_landing(&mapping,self.at,bytes) {return None;}
             (crate::watch::changes(),stamp)
         };
-        work(&bytes);
+        let result=work(bytes);
         let _mapping=crate::watch::title_memory_reading_at_epoch(epoch)?;
         let _issue=ring_issue_guard()?;
-        (ring_publication_stamp()?==stamp && self.current()).then_some(())
+        (ring_publication_stamp()?==stamp && self.current()).then_some(result)
     }
 
     /// Returns true for an exact ring read, false for a successfully
@@ -1235,7 +1265,7 @@ mod tests {
             assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
             return;
         }
-        real_ring_fixture(false,false,false,false);
+        real_ring_fixture(false,false,false,false,false);
     }
 
     #[test]
@@ -1250,7 +1280,7 @@ mod tests {
             assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
             return;
         }
-        real_ring_fixture(true,false,false,false);
+        real_ring_fixture(true,false,false,false,false);
     }
 
     #[test]
@@ -1265,7 +1295,7 @@ mod tests {
             assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
             return;
         }
-        real_ring_fixture(false,true,false,false);
+        real_ring_fixture(false,true,false,false,false);
     }
 
     #[test]
@@ -1280,7 +1310,7 @@ mod tests {
             assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
             return;
         }
-        real_ring_fixture(false,false,true,false);
+        real_ring_fixture(false,false,true,false,false);
     }
 
     #[test]
@@ -1295,10 +1325,25 @@ mod tests {
             assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
             return;
         }
-        real_ring_fixture(false,false,false,true);
+        real_ring_fixture(false,false,false,true,false);
     }
 
-    fn real_ring_fixture(occurrences:bool,raw_fills:bool,raw_copies:bool,raw_hosts:bool) {
+    #[test]
+    fn cpu_b192_ring_placed_mirror_and_movie_plane_use_exact_bytes() {
+        const CHILD:&str="VICTORY_TEST_B192_RING_PLACED_PLANE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","port::tests::cpu_b192_ring_placed_mirror_and_movie_plane_use_exact_bytes","--nocapture"])
+                .env(CHILD,"1").env("VICTORY_PORT_CONSTANTS","1")
+                .env("VICTORY_PORT_SECTION_ORDER","1").env("VICTORY_RING_SHARED_BACKING","1")
+                .output().unwrap();
+            assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        real_ring_fixture(false,false,false,false,true);
+    }
+
+    fn real_ring_fixture(occurrences:bool,raw_fills:bool,raw_copies:bool,raw_hosts:bool,placed_plane:bool) {
         use windows_sys::Win32::Foundation::{CloseHandle,INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         use crate::inplace::{title_memory_section,title_memory_section_gone,title_memory_view,
@@ -1356,6 +1401,52 @@ mod tests {
         assert!(admit(ring,ring+k,identity));
         // A same-section alias may reuse the real canonical allocation.
         assert!(admit(start+5*k,start+6*k,identity));
+        if placed_plane {
+            use victory_formats::texture::{Desc,Dimension,Layout,Swizzle};
+            let alias=unsafe {mem::MapViewOfFile(handle,mem::FILE_MAP_WRITE,0,(2*k) as u32,k)};
+            let at=alias.Value as usize;
+            assert_ne!(at,0);
+            title_memory_view(at,k,handle as usize,(2*k) as u64);
+            // Overlap across more than one 4 KiB verification chunk.
+            let size=8193;
+            let input:Vec<u8>=(0..size).map(|i|(i%251) as u8).collect();
+            unsafe {std::ptr::copy_nonoverlapping(input.as_ptr(),ring as *mut u8,size)};
+            let (to,from)=RingFillSource::record_copy(at+8,ring,size).unwrap();
+            let snapshot=RingFillSource::copy_title_mirror(to,from).unwrap();
+            assert_eq!(snapshot,input);
+            assert_eq!(unsafe {std::slice::from_raw_parts((ring+8) as *const u8,size)},input);
+            let layout=Layout::new(&Desc {dimension:Dimension::Tex2d,width:16,height:4,depth:1,
+                mips:1,element_bytes:1,block:1,samples:1,swizzle:Swizzle::LINEAR}).unwrap();
+            let len=layout.size as usize;
+            assert!(len<=k);
+            let native_pitch=layout.mips[0].pitch as usize;
+            let bytes=native_pitch*4;
+            let linear:Vec<u8>=(0..64).map(|i|i as u8+1).collect();
+            let mut tiled=vec![0u8;len];
+            layout.tile(&mut tiled,0,0,&linear,16,64).unwrap();
+            unsafe {std::ptr::copy_nonoverlapping(tiled.as_ptr(),ring as *mut u8,len)};
+            let plane=RingFillSource::record(at,len).unwrap();
+            assert!(bytes<=len);
+            let mut direct=vec![0u8;bytes];
+            assert!(crate::texture::fill_plane_checked(&layout,len,&mut direct,native_pitch,plane));
+            assert_eq!(direct,tiled[..bytes]);
+            let pitch=native_pitch+256;
+            let mut detiled=vec![0u8;pitch*4];
+            assert!(crate::texture::fill_plane_checked(&layout,len,&mut detiled,pitch,plane));
+            for row in 0..4 {assert_eq!(&detiled[row*pitch..row*pitch+16],&linear[row*16..row*16+16]);}
+            retire_ring_section();
+            assert!(register_ring_section(section));
+            let before=unsafe {std::slice::from_raw_parts(ring as *const u8,size+8).to_vec()};
+            assert!(RingFillSource::copy_title_mirror(to,from).is_none());
+            assert_eq!(unsafe {std::slice::from_raw_parts(ring as *const u8,size+8)},before);
+            direct.fill(0x9f);
+            assert!(!crate::texture::fill_plane_checked(&layout,len,&mut direct,native_pitch,plane));
+            assert!(direct.iter().all(|&b|b==0x9f));
+            let fresh=RingFillSource::record(at,len).unwrap();
+            assert_ne!(unsafe {mem::UnmapViewOfFile(alias)},0);
+            assert!(!crate::texture::fill_plane_checked(&layout,len,&mut detiled,pitch,fresh));
+            views_gone(at,k);
+        }
         if let Some(startup_host)=startup_host {
             let alias=unsafe {mem::MapViewOfFile(handle,mem::FILE_MAP_WRITE,0,(2*k) as u32,k)};
             let at=alias.Value as usize;

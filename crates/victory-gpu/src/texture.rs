@@ -1934,8 +1934,8 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
         let pitch = footprint.RowPitch as usize;
         let bytes = pitch * staging.rows[0] as usize;
         let plane = staging.clone();
-        let Some((source, base)) = list.plane_upload(bytes as u64, (at, len), move |dst| {
-            fill_plane(&plane.layout, at, len, dst, bytes, pitch);
+        let Some((source, base)) = list.plane_upload(bytes as u64, (at, len), move |dst,receipt| {
+            fill_plane(&plane.layout, at, len, dst, bytes, pitch,receipt);
         }) else {
             once!("no upload buffer for a CPU-written movie plane");
             crate::residency::note_staging_deferred();
@@ -3212,16 +3212,18 @@ fn fill_plane(
     dst: usize,
     bytes: usize,
     pitch: usize,
+    receipt:Option<crate::port::RingFillSource>,
 ) {
-    let _pin = crate::watch::title_memory_reading();
     // SAFETY: the list owns this full upload allocation until its GPU work completes.
     let out = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, bytes) };
-    let mip = &layout.mips[0];
-    if mip.offset == 0
-        && mip.pitch as usize * layout.desc.element_bytes as usize == pitch
-        && bytes <= len
-        && crate::host::read_into(at as *const _, out)
-    {
+    if let Some(source)=receipt {
+        if !fill_plane_checked(layout,len,out,pitch,source) {
+            crate::host::fail(format_args!("movie plane lost its recorded ring source {at:#x}+{len:#x}"));
+        }
+        return;
+    }
+    let _pin = crate::watch::title_memory_reading();
+    if plane_direct(layout,len,bytes,pitch) && crate::host::read_into(at as *const _, out) {
         return;
     }
     with_read(len, |read| {
@@ -3231,6 +3233,21 @@ fn fill_plane(
             once!("could not copy the linear plane into the list's upload buffer: {error:?}");
         }
     });
+}
+
+/// A linear plane reads into the exclusive upload without another
+/// payload. Detiling uses the existing thread-local capture allocation.
+fn plane_direct(layout:&victory_formats::texture::Layout,len:usize,bytes:usize,pitch:usize)->bool {
+    let mip=&layout.mips[0];
+    mip.offset==0 && mip.pitch as usize * layout.desc.element_bytes as usize==pitch && bytes<=len
+}
+
+pub(crate) fn fill_plane_checked(layout:&victory_formats::texture::Layout,len:usize,out:&mut [u8],pitch:usize,
+    source:crate::port::RingFillSource)->bool {
+    if plane_direct(layout,len,out.len(),pitch) {return source.with_host_scratch(out,|_|()).is_some();}
+    let bytes=out.len();
+    with_read(len,|read|source.with_host_scratch(read,|read|
+        layout.detile(read,0,0,out,pitch,bytes).is_ok())).unwrap_or(false)
 }
 
 /// A recorded write owns the exact native destination. No recording-time

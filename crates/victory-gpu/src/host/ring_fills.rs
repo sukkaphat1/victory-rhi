@@ -49,6 +49,17 @@ impl Deferred {
         self.copies.push(Step::Host(Box::new(move || run_host_read(from,len,receipt,&work)),(from,end)));
     }
 
+    pub(super) fn record_plane_read(&mut self,read:(usize,usize),work:impl Fn(Option<crate::port::RingFillSource>)+Send+'static) {
+        let receipt=self.hold_ring_read(read.0,read.1);
+        self.hold_native_range(read.0,read.1);
+        self.copies.push(Step::Plane(read,Box::new(move || {
+            if receipt.is_none() && read.1!=0 && crate::port::ring_fill_tracking() {
+                fail(format_args!("missing movie plane ring receipt"));
+            }
+            work(receipt);
+        })));
+    }
+
     /// Capture both raw title Copy endpoints atomically. The existing
     /// receipt table also covers cached Fill sources at those addresses.
     pub(super) fn hold_ring_copy(&mut self,dst:usize,src:usize,len:usize)->bool {
@@ -58,6 +69,14 @@ impl Deferred {
         self.hold_ring_range(dst,len,to);
         self.hold_ring_range(src,len,from);
         true
+    }
+
+    pub(super) fn record_placed_ring(&mut self,dst:usize,src:usize,len:usize)
+        ->Option<(crate::port::RingFillSource,crate::port::RingFillSource)> {
+        if !self.hold_ring_copy(dst,src,len) {return None;}
+        self.hold_native_range(dst,len);
+        self.hold_native_range(src,len);
+        Some((self.ring_fills[&(dst,len)],self.ring_fills[&(src,len)]))
     }
 
     fn hold_ring_range(&mut self,at:usize,len:usize,source:crate::port::RingFillSource) {
@@ -111,6 +130,50 @@ pub(super) fn run_host_read(from:usize,len:usize,receipt:Option<crate::port::Rin
         // before recording, and the mapping cannot move under the read.
         work(unsafe {std::slice::from_raw_parts(from as *const u8,len)});
     }
+}
+
+#[test]
+fn cpu_b192_deferred_plane_and_placed_record_exact_ranges() {
+    const CHILD:&str="VICTORY_TEST_B192_DEFERRED_PLANE_CHILD";
+    let Some(mode)=std::env::var_os(CHILD) else {
+        for mode in ["0","1"] {
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","host::ring_fills::cpu_b192_deferred_plane_and_placed_record_exact_ranges","--nocapture"])
+                .env(CHILD,mode).env("VICTORY_PORT_CONSTANTS","1")
+                .env("VICTORY_PORT_SECTION_ORDER","1").env("VICTORY_RING_SHARED_BACKING",mode)
+                .output().unwrap();
+            assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+        }
+        return;
+    };
+    let mut d=Deferred::default();
+    let input=[1u8,3,9];
+    let mut title=[0u8;3];
+    let src=input.as_ptr() as usize;
+    let dst=title.as_mut_ptr() as usize;
+    let tracked=mode=="1";
+    let pair=d.record_placed_ring(dst,src,3);
+    assert_eq!(pair.is_some(),tracked);
+    if let Some((to,from))=pair {
+        assert_eq!(crate::port::RingFillSource::copy_title_mirror(to,from).unwrap(),input);
+        assert_eq!(title,input);
+    }
+    let out=std::sync::Arc::new(std::sync::Mutex::new([0u8;3]));
+    let upload=out.clone();
+    d.record_plane_read((src,3),move |receipt| {
+        assert_eq!(receipt.is_some(),tracked);
+        if let Some(receipt)=receipt {receipt.with_host_scratch(&mut *upload.lock().unwrap(),|_|()).unwrap();}
+        else {assert!(super::read_into(src as *const u8,&mut *upload.lock().unwrap()));}
+    });
+    let Step::Plane(range,work)=&d.copies[0] else {panic!("not a Plane step")};
+    assert_eq!(*range,(src,3));
+    work();
+    assert_eq!(*out.lock().unwrap(),input);
+    assert_eq!(d.section_access(),tracked);
+    assert_eq!(d.original_ring_access(),tracked);
+    let old=std::mem::take(&mut d);
+    assert!(d.ring_fills.is_empty());
+    assert_eq!(old.ring_fills.len(),if tracked {2} else {0});
 }
 
 #[test]

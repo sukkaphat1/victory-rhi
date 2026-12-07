@@ -2735,3 +2735,44 @@ source; it does not materialize a soft view or retry an uncertain range.
 This does not cover `Step::Placed`, movie planes, general texture staging,
 arbitrary `Step::Run` or the original post-issue ring mutation/relocation
 contract. All admission gates remain closed as before.
+
+### B192: placed CPU mirror and movie-plane ring endpoints
+
+The ordinary placed buffer-copy path retained its GPU shadow but the
+submission-time CPU mirror still read and wrote raw title addresses. The
+actual `place_copy` recording now captures both exact endpoint receipts
+before emitting copy commands, retaining them in the Deferred table and
+in the placed step, along with any native title allocation owners. Its
+existing synchronous section admission, earlier physical GPU conflict
+scan and final issue validation therefore cover both endpoints. The
+tracked mirror refuses an unsettled predecessor rather than silently
+skipping the CPU mirror. The B190 guarded copy implementation is shared:
+verify source/destination, prepare the writer outside the mapping and
+publication leaves, reacquire the same epoch and stamp, then read the
+complete source before writing the destination. The returned snapshot is
+also the list's upload source (when required) and the shadow reference;
+the destination readback comparison uses a fixed 4 KiB scratch rather
+than a second payload allocation. A failed or partial kernel operation
+is terminal on this candidate path; it does not retry against a newer
+mapping. The 16 MiB snapshot cap remains, including for placed mirrors.
+
+Both movie-plane upload allocation branches now record a common Plane
+step with the exact full source receipt. A linear plane reads only its
+needed prefix directly into the existing exclusive upload, revalidating
+the full recorded extent before the kernel read and after the operation.
+The detile branch uses the existing per-thread texture capture scratch,
+performs the detile after releasing the mapping/publication leaves and
+revalidates the original epoch/stamp/receipt before issuing. Unreadable
+sources or failed detiles refuse instead of zero-filling a changed ring
+source. Default-off placed and plane paths retain the prior behavior.
+
+The exact CPU fixtures use real five-view backing and a physical alias,
+exercise a multi-page overlapping placed mirror and its verified bytes,
+the actual linear and detile plane preparation paths, stale publication
+and unmapped alias refusal. A Deferred fixture checks both default-off
+and tracked recording, execution of its actual Plane callback and
+receipt retention/reset. No GPU or title is executed. General texture
+staging/prelude refreshes, opaque Run callbacks, unsupported intra-list
+GPU-to-CPU dependencies, arbitrary guest writes and post-issue ring
+mutation remain outside this proof. Original backing relocation and
+strict pressure admission remain incomplete; no gate is opened.

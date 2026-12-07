@@ -22,7 +22,12 @@ fn plane_upload_preserves_offsets_and_recording_ownership() {
     let source = |list: &HostList, bytes: Vec<u8>| {
         let at = bytes.as_ptr() as usize;
         let len = bytes.len();
-        list.plane_upload(len as u64, (at, len), move |dst| {
+        list.plane_upload(len as u64, (at, len), move |dst,receipt| {
+            if let Some(source)=receipt {
+                let out=unsafe {std::slice::from_raw_parts_mut(dst as *mut u8,len)};
+                source.with_host_scratch(out,|_|()).unwrap();
+                return;
+            }
             // SAFETY: the list retains the exclusive upload range;
             // this closure owns the input bytes.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, len) };

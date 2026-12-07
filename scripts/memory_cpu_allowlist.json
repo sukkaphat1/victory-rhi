@@ -129,6 +129,8 @@
                       "port::tests::cpu_b189_raw_ring_fill_preserves_exact_recorded_source",
                       "port::tests::cpu_b190_raw_ring_copy_checks_both_endpoints_before_writing",
                       "port::tests::cpu_b191_ring_host_transform_uses_exact_snapshot",
+                      "port::tests::cpu_b192_ring_placed_mirror_and_movie_plane_use_exact_bytes",
+                      "host::ring_fills::cpu_b192_deferred_plane_and_placed_record_exact_ranges",
                       "host::ring_fills::cpu_b191_deferred_host_read_runs_recorded_transform",
                       "host::ring_fills::cpu_b190_deferred_copy_receipts_follow_recording_lifetime",
                       "descriptor::tests::cpu_b187_exact_main_heap_handoff_rejects_wrong_extent",

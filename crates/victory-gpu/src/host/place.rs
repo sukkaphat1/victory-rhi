@@ -100,6 +100,7 @@ pub(super) struct Placed {
     pub(super) shadow: std::sync::Arc<Shadow>,
     /// Upload memory the list copies from, to be given the source's bytes.
     from: Option<usize>,
+    ring: Option<(crate::port::RingFillSource,crate::port::RingFillSource)>,
 }
 
 impl Placed {
@@ -120,6 +121,22 @@ impl Placed {
     /// source or destination), title memory at the destination does. Gives
     /// the bytes if it took them.
     pub(super) fn prepare(&self, free: bool) -> Option<Vec<u8>> {
+        if let Some((to,from))=self.ring {
+            // The exact recording takes the isolated synchronous route;
+            // a live predecessor is not permission to skip its mirror.
+            if !free {fail(format_args!("tracked placed mirror has an unsettled predecessor"));}
+            let bytes=crate::port::RingFillSource::copy_title_mirror(to,from)
+                .unwrap_or_else(||fail(format_args!("placed CPU mirror lost its recorded endpoint")));
+            if let Some(upload)=self.from {
+                // SAFETY: the list's exclusive upload range.
+                unsafe {std::ptr::copy_nonoverlapping(bytes.as_ptr(),upload as *mut u8,self.len)};
+            }
+            crate::watch::wrote(self.dst,self.len);
+            return Some(bytes);
+        }
+        if self.len!=0 && crate::port::ring_fill_tracking() {
+            fail(format_args!("missing placed CPU mirror receipt"));
+        }
         if !free && self.from.is_none() {
             return None;
         }
@@ -545,6 +562,8 @@ impl HostList {
             None => return false,
         };
         let at = to.offset(dst as u64);
+        // Capture both title endpoints before recording any copy command.
+        let ring=self.deferred().record_placed_ring(dst,src,len);
         // What the title's CPU wrote around and under it so far goes first.
         to.refresh(self, dst as u64, len as u64);
         // SAFETY (both): an open list; live buffers (the list holds the
@@ -585,6 +604,7 @@ impl HostList {
             len,
             shadow: to,
             from: scratch.map(|s| s.2 as usize),
+            ring,
         }));
         deferred.title_written_range(Some((dst, len)));
         self.changed_something();
