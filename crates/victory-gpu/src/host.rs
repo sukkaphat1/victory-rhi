@@ -2864,7 +2864,7 @@ struct Deferred {
     before_submit: Vec<Box<dyn FnOnce() + Send>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
-    writes: Vec<(usize, crate::queue::Written, usize)>,
+    writes: Vec<DeferredStore>,
     /// Textures read back (texture to buffer copies), done once the list
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
@@ -3146,7 +3146,7 @@ fn allocator38_replay_checks_actual_deferred_steps() {
     deferred.copies.push(Step::Run(Box::new(|| {})));
     assert!(!deferred.synchronous_replayable());
     deferred.copies.pop();
-    deferred.writes.push((0x1000,crate::queue::Written::Value(1),8));
+    deferred.writes.push(DeferredStore::legacy(0x1000,crate::queue::Written::Value(1),8));
     assert!(!deferred.synchronous_replayable());
     deferred.writes.clear();
     deferred.before_submit.push(Box::new(|| {}));
@@ -3479,7 +3479,7 @@ struct Sent {
     /// CPU landing effects cannot be sourced from an earlier GPU mirror.
     cpu_landing_ranges: Vec<(usize, usize)>,
     /// Its bottom-of-pipe writes.
-    writes: Vec<(usize, crate::queue::Written, usize)>,
+    writes: Vec<DeferredStore>,
     private_reads: Option<crate::descriptor::host::PrivateSubmissionReads>,
 }
 
@@ -3736,7 +3736,7 @@ fn landing49_completion_marker_follows_its_real_fence_and_writes(){
 enum Late {
     Run(Flight),
     /// A bottom-of-pipe write of the flight before it: address, what, bytes.
-    Write(usize, crate::queue::Written, usize),
+    Write(DeferredStore),
     /// A fence (its address) signalled behind the flights before it.
     Signal(crate::fence::FenceRef, u64, Option<SignalProducer>),
     /// Ordered immediately after this flight's writes/readbacks.
@@ -4275,7 +4275,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     let mut written: Vec<(usize, usize)> = declared_writes(&ahead).into_iter().flat_map(|(_, ranges)| ranges).collect();
     for list in &ahead {
         let deferred = list.deferred();
-        written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
+        written.extend(deferred.writes.iter().map(DeferredStore::range));
         written.extend(deferred.backs.iter().map(crate::texback::BufferBack::range));
     }
     let mut joined = Vec::new();
@@ -4285,11 +4285,16 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
 pub(crate) fn will_meet(list: &HostList, wait: &crate::list::ValueWait) -> bool {
+    if ordered_value_stores() { return false; }
     let (address, bytes) = wait.place();
     // The last write there says.
     let deferred = list.deferred();
-    let last = deferred.writes.iter().rev().find(|(at, _, n)| *at < address + bytes && address < *at + *n);
-    matches!(last, Some((at, crate::queue::Written::Value(v), n)) if *at == address && *n >= bytes && wait.holds_for(*v))
+    let last = deferred.writes.iter().rev().find(|store| {
+        let (from, to) = store.range();
+        from < address + bytes && address < to
+    });
+    matches!(last.filter(|store| !store.exact()).map(DeferredStore::metadata),
+        Some((at, crate::queue::Written::Value(v), n)) if at == address && n >= bytes && wait.holds_for(v))
 }
 
 /// Lists and the order they run in.
@@ -4364,20 +4369,21 @@ pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
         if line.line.is_empty() && line.in_hand.is_empty() && line.cpu_landing.is_empty() {
             return Some(false);
         }
+        if ordered_value_stores() { return None; }
         let mut unsure = touches(&line.written, address, address + bytes)
             || touches(&line.cpu_landing, address, address + bytes);
         // (With the relay: first the writes of flights being landed.)
-        let writes = line.in_hand.iter().map(|(at, what, n)| (at, what, n)).chain(line.line.iter().filter_map(|item| match item {
-            Late::Write(at, what, n) => Some((at, what, n)),
+        let writes = line.in_hand.iter().copied().chain(line.line.iter().filter_map(|item| match item {
+            Late::Write(store) => Some(store.metadata()),
             _ => None,
         }));
         for (at, what, n) in writes {
-            if *at >= address + bytes || address >= *at + *n {
+            if at >= address + bytes || address >= at + n {
                 continue;
             }
             match what {
-                crate::queue::Written::Value(v) if *at == address && *n >= bytes => {
-                    if wait.holds_for(*v) {
+                crate::queue::Written::Value(v) if at == address && n >= bytes => {
+                    if wait.holds_for(v) {
                         LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
                         return Some(true);
                     }
@@ -4398,7 +4404,7 @@ pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
 /// own it would have to wait for it. `None`: memory meets it now, the
 /// flight is being landed (the card has run it), or no flight's write does.
 pub(crate) fn late_met_by(wait: &crate::list::ValueWait) -> Option<u64> {
-    if !late() || wait.met() {
+    if ordered_value_stores() || !late() || wait.met() {
         return None;
     }
     let (address, bytes) = wait.place();
@@ -4407,8 +4413,9 @@ pub(crate) fn late_met_by(wait: &crate::list::ValueWait) -> Option<u64> {
     for item in &line.line {
         match item {
             Late::Run(f) => flight = Some(f.number),
-            Late::Write(at, crate::queue::Written::Value(v), n) if *at == address && *n >= bytes && wait.holds_for(*v) => {
-                return flight;
+            Late::Write(store) if !store.exact() => {
+                if matches!(store.metadata(), (at, crate::queue::Written::Value(v), n)
+                    if at == address && n >= bytes && wait.holds_for(v)) { return flight; }
             }
             _ => {}
         }
@@ -4649,7 +4656,7 @@ fn relay_worker() {
                 line.in_hand = items
                     .iter()
                     .filter_map(|l| match l {
-                        Late::Write(at, what, bytes) => Some((*at, *what, *bytes)),
+                        Late::Write(store) => Some(store.metadata()),
                         _ => None,
                     })
                     .collect();
@@ -4880,6 +4887,9 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod deferred_store;
+use deferred_store::DeferredStore;
+pub(crate) use deferred_store::ordered as ordered_value_stores;
 mod late_landing;
 use late_landing::{cpu_landing_blocked, pending_cpu_landing_ranges, serial_cpu_landing};
 mod native_order;
@@ -6207,8 +6217,8 @@ impl Host {
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
-                Late::Write(at, what, bytes) => {
-                    what.write(at as *mut u8, bytes);
+                Late::Write(store) => {
+                    store.land();
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
                 Late::Signal(fence, value, receipt) => {
@@ -6553,7 +6563,7 @@ impl Host {
                 cpu_landing_ranges: sent.cpu_landing_ranges,
                 private_reads: sent.private_reads,
             }));
-            items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
+            items.extend(sent.writes.into_iter().map(Late::Write));
             if let Some(receipt)=&receipt {items.push(Late::Complete(receipt.clone()));}
             *flying >= late_most()
         };
@@ -6621,7 +6631,7 @@ impl Host {
                 cpu_landing_ranges: sent.cpu_landing_ranges,
                 private_reads: sent.private_reads,
             }));
-            items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
+            items.extend(sent.writes.into_iter().map(Late::Write));
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
@@ -6676,7 +6686,7 @@ impl Host {
                 // have landed, even without the relay.
                 if crate::queue::strict_wait_evidence() {
                     line.in_hand.extend(items.iter().filter_map(|item|match item {
-                        Late::Write(at,what,n)=>Some((*at,*what,*n)),_=>None
+                        Late::Write(store)=>Some(store.metadata()),_=>None
                     }));
                 } else {
                     line.written.clear();
@@ -6782,7 +6792,7 @@ impl Host {
                         }
                         landed.push((flight.lists, flight.order));
                     }
-                    Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
+                    Late::Write(store) => store.land(),
                     Late::Signal(fence, value, receipt) => land_signal(fence, value, receipt),
                     Late::Complete(receipt) => receipt.complete(),
                 }
@@ -6857,6 +6867,10 @@ impl Host {
 
     fn submit_with_landing<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool, synchronous_receipt: Option<&mut Option<Landing>>, synchronous_owner: Option<&crate::list::Detached>) -> Submitted<'a> {
         let section_access = runs.iter().any(|run| run.deferred().section_access());
+        let exact_store = runs.iter().any(|run| run.deferred().writes.iter().any(DeferredStore::exact));
+        if exact_store && (late || runs.len() != 1 || !crate::queue::strict_wait_evidence()) {
+            fail(format_args!("ordered value stores require a single fence-confirmed strict occurrence"));
+        }
         if (late || runs.len() != 1) && section_access {
             fail(format_args!("section-backed recording must run as one fence-confirmed occurrence"));
         }
@@ -6942,6 +6956,9 @@ impl Host {
             } else {
                 self.settle(&mut submitted, why);
             }
+        }
+        if exact_store && runs.iter().any(|run| run.deferred().writes.iter().any(|store| !store.preflight())) {
+            fail(format_args!("ordered value store destination changed before preparation"));
         }
         ahead.part(13);
         // Descriptors the title copied into placed heaps directly, before
@@ -7172,6 +7189,7 @@ impl Host {
         }
         let declared = declared_writes(runs);
         let card = self.card_before(&declared, &picked, flown);
+        if exact_store { deferred_store::begin_sync(runs); }
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
             two_queues::place(probe, this_submission, card.is_some(), own.is_some(), runs.len(), finished);
@@ -7514,8 +7532,10 @@ impl Host {
                 last_notes(runs)
             ));
         }
-        FINISHED.store(this_submission, Ordering::Release);
-        bury(this_submission);
+        if !exact_store {
+            FINISHED.store(this_submission, Ordering::Release);
+            bury(this_submission);
+        }
         submitting(3, runs.len());
         stage.next("submit: copying back");
         // What shaders wrote goes back before the bottom-of-pipe writes,
@@ -7551,14 +7571,19 @@ impl Host {
             // Read backs first: a value written at the bottom of the pipe
             // may be what tells the title that they are there.
             read_backs(list);
-            for &(at, what, bytes) in &list.deferred().writes {
-                what.write(at as *mut u8, bytes);
+            for store in &list.deferred().writes {
+                store.land();
             }
             // Fresh preludes are occurrence-owned. The synchronous fence
             // has completed, so a reusable main recording need not retain
             // an additional allocator/list pair for every execution.
             let preludes = std::mem::take(&mut list.deferred().reserved_preludes);
             drop(preludes);
+        }
+        if exact_store {
+            deferred_store::finish_sync();
+            FINISHED.store(this_submission, Ordering::Release);
+            bury(this_submission);
         }
         self.log_messages();
         submitting(0, 0);
@@ -9427,13 +9452,17 @@ impl HostList {
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
-    pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
-        if !matches!(bytes, 4 | 8) || (dst as usize).checked_add(bytes).is_none() {
-            fail(format_args!("invalid deferred CPU write extent"));
+    pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize, resource: Option<crate::object::This>) -> bool {
+        let ordered = ordered_value_stores();
+        if ordered && !crate::queue::strict_wait_evidence() {
+            fail(format_args!("ordered value stores require the existing strict wait evidence policy"));
         }
+        let store = DeferredStore::record(dst as usize, what, bytes, resource, ordered)
+            .unwrap_or_else(|| fail(format_args!("unproved deferred CPU value-store destination")));
         let mut deferred = self.deferred();
         deferred.hold_native_range(dst as usize, bytes);
-        deferred.writes.push((dst as usize, what, bytes));
+        deferred.writes.push(store);
+        ordered
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
@@ -10018,7 +10047,7 @@ impl HostList {
     pub(crate) fn needs_serial_execution(&self) -> bool {
         let deferred = self.deferred();
         deferred.detached_replay || !deferred.private_spans.is_empty() || !deferred.sparse_descriptor_pins.is_empty()
-            || deferred.section_access()
+            || deferred.section_access() || deferred.writes.iter().any(DeferredStore::exact)
     }
 
     pub(crate) fn retain_detached_replay(&self) {

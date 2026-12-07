@@ -60,7 +60,7 @@ pub(crate) fn wanted(resource: This) -> bool {
 
 /// An outstanding write to a specific allocation. Mapping and resource
 /// changes invalidate only the writes that could touch the replaced memory.
-struct Ticket {
+pub(crate) struct Ticket {
     owner: usize,
     base: usize,
     at: usize,
@@ -75,13 +75,22 @@ fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     track_range(owner, at, at, end)
 }
 
-fn track_range(owner: usize, base: usize, at: usize, end: usize) -> Arc<Ticket> {
+pub(crate) fn track_range(owner: usize, base: usize, at: usize, end: usize) -> Arc<Ticket> {
     let ticket = Arc::new(Ticket { owner, base, at, end, valid: AtomicBool::new(true) });
     let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
     TRACKING.store(true, Ordering::Relaxed);
     ticket
+}
+
+impl Ticket {
+    /// The caller holds the title mapping lease. No materialization,
+    /// resource release or blocking mapping acquisition inside this leaf.
+    pub(crate) fn while_valid(&self, f: impl FnOnce() -> bool) -> bool {
+        let Ok(_tickets) = TICKETS.try_lock() else { return false; };
+        self.valid.load(Ordering::Acquire) && f()
+    }
 }
 
 #[cfg(test)]
@@ -118,6 +127,7 @@ pub(crate) fn remapped(at: usize, len: usize) {
 
 mod buffer;
 pub(crate) use buffer::{BufferBack, BufferDestination};
+pub(crate) use buffer::native_destination;
 
 pub(crate) struct Target {
     pub(crate) copy: Arc<crate::resource::HostTexture>,

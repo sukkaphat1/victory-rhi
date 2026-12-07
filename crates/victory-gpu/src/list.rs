@@ -2863,15 +2863,18 @@ extern "system" fn resolve_queries(
     if end > size {
         return;
     }
+    let mut exact = false;
     for i in 0..u64::from(count) {
         // Wider results are written as 8-byte pieces.
         for piece in 0..bytes / 8 {
             // SAFETY: inside the buffer, checked above.
             let at = unsafe { data.add((offset + i * bytes + piece * 8) as usize) };
             let what = if piece == 0 { what } else { Written::Value(0) };
-            defer_write(this, at as u64, what, 8);
+            exact |= defer_write(this, at as u64, what, 8, Some(buffer));
         }
     }
+    #[cfg(windows)]
+    if exact { cut_after_store(this, true); }
 }
 
 /// IUnknown 3, object 4, device child 1, allocator 2.
@@ -3913,8 +3916,8 @@ fn barrier_groups_recorded(this: This, count: u32, words: Option<&[u64]>) {
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
     crate::note_list!(crate::calllog::ls::WRITE32, this, address, value, _flush, _flags);
-    defer_write(this, address, Written::Value(u64::from(value)), 4);
-    value_written(this, address, u64::from(value));
+    let exact = defer_write(this, address, Written::Value(u64::from(value)), 4, None);
+    value_written(this, address, u64::from(value), exact);
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
     crate::note_list!(crate::calllog::ls::WRITE64, this, address, value, _flush, flags);
@@ -3925,10 +3928,12 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
         SYSTEM_TIMESTAMP => Written::SystemTimestamp,
         _ => Written::Value(value),
     };
-    defer_write(this, address, what, 8);
+    let exact = defer_write(this, address, what, 8, None);
     if let Written::Value(value) = what {
-        value_written(this, address, value);
+        value_written(this, address, value, exact);
     }
+    #[cfg(windows)]
+    if exact && !matches!(what, Written::Value(_)) { cut_after_store(this, true); }
 }
 
 /// The title wrote a value at the bottom of the pipe (not a timestamp, not
@@ -3940,7 +3945,7 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
 /// waits for one, and the meshlet culling of the same frame reads that
 /// pyramid). Off by default: every such write then ends a host list, and
 /// each part is a submission of its own.
-fn value_written(this: This, address: u64, value: u64) {
+fn value_written(this: This, address: u64, value: u64, exact: bool) {
     #[cfg(windows)]
     {
         if address == 0 || this.is_null() {
@@ -3955,50 +3960,66 @@ fn value_written(this: This, address: u64, value: u64) {
             });
         }
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_CUT_WRITES").is_some_and(|v| v == "1"))
-            || !crate::queue::cuts()
-        {
+        if !exact && (!*ON.get_or_init(|| std::env::var_os("VICTORY_CUT_WRITES").is_some_and(|v| v == "1"))
+            || !crate::queue::cuts()) {
             return;
         }
-        // SAFETY: the title passes one of our lists; a list is recorded by
-        // one thread at a time and is not submitted while it records.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(current) = list.host.as_ref() else {
-            return;
-        };
-        let Some(fresh) = fresh_list() else {
-            return;
-        };
-        current.close();
-        if let Some(done) = list.host.replace(fresh) {
-            // The part so far keeps its waits; nothing stands before the
-            // next one but this part itself.
-            let waits = std::mem::take(&mut list.gate);
-            list.earlier.push(Part { waits, host: done });
-        }
-        if let Some(host) = list.host.as_ref() {
-            list.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .replay(host);
-        }
+        cut_after_store(this, exact);
     }
     #[cfg(not(windows))]
-    let _ = (this, address, value);
+    let _ = (this, address, value, exact);
 }
 
-fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
-    if address == 0 {
+/// Ordered CPU callbacks must finish before any later native command
+/// in this recording can execute; queries cut once after the whole batch.
+#[cfg(windows)]
+fn cut_after_store(this: This, exact: bool) {
+    if this.is_null() { return; }
+    if exact && !crate::queue::cuts() {
+        crate::host::fail(format_args!("ordered value store requires actual recording cut execution"));
+    }
+    // SAFETY: the title passes one of our lists; a list is recorded by
+    // one thread at a time and is not submitted while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let Some(current) = list.host.as_ref() else {
+        if exact { crate::host::fail(format_args!("ordered value store lost its recording before cut")); }
         return;
+    };
+    let Some(fresh) = fresh_list() else {
+        if exact { crate::host::fail(format_args!("cannot split at ordered value store")); }
+        return;
+    };
+    current.close();
+    if let Some(done) = list.host.replace(fresh) {
+        // The part so far keeps its waits; nothing stands before the
+        // next one but this part itself.
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: done });
+    }
+    if let Some(host) = list.host.as_ref() {
+        list.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replay(host);
+    }
+}
+
+fn defer_write(this: This, address: u64, what: Written, bytes: usize, resource: Option<This>) -> bool {
+    if address == 0 {
+        return false;
     }
     #[cfg(windows)]
     if let Some(list) = host_list(this) {
-        list.defer_write(address as *mut u8, what, bytes);
-        return;
+        return list.defer_write(address as *mut u8, what, bytes, resource);
     }
-    let _ = this;
+    #[cfg(windows)]
+    if crate::host::ordered_value_stores() {
+        crate::host::fail(format_args!("ordered value store has no recording owner"));
+    }
+    let _ = (this, resource);
     // Without a host GPU nothing runs later: write now.
     what.write(address as *mut u8, bytes);
+    false
 }
 
 /// The list methods by their slot in older titles' lists (the 2020-era

@@ -1,6 +1,6 @@
 //! CPU landing destinations remain pending until their flight's callbacks return.
 
-use super::{Deferred, HostList, Late, Line, Step, LINE, fail, join_ranges, line, touches, wait_write_pending};
+use super::{Deferred, HostList, Late, Line, Step, LINE, join_ranges, line, touches, wait_write_pending};
 use crate::inplace::SectionBytes;
 use crate::watch::Reading;
 #[cfg(test)]
@@ -58,8 +58,7 @@ impl Deferred {
 
     pub(super) fn cpu_landing_ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.backs.iter().map(crate::texback::BufferBack::range)
-            .chain(self.writes.iter().map(|&(at, _, bytes)| (at, at.checked_add(bytes)
-                .unwrap_or_else(|| fail(format_args!("invalid deferred CPU write extent"))))))
+            .chain(self.writes.iter().map(super::DeferredStore::range))
     }
 
     /// Unlike shader-write ranges, these bytes become visible only after
@@ -120,7 +119,7 @@ pub(super) fn cpu_landing_blocked(runs: &[&HostList]) -> bool {
 fn virtual_wait_pending(state: &Line, from: usize, to: usize) -> bool {
     let writes = state.in_hand.iter().map(|&(at, _, n)| (at, n))
         .chain(state.line.iter().filter_map(|item| match item {
-            Late::Write(at, _, n) => Some((*at, *n)),
+            Late::Write(store) => { let (at, _, n) = store.metadata(); Some((at, n)) },
             _ => None,
         }));
     touches(&state.cpu_landing, from, to) || wait_write_pending(from, to, &state.written, writes)
@@ -160,8 +159,8 @@ fn cpu_b183_landing_dependencies_cover_callbacks_and_relay_suffix() {
     let mut producer = Deferred::default();
     let mut memory = [0u8; 128];
     let base = memory.as_mut_ptr() as usize;
-    producer.writes.push((base + 8, Written::Value(7), 8));
-    producer.writes.push((base + 16, Written::Value(9), 4));
+    producer.writes.push(super::DeferredStore::legacy(base + 8, Written::Value(7), 8));
+    producer.writes.push(super::DeferredStore::legacy(base + 16, Written::Value(9), 4));
     assert!(producer.has_cpu_landing());
     let mut pending = Vec::new();
     join_ranges(&mut pending, producer.cpu_landing_ranges());
@@ -197,7 +196,7 @@ fn cpu_b183_landing_dependencies_cover_callbacks_and_relay_suffix() {
     assert_eq!(cpu_readback_range(usize::MAX - 3, [4, 1, 8]), None);
     assert_eq!(cpu_readback_range(base, [4, usize::MAX, 8]), None);
     let mut items = vec![flight(1, pending.clone()),
-        Late::Write(base + 8, Written::Value(7), 8),
+        Late::Write(super::DeferredStore::legacy(base + 8, Written::Value(7), 8)),
         Late::Complete(Arc::new(LandingReceipt::new(1))),
         flight(2, vec![readback])];
     assert_eq!(pending_cpu_landing_ranges(&items), [pending[0], readback]);
@@ -209,8 +208,8 @@ fn cpu_b183_landing_dependencies_cover_callbacks_and_relay_suffix() {
     consumer.copies.push(Step::Fill(base + 64, base + 8, 8, None));
     assert!(consumer.cpu_landing_conflicts(&pending));
     for item in drained {
-        if let Late::Write(at, what, bytes) = item {
-            what.write(at as *mut u8, bytes);
+        if let Late::Write(store) = item {
+            store.land();
         }
     }
     assert_eq!(u64::from_le_bytes(memory[8..16].try_into().unwrap()), 7);
@@ -242,7 +241,7 @@ fn cpu_b184_pending_callback_alias_blocks_actual_wait_and_preparation() {
     title_memory_view(at, N, section as usize, 0);
     title_memory_view(alias, N, section as usize, 0);
     let mut producer = Deferred::default();
-    producer.writes.push((at + 16, Written::Value(77), 8));
+    producer.writes.push(super::DeferredStore::legacy(at + 16, Written::Value(77), 8));
     let pending: Vec<_> = producer.cpu_landing_ranges().collect();
     let mut consumer = Deferred::default();
     consumer.copies.push(Step::Fill(0, alias + 20, 4, None));

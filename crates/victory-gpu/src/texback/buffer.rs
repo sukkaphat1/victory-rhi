@@ -106,7 +106,7 @@ impl BufferTarget {
 /// The real native destination must agree with registered backing for
 /// each committed run. A logical placeholder or unknown mapped page
 /// cannot authorize a write. Called under the mapping read lease.
-fn native_destination(at: usize, len: usize) -> bool {
+pub(crate) fn native_destination(at: usize, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_PRIVATE, MEM_MAPPED,
         MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualQuery};
     let Some(end) = at.checked_add(len).filter(|&end| end > at) else { return false; };

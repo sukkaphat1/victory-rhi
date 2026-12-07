@@ -266,12 +266,10 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                 }
                 out.extend(flight.own.iter().flat_map(Taken::copied));
             }
-            Late::Write(at, _, bytes) => out.push(Writer {
-                shadow: None,
-                from: *at,
-                to: *at + *bytes,
-                copy: false,
-            }),
+            Late::Write(store) => {
+                let (from, to) = store.range();
+                out.push(Writer { shadow: None, from, to, copy: false });
+            }
             Late::Signal(..) | Late::Complete(..) => {}
         }
     }
