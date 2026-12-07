@@ -2959,6 +2959,10 @@ struct Given {
     private_readers: u32,
     refreshing: u32,
     restoring: bool,
+    // Planned union from the exclusive restore permit, only when it
+    // retains complete historical per-level lineage. This is a null
+    // demand's source preflight scope, never initialized coverage.
+    restore_selected_union: Option<u32>,
     restore_quarantined: bool,
     // Weak so the exact issued transfer (which retains this owner)
     // can be joined without creating a native lifetime cycle.
@@ -3272,7 +3276,12 @@ impl DemandPin {
             return None;
         }
         if given.restoring {
-            return (given.refreshing == 1).then_some(PendingSourceScope::Whole);
+            if given.refreshing != 1 { return None; }
+            return match given.restore_selected_union {
+                Some(union) => pending_restore_source_scope(&owner.standard, owner.packed,
+                    owner.levels, owner.layers, union, self.mask, true),
+                None => Some(PendingSourceScope::Whole),
+            };
         }
         if given.refreshing != 0 || given.snapshot?.source_held != all { return None; }
         let before = owner.sampleable_locked(&given);
@@ -3603,6 +3612,7 @@ impl Drop for RestorePermit {
         assert!(given.restoring, "restore owner");
         given.background_restore = None;
         given.restoring = false;
+        given.restore_selected_union = None;
         given.restore_quarantined = false;
         given.refreshing = given.refreshing.checked_sub(1).expect("restore permit");
     }
@@ -3934,6 +3944,15 @@ pub(crate) struct Tiled {
 }
 
 impl Given {
+    fn start_restore(&mut self, coverage: u32, all: u32, retained_levels: bool) {
+        self.refreshing = 1;
+        self.restoring = true;
+        // The permit's actual capture uses selected source only with
+        // retained lineage and a partial union. Keep the same condition
+        // even after mapping invalidates the old resident snapshot.
+        self.restore_selected_union = (retained_levels && coverage != all).then_some(coverage);
+    }
+
     fn upload_predecessors_valid(&self) -> bool {
         !self.copy_completions.invalid.get()
             && match self.upload_fence {
@@ -4338,6 +4357,7 @@ impl Tiled {
                 private_readers: 0,
                 refreshing: 0,
                 restoring: false,
+                restore_selected_union: None,
                 restore_quarantined: false,
                 background_restore: None,
                 initial_receipt: None,
@@ -5277,8 +5297,7 @@ impl Tiled {
         let (coverage, extra_bytes) = refresh_or_restore_plan(&self.standard, self.packed,
             self.levels, self.layers, before, requested)?;
         if !given.retire_copy_completions() { return None; }
-        given.refreshing = 1;
-        given.restoring = true;
+        given.start_restore(coverage, self.every_level(), prior_levels.is_some());
         Some(RestorePermit { owner: self.clone(), before, coverage, extra_bytes, prior_digest,
             prior_digest_coherent: prior.digest_coherent, prior_levels,
             mapped: false, receipt: None, submission: false, required })
@@ -5313,8 +5332,7 @@ impl Tiled {
         if !restore_pins_allowed(true, before, coverage, pinned) { return None; }
         if !given.retire_copy_completions() { return None; }
         let prior_levels = given.private_levels.clone();
-        given.refreshing = 1;
-        given.restoring = true;
+        given.start_restore(coverage, self.every_level(), prior_levels.is_some());
         Some(RestorePermit { owner: self.clone(), before, coverage, extra_bytes,
             prior_digest: proof.digest, prior_digest_coherent: proof.digest_coherent,
             prior_levels, mapped: false, receipt: None, submission: true, required: true })
@@ -6763,7 +6781,7 @@ void look() {
             given: Mutex::new(Given { levels: vec![false], packed: false, leases: Vec::new(), failed: false,
                 initialized: MipInitialization::default(), upload_fence: None, initial_after: None, copy_completions: CopyCompletionLedger::default(), snapshot: None, private_levels: None, gpu_written: false,
                 pins: MipPins::default(), pending_pins: MipPins::default(), private_readers: 0, refreshing: 0, restoring: false,
-                restore_quarantined: false, background_restore: None, initial_receipt: None, reservation: MappingSlot::default() }),
+                restore_selected_union: None, restore_quarantined: false, background_restore: None, initial_receipt: None, reservation: MappingSlot::default() }),
             shown: AtomicU32::new(u32::MAX), held: AtomicU32::new(0),
             card: AtomicU32::new(0), claimed: AtomicU32::new(0),
         }
@@ -7127,6 +7145,61 @@ void look() {
         assert!(owner.begin_required_restore(1).is_none());
         drop(demand);
         assert!(!owner.submission_demand_held(1));
+    }
+
+    #[test]
+    fn cpu_b206_inflight_partial_restore_retains_pending_source_union() {
+        use PendingSourceScope::*;
+        let mut fixture = ownership_fixture();
+        fixture.standard = vec![12, 4, 1];
+        fixture.standard_widths = vec![4, 2, 1];
+        fixture.packed = 2;
+        fixture.levels = 6;
+        fixture.layers = 4;
+        fixture.given.get_mut().unwrap().levels = vec![false; 3];
+        let owner = Arc::new(fixture);
+        let all = owner.every_level();
+        owner.native_attached.store(true, Ordering::Release);
+        owner.held.store(all, Ordering::Relaxed);
+        let old = crate::texture::digest(b"prior");
+        let before = 0b111000;
+        let coverage = 0b111010;
+        let make_permit = |retained: bool| RestorePermit {
+            owner: owner.clone(), before, coverage, extra_bytes: 16 * TILE,
+            prior_digest: old, prior_digest_coherent: true,
+            prior_levels: retained.then(|| Box::new([old; 16])),
+            mapped: true, receipt: None, submission: false, required: false,
+        };
+        // Model the active permit after mapping has invalidated the old
+        // initialized proof. No synthetic GPU completion is created.
+        owner.given.lock().unwrap().start_restore(coverage, all, true);
+        let permit = make_permit(true);
+        let demand = owner.pin_pending(0b000100).unwrap();
+        assert_eq!(demand.source_scope(), Some(Selected(0b111110)));
+        let covered = owner.pin_pending(0b010000).unwrap();
+        assert_eq!(covered.source_scope(), Some(Selected(coverage)));
+        let full = owner.pin_pending(0b000101).unwrap();
+        assert_eq!(full.source_scope(), Some(Whole));
+        assert!(!Selected(coverage).covers(demand.source_scope().unwrap()));
+        assert_eq!(owner.completed_sampleable_mask(), 0);
+        assert!(owner.pin_sampleable(0b010000).is_none());
+        assert!(!owner.submission_demand_held(demand.mask()));
+
+        // Uncertain mapping/transfer must refuse even a null demand.
+        permit.quarantine_transfer(false);
+        assert_eq!(demand.source_scope(), None);
+        assert!(owner.pin_pending(1).is_none());
+        drop(permit);
+        assert_eq!(owner.given.lock().unwrap().restore_selected_union, None);
+        assert_eq!(demand.source_scope(), None);
+
+        // Without retained per-level lineage the active permit still
+        // demands a whole-source preflight, not an invented selected proof.
+        owner.given.lock().unwrap().start_restore(coverage, all, false);
+        let legacy = make_permit(false);
+        assert_eq!(demand.source_scope(), Some(Whole));
+        drop(legacy);
+        assert_eq!(demand.source_scope(), None);
     }
 
     #[test]
@@ -8132,6 +8205,7 @@ void look() {
                 private_readers: 0,
                 refreshing: 0,
                 restoring: false,
+                restore_selected_union: None,
                 restore_quarantined: false,
                 background_restore: None,
                 initial_receipt: None,
