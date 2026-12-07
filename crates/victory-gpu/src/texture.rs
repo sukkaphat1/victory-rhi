@@ -3040,8 +3040,13 @@ impl Staging {
     /// complete, currently owned chain. Partial source coverage remains
     /// on the ordinary path; it is not evidence for arbitrary consumers.
     fn capture_initial<R>(&self, all: u32, accept: impl FnOnce(&[u8], Digest) -> Option<R>) -> Option<R> {
+        self.capture_initial_policy(all, crate::residency::UploadGrowth::ExistingRequired, accept)
+    }
+
+    fn capture_initial_policy<R>(&self, all: u32, policy: crate::residency::UploadGrowth,
+        accept: impl FnOnce(&[u8], Digest) -> Option<R>) -> Option<R> {
         let judgement = self.judgement();
-        with_reserved_read(self.read, |read| {
+        with_reserved_read_policy(self.read, policy, |read| {
             let held = self.private_capture(judgement, |source| {
                 reserved_source_levels(&self.layout, judgement, read, |offset, slice| {
                     let start = (self.memory as usize).checked_add(offset)?;
@@ -3096,13 +3101,13 @@ impl Staging {
     /// from the *same* full read, not two independent reads of guest data.
     /// Use a fallible bounded raw scratch and canonicalize the exact bytes
     /// with the same packed/slice source eligibility as sparse uploads.
-    fn capture_replacement<R>(&self, all: u32, ordinary: bool,
+    fn capture_replacement<R>(&self, all: u32, ordinary: bool, policy: crate::residency::UploadGrowth,
         accept: impl FnOnce(&[u8], Digest, Option<Digest>) -> Option<R>) -> Option<R> {
         if !ordinary {
-            return self.capture_initial(all, |read, hash| accept(read, hash, None));
+            return self.capture_initial_policy(all, policy, |read, hash| accept(read, hash, None));
         }
         let judgement = self.judgement();
-        with_reserved_read(self.read, |source| {
+        with_reserved_read_policy(self.read, policy, |source| {
             let (canonical_digest, raw_digest, epoch) = {
                 // The full ordinary snapshot may use soft views. A
                 // nonblocking mapping lease avoids waiting behind a

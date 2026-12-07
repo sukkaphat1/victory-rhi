@@ -1097,6 +1097,36 @@ fn selected_levels_match(coverage: u32, expected: &[super::Digest; 16],
             coverage & (1 << mip) == 0 || a == b)
 }
 
+fn private_capture_growth(required: bool) -> crate::residency::UploadGrowth {
+    use crate::residency::UploadGrowth;
+    if required { UploadGrowth::ExistingRequired } else { UploadGrowth::Speculative }
+}
+
+#[test]
+fn cpu_b209_private_capture_growth_preserves_required_priority_and_reuse() {
+    use crate::residency::UploadGrowth;
+    let mut scratch = vec![0x51; 64];
+    let capacity = scratch.capacity();
+    // Existing allocated storage must remain usable without spending
+    // another speculative-growth permit, even during recovery.
+    assert!(super::reserve_read_with(&mut scratch, capacity, |_| -> Option<()> {
+        panic!("existing capture capacity needs no growth")
+    }).is_some());
+    let next = capacity + 1;
+    for required in [false, true] {
+        let result = super::reserve_read_with(&mut scratch, next, |bytes| {
+            assert_eq!(bytes, next);
+            match private_capture_growth(required) {
+                UploadGrowth::Speculative => None, // recovery or commit pressure
+                UploadGrowth::ExistingRequired => Some(()),
+                _ => panic!("unexpected capture policy"),
+            }
+        });
+        assert_eq!(result.is_some(), required);
+        assert!(scratch[..64].iter().all(|&byte| byte == 0x51));
+    }
+}
+
 /// Reconstruct a mapped union from freshly captured selected bytes
 /// when the permit retains complete historical source lineage. The
 /// selected proof is never a whole-source digest. Failed selected
@@ -1106,10 +1136,11 @@ fn capture_restore_source<R>(staging: &Staging, permit: &crate::tiles::RestorePe
     -> Option<R> {
     let coverage = permit.coverage();
     if coverage == 0 || coverage & !all != 0 { return None; }
+    let policy = private_capture_growth(permit.required_restore());
     if coverage != all && permit.has_retained_levels() {
         let judgement = staging.judgement();
         let capture = CompactRestorePlan::new(&staging.layout, coverage, judgement)?;
-        return super::with_reserved_read(capture.bytes, |scratch| {
+        return super::with_reserved_read_policy(capture.bytes, policy, |scratch| {
             let actual = staging.private_capture(judgement, |source| {
                 capture.capture(scratch,
                     |offset, out| {
@@ -1121,7 +1152,7 @@ fn capture_restore_source<R>(staging: &Staging, permit: &crate::tiles::RestorePe
                 crate::tiles::RestoreSourceProof::Selected { coverage, levels: actual })
         });
     }
-    staging.capture_initial(all, |read, digest| {
+    staging.capture_initial_policy(all, policy, |read, digest| {
         let levels = private_source_levels(&staging.layout, read);
         accept(RestoreSource::Full(read), crate::tiles::RestoreSourceProof::Full { digest, levels })
     })
@@ -1582,7 +1613,7 @@ impl InitialSparse {
         let limit = INITIAL_LIMIT.min(crate::tiles::private_candidate_limit());
         if !charge_bytes(&INITIAL_BYTES, bytes, limit) { return None; }
         let mut charge = InitialCharge(bytes, &INITIAL_BYTES);
-        let (upload, digest, levels, raw_digest) = staging.capture_replacement(all, ordinary, |read, digest, raw_digest| {
+        let (upload, digest, levels, raw_digest) = staging.capture_replacement(all, ordinary, private_capture_growth(false), |read, digest, raw_digest| {
             let (piece, buffer, base, data) = private_upload_source(host, upload_bytes)?;
             let upload = UnissuedRestoreUpload::new(buffer, piece, charge.split(upload_bytes), upload_bytes, base, data);
             if data.is_null() || !private_source_bounds(base, upload_bytes, unsafe { upload.resource().GetDesc() }.Width) { return None; }
@@ -1765,7 +1796,10 @@ impl InitialSparse {
         let alias_receipt = if ordinary { None }
             else { Some(crate::resource::private_span_receipt(resource)?) };
         let same = flight.staging.initial_source_current(resource);
-        let actual = flight.staging.capture_replacement(all, ordinary, |_, digest, raw| Some((digest, raw)));
+        // This is publication of an already completed and charged flight,
+        // not admission of another speculative upload. Preserve the
+        // existing publication/required verification behavior.
+        let actual = flight.staging.capture_replacement(all, ordinary, private_capture_growth(true), |_, digest, raw| Some((digest, raw)));
         if !replacement_publication_eligible(flight.origin, origin, flight.resource, resource as usize,
             (flight.digest, flight.raw_digest), actual, same)
             || alias_receipt.is_some_and(|epoch|
@@ -3418,7 +3452,7 @@ impl InPlaceRestore {
             // Only a fresh full capture may update the full digest.
             if let crate::tiles::RestoreSourceProof::Full { digest, levels } = proof
                 && !copy.host_written.load(Acquire) && staging.initial_source_current(resource)
-                && staging.capture_initial(all, |_, digest| Some(digest)) == Some(digest)
+                && staging.capture_initial_policy(all, private_capture_growth(required), |_, digest| Some(digest)) == Some(digest)
                 && staging.initial_source_current(resource)
                 && crate::resource::private_span_current(resource, alias_receipt) {
                 permit.finish_unchanged(digest, levels);
