@@ -265,6 +265,19 @@ impl Ranges {
     fn whole(&self, size: u64) -> bool {
         self.0.get(&0) == Some(&size)
     }
+
+    // Authoritative currently reusable bytes, but only for blocks with
+    // an aligned contiguous fit. Resting ranges are not in this map.
+    fn fitting_free(&self, len: u64, align: u64) -> Option<u64> {
+        let mut total = 0;
+        let mut fits = false;
+        for (&start, &size) in &self.0 {
+            total += size;
+            fits |= start.checked_next_multiple_of(align)
+                .is_some_and(|at| at + len <= start + size);
+        }
+        fits.then_some(total)
+    }
 }
 
 /// A part of a block.
@@ -372,26 +385,35 @@ impl<B: Clone> Pool<B> {
     }
 
     fn cut_existing(&mut self, len: u64, align: u64) -> Option<(Piece, B, bool)> {
-        // Pack staging into blocks that already contain live/resting
-        // ranges before consuming a wholly free block. This leaves whole
-        // owners available for pressure retirement, without a second
-        // free-byte ledger or sorting/allocation on the hot path.
-        if self.staging && let Some(taken) = self.cut_existing_pass(len, align, true) {
-            return Some(taken);
+        if self.staging {
+            // Adapt Hydra's fullest-fitting block policy (GPL-3.0,
+            // ToLIManl/VIctory-Hydra @ 60d36c72792e60643b6905947444af4ea98c0c58,
+            // pool.rs Pool::cut). Derive fullness from the exact free map,
+            // not a duplicate held-byte ledger or an allocated sort.
+            // Preserve larger contiguous ranges for required reuse-only
+            // uploads, and leave whole owners available for retirement.
+            let mut best: Option<(usize, u64)> = None;
+            for (i, block) in self.blocks.iter().enumerate() {
+                let Some(block) = block else { continue; };
+                let Some(free) = block.free.fitting_free(len, align) else { continue; };
+                if best.is_none_or(|(_, previous)| free < previous) {
+                    best = Some((i, free));
+                    // No fitting block can have fewer than len free bytes.
+                    if free == len { break; }
+                }
+            }
+            let (i, _) = best?;
+            return Self::cut_block(i, self.blocks[i].as_mut()?, len, align);
         }
-        self.cut_existing_pass(len, align, false)
+        self.blocks.iter_mut().enumerate().find_map(|(i, slot)|
+            Self::cut_block(i, slot.as_mut()?, len, align))
     }
 
-    fn cut_existing_pass(&mut self, len: u64, align: u64, partial_only: bool) -> Option<(Piece, B, bool)> {
-        for (i, slot) in self.blocks.iter_mut().enumerate() {
-            let Some(block) = slot else { continue; };
-            if partial_only && block.free.whole(BLOCK) { continue; }
-            let Some(start) = block.free.take(len, align) else { continue; };
-            let again = start < block.used_to;
-            block.used_to = block.used_to.max(start + len);
-            return Some((Piece { block: i, start, len }, block.memory.clone(), again));
-        }
-        None
+    fn cut_block(i: usize, block: &mut Block<B>, len: u64, align: u64) -> Option<(Piece, B, bool)> {
+        let start = block.free.take(len, align)?;
+        let again = start < block.used_to;
+        block.used_to = block.used_to.max(start + len);
+        Some((Piece { block: i, start, len }, block.memory.clone(), again))
     }
 
     /// Placed buffers must not alias an older resource without a barrier.
@@ -894,6 +916,61 @@ fn cpu_b196_staging_growth_rechecks_completed_ranges_without_pool_lock() {
     let (ready, owner, _) = take_staging(&pool, len, || (REST, 8),
         || panic!("completed slice must be reused")).unwrap();
     assert_eq!((ready, owner.0), (second, 1));
+}
+
+#[test]
+fn cpu_b203_staging_fullest_fit_preserves_large_required_source() {
+    const MIB: u64 = 1 << 20;
+    let pool = Mutex::new(Pool::<u8>::new_staging());
+    {
+        let mut p = pool.lock().unwrap();
+        p.add(1, 0);
+        let (_, owner, _) = p.take_existing(24 * MIB, 512, 0, 0).unwrap();
+        assert_eq!(owner, 1); // 40 MiB free in earlier block.
+        p.add(2, 0);
+        let (busy, owner, _) = p.take_existing(54 * MIB, 512, 0, 0).unwrap();
+        assert_eq!(owner, 2); // 10 MiB free in later block.
+        p.give_after(busy, 0, 7);
+        // Resting bytes must count as unavailable until both proofs land.
+    }
+    let (small, owner, again) = take_staging(&pool, 8 * MIB, || (REST, 6),
+        || panic!("completed range fits")).unwrap();
+    assert_eq!((small.block, small.start, owner, again), (1, 54 * MIB, 2, false));
+    // Old first-partial-fit spent 8 MiB of the earlier block, leaving
+    // just 32 MiB there and forcing a 33 MiB exact committed fallback.
+    let mut p = pool.lock().unwrap();
+    let (large, owner, again) = p.take_existing(33 * MIB, 512, REST, 6).unwrap();
+    assert_eq!((large.block, large.start, owner, again), (0, 24 * MIB, 1, false));
+    assert_eq!(p.blocks(), 2);
+    // After exact completion, the old 54 MiB range becomes reusable.
+    let (landed, owner, again) = p.take_existing(54 * MIB, 512, REST, 7).unwrap();
+    assert_eq!((landed.block, landed.start, owner, again), (1, 0, 2, true));
+    assert_eq!(p.blocks(), 2);
+}
+
+#[test]
+fn cpu_b203_staging_fullest_fit_requires_contiguous_alignment() {
+    let mut p = Pool::new_staging();
+    p.add(1u8, 0);
+    p.add(2u8, 0);
+    p.add(3u8, 0);
+    // The fullest block has enough total free bytes, but neither range
+    // fits the alignment/length. Never combine noncontiguous bytes.
+    p.blocks[0].as_mut().unwrap().free = Ranges(BTreeMap::from([(512, 4096), (8192, 2048)]));
+    p.blocks[0].as_mut().unwrap().used_to = BLOCK;
+    for i in 1..=2 {
+        let b = p.blocks[i].as_mut().unwrap();
+        b.free = Ranges(BTreeMap::from([(4096, 8192)]));
+        b.used_to = BLOCK;
+    }
+    let (piece, owner, again) = p.take_existing(4096, 4096, 0, 0).unwrap();
+    assert_eq!((piece.block, piece.start, owner, again), (1, 4096, 2, true));
+    // Equal qualifying fullness retains stable index order, and the
+    // next exact-size fit consumes the remainder in the same block.
+    let (piece, owner, again) = p.take_existing(4096, 4096, 0, 0).unwrap();
+    assert_eq!((piece.block, piece.start, owner, again), (1, 8192, 2, true));
+    let (piece, owner, _) = p.take_existing(4096, 4096, 0, 0).unwrap();
+    assert_eq!((piece.block, owner), (2, 3));
 }
 
 #[test]
