@@ -405,6 +405,8 @@
                       "tiles::cpu_b131_mapping_collection_keeps_pending_and_overflow_owners",
                       "tiles::cpu_b184_failed_mapping_signal_preserves_accepted_retirement_prefix",
                       "tiles::cpu_b184_mapping_timeline_rejects_impossible_or_regressed_completion",
+                      "tiles::cpu_b185_failed_suffix_drains_exact_physical_lease_without_reviving_receipt",
+                      "tiles::cpu_b185_failed_drain_or_device_removal_never_rearms_or_retires",
                       "tiles::cpu_b132_bitmap_preserves_exact_fragmented_lease_and_pending_ownership",
                       "tiles::cpu_b133_mapping_owner_capacity_precedes_issue_and_covers_all_parts",
                       "tiles::cpu_b133_mapping_ranges_preserve_fragmented_order_and_reuse_prefix",

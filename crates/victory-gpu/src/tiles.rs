@@ -934,9 +934,76 @@ struct MappingFlight {
 
 struct MappingQueue {
     queue: ID3D12CommandQueue,
+    device: ID3D12Device,
     fence: ID3D12Fence,
+    // Created before the first mapping of an epoch. Recovery never
+    // needs to allocate ownership or replay UpdateTileMappings.
+    drain_fence: ID3D12Fence,
+    drain: MappingDrain,
     timeline: MappingTimeline,
     flights: Vec<MappingFlight>,
+}
+
+/// An independent one-shot same-queue signal may establish physical
+/// retirement of a failed mapping suffix, never successful publication.
+#[derive(Default)]
+struct MappingDrain {
+    after: Option<u64>,
+    signalled: bool,
+    landed: bool,
+    invalid: bool,
+}
+
+impl MappingDrain {
+    fn issue(&mut self, timeline: &MappingTimeline, after: u64,
+        send: impl FnOnce() -> bool) {
+        if self.after.is_some() || !timeline.closed || timeline.invalid
+            || timeline.accepted.checked_add(1) != Some(after) || after == u64::MAX {
+            return;
+        }
+        self.after = Some(after);
+        self.signalled = send();
+    }
+
+    fn observe(&mut self, seen: u64, healthy: bool) {
+        if !healthy || seen > 1 || (self.landed && seen != 1)
+            || (!self.signalled && seen != 0) {
+            self.invalid = true;
+        }
+        if !self.invalid && self.signalled && seen == 1 {
+            self.landed = true;
+        }
+    }
+
+    fn proves(&self, timeline: &MappingTimeline, after: u64) -> bool {
+        !timeline.invalid && timeline.closed && !self.invalid && self.signalled
+            && self.landed && self.after == Some(after)
+    }
+
+    fn can_rearm(&self, timeline: &MappingTimeline, empty: bool) -> bool {
+        empty && self.after.is_some_and(|after| self.proves(timeline, after))
+    }
+
+    fn retirement_landed(&self, timeline: &MappingTimeline, after: u64) -> bool {
+        timeline.progress(after) == MappingProgress::Landed || self.proves(timeline, after)
+    }
+}
+
+impl MappingQueue {
+    fn create_fences(device: &ID3D12Device) -> Option<(ID3D12Fence, ID3D12Fence)> {
+        // Both fences belong only to this exact serialized queue epoch.
+        let fence = unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).ok()? };
+        let drain = unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).ok()? };
+        (fence.as_raw() != drain.as_raw()).then_some((fence, drain))
+    }
+
+    fn observe_drain(&mut self) {
+        if self.drain.after.is_none() { return; }
+        // A device removal is not a successful drain. Keep the exact
+        // native owners even if an earlier observation looked landed.
+        let healthy = unsafe { self.device.GetDeviceRemovedReason().is_ok() };
+        self.drain.observe(unsafe { self.drain_fence.GetCompletedValue() }, healthy);
+    }
 }
 
 /// Only successfully accepted queue signals establish the retirement
@@ -1255,18 +1322,37 @@ fn queue_mapping(
             if queues.try_reserve(1).is_err() {
                 return MappingResult::NotSubmitted;
             }
-            // SAFETY: a fence of this device; no mapping has been sent yet.
-            let Ok(fence) = (unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }) else {
+            let mut actual: Option<ID3D12Device> = None;
+            if unsafe { queue.GetDevice(&mut actual).is_err() }
+                || !actual.is_some_and(|actual| actual.as_raw() == device.as_raw()) {
+                return MappingResult::NotSubmitted;
+            }
+            let Some((fence, drain_fence)) = MappingQueue::create_fences(device) else {
                 return MappingResult::NotSubmitted;
             };
-            queues.push(MappingQueue { queue: queue.clone(), fence, timeline: MappingTimeline::default(), flights: Vec::new() });
+            queues.push(MappingQueue { queue: queue.clone(), device: device.clone(), fence, drain_fence,
+                drain: MappingDrain::default(), timeline: MappingTimeline::default(), flights: Vec::new() });
             queues.len() - 1
         }
     };
     let owner = &mut queues[index];
+    if owner.device.as_raw() != device.as_raw() { return MappingResult::NotSubmitted; }
     // A queue may have outstanding flights for unrelated native owners.
     // Check its own timeline before another mapping can touch the queue.
     owner.timeline.observe(unsafe { owner.fence.GetCompletedValue() });
+    owner.observe_drain();
+    if owner.drain.can_rearm(&owner.timeline, owner.flights.is_empty()) {
+        // No issued mapping owner remains in this epoch. A fresh pair
+        // of fences may serve other resources, never the failed native
+        // generation (its Given.failed remains sticky).
+        let Some((fence, drain_fence)) = MappingQueue::create_fences(device) else {
+            return MappingResult::NotSubmitted;
+        };
+        owner.fence = fence;
+        owner.drain_fence = drain_fence;
+        owner.timeline = MappingTimeline::default();
+        owner.drain = MappingDrain::default();
+    }
     let Some(after) = owner.timeline.next() else { return MappingResult::NotSubmitted; };
     if owner.flights.try_reserve(1).is_err() {
         return MappingResult::NotSubmitted;
@@ -1291,6 +1377,14 @@ fn queue_mapping(
                 receipt.fail();
             }
             MAPPING_UNCERTAIN.fetch_add(1, Ordering::Relaxed);
+            // A second signal to the original fence is not proof. Try
+            // exactly one independent drain on the same queue, after
+            // the issued mapping calls, and never replay those calls.
+            let drain_fence = &owner.drain_fence;
+            owner.drain.issue(&owner.timeline, after, || {
+                (unsafe { device.GetDeviceRemovedReason().is_ok() })
+                    && unsafe { queue.Signal(drain_fence, 1).is_ok() }
+            });
             tracing::warn!(%error, "tile mapping signal failed; keeping native ownership quarantined");
             MappingResult::Uncertain
         }
@@ -1414,6 +1508,86 @@ fn cpu_b184_mapping_timeline_rejects_impossible_or_regressed_completion() {
     assert_eq!(timeline.progress(u64::MAX), Uncertain);
 }
 
+#[test]
+fn cpu_b185_failed_suffix_drains_exact_physical_lease_without_reviving_receipt() {
+    static SLOTS: [ReceiptSlot; 1] = [const { ReceiptSlot::empty() }; 1];
+    let mut pool = TilePool::new();
+    pool.heaps.push(Some(Heap { heap: 1u8, free: FreeTiles::from_runs(&[(0, HEAP_TILES)]) }));
+    assert!(pool.begin_recovery());
+    let retained = pool.take_runs(0, 1).unwrap();
+    let failed = pool.take_runs(0, HEAP_TILES - 1).unwrap();
+    let bytes = u64::from(HEAP_TILES - 1) * TILE;
+    let receipt = RetirementReceipt::acquire_from(&SLOTS, 7, bytes).unwrap();
+    receipt.fail();
+    let mut timeline = MappingTimeline::default();
+    timeline.signal(1, true);
+    timeline.signal(2, false);
+    let mut drain = MappingDrain::default();
+    drain.issue(&timeline, 1, || panic!("wrong occurrence"));
+    drain.issue(&timeline, 2, || true);
+    drain.issue(&timeline, 2, || panic!("reissue"));
+    let mut flights = vec![(2, failed, receipt.clone())];
+    let mut sweep = |pool: &mut TilePool<u8>, drain: &MappingDrain, timeline: &MappingTimeline| {
+        let mut slots = [None; 1];
+        let mut count = 0;
+        take_landed_flights(&mut flights, &mut slots, &mut count,
+            |(after, _, _)| drain.retirement_landed(timeline, *after),
+            |_| {});
+        for (_, lease, receipt) in slots.into_iter().flatten() {
+            let returned = pool.return_lease(lease, 0, 0);
+            assert_eq!(returned.0, bytes);
+            receipt.finish(returned.0);
+        }
+        count
+    };
+    timeline.observe(1);
+    drain.observe(0, true);
+    assert_eq!(sweep(&mut pool, &drain, &timeline), 0);
+    assert!(pool.space(1, false).is_none());
+    assert!(!drain.can_rearm(&timeline, false));
+    drain.observe(1, true);
+    assert_eq!(timeline.progress(2), MappingProgress::Uncertain);
+    assert!(!drain.can_rearm(&timeline, false));
+    assert_eq!(sweep(&mut pool, &drain, &timeline), 1);
+    assert_eq!(sweep(&mut pool, &drain, &timeline), 0);
+    assert_eq!(receipt.status(), RequiredPressureRelief::Uncertain);
+    assert!(drain.can_rearm(&timeline, flights.is_empty()));
+    assert_eq!(pool.space(HEAP_TILES - 1, false), Some((0, HEAP_TILES - 1)));
+    assert!(pool.live.contains_key(&retained.id));
+    assert!(pool.ledger_matches());
+}
+
+#[test]
+fn cpu_b185_failed_drain_or_device_removal_never_rearms_or_retires() {
+    for (accepted, seen, healthy) in [(false, 0, true), (false, 1, true),
+        (true, 0, true), (true, 2, true), (true, u64::MAX, false), (true, 1, false)] {
+        let mut timeline = MappingTimeline::default();
+        timeline.signal(1, false);
+        let mut drain = MappingDrain::default();
+        drain.issue(&timeline, 1, || accepted);
+        drain.observe(seen, healthy);
+        assert!(!drain.retirement_landed(&timeline, 1));
+        assert!(!drain.can_rearm(&timeline, true));
+        drain.issue(&timeline, 1, || panic!("no repeat native signal"));
+    }
+    let mut timeline = MappingTimeline::default();
+    timeline.signal(1, false);
+    let mut drain = MappingDrain::default();
+    drain.issue(&timeline, 1, || true);
+    drain.observe(1, true);
+    assert!(drain.proves(&timeline, 1));
+    drain.observe(0, true);
+    drain.observe(1, true);
+    assert!(!drain.proves(&timeline, 1));
+    assert!(!drain.can_rearm(&timeline, true));
+    let mut fresh = MappingDrain::default();
+    fresh.issue(&timeline, 1, || true);
+    fresh.observe(1, true);
+    timeline.observe(1); // numeric value of the failed original signal
+    assert!(!fresh.proves(&timeline, 1));
+    assert!(!fresh.can_rearm(&timeline, true));
+}
+
 fn collect_mapping_flights() {
     if !MAPPING_PENDING.load(Ordering::Acquire) { return; }
     let Ok(mut queues) = MAPPING_QUEUES.try_lock() else { return; };
@@ -1425,9 +1599,11 @@ fn collect_mapping_flights() {
         // SAFETY: live fence belonging to the mapping queue.
         let seen = unsafe { owner.fence.GetCompletedValue() };
         owner.timeline.observe(seen);
+        owner.observe_drain();
         let timeline = &owner.timeline;
+        let drain = &owner.drain;
         take_landed_flights(&mut owner.flights, &mut landed, &mut count,
-            |flight| timeline.progress(flight.after) == MappingProgress::Landed,
+            |flight| drain.retirement_landed(timeline, flight.after),
             |flight| {
                 if timeline.progress(flight.after) == MappingProgress::Uncertain {
                     if let Some(receipt) = &flight.retirement { receipt.fail(); }
