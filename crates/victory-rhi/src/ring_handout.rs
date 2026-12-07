@@ -107,6 +107,9 @@ pub(super) enum RotationSelection<T> {
     Rotated(usize,T),
     NoNode,
     Refused,
+    // Slot ownership already moved. Keep the producer alive until
+    // the terminal caller, never return an ordinary selection refusal.
+    LostPublication(T),
 }
 
 pub(super) enum NodeAvailability<T> { Ready, Wait(T), Refused }
@@ -285,11 +288,23 @@ impl Ring {
         }
     }
 
+    #[cfg(test)]
     unsafe fn rotate_attempt<T>(&self,ctx:usize,done:impl FnMut(u64)->bool,
         claim:impl FnOnce(usize)->Option<T>)->RotationSelection<T> {
+        unsafe {self.rotate_attempt_with(ctx,done,claim,|publish|publish())}
+    }
+
+    unsafe fn rotate_attempt_with<T>(&self,ctx:usize,done:impl FnMut(u64)->bool,
+        claim:impl FnOnce(usize)->Option<T>,
+        commit:impl FnOnce(&mut dyn FnMut()->bool)->bool)->RotationSelection<T> {
         let Some(at)= (unsafe {self.rotation_candidate(done)}) else {return RotationSelection::NoNode;};
         let Some(claimed)=claim(at) else {return RotationSelection::Refused;};
-        unsafe { self.unlink(at,ctx); }
+        // The slot CAS was irrevocable. Reacquire the exact backing
+        // lease for the finite unlink while the native ring lock still
+        // owns the list. Never invoke the native unlock inside it.
+        if !commit(&mut || {unsafe {self.unlink(at,ctx)};true}) {
+            return RotationSelection::LostPublication(claimed);
+        }
         RotationSelection::Rotated(at,claimed)
     }
 
@@ -464,7 +479,8 @@ fn try_pressure_lock(base: usize) -> Option<Locked> {
 /// lock. No pool lease is held while acquiring the lock. The caller
 /// validates and retires the selected chain before committing its
 /// free-slot reservation; unlock before context publication/ResetX.
-pub(super) fn try_rotation<T>(ctx:usize,claim:impl FnOnce(usize)->Option<T>) -> RotationSelection<T> {
+pub(super) fn try_rotation<T>(ctx:usize,backing:Option<super::ring_backing::ContextBacking>,
+    claim:impl FnOnce(usize)->Option<T>) -> RotationSelection<T> {
     let base=BASE.load(Relaxed);
     if ctx==0 || !super::ring_provenance::pressure_progress_enabled() { return RotationSelection::Refused; }
     unsafe {
@@ -472,7 +488,14 @@ pub(super) fn try_rotation<T>(ctx:usize,claim:impl FnOnce(usize)->Option<T>) -> 
         let count=((base+COUNT) as *const u32).read_unaligned() as usize;
         let Some(ring)=Ring::new(base+HEAD,get(base+TABLE),count).filter(|r|r.validate()) else {return RotationSelection::Refused;};
         let done:Done=std::mem::transmute(base+FENCE_DONE);
-        ring.rotate_attempt(ctx,|token|done(token)!=0,claim)
+        let result=ring.rotate_attempt_with(ctx,|token|done(token)!=0,claim,|publish| {
+            match backing {Some(b)=>b.with_commit(publish),None=>publish()}
+        });
+        if matches!(&result,RotationSelection::LostPublication(_)) {
+            eprintln!("VIctory: ring backing changed after committed rotation slot; refusing unlink/replay");
+            std::process::abort();
+        }
+        result
     }
 }
 
@@ -1108,6 +1131,40 @@ mod tests {
             .unwrap()
         }
     }
+    #[test]
+    fn b206_committed_rotation_requires_lease_through_unlink() {
+        let mut f=Fixture::new(&[11,12,13]);
+        let ring=f.ring();
+        let nodes=f.nodes.clone();
+        let head=*f.head;
+        let claimed=std::cell::Cell::new(false);
+        let result=unsafe {ring.rotate_attempt_with(7,|_|true,|at| {
+            assert_eq!(at,ring.table);
+            claimed.set(true);
+            Some(42)
+        },|_| {
+            assert!(claimed.get());
+            // Registration was withdrawn after the slot committed.
+            false
+        })};
+        assert!(matches!(result,RotationSelection::LostPublication(42)));
+        assert_eq!(f.nodes,nodes);
+        assert_eq!(*f.head,head);
+        claimed.set(false);
+        let result=unsafe {ring.rotate_attempt_with(7,|_|true,|_| {
+            claimed.set(true);
+            Some(43)
+        },|publish| {
+            assert!(claimed.get());
+            assert_eq!(get(ring.table+0x40),nodes[0][8]);
+            assert!(publish());
+            assert_eq!(get(ring.table+0x40),7);
+            true
+        })};
+        assert!(matches!(result,RotationSelection::Rotated(at,43) if at==ring.table));
+        assert!(unsafe {ring.validate()});
+    }
+
     #[test]
     fn b194_rotation_waits_only_for_real_tail_reserve_and_reselects() {
         let mut f=Fixture::new(&[11,12,13,IN_USE,5u64<<56|14]);

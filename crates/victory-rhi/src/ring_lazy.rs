@@ -433,8 +433,10 @@ unsafe fn prepare_rotation(base:usize,l:usize,class:PoolClass)->Option<Rotation>
 /// Exactly the immediate slow-helper branch: charge B, mark IN_USE,
 /// initial reference, append to the current packet owner chain.
 /// Publish the new bump and release exactly one prior bump reference.
-unsafe fn publish_rotation(l:usize,plan:Rotation,bump:PressureBump,release:impl FnOnce(usize,usize)) {
-    unsafe {
+unsafe fn publish_rotation(l:usize,plan:Rotation,bump:PressureBump,
+    commit:impl FnOnce(&mut dyn FnMut()->bool)->bool,
+    release:impl FnOnce(usize,usize))->bool {
+    if !commit(&mut || unsafe {
         // The block consumer empties the retired serial chain before
         // the slow helper charges and publishes ownership.
         write(bump.node.at+0x48,0);
@@ -448,8 +450,12 @@ unsafe fn publish_rotation(l:usize,plan:Rotation,bump:PressureBump,release:impl 
         write(l+0x88,bump.node.at);
         write(l+0x90,bump.record);
         ((l+0x98) as *mut u32).write_unaligned(bump.remaining);
-        if plan.old!=0 {release(plan.ctx,plan.old);}
-    }
+        true
+    }) {return false;}
+    // The original release can acquire other locks or run callbacks.
+    // Only the original context/node lifetime spans this boundary.
+    if plan.old!=0 {release(plan.ctx,plan.old);}
+    true
 }
 
 enum RotationAttempt<T> {
@@ -540,7 +546,7 @@ pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original
     let (at,(bump,pool,res,lease,producer))=retry_rotation(|| {
       let mut empty=false;
       let mut serial_landing=false;
-      let result=crate::ring_handout::try_rotation(plan.ctx,|at|unsafe {
+      let result=crate::ring_handout::try_rotation(plan.ctx,plan.backing,|at|unsafe {
         if prepare_rotation(base,l,class)!=Some(plan) || at==plan.old
             || recovery_binding.get().is_some_and(|b|!scheduler_grant_still_ready(base,plan,b))
             || recovery_pools.get().is_some_and(|p|sample_rotation_pools(base)!=Some(p)) {return None;}
@@ -614,6 +620,7 @@ pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original
       match result {
           crate::ring_handout::RotationSelection::Rotated(at,value)=>RotationAttempt::Rotated((at,value)),
           crate::ring_handout::RotationSelection::NoNode=>RotationAttempt::NoNode,
+          crate::ring_handout::RotationSelection::LostPublication(_)=>fault("rotation lost committed backing publication"),
           crate::ring_handout::RotationSelection::Refused if empty=>RotationAttempt::Empty,
           crate::ring_handout::RotationSelection::Refused if serial_landing=>RotationAttempt::SerialLanding,
           crate::ring_handout::RotationSelection::Refused=>RotationAttempt::Refused,
@@ -651,12 +658,14 @@ pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original
         same_plan() && pool_head(class)==PoolHead::Available
     },assisted)?;
     unsafe {
-        if at!=bump.node.at || node_at(base,at)!=Some(bump.node) || get(at+0x40)!=plan.ctx
-            || plan.backing.is_some_and(|b|!b.current_at_commit()) {
-            fault("rotation lost committed node identity");
-        }
         let release:unsafe extern "win64" fn(usize,usize)->u8=std::mem::transmute(base+0x4d9f4f0);
-        publish_rotation(l,plan,bump,|ctx,old| {release(ctx,old);});
+        if !publish_rotation(l,plan,bump,|publish| {
+            let mut transaction=|| at==bump.node.at && node_at(base,at)==Some(bump.node)
+                && get(at+0x40)==plan.ctx && publish();
+            match plan.backing {Some(b)=>b.with_commit(&mut transaction),None=>transaction()}
+        },|ctx,old| {release(ctx,old);}) {
+            fault("rotation lost committed node/backing identity");
+        }
         Some(finish_current_bump(base,l,original,bump,pool,res,lease,producer))
     }
 }
@@ -763,6 +772,29 @@ pub(super) unsafe fn try_pressure_create(l: usize, original: Original, target: &
     Some(unsafe { finish_current_bump(base,l,original,bump,target.stamp.pool,res,lease,producer) })
 }
 
+/// Preserve the native cursor -> owner tag -> chain publication order.
+/// Each finite write batch gets its own lease. Losing the occurrence
+/// after the irrevocable slot transfer is terminal; do not replay.
+unsafe fn publish_current_bump(l:usize,bump:PressureBump,res:Reservation,
+    mut commit:impl FnMut(&mut dyn FnMut()->bool)->bool,
+    tag:impl FnOnce())->bool {
+    if !commit(&mut || unsafe {
+        write(l+0x90,bump.record);
+        ((l+0x98) as *mut u32).write_unaligned(bump.remaining);
+        true
+    }) {return false;}
+    tag();
+    commit(&mut || unsafe {
+        write(bump.record,bump.previous);
+        write(bump.record+8,res.at);
+        ((bump.record+0x10) as *mut u32).write_unaligned(res.serial);
+        write(l+0x10,bump.node.at);
+        write(bump.node.at+0x48,bump.record);
+        write(l+8,res.at);
+        true
+    })
+}
+
 /// The same native post-pop continuation for direct retirement and for
 /// an ordinary checked free-head acquisition. No allocator reset or
 /// second pop is replayed, and no context bytes were written until
@@ -774,32 +806,38 @@ unsafe fn finish_current_bump(base: usize,l: usize,original: Original,bump: Pres
     let serial=res.serial;
     let i=pool.class.index();
     let ctx=l-CTX_OFFSET[i];
-    if bump.backing.is_some_and(|b|!b.current_at_commit()) {
-        fault("ring backing changed after committed allocator ownership");
-    }
     unsafe {
         // Consume the already-proved native bump reservation. This
         // context's owner is the current resolver thread throughout.
-        write(l+0x90,bump.record);
-        ((l+0x98) as *mut u32).write_unaligned(bump.remaining);
-        let tag:unsafe extern "win64" fn(usize,usize,usize)=
-            std::mem::transmute(get(get(res.com)+0x48));
-        tag(res.com,base+OWNER_TAG[i],ctx);
-        write(bump.record,bump.previous);
-        write(bump.record+8,allocator);
-        ((bump.record+0x10) as *mut u32).write_unaligned(serial);
-        write(l+0x10,bump.node.at);
-        write(bump.node.at+0x48,bump.record);
-        write(l+8,allocator);
+        if !publish_current_bump(l,bump,res,|publish| {
+            let mut transaction=|| node_at(base,bump.node.at)==Some(bump.node)
+                && get(bump.node.at+0x40)==ctx && get(bump.node.at+0x48)==bump.previous
+                && get(l+0x88)==bump.node.at && get(l+8)==0 && get(l+0x10)==0
+                && publish();
+            match bump.backing {Some(b)=>b.with_commit(&mut transaction),None=>transaction()}
+        },|| {
+            let tag:unsafe extern "win64" fn(usize,usize,usize)=
+                std::mem::transmute(get(get(res.com)+0x48));
+            tag(res.com,base+OWNER_TAG[i],ctx);
+        }) {
+            fault("ring backing changed after committed allocator ownership");
+        }
         // Native lazy's nonzero-allocator branch performs its actual
         // cache ResetX, sideband and finish, but never pops the pool.
         let result=original(l);
-        let list=get(l+0x48);
-        if get(l+8)!=allocator || get(l+0x10)!=bump.node.at
-            || get(allocator)!=res.com || get32(allocator+8)!=serial
-            || node_at(base,bump.node.at)!=Some(bump.node)
-            || get(bump.node.at+0x48)!=bump.record
-            || read_link(bump.node,bump.record)!=Some(Link { at:bump.record,next:bump.previous,allocator,serial }) {
+        // ResetX/sideband may have changed the mapping. Qualify the
+        // exact original record readback under a fresh finite lease,
+        // before touching record memory or taking host/ledger locks.
+        let mut list=0;
+        let mut readback=|| {
+            list=get(l+0x48);
+            get(l+8)==allocator && get(l+0x10)==bump.node.at
+                && get(allocator)==res.com && get32(allocator+8)==serial
+                && node_at(base,bump.node.at)==Some(bump.node)
+                && get(bump.node.at+0x48)==bump.record
+                && read_link(bump.node,bump.record)==Some(Link { at:bump.record,next:bump.previous,allocator,serial })
+        };
+        if !match bump.backing {Some(b)=>b.with_commit(&mut readback),None=>readback()} {
             fault("direct pressure native tail changed reserved identity");
         }
         let epoch=producer.finish_native_tail(list)
@@ -1291,7 +1329,20 @@ mod tests {
                     write(l+0x90,start);
                     assert!(rotation_mark_tail(table,l,ctx,plan.mark_tail));
                     assert!(can_rotate_release(table,ctx,old,l+0x80));
-                    publish_rotation(l,plan,bump,|owner,at| {
+                    let before_ctx=ctx_mem.clone();
+                    let before_nodes=nodes;
+                    assert!(!publish_rotation(l,plan,bump,|_|false,|_,_|panic!("release after lost publication")));
+                    assert_eq!(ctx_mem,before_ctx);
+                    assert_eq!(nodes,before_nodes);
+                    assert_eq!(credit.load(Acquire),0x42030102);
+                    let leased=std::cell::Cell::new(false);
+                    assert!(publish_rotation(l,plan,bump,|publish| {
+                        assert!(!leased.replace(true));
+                        let result=publish();
+                        leased.set(false);
+                        result
+                    },|owner,at| {
+                        assert!(!leased.get(),"native release must run outside the lease");
                         assert_eq!((owner,at),(ctx,old));
                         assert_eq!(credit.load(Acquire),0x42030202);
                         assert_eq!(get(l+0x88),new);
@@ -1303,7 +1354,7 @@ mod tests {
                         assert_eq!(get(new+0x18),usize::MAX-1);
                         assert_eq!(get32(new+0x20),1);
                         assert_eq!(release(Some(table),owner,at,||panic!("original fallback")),u8::from(refs==1));
-                    });
+                    }));
                     assert_eq!(get32(old+0x20),refs-1);
                     assert_eq!(get(l+0x80),if refs==1 {old}else{0});
                     assert_eq!(get32(ctx+0x12208),u32::from(refs==1));
@@ -1311,6 +1362,70 @@ mod tests {
                     assert_eq!(get(l+8),0);
                     assert_eq!(get(l+0x10),0);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn b206_current_bump_leases_each_publication_not_native_tag() {
+        use std::cell::Cell;
+        // The original owner survives both finite transactions. Inject
+        // lease loss before the cursor or after the actual tag callback.
+        for fail in [Some(0),Some(1),None] {
+            let mut list=[0usize;20];
+            let mut node=[0usize;11];
+            let mut record=[0xdeadbeefusize;3];
+            let l=list.as_mut_ptr() as usize;
+            let at=node.as_mut_ptr() as usize;
+            let start=record.as_mut_ptr() as usize;
+            let bump=PressureBump {node:Node {at,generation:1,start,size:RECORD},
+                previous:0x1000,record:start,remaining:0x30,backing:None};
+            let res=Reservation {at:0x2000,com:0x3000,serial:17};
+            list[0x98/8]=0xaabbccdd00000000;
+            node[0x48/8]=bump.previous;
+            let original_list=list;
+            let original_node=node;
+            let original_record=record;
+            let attempts=Cell::new(0);
+            let active=Cell::new(false);
+            let tagged=Cell::new(false);
+            let result=unsafe {publish_current_bump(l,bump,res,|publish| {
+                let phase=attempts.get();
+                attempts.set(phase+1);
+                if fail==Some(phase) {return false;}
+                assert!(!active.replace(true));
+                assert_eq!(tagged.get(),phase==1);
+                let result=publish();
+                active.set(false);
+                result
+            },|| {
+                assert!(!active.get(),"native tag must run outside the lease");
+                assert!(!tagged.replace(true));
+                assert_eq!(get(l+0x90),start);
+                assert_eq!(get32(l+0x98),bump.remaining);
+                assert_eq!(get(l+8),0);
+                assert_eq!(get(at+0x48),bump.previous);
+                assert_eq!(get(start),original_record[0]);
+            })};
+            assert_eq!(result,fail.is_none());
+            assert_eq!(tagged.get(),fail!=Some(0));
+            assert!(!active.get());
+            if fail==Some(0) {
+                assert_eq!(list,original_list);
+            } else {
+                assert_eq!(list[0x90/8],start);
+                assert_eq!(list[0x98/8],0xaabbccdd00000030);
+            }
+            if fail.is_some() {
+                assert_eq!(node,original_node);
+                assert_eq!(record,original_record);
+                assert_eq!(list[1],0);
+                assert_eq!(list[2],0);
+            } else {
+                assert_eq!(node[0x48/8],start);
+                assert_eq!(record,[bump.previous,res.at,0x0000000000000011]);
+                assert_eq!(list[1],res.at);
+                assert_eq!(list[2],at);
             }
         }
     }
