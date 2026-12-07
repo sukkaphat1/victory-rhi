@@ -23,10 +23,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use windows::Win32::Foundation::CloseHandle;
-
 use super::*;
 use crate::shadow::Shadow;
+use crate::texture::ahead::{FlightQuarantine, QuarantineSlot};
 
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -443,6 +442,7 @@ struct Differs {
 /// lock is held): compares every copy in the card's memory with its CPU
 /// side, every few seconds.
 pub(super) fn at_rest(host: &Host) {
+    collect_checks();
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     if now < LAST.load(Ordering::Relaxed) + 4000 {
@@ -488,24 +488,183 @@ fn look_for_stale() {
     }
 }
 
-/// Sends `list` (recorded by `f`) and waits for it.
-fn run(host: &Host, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<()> {
+// Physical retirement is separate from permission to read the answers.
+// An accepted drain after a failed Signal never makes the check successful.
+#[derive(Default)]
+struct CheckReceipt {
+    signalled: bool,
+    drained: bool,
+    observed: bool,
+    drain_observed: bool,
+    invalid: bool,
+}
+
+impl CheckReceipt {
+    fn observe(&mut self, seen: u64, drain: u64, healthy: bool) -> bool {
+        if !healthy || seen > 1 || drain > 1 || (self.observed && seen != 1)
+            || (self.drain_observed && drain != 1) || (!self.drained && drain != 0) {
+            self.invalid = true;
+        }
+        if self.invalid { return false; }
+        self.observed = seen == 1;
+        self.drain_observed = drain == 1;
+        if self.signalled { self.observed } else { self.drained && self.drain_observed }
+    }
+
+    fn readable(&self) -> bool {
+        self.signalled && self.observed && !self.invalid
+    }
+}
+
+#[derive(Default)]
+struct CheckKeep {
+    // Keep the actual Shadow, not just the COM buffer: a placed buffer's
+    // allocation or CPU backing can belong to the Shadow's lifetime.
+    shadows: Vec<std::sync::Arc<Shadow>>,
+    buffers: Vec<ID3D12Resource>,
+}
+
+struct CheckOwners {
+    device: ID3D12Device,
+    queue: ID3D12CommandQueue,
+    command: ID3D12CommandList,
+    _prelude: Prelude,
+    _keep: CheckKeep,
+    fence: ID3D12Fence,
+    drain: ID3D12Fence,
+    receipt: std::cell::RefCell<CheckReceipt>,
+}
+
+// SAFETY: exclusive to the checking thread, or retained by the quarantine
+// mutex. All native interfaces are free-threaded.
+unsafe impl Send for CheckOwners {}
+
+impl CheckOwners {
+    fn landed(&self) -> bool {
+        // SAFETY: retained fence and device, no native wait or reset.
+        unsafe {
+            self.receipt.borrow_mut().observe(self.fence.GetCompletedValue(),
+                self.drain.GetCompletedValue(), self.device.GetDeviceRemovedReason().is_ok())
+        }
+    }
+}
+
+static CHECKS: Mutex<FlightQuarantine<CheckOwners>> = Mutex::new(FlightQuarantine::new());
+
+fn collect_checks() {
+    let landed = {
+        let Ok(mut checks) = CHECKS.try_lock() else { return; };
+        checks.landed_exact::<1>(|owners| (u64::from(owners.landed()), 1))
+    };
+    drop(landed); // native Release outside quarantine mutex
+}
+
+#[test]
+fn cpu_b188_upcheck_failed_signal_retains_exact_owners_until_drain_without_readback() {
+    struct Fixture {
+        receipt: std::cell::RefCell<CheckReceipt>,
+        _owners: std::sync::Arc<()>,
+    }
+    static PENDING: Mutex<FlightQuarantine<Fixture>> = Mutex::new(FlightQuarantine::new());
+    let owner = std::sync::Arc::new(());
+    let weak = std::sync::Arc::downgrade(&owner);
+    let slot = QuarantineSlot::reserve_bounded(&PENDING, 1).unwrap();
+    slot.park(Fixture { receipt: std::cell::RefCell::new(CheckReceipt {
+        drained: true, ..Default::default()
+    }), _owners: owner });
+    assert!(QuarantineSlot::reserve_bounded(&PENDING, 1).is_none());
+    let collect = |seen, drain| {
+        let complete = {
+            let mut pending = PENDING.lock().unwrap();
+            pending.landed_exact::<1>(|flight| {
+                let mut receipt = flight.receipt.borrow_mut();
+                let landed = receipt.observe(seen, drain, true);
+                assert!(!receipt.readable());
+                (u64::from(landed), 1)
+            })
+        };
+        let landed = complete[0].is_some();
+        drop(complete);
+        landed
+    };
+    assert!(!collect(1, 0)); // failed original signal is not evidence
+    assert!(weak.upgrade().is_some());
+    assert!(collect(1, 1)); // independent marker physically retired it
+    assert!(weak.upgrade().is_none());
+    assert!(QuarantineSlot::reserve_bounded(&PENDING, 1).is_some());
+}
+
+#[test]
+fn cpu_b188_upcheck_requires_accepted_original_and_healthy_monotonic_completion() {
+    let mut receipt = CheckReceipt { signalled: true, ..Default::default() };
+    assert!(!receipt.observe(0, 0, true));
+    assert!(!receipt.readable());
+    assert!(receipt.observe(1, 0, true));
+    assert!(receipt.readable());
+    assert!(!receipt.observe(0, 0, true));
+    assert!(!receipt.readable());
+    assert!(!receipt.observe(1, 0, true));
+    for (seen, drain, healthy) in [(1, 0, false), (u64::MAX, 0, true),
+        (2, 0, true), (1, 1, true)] {
+        let mut receipt = CheckReceipt { signalled: true, ..Default::default() };
+        assert!(!receipt.observe(seen, drain, healthy));
+        assert!(!receipt.readable());
+        assert!(!receipt.observe(1, 0, true));
+    }
+    let mut refused = CheckReceipt::default();
+    assert!(!refused.observe(1, 0, true));
+    assert!(!refused.observe(1, 1, true)); // drain was not accepted
+    assert!(!refused.readable());
+    let mut drained = CheckReceipt { drained: true, ..Default::default() };
+    assert!(drained.observe(0, 1, true));
+    assert!(!drained.readable());
+    assert!(!drained.observe(0, 0, true));
+}
+
+/// Sends a diagnostic list at rest. Reserve the exact native owners before
+/// issuing. Poll a private fence rather than leave a possibly armed event
+/// behind on failure. Only the original accepted fence permits CPU readback.
+fn run(host: &Host, mut keep: CheckKeep,
+    f: impl FnOnce(&ID3D12GraphicsCommandList, &mut CheckKeep)) -> Option<()> {
+    collect_checks();
+    let slot = QuarantineSlot::reserve_bounded(&CHECKS, 1)?;
     let (allocator, list) = host.make_prelude()?;
-    // SAFETY: objects of our own, waited for before they go.
+    // SAFETY: closed private list, exact recorded owners captured by f.
     unsafe {
         allocator.Reset().ok()?;
         list.Reset(&allocator, None).ok()?;
-        f(&list);
+        f(&list, &mut keep);
         list.Close().ok()?;
+        let command: ID3D12CommandList = list.cast().ok()?;
         let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
-        let event = CreateEventW(None, false, false, None).ok()?;
-        host.queue.ExecuteCommandLists(&[Some(list.cast().ok()?)]);
-        let done = host.queue.Signal(&fence, 1).and_then(|()| fence.SetEventOnCompletion(1, event));
-        if done.is_ok() {
-            WaitForSingleObject(event, INFINITE);
+        let drain: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        if fence.as_raw() == drain.as_raw() || host.device.GetDeviceRemovedReason().is_err() {
+            return None;
         }
-        let _ = CloseHandle(event);
-        done.ok()
+        let owners = CheckOwners {
+            device: host.device.clone(), queue: host.queue.clone(), command,
+            _prelude: (allocator, list), _keep: keep, fence, drain,
+            receipt: std::cell::RefCell::new(CheckReceipt::default()),
+        };
+        owners.queue.ExecuteCommandLists(&[Some(owners.command.clone())]);
+        let accepted = owners.queue.Signal(&owners.fence, 1).is_ok();
+        owners.receipt.borrow_mut().signalled = accepted;
+        if !accepted && owners.device.GetDeviceRemovedReason().is_ok() {
+            // No replay, and never wait for the rejected original signal.
+            owners.receipt.borrow_mut().drained = owners.queue.Signal(&owners.drain, 1).is_ok();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if owners.landed() {
+                return owners.receipt.borrow().readable().then_some(());
+            }
+            if !accepted || owners.receipt.borrow().invalid || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        slot.park(owners);
+        None
     }
 }
 
@@ -533,19 +692,21 @@ fn look(host: &Host) -> Option<u64> {
     let (found, answers) = host.shared_buffer(size)?;
     // SAFETY: a mapping of that size.
     unsafe { std::ptr::write_bytes(answers, 0, size as usize) };
-    run(host, |list| {
+    run(host, CheckKeep { buffers: vec![found.clone()], ..Default::default() }, |list, keep| {
         // SAFETY: an open list; live buffers (held by `pieces`).
         unsafe {
             list.SetComputeRootSignature(&pass.root);
             list.SetPipelineState(&pass.pso);
             list.SetComputeRootUnorderedAccessView(3, found.GetGPUVirtualAddress());
-            let mut bound = 0;
+            let mut bound = None;
             for (i, (shadow, at, n)) in pieces.iter().enumerate() {
                 let Some((Some(staging), ..)) = shadow.card_sides() else {
                     continue;
                 };
-                if bound != shadow.id() {
-                    bound = shadow.id();
+                if bound != Some(shadow.id()) {
+                    bound = Some(shadow.id());
+                    keep.shadows.push(shadow.clone());
+                    keep.buffers.push(staging.clone());
                     list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                     list.SetComputeRootShaderResourceView(2, staging.GetGPUVirtualAddress());
                 }
@@ -585,8 +746,9 @@ fn look(host: &Host) -> Option<u64> {
     const SHOWN: usize = 64;
     let shown = &differs[..differs.len().min(SHOWN)];
     let (held, data) = host.shared_buffer((SHOWN * PIECE) as u64)?;
-    run(host, |list| {
+    run(host, CheckKeep { buffers: vec![held.clone()], ..Default::default() }, |list, keep| {
         for (i, d) in shown.iter().enumerate() {
+            keep.shadows.push(d.shadow.clone());
             // SAFETY: an open list; live buffers, the ranges in them.
             unsafe { list.CopyBufferRegion(&held, (i * PIECE) as u64, &d.shadow.buffer, d.at as u64, d.len as u64) };
         }
@@ -739,10 +901,11 @@ mod tests {
     }
 
     /// What the card's side holds, nothing being in the air.
-    fn card(host: &Host, shadow: &Shadow) -> Vec<u8> {
+    fn card(host: &Host, shadow: &std::sync::Arc<Shadow>) -> Vec<u8> {
         let (held, data) = host.shared_buffer(LEN as u64).unwrap();
         // SAFETY: an open list; live buffers.
-        run(host, |list| unsafe { list.CopyBufferRegion(&held, 0, &shadow.buffer, 0, LEN as u64) }).unwrap();
+        run(host, CheckKeep { shadows: vec![shadow.clone()], buffers: vec![held.clone()] },
+            |list, _| unsafe { list.CopyBufferRegion(&held, 0, &shadow.buffer, 0, LEN as u64) }).unwrap();
         // SAFETY: the mapping; the copy has run.
         unsafe { std::slice::from_raw_parts(data, LEN) }.to_vec()
     }
