@@ -4770,7 +4770,7 @@ fn staging_for_recovery(resource: This, copy: &crate::resource::HostTexture, fir
     }
     let s = if let Some(proof) = settled {
         if on_demand || first != 0 { return None; }
-        make_staging_bounded_inner(resource, copy, first, false, 64 << 20, Some(proof))?
+        make_staging_bounded_inner(resource, copy, first, false, 64 << 20, Some(proof), |_| Some(()))?.0
     } else { make_staging(resource, copy, first, on_demand)? };
     map.insert(resource as usize, s.clone());
     Some(s)
@@ -4840,11 +4840,12 @@ fn make_staging(resource: This, copy: &crate::resource::HostTexture, first: u32,
 }
 
 fn make_staging_bounded(resource: This, copy: &crate::resource::HostTexture, first: u32, on_demand: bool, max_staging: u64) -> Option<Arc<Staging>> {
-    make_staging_bounded_inner(resource, copy, first, on_demand, max_staging, None)
+    make_staging_bounded_inner(resource, copy, first, on_demand, max_staging, None, |_| Some(())).map(|(staging, ())| staging)
 }
 
-fn make_staging_bounded_inner(resource: This, copy: &crate::resource::HostTexture, first: u32,
-    on_demand: bool, max_staging: u64, settled: Option<&crate::host::SettledPrivateSubmission<'_>>) -> Option<Arc<Staging>> {
+fn make_staging_bounded_inner<C>(resource: This, copy: &crate::resource::HostTexture, first: u32,
+    on_demand: bool, max_staging: u64, settled: Option<&crate::host::SettledPrivateSubmission<'_>>,
+    admit: impl FnOnce(u64) -> Option<C>) -> Option<(Arc<Staging>, C)> {
     let texture = &copy.texture;
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     let strict = ahead::snapshot_owned(copy.ahead.load(std::sync::atomic::Ordering::Acquire));
@@ -4941,6 +4942,11 @@ fn make_staging_bounded_inner(resource: This, copy: &crate::resource::HostTextur
     let mirrorless = strict_mirrorless_eligible(strict_mirrorless_on(), strict, on_demand,
         copy.single_native_recovery(), copy.ahead.load(std::sync::atomic::Ordering::Acquire))
         && total <= 64 << 20 && read as u64 <= 64 << 20;
+    // The ahead worker reserves its exact footprint before taking a
+    // pooled slice or committing an upload buffer. Other callers keep
+    // their existing allocation contracts. A failed allocation drops
+    // the reservation locally, before a job could become visible.
+    let admission = admit(total)?;
     let (piece, buffer, base, data) = if on_demand || mirrorless {
         // Cache geometry, not a second full upload allocation.
         (None, None, 0, std::ptr::null_mut())
@@ -5016,7 +5022,7 @@ fn make_staging_bounded_inner(resource: This, copy: &crate::resource::HostTextur
         on_demand,
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
     });
-    Some(s)
+    Some((s, admission))
 }
 
 /// Native footprint geometry and the exact element rows the detiler writes.

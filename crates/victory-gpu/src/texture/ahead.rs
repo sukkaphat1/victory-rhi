@@ -4205,6 +4205,17 @@ fn retained_charge(staging: u64, destination: u64, limit: u64) -> Option<u64> {
     staging.checked_next_multiple_of(512)?.checked_add(destination).filter(|&n| n <= limit)
 }
 
+fn reserve_ahead_charge(ledger: &'static AtomicU64, staging: u64, destination: u64,
+    max_charge: u64, most: u64, paused: impl Fn() -> bool) -> Option<InitialCharge> {
+    if paused() { return None; }
+    let bytes = retained_charge(staging, destination, max_charge)?;
+    if !charge_bytes(ledger, bytes, most) { return None; }
+    let charge = InitialCharge(bytes, ledger);
+    // Required recovery may have started while the reservation was
+    // taken. Do not begin new optional backing in that case.
+    (!paused()).then_some(charge)
+}
+
 fn worker_allocation_eligible(committed: bool, pooled: bool) -> bool {
     // The COPY worker is deliberately restricted to independent committed
     // resources. Pooled placements use the ordinary HostList alias barrier.
@@ -4290,10 +4301,12 @@ fn claim_copy(resource: This, copy: Arc<HostTexture>, first: u32, there: u64, ma
         refuse(&copy.ahead);
         return turned_down();
     }
-    super::PICKING.set(Some(there));
-    let staging = super::make_staging_bounded(resource, &copy, first, false, limit - destination);
-    super::PICKING.set(None);
-    let Some(staging) = staging.filter(|s| {
+    let previous = super::PICKING.replace(Some(there));
+    let staging = super::make_staging_bounded_inner(resource, &copy, first, false, limit - destination, None,
+        |bytes| reserve_ahead_charge(&BYTES, bytes, destination, max_charge, most,
+            crate::tiles::optional_allocation_paused));
+    super::PICKING.set(previous);
+    let Some((staging, mut reservation)) = staging.filter(|(s, _)| {
         !s.on_demand && s.strict_snapshot && s.first == s.level0
             && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
             && super::full_snapshot_geometry(&s.layout, &shape, s.read, s.footprints.len())
@@ -4301,23 +4314,21 @@ fn claim_copy(resource: This, copy: Arc<HostTexture>, first: u32, there: u64, ma
         refuse(&copy.ahead);
         return turned_down();
     };
-    // Charge actual retained storage, including the destination, before
-    // registering the job. Uncertain submissions retain their charge.
-    let charge = retained_charge(staging.bytes, destination, max_charge);
-    let Some(charge) = charge.filter(|&charge| current() && charge_bytes(&BYTES, charge, most)) else {
-        refuse(&copy.ahead);
-        return turned_down();
-    };
+    // The reservation already covers the actual storage, including the
+    // destination. Keep it live until the exact job takes ownership.
+    let charge = reservation.0;
     let job = Arc::new(Job { staging, copy: copy.clone(), resource: resource as usize, _resource: resource_pin, charge, asked: std::time::Instant::now(), priority: AtomicU8::new(priority), then: Mutex::new(Callbacks::Pending(Vec::new())) });
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         if DISABLED.load(Acquire) || job.copy.ahead.load(Acquire) != PENDING || !current()
             || way.try_reserve(1).is_err() {
-            BYTES.fetch_sub(charge, AcqRel);
             refuse(&job.copy.ahead);
             return turned_down();
         }
         way.push((job.copy.serial, job.clone()));
+        // Registry retirement or quarantine now owns this charge. Do
+        // not release it on return from the claim function as well.
+        reservation.0 = 0;
         IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
         // A list may already be waiting on PENDING before registration.
         LANDED.notify_all();
@@ -4880,6 +4891,54 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_b197_ahead_preallocation_reservation_excludes_concurrent_overcommit() {
+        static LEDGER: AtomicU64 = AtomicU64::new(0);
+        let start = std::sync::Barrier::new(2);
+        let claim = || {
+            start.wait();
+            reserve_ahead_charge(&LEDGER, 513, 1024, 2048, 2048, || false)
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(&claim);
+            let b = scope.spawn(&claim);
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        // Both callers requested the exact same remaining allowance.
+        // Only one may enter native staging allocation.
+        assert_ne!(a.is_some(), b.is_some());
+        assert_eq!(LEDGER.load(Acquire), 2048);
+        drop(a);
+        drop(b);
+        assert_eq!(LEDGER.load(Acquire), 0);
+        assert!(reserve_ahead_charge(&LEDGER, 513, 1024, 2047, 2048, || false).is_none());
+        assert_eq!(LEDGER.load(Acquire), 0);
+    }
+
+    #[test]
+    fn cpu_b197_ahead_preallocation_reservation_rolls_back_on_recovery_priority() {
+        static LEDGER: AtomicU64 = AtomicU64::new(0);
+        assert!(reserve_ahead_charge(&LEDGER, 512, 512, 1024, 1024, || true).is_none());
+        assert_eq!(LEDGER.load(Acquire), 0);
+        let calls = std::cell::Cell::new(0);
+        assert!(reserve_ahead_charge(&LEDGER, 512, 512, 1024, 1024, || {
+            let call = calls.get();
+            calls.set(call + 1);
+            if call == 1 { assert_eq!(LEDGER.load(Acquire), 1024); }
+            call != 0
+        }).is_none());
+        assert_eq!(calls.get(), 2);
+        assert_eq!(LEDGER.load(Acquire), 0);
+        let mut accepted = reserve_ahead_charge(&LEDGER, 512, 512, 1024, 1024, || false).unwrap();
+        // Transfer to the already established exact retirement ledger.
+        let registered_bytes = accepted.0;
+        accepted.0 = 0;
+        drop(accepted);
+        assert_eq!(LEDGER.load(Acquire), registered_bytes);
+        LEDGER.fetch_sub(registered_bytes, AcqRel);
+        assert_eq!(LEDGER.load(Acquire), 0);
+    }
 
     #[test]
     fn cpu_b196_ahead_dequeue_observes_live_promotion_and_keeps_priority_batches_separate() {

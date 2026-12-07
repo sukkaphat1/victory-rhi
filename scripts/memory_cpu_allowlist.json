@@ -398,6 +398,8 @@
                       "texture::ahead::tests::cpu_b78_predictive_array_worker_requires_opt_in_and_supported_shape",
                       "texture::ahead::tests::cpu_b196_ahead_dequeue_observes_live_promotion_and_keeps_priority_batches_separate",
                       "texture::ahead::tests::cpu_b196_ahead_dequeue_preserves_byte_limit_and_oversized_progress",
+                      "texture::ahead::tests::cpu_b197_ahead_preallocation_reservation_excludes_concurrent_overcommit",
+                      "texture::ahead::tests::cpu_b197_ahead_preallocation_reservation_rolls_back_on_recovery_priority",
                       "texture::ahead::tests::cpu_cross_consumer_callbacks_drain_and_preserve_terminal_result",
                       "texture::ahead::tests::cpu_cross_consumer_completed_stale_is_refresh_not_refusal_or_unknown_retry",
                       "texture::ahead::tests::cpu_cross_consumer_done_follows_cache_and_never_overrides_abandonment",
