@@ -11,6 +11,7 @@
                       "host::cpu_b148_retirement_preserves_startup_lag_and_exact_prefix",
                       "host::retirement::cpu_b188_retirement_boundary_cannot_lose_a_dequeued_host_start",
                       "host::retirement::cpu_b188_retirement_boundary_preserves_queue_and_overflow",
+                      "host::retirement::cpu_b189_present_slot_retains_backing_until_its_own_landing",
                       "host::awake::cpu_b188_awake_failed_signal_requires_independent_drain_and_exact_prefix",
                       "host::awake::cpu_b188_awake_accepted_tail_retires_only_on_healthy_completion",
                       "host::upcheck::cpu_b188_upcheck_failed_signal_retains_exact_owners_until_drain_without_readback",

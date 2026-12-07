@@ -6535,22 +6535,22 @@ impl Host {
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late_free_present`]): not waited for, settled with the
-    /// others. The caller keeps the list and does not reset it before the
-    /// submission whose number comes back has finished ([`FINISHED`]); 0 if
-    /// it ran and was waited for after all.
-    fn execute_own(&self, list: &HostList) -> u64 {
+    /// others. The caller keeps the list through this exact landing receipt;
+    /// None means it ran synchronously and completion was confirmed.
+    fn execute_own_receipt(&self, list: &HostList) -> Option<Landing> {
         if late_landing::strict_boundary(list)
             || { let deferred = list.deferred(); deferred.section_access() || deferred.has_cpu_landing() } {
             // Section accesses and CPU callbacks need confirmed completion.
             // Owned host flights have no detached lists for read_backs.
             self.execute_sync_internal(list);
-            return 0;
+            return None;
         }
         late_threads();
         let Submitted::Sent(submitted, sent) = self.submit(&[list], &[], true) else {
             fail(format_args!("owned host submission returned without a fence obligation"));
         };
         let number = sent.number;
+        let receipt = Arc::new(LandingReceipt::new(number));
         {
             let mut line = line();
             let Line { line: items, written, cpu_landing, lists: flying, target, .. } = &mut *line;
@@ -6578,12 +6578,18 @@ impl Host {
                 private_reads: sent.private_reads,
             }));
             items.extend(sent.writes.into_iter().map(Late::Write));
+            items.push(Late::Complete(receipt.clone()));
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
         drop(submitted);
-        number
+        Some(receipt)
+    }
+
+    #[cfg(test)]
+    fn execute_own(&self, list: &HostList) -> u64 {
+        self.execute_own_receipt(list).map_or(0, |receipt| receipt.number())
     }
 
     /// Waits for the card to run every flight in the air ([`late`]) and
@@ -12396,15 +12402,16 @@ struct Presenter {
     format: DXGI_FORMAT,
     copy: HostList,
     /// With presents sent ahead ([`late_free_present`]): a list for each
-    /// present in the air, and the submission it last flew as (it is used
-    /// again once that one has finished).
-    ahead: Vec<(HostList, u64)>,
+    /// present in the air, with exact accepted occurrence and native pins.
+    ahead: Vec<(HostList, Option<retirement::PresentUse<PresentPins>>)>,
     hwnd: HWND,
     meter: Meter,
     composer: Option<crate::compose::Composer>,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
 }
+
+type PresentPins = ([Option<Arc<crate::resource::HostTexture>>; 2], ID3D12Resource);
 
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
@@ -13013,6 +13020,19 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        self.present_planes_pinned(texture, state, overlay, frame, [None, None])
+    }
+
+    pub(crate) fn present_owned(&self, texture: &Arc<crate::resource::HostTexture>, state: u32,
+        overlay: Option<(&Arc<crate::resource::HostTexture>, u32)>, frame: u64) -> Option<bool> {
+        self.present_planes_pinned(&texture.texture, state,
+            overlay.map(|(over, state)| (&over.texture, state)), frame,
+            [Some(texture), overlay.map(|(over, _)| over)])
+    }
+
+    fn present_planes_pinned(&self, texture: &ID3D12Resource, state: u32,
+        overlay: Option<(&ID3D12Resource, u32)>, frame: u64,
+        owners: [Option<&Arc<crate::resource::HostTexture>>; 2]) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {
@@ -13047,19 +13067,25 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
+        // Release every landed plane/back-buffer pin, not only the slot
+        // selected for this frame.
+        for (_, flight) in &mut p.ahead { retirement::release_present(flight); }
         if planes.is_some() && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
                     drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    return self.present_planes_pinned(texture, state_u32, None, frame, [owners[0], None]);
                 }
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            if !p.ahead.iter_mut().all(|(_, flight)| retirement::release_present(flight)) {
+                return None;
+            }
             crate::streamline::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
@@ -13093,7 +13119,7 @@ impl Host {
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
                     drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    return self.present_planes_pinned(texture, state_u32, None, frame, [owners[0], None]);
                 }
             }
         }
@@ -13112,11 +13138,10 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
             let slot = if late_free_present() && !read_now {
-                let finished = FINISHED.load(Ordering::Acquire);
-                p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+                p.ahead.iter().position(|(_, flight)| flight.is_none()).or_else(|| {
                     let list = self.new_list().ok()?;
                     list.close();
-                    p.ahead.push((list, 0));
+                    p.ahead.push((list, None));
                     Some(p.ahead.len() - 1)
                 })
             } else {
@@ -13154,7 +13179,7 @@ impl Host {
                         drop(back);
                         drop(presenter);
                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
-                        return self.present_planes(texture, state_u32, None, frame);
+                        return self.present_planes_pinned(texture, state_u32, None, frame, [owners[0], None]);
                     }
                     static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !ONCE.swap(true, Ordering::Relaxed) {
@@ -13258,8 +13283,10 @@ impl Host {
             copy.close();
             let flown = match slot {
                 Some(i) => {
-                    let flown = self.execute_own(copy);
-                    p.ahead[i].1 = flown;
+                    let pins = (owners.map(|owner| owner.cloned()), back.clone());
+                    let receipt = self.execute_own_receipt(copy);
+                    let flown = receipt.as_ref().map_or(0, |receipt| receipt.number());
+                    p.ahead[i].1 = receipt.map(|receipt| retirement::PresentUse::new(receipt, pins));
                     flown
                 }
                 None => {

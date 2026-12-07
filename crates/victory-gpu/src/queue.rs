@@ -1125,7 +1125,7 @@ extern "system" fn present(
             // The present worker has no ordinary HostList in which to
             // recover a refused/abandoned title-memory upload. Do not hand
             // it an uninitialized native texture.
-            if crate::resource::ahead_publication_deferred(resource) {
+            if crate::resource::ahead_publication_deferred(resource) || !copy.raw_ordinary_borrow() {
                 return None;
             }
             Some({
@@ -1163,7 +1163,8 @@ extern "system" fn present(
         && !plane.resources.is_null()
         // SAFETY: the plane lists `count` resources.
         && let resource = unsafe { *plane.resources }
-        && let Some(texture) = crate::resource::host_resource(resource)
+        && let Some(texture) = crate::resource::host_copy(resource)
+        && texture.raw_ordinary_borrow()
         && !crate::resource::ahead_publication_deferred(resource)
         && let Some(host) = crate::host::host()
     {
@@ -1175,8 +1176,8 @@ extern "system" fn present(
             .flatten()
             .filter(|&over_res| over_res != resource)
             .and_then(|over_res| {
-                let over_tex = crate::resource::host_resource(over_res)?;
-                if crate::resource::ahead_publication_deferred(over_res) {
+                let over_tex = crate::resource::host_copy(over_res)?;
+                if crate::resource::ahead_publication_deferred(over_res) || !over_tex.raw_ordinary_borrow() {
                     return None;
                 }
                 let over_state = crate::resource::host_transition(over_res, COPY_SOURCE)
@@ -1184,9 +1185,9 @@ extern "system" fn present(
                 Some((over_res, over_tex, over_state))
             });
         show_planes(
-            texture,
+            &texture,
             state,
-            overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
+            overlay.as_ref().map(|(_, tex, st)| (tex, *st)),
             Shown { frame, resource: resource as usize },
         );
         crate::resource::host_transition(resource, state);
@@ -1226,15 +1227,15 @@ struct Shown {
 /// Shows `texture` (with optional `overlay` plane blended over it) in our window.
 #[cfg(windows)]
 fn show_planes(
-    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    texture: &std::sync::Arc<crate::resource::HostTexture>,
     state: u32,
-    overlay: Option<(&windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)>,
+    overlay: Option<(&std::sync::Arc<crate::resource::HostTexture>, u32)>,
     what: Shown,
 ) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let shown = host.present_planes(texture, state, overlay, what.frame);
+    let shown = host.present_owned(texture, state, overlay, what.frame);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]

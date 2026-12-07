@@ -719,9 +719,9 @@ impl Work for Job {
                     let state = if state == u32::MAX { texture.state.load(Relaxed) } else { state };
                     let over = overlay.as_ref().map(|(ov, ov_state)| {
                         let st = if *ov_state == u32::MAX { ov.state.load(Relaxed) } else { *ov_state };
-                        (&ov.texture, st)
+                        (ov, st)
                     });
-                    super::show_planes(&texture.texture, state, over, shown);
+                    super::show_planes(&texture, state, over, shown);
                 }
                 QUEUED.fetch_sub(1, AcqRel);
             }

@@ -11,6 +11,49 @@ pub(super) fn boundary(queued: impl FnOnce() -> u64, started: impl FnOnce() -> u
     started().saturating_add(queued)
 }
 
+/// The accepted owned-present occurrence, not a global submission estimate.
+/// Its native backing stays owned until this exact landing marker fires.
+pub(super) struct PresentUse<T> {
+    receipt: super::Landing,
+    _owners: T,
+}
+
+impl<T> PresentUse<T> {
+    pub(super) fn new(receipt: super::Landing, owners: T) -> Self {
+        Self { receipt, _owners: owners }
+    }
+    pub(super) fn landed(&self) -> bool { self.receipt.landed() }
+}
+
+pub(super) fn release_present<T>(slot: &mut Option<PresentUse<T>>) -> bool {
+    if slot.as_ref().is_some_and(|flight| !flight.landed()) { return false; }
+    drop(slot.take());
+    true
+}
+
+#[test]
+fn cpu_b189_present_slot_retains_backing_until_its_own_landing() {
+    use std::sync::Arc;
+    let first = Arc::new(super::LandingReceipt::new(7));
+    let other = Arc::new(super::LandingReceipt::new(8));
+    let backing = Arc::new(());
+    let weak = Arc::downgrade(&backing);
+    let mut slot = Some(PresentUse::new(first.clone(), backing));
+    other.complete();
+    assert!(!release_present(&mut slot));
+    assert!(weak.upgrade().is_some());
+    first.complete();
+    assert!(release_present(&mut slot));
+    assert!(weak.upgrade().is_none());
+    assert!(release_present(&mut slot));
+    // Reusing the slot does not inherit completion of its old occurrence.
+    let next = Arc::new(super::LandingReceipt::new(9));
+    slot = Some(PresentUse::new(next.clone(), Arc::new(())));
+    assert!(!release_present(&mut slot));
+    next.complete();
+    assert!(release_present(&mut slot));
+}
+
 #[test]
 fn cpu_b188_retirement_boundary_cannot_lose_a_dequeued_host_start() {
     use std::cell::Cell;

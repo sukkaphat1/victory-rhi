@@ -6458,7 +6458,7 @@ impl HostTexture {
     /// Raw borrowers have no immutable ownership token. Exclude these
     /// identities permanently from future one-native migration, and never
     /// let a lazy recovery's uninitialized native copy escape this way.
-    fn raw_ordinary_borrow(&self) -> bool {
+    pub(crate) fn raw_ordinary_borrow(&self) -> bool {
         use std::sync::atomic::Ordering::{Acquire, Release};
         if self.tiled.is_some() { return false; }
         if self.single_native_recovery {
