@@ -45,7 +45,7 @@
 //! line.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel, Relaxed}};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, AcqRel, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -134,6 +134,9 @@ struct State<W> {
     /// Claimed atomically with the strict reservation; no lock is retained
     /// while the caller moves the actual recording owners.
     captures: Vec<usize>,
+    /// A lost admitted payload is fatal even if an earlier wait would
+    /// otherwise keep its reservation from becoming the queue head.
+    terminal: Option<&'static str>,
     /// Times a look at the line was asked for, and the last of them that a
     /// whole look has followed.
     asked: u64,
@@ -178,6 +181,7 @@ impl<W: Work> Lane<W> {
                 running: None,
                 manual_active: false,
                 captures: Vec::new(),
+                terminal: None,
                 asked: 0,
                 served: 0,
                 presents: 0,
@@ -326,6 +330,7 @@ impl<W: Work> Lane<W> {
         state.asked += 1;
         if state.manual_active { return; }
         state.manual_active = true;
+        let _consumer = NoInline::enter();
         loop {
             let (asked, limit) = (state.asked, state.next);
             drop(state);
@@ -362,6 +367,10 @@ impl<W: Work> Lane<W> {
         let mut folded = false;
         {
             let state = self.lock();
+            if let Some(reason) = state.terminal {
+                drop(state);
+                crate::host::fail(format_args!("{reason}"));
+            }
             for e in state.items.iter().take_while(|e| e.number < limit) {
                 if !heads.iter().any(|h| h.1 == e.queue) {
                     heads.push((e.number, e.queue, e.what.ask(), e.what.shows()));
@@ -491,7 +500,37 @@ impl<W: Work> Lane<W> {
 }
 
 type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>;
-type ReservedJobs = Arc<Mutex<Option<Vec<Job>>>>;
+enum Reservation {
+    Capturing,
+    Ready(Vec<Job>),
+    Consumed,
+    Abandoned,
+}
+type ReservedJobs = Arc<Mutex<Reservation>>;
+
+impl Reservation {
+    fn ready_to_consume(&self) -> bool {
+        // Abandonment is a terminal failure at this exact queue position,
+        // not an empty successful submission. Do not silently hang.
+        matches!(self, Self::Ready(_) | Self::Abandoned)
+    }
+
+    fn take(&mut self) -> Result<Vec<Job>, &'static str> {
+        match std::mem::replace(self, Self::Consumed) {
+            Self::Ready(jobs) => Ok(jobs),
+            other => {
+                let reason = match other {
+                    Self::Capturing => "strict queue reservation still capturing",
+                    Self::Abandoned => "strict queue reservation abandoned before publication",
+                    Self::Consumed => "strict queue reservation consumed twice",
+                    Self::Ready(_) => unreachable!(),
+                };
+                *self = other;
+                Err(reason)
+            }
+        }
+    }
+}
 
 /// What the title's queues put in the line.
 enum Job {
@@ -538,25 +577,29 @@ enum Ask {
     Landing(WaitingPin),
     Signals(WaitingPin),
     SignalAdmission(WaitingPin),
-    Lists(Recordings),
+    Lists(WaitingPin, Recordings, bool),
+}
+
+impl Job {
+    fn ask_for(&self, strict: bool) -> Option<Ask> {
+        match self {
+            Job::Reserved(_, slot, _) => Some(Ask::Reserved(slot.clone())),
+            Job::Wait(queue, fence, value) => Some(Ask::Wait(queue.clone(),fence.clone(), *value)),
+            Job::Value(queue, wait) => Some(Ask::Value(queue.clone(),*wait)),
+            Job::Lists(queue, lists, _) => Some(Ask::Lists(queue.clone(), lists.clone(), strict)),
+            Job::Present(queue,..) if strict => Some(Ask::Landing(queue.clone())),
+            Job::StrictSignal(queue,..) => Some(Ask::SignalAdmission(queue.clone())),
+            Job::Run(queue,..) | Job::Joined(queue,..) if strict =>
+                Some(Ask::Landing(queue.clone())),
+            _ => None,
+        }
+    }
 }
 
 impl Work for Job {
     type Ask = Ask;
 
-    fn ask(&self) -> Option<Ask> {
-        match self {
-            Job::Reserved(_, slot, _) => Some(Ask::Reserved(slot.clone())),
-            Job::Wait(queue, fence, value) => Some(Ask::Wait(queue.clone(),fence.clone(), *value)),
-            Job::Value(queue, wait) => Some(Ask::Value(queue.clone(),*wait)),
-            Job::Lists(_, lists, _) => Some(Ask::Lists(lists.clone())),
-            Job::Present(queue,..) if super::strict_wait_evidence()=>Some(Ask::Landing(queue.clone())),
-            Job::StrictSignal(queue,..) => Some(Ask::SignalAdmission(queue.clone())),
-            Job::Run(queue,..) | Job::Joined(queue,..) if super::strict_wait_evidence() =>
-                Some(Ask::Signals(queue.clone())),
-            _ => None,
-        }
-    }
+    fn ask(&self) -> Option<Ask> { self.ask_for(super::strict_wait_evidence()) }
 
     fn folded(&self) -> bool {
         matches!(self, Job::Lists(..) | Job::Reserved(..))
@@ -564,8 +607,8 @@ impl Work for Job {
 
     fn unfold(self) -> Vec<Self> {
         if let Job::Reserved(_queue, slot, _) = self {
-            let jobs = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
-                .unwrap_or_else(|| crate::host::fail(format_args!("strict queue reservation unfolded without its exact payload")));
+            let jobs = { slot.lock().unwrap_or_else(|e| e.into_inner()).take() };
+            let jobs = jobs.unwrap_or_else(|reason| crate::host::fail(format_args!("{reason}")));
             let count = jobs.iter().filter(|job| job.runs() || job.shows()).count() as u64;
             QUEUED.fetch_add(count, AcqRel);
             QUEUED.fetch_sub(1, AcqRel);
@@ -601,7 +644,7 @@ impl Work for Job {
     }
 
     fn settle(ask: &Ask) {
-        if let Ask::Lists(recordings) = ask {
+        if let Ask::Lists(_, recordings, _) = ask {
             recordings.iter().for_each(|r| r.wait());
         }
     }
@@ -636,7 +679,7 @@ impl Work for Job {
 
     fn met(ask: &Ask) -> bool {
         match ask {
-            Ask::Reserved(slot) => slot.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+            Ask::Reserved(slot) => slot.lock().unwrap_or_else(|e| e.into_inner()).ready_to_consume(),
             Ask::Wait(queue,fence, value) => queue.prior_landed() && crate::fence::completed(fence.this()) >= *value,
             Ask::Value(queue,wait) => queue.prior_landed() && super::value_met(wait),
             Ask::Landing(queue)=>super::queue(queue.0).prior_landed_for(true),
@@ -644,7 +687,7 @@ impl Work for Job {
             Ask::SignalAdmission(queue) => queue.prior_signals_landed()
                 && ((crate::host::relay() && crate::host::late())
                     || super::queue(queue.0).prior_landed_for(true)),
-            Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
+            Ask::Lists(queue, recordings, strict) => super::queue(queue.0).prior_landed_for(*strict) && recordings.iter().all(|r| r.done()),
         }
     }
 
@@ -756,6 +799,7 @@ impl Work for Job {
                 }
             }
             Job::Run(queue, lists, order) => {
+                let nonempty = !order.is_empty();
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue.at(), || format!("RUN submission of {} lists (its thread's)", order.len()));
                 let after = crate::host::two_queues::take_after(queue.key());
@@ -766,6 +810,9 @@ impl Work for Job {
                         drop(lists);None
                     },
                 });
+                if nonempty && super::strict_wait_evidence() && receipt.is_none() {
+                    crate::host::fail(format_args!("strict nonempty queue run returned no exact landing"));
+                }
                 queue.record_landing(receipt);
                 QUEUED.fetch_sub(1, AcqRel);
             }
@@ -843,10 +890,13 @@ pub(super) struct Admission<'a> {
     slot: ReservedJobs,
     lane: &'a Lane<Job>,
     captures: Vec<usize>,
+    finished: bool,
+    _local: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl Admission<'static> {
     pub(super) fn new(this: This, present: bool, lists: &[This]) -> Self {
+        ensure_progress();
         Self::reserve(&LANE, this, present, lists)
             .unwrap_or_else(|_| crate::host::fail(format_args!("strict submission overlaps another active recording capture")))
     }
@@ -855,7 +905,7 @@ impl Admission<'static> {
 impl<'a> Admission<'a> {
     fn reserve(lane: &'a Lane<Job>, this: This, present: bool, lists: &[This]) -> Result<Self, ()> {
         let queue = WaitingPin::new(this);
-        let slot = Arc::new(Mutex::new(None));
+        let slot = Arc::new(Mutex::new(Reservation::Capturing));
         // The title owns live list references for the duration of this
         // call. Reject simultaneous mutation of any of those exact objects
         // rather than aliasing their raw mutable recording storage.
@@ -873,21 +923,46 @@ impl<'a> Admission<'a> {
         drop(state);
         lane.work.notify_one();
         ADMISSION_DEPTH.set(ADMISSION_DEPTH.get() + 1);
-        Ok(Self { queue, slot, lane, captures })
+        Ok(Self { queue, slot, lane, captures, finished: false, _local: std::marker::PhantomData })
     }
 
-    fn publish(self, jobs: Vec<Job>) {
+    fn publish(mut self, jobs: Vec<Job>) {
+        // Publish the payload and release the exact mutable capture claim
+        // under the same admission lock. A successor cannot observe a
+        // ready slot while the prior caller still owns the capture.
+        let mut state = self.lane.lock();
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.is_some() { crate::host::fail(format_args!("strict queue reservation published twice")); }
-        *slot = Some(jobs);
+        if !matches!(*slot, Reservation::Capturing) {
+            drop(slot);
+            drop(state);
+            crate::host::fail(format_args!("strict queue reservation published twice"));
+        }
+        state.captures.retain(|at| !self.captures.contains(at));
+        *slot = Reservation::Ready(jobs);
+        self.finished = true;
         drop(slot);
+        drop(state);
         self.lane.wake();
     }
 }
 
 impl Drop for Admission<'_> {
     fn drop(&mut self) {
-        self.lane.lock().captures.retain(|at| !self.captures.contains(at));
+        if !self.finished {
+            let mut state = self.lane.lock();
+            let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            state.captures.retain(|at| !self.captures.contains(at));
+            if matches!(*slot, Reservation::Capturing) {
+                *slot = Reservation::Abandoned;
+                state.terminal = Some("strict queue reservation abandoned before publication");
+            }
+            drop(slot);
+            drop(state);
+            self.lane.wake();
+            // Production abandonment must be observed even with no
+            // further title calls. Never execute while unwinding.
+            if std::ptr::eq(self.lane, &LANE) { strict_notify(); }
+        }
         ADMISSION_DEPTH.set(ADMISSION_DEPTH.get() - 1);
     }
 }
@@ -942,6 +1017,81 @@ thread_local! {
     /// This is the thread that does what is in the line.
     static OURS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ADMISSION_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static NO_INLINE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Scope of host work that can invoke arbitrary title/CPU callbacks. A
+/// nested queue call may publish a job, but must not drain or execute the
+/// lane while its caller still holds a native submission lock.
+pub(crate) struct NoInline {
+    active: bool,
+    _local: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+impl NoInline {
+    fn enter() -> Self {
+        NO_INLINE_DEPTH.set(NO_INLINE_DEPTH.get() + 1);
+        Self { active: true, _local: std::marker::PhantomData }
+    }
+    pub(crate) fn strict() -> Self {
+        if super::strict_wait_evidence() { Self::enter() }
+        else { Self { active: false, _local: std::marker::PhantomData } }
+    }
+}
+impl Drop for NoInline {
+    fn drop(&mut self) {
+        if self.active { NO_INLINE_DEPTH.set(NO_INLINE_DEPTH.get() - 1); }
+    }
+}
+pub(super) fn may_inline() -> bool {
+    !OURS.get() && ADMISSION_DEPTH.get() == 0 && NO_INLINE_DEPTH.get() == 0
+}
+
+/// A sticky wake, not a completion watermark. Landing threads must never
+/// acquire the lane/host locks or execute its jobs: the wake dispatcher
+/// owns those operations. unpark's token closes the sleep race and the
+/// atomic flag also preserves a request before the worker registers.
+struct ProgressWake {
+    pending: AtomicBool,
+    thread: OnceLock<std::thread::Thread>,
+}
+impl ProgressWake {
+    const fn new() -> Self {
+        Self { pending: AtomicBool::new(false), thread: OnceLock::new() }
+    }
+    fn register(&self) {
+        assert!(self.thread.set(std::thread::current()).is_ok());
+    }
+    fn notify(&self) {
+        self.pending.store(true, Release);
+        if let Some(thread) = self.thread.get() { thread.unpark(); }
+    }
+    fn wait(&self) {
+        while !self.pending.swap(false, AcqRel) { std::thread::park(); }
+    }
+    fn drive<W: Work>(&self, lane: &Lane<W>, background: bool) {
+        self.wait();
+        if background { lane.wake(); } else { lane.look_manual(); }
+    }
+}
+static PROGRESS_WAKE: ProgressWake = ProgressWake::new();
+
+fn ensure_progress() {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        let background = on();
+        if let Err(e) = std::thread::Builder::new().name("victory-strict-progress".into()).spawn(move || {
+            OURS.set(true);
+            PROGRESS_WAKE.register();
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
+                PROGRESS_WAKE.drive(&LANE, background);
+            }));
+            if ended.is_err() {
+                crate::host::fail(format_args!("strict queue progress worker panicked"));
+            }
+        }) {
+            crate::host::fail(format_args!("cannot start strict queue progress worker: {e}"));
+        }
+    });
 }
 
 /// Whether submissions are prepared by a thread of ours
@@ -1029,7 +1179,14 @@ pub(super) fn wake() {
 }
 
 pub(super) fn strict_progress() {
-    if on() { LANE.wake(); } else { LANE.look_manual(); }
+    ensure_progress();
+    if on() || !may_inline() { strict_notify(); }
+    else { LANE.look_manual(); }
+}
+
+/// Safe from native landing/callback paths, even under a host lock.
+pub(super) fn strict_notify() {
+    PROGRESS_WAKE.notify();
 }
 
 /// This thread does work the line waits for.
@@ -1041,7 +1198,7 @@ pub(super) fn no_drain_here() {
 /// are, as far as they are free to run. Not on our own thread, which is
 /// inside one of them.
 pub(super) fn drain() {
-    if OURS.get() || (super::strict_wait_evidence() && ADMISSION_DEPTH.get() != 0) {
+    if OURS.get() || (super::strict_wait_evidence() && !may_inline()) {
         return;
     }
     let began = Instant::now();
@@ -1054,19 +1211,29 @@ pub(super) fn drain() {
 pub(super) fn submit(this: This, lists: &[This]) {
     if super::strict_wait_evidence() {
         let admission = Admission::new(this, false, lists);
+        crate::list::require_distinct_lists(lists);
+        if crate::host::host().is_none() {
+            crate::host::fail(format_args!("strict admitted submission has no host"));
+        }
         let queue = &admission.queue;
         let jobs = if crate::list::thin::on() {
             let (recordings, tickets) = crate::list::thin::submitted(lists);
+            if recordings.len() != lists.iter().filter(|l| !l.is_null()).count() {
+                crate::host::fail(format_args!("strict thin capture lost a submitted recording"));
+            }
             if recordings.is_empty() { Vec::new() }
             else { vec![Job::Lists(queue.clone(), recordings, tickets)] }
         } else {
             jobs_of(queue, lists)
         };
+        if jobs.is_empty() && lists.iter().any(|l| !l.is_null()) {
+            crate::host::fail(format_args!("strict nonempty admission captured no jobs"));
+        }
         let runs = jobs.iter().filter(|job| job.runs()).count() as u64;
         STATS[RUNS].fetch_add(runs, Relaxed);
         admission.publish(jobs);
         strict_progress();
-        if on() && !OURS.get() && ADMISSION_DEPTH.get() == 0 { room(queued()); }
+        if on() && may_inline() { room(queued()); }
         return;
     }
     let queue = WaitingPin::new(this);
@@ -1124,6 +1291,9 @@ fn jobs_of(queue: &WaitingPin, lists: &[This]) -> Vec<Job> {
     let mut jobs: Vec<Job> = Vec::new();
     if first > 0 {
         let (taken, order) = crate::list::detach(&lists[..first]);
+        if super::strict_wait_evidence() && order.len() != lists[..first].iter().filter(|l| !l.is_null()).count() {
+            crate::host::fail(format_args!("strict detached prefix lost a submitted recording"));
+        }
         jobs.push(Job::Run(queue.clone(), taken, order));
     }
     if first < lists.len() {
@@ -1178,7 +1348,7 @@ pub(super) fn present(
         let queue = admission.queue.clone();
         admission.publish(vec![Job::Present(queue, texture, overlay, shown)]);
         strict_progress();
-        if on() && !OURS.get() && ADMISSION_DEPTH.get() == 0 { LANE.wait_ready_presents(frames_most()); }
+        if on() && may_inline() { LANE.wait_ready_presents(frames_most()); }
         return;
     }
     QUEUED.fetch_add(1, AcqRel);
@@ -1232,6 +1402,160 @@ mod tests {
     fn release_fence(f: usize) {
         let f = f as This;
         assert_eq!(crate::object::slot::<extern "system" fn(This)->u32>(f, 0x10)(f), 0);
+    }
+
+    #[test]
+    fn cpu_b191_idle_manual_driver_wakes_on_exact_landing_without_title_call() {
+        let lane = Lane::<Job>::new();
+        let wake = ProgressWake::new();
+        let q = test_queue();
+        let pin = WaitingPin::new(q);
+        let f = fence();
+        let next = fence();
+        let fpin = crate::fence::FenceRef::new(f as This);
+        let (receipt, land) = crate::host::test_signal_receipt(&fpin, 5);
+        pin.record_signal(receipt);
+        lane.push(pin.key(), [Job::StrictSignal(pin.clone(),
+            crate::fence::FenceRef::new(next as This), 9)]);
+        // A wake even before the dispatcher registers must survive.
+        wake.notify();
+        let (before, after) = std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (w, l) = (&wake, &lane);
+            scope.spawn(move || {
+                w.register();
+                w.drive(l, false);
+                tx.send(()).unwrap();
+                w.drive(l, false);
+                tx.send(()).unwrap();
+            });
+            rx.recv().unwrap();
+            let before = value(next);
+            // Exact landing + notification, no new title queue call.
+            land();
+            wake.notify();
+            rx.recv().unwrap();
+            (before, value(next))
+        });
+        assert_eq!(before, 0);
+        assert_eq!(after, 9);
+        assert!(lane.lock().items.is_empty());
+        drop(fpin);
+        drop(pin);
+        assert_eq!(super::super::release(q), 0);
+        release_fence(f);
+        release_fence(next);
+    }
+
+    #[test]
+    fn cpu_b191_abandoned_reservation_is_terminal_not_an_empty_submission() {
+        let lane = Lane::<Job>::new();
+        let q = test_queue();
+        let pin = WaitingPin::new(q);
+        let f = fence();
+        let admission = Admission::reserve(&lane, q, false, &[q]).unwrap();
+        let slot = admission.slot.clone();
+        lane.push(pin.key(), [Job::StrictSignal(pin.clone(),
+            crate::fence::FenceRef::new(f as This), 9)]);
+        assert!(!Job::met(&Ask::Reserved(slot.clone())));
+        lane.look_manual();
+        assert_eq!(value(f), 0);
+        drop(admission);
+        assert!(lane.lock().captures.is_empty());
+        assert_eq!(lane.lock().terminal, Some("strict queue reservation abandoned before publication"));
+        assert!(Job::met(&Ask::Reserved(slot.clone())));
+        let mut state = slot.lock().unwrap();
+        assert!(matches!(&*state, Reservation::Abandoned));
+        assert!(matches!(state.take(), Err("strict queue reservation abandoned before publication")));
+        assert!(matches!(&*state, Reservation::Abandoned));
+        drop(state);
+        // The original obligation remains at the queue head until the
+        // production consumer invokes its terminal failure path.
+        assert_eq!(lane.lock().items.len(), 2);
+        assert_eq!(lane.lock().runs, 1);
+        assert_eq!(value(f), 0);
+        drop(lane);
+        drop(pin);
+        assert_eq!(super::super::release(q), 0);
+        release_fence(f);
+    }
+
+    #[test]
+    fn cpu_b191_publication_consumes_once_and_releases_capture_before_ready() {
+        let lane = Lane::<Job>::new();
+        let q = test_queue();
+        let admission = Admission::reserve(&lane, q, false, &[q]).unwrap();
+        let slot = admission.slot.clone();
+        admission.publish(Vec::new());
+        assert!(lane.lock().captures.is_empty());
+        assert!(Job::met(&Ask::Reserved(slot.clone())));
+        lane.look_manual();
+        assert!(lane.lock().items.is_empty());
+        let mut state = slot.lock().unwrap();
+        assert!(matches!(&*state, Reservation::Consumed));
+        assert!(matches!(state.take(), Err("strict queue reservation consumed twice")));
+        drop(state);
+        assert_eq!(super::super::release(q), 0);
+    }
+
+    #[test]
+    fn cpu_b191_actual_run_translation_and_present_require_exact_predecessor() {
+        let q = test_queue();
+        let pin = WaitingPin::new(q);
+        let f = fence();
+        let fpin = crate::fence::FenceRef::new(f as This);
+        let landing = crate::host::test_landing(21);
+        let foreign = crate::host::test_landing(21);
+        pin.record_landing(Some(landing.clone()));
+        let jobs = [
+            Job::Run(pin.clone(), Vec::new(), Vec::new()),
+            Job::Lists(pin.clone(), Vec::new().into(), Vec::new()),
+            Job::Present(pin.clone(), None, None, super::super::Shown { frame: 1, resource: 0 }),
+        ];
+        let asks: Vec<_> = jobs.iter().map(|j| j.ask_for(true).unwrap()).collect();
+        crate::host::test_complete_landing(&foreign);
+        assert!(asks.iter().all(|ask| !Job::met(ask)));
+        assert!(jobs[0].ask_for(false).is_none());
+        assert!(Job::met(&jobs[1].ask_for(false).unwrap()));
+        assert!(jobs[2].ask_for(false).is_none());
+        let (signal, land) = crate::host::test_signal_receipt(&fpin, 4);
+        pin.record_signal(signal);
+        crate::host::test_complete_landing(&landing);
+        assert!(asks.iter().all(|ask| !Job::met(ask)));
+        land();
+        assert!(asks.iter().all(Job::met));
+        drop(asks);
+        drop(jobs);
+        drop(pin);
+        drop(fpin);
+        assert_eq!(super::super::release(q), 0);
+        release_fence(f);
+    }
+
+    #[test]
+    fn cpu_b191_host_scope_and_abandoned_signal_refuse_inline_and_false_progress() {
+        assert!(may_inline());
+        let guard = NoInline::enter();
+        assert!(!may_inline());
+        let nested = NoInline::enter();
+        drop(nested);
+        assert!(!may_inline());
+        drop(guard);
+        assert!(may_inline());
+        let f = fence();
+        let fpin = crate::fence::FenceRef::new(f as This);
+        let (receipt, abandoned) = crate::host::test_signal_receipt(&fpin, 5);
+        let (other, land) = crate::host::test_signal_receipt(&fpin, 5);
+        let mut pending = vec![receipt, other];
+        assert_eq!(super::super::signal_receipts_ready(&mut pending), Ok(false));
+        drop(abandoned);
+        land();
+        assert_eq!(value(f), 5);
+        assert_eq!(super::super::signal_receipts_ready(&mut pending), Err(()));
+        assert_eq!(pending.len(), 1);
+        drop(pending);
+        drop(fpin);
+        release_fence(f);
     }
 
     #[test]

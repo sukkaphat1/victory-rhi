@@ -121,13 +121,16 @@ impl Queue {
     }
     fn prior_signals_landed(&self) -> bool {
         let mut pending = lock(&self.pending_signals);
-        pending.retain(|receipt| !receipt.landed());
-        pending.is_empty()
+        let ready = signal_receipts_ready(&mut pending);
+        drop(pending);
+        ready.unwrap_or_else(|_| crate::host::fail(format_args!("strict queue lost its accepted signal producer")))
     }
     fn record_signal(&self, receipt: crate::host::FenceLandingWait) {
         let mut pending = lock(&self.pending_signals);
-        pending.retain(|prior| !prior.landed());
-        if !receipt.landed() { pending.push(receipt); }
+        pending.push(receipt);
+        let ready = signal_receipts_ready(&mut pending);
+        drop(pending);
+        if ready.is_err() { crate::host::fail(format_args!("strict queue accepted an abandoned signal producer")); }
     }
     fn record_landing(&self,receipt:Option<crate::host::Landing>){
         if let Some(receipt)=receipt{
@@ -140,6 +143,17 @@ impl Queue {
             }
         }
     }
+}
+
+#[cfg(windows)]
+fn signal_receipts_ready(pending: &mut Vec<crate::host::FenceLandingWait>) -> Result<bool, ()> {
+    let mut abandoned = false;
+    pending.retain(|receipt| match receipt.outcome() {
+        Some(true) => false,
+        Some(false) => { abandoned = true; true },
+        None => true,
+    });
+    if abandoned { Err(()) } else { Ok(pending.is_empty()) }
 }
 
 #[cfg(windows)]
@@ -414,7 +428,7 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 #[cfg(windows)]
 pub(crate) fn release_held(all: bool) {
     if strict_wait_evidence() {
-        behind::strict_progress();
+        behind::strict_notify();
         return;
     }
     let all = all && !strict_wait_evidence();
@@ -565,7 +579,25 @@ pub(crate) fn line_on() -> bool {
 /// Lists in the line may have been translated ([`crate::list::thin`]).
 #[cfg(windows)]
 pub(crate) fn line_moved() {
-    behind::wake();
+    if strict_wait_evidence() { behind::strict_notify(); }
+    else { behind::wake(); }
+}
+
+/// Actual native landing completed its CPU effects and released the
+/// landing-line lock. Notification only: never execute a queue here.
+#[cfg(windows)]
+pub(crate) fn landing_moved() {
+    if strict_wait_evidence() { behind::strict_notify(); }
+}
+
+#[cfg(windows)]
+pub(crate) use behind::NoInline;
+
+/// Blocking on a title fence from a host/queue callback could wait for
+/// work whose only consumer is the caller itself.
+#[cfg(windows)]
+pub(crate) fn blocking_fence_allowed() -> bool {
+    !strict_wait_evidence() || behind::may_inline()
 }
 
 /// This thread does work the line waits for: it does not wait for the line.
@@ -710,7 +742,7 @@ extern "system" fn release(this: This) -> u32 {
 /// that waits for a fence keeps them until the fence is reached.
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
-        if count != 0 && crate::list::allocator_tracking() {
+        if count != 0 && strict_wait_evidence() {
             crate::list::allocator_fault("nonempty submission has no list array");
         }
         return;
@@ -719,6 +751,16 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
     #[cfg(windows)]
+    if strict_wait_evidence() {
+        if count == 0 { return; }
+        if this.is_null() { crate::list::allocator_fault("strict submission has no title queue"); }
+        // Reserve the title queue position before any host initialization
+        // or recording-owner transfer that can reenter or block.
+        let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        behind::submit(this, lists);
+        return;
+    }
+    #[cfg(windows)]
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
@@ -726,7 +768,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         if count != 0 && crate::list::allocator_tracking() && this.is_null() {
             crate::list::allocator_fault("tracked submission has no title queue");
         }
-        if (strict_wait_evidence() || behind::on()) && !this.is_null() {
+        if behind::on() && !this.is_null() {
             behind::submit(this, lists);
             return;
         }
@@ -855,7 +897,7 @@ extern "system" fn signal2_x(
 /// Markers and events only matter to profilers.
 extern "system" fn marker(_: This) {}
 extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
-    if fence.is_null() {
+    if fence.is_null() || (strict_wait_evidence() && this.is_null()) {
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's queue Signal");
@@ -886,7 +928,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
 /// ([`Held`]) until a signal or a list's bottom-of-pipe write gets the
 /// fence there.
 extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
-    if fence.is_null() {
+    if fence.is_null() || (strict_wait_evidence() && this.is_null()) {
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's queue Wait");
@@ -1057,6 +1099,7 @@ extern "system" fn present(
 ) -> HRESULT {
     #[cfg(not(windows))]
     let _ = this;
+    if strict_wait_evidence() && this.is_null() { return E_INVALIDARG; }
     #[cfg(windows)]
     let admission = (strict_wait_evidence() && !this.is_null()).then(|| behind::Admission::new(this, true, &[]));
     #[cfg(all(windows, feature = "diagnostics"))]

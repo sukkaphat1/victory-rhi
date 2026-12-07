@@ -44,6 +44,10 @@ impl Drop for SignalProducer {
         if *phase == SignalPhase::Pending {
             *phase = SignalPhase::Abandoned;
             self.0.changed.notify_all();
+            drop(phase);
+            // A lost accepted producer must wake the consumer to fail
+            // closed, not silently strand its exact queue successors.
+            crate::queue::landing_moved();
         }
     }
 }
@@ -52,8 +56,16 @@ impl Drop for SignalProducer {
 /// queue or a raw address that could later name a replacement fence.
 pub struct FenceLandingWait(std::sync::Arc<SignalState>);
 impl FenceLandingWait {
+    pub(crate) fn outcome(&self) -> Option<bool> {
+        match *self.0.phase.lock().unwrap_or_else(|e| e.into_inner()) {
+            SignalPhase::Pending => None,
+            SignalPhase::Landed => Some(true),
+            SignalPhase::Abandoned => Some(false),
+        }
+    }
+    #[cfg(test)]
     pub(crate) fn landed(&self) -> bool {
-        *self.0.phase.lock().unwrap_or_else(|e| e.into_inner()) == SignalPhase::Landed
+        self.outcome() == Some(true)
     }
     pub fn wait(self) -> bool {
         self.wait_inner(None)

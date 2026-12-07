@@ -4334,12 +4334,16 @@ fn land() {
 /// value while the submitting thread waits for that thread would never
 /// see it.
 fn late_helper() {
+    if crate::queue::strict_wait_evidence() { crate::queue::no_drain_here(); }
     crate::cores::keep_on_fast_cores("victory-late-wait");
     let Some(host) = host() else {
         return;
     };
     // SAFETY: a plain event of our own.
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+        if crate::queue::strict_wait_evidence() {
+            fail(format_args!("no event for strict late completion helper"));
+        }
         tracing::warn!("no event for the thread that settles submissions sent ahead");
         return;
     };
@@ -4396,6 +4400,9 @@ fn late_threads() {
     static HELPER: std::sync::Once = std::sync::Once::new();
     HELPER.call_once(|| {
         if let Err(e) = std::thread::Builder::new().name("victory-late-wait".into()).spawn(late_helper) {
+            if crate::queue::strict_wait_evidence() {
+                fail(format_args!("cannot start strict late completion helper: {e}"));
+            }
             tracing::warn!(error = %e, "no thread to settle submissions sent ahead: they are settled by the calls that follow");
         }
         tracing::info!(
@@ -4478,6 +4485,7 @@ struct RelayFetch {
 /// anything a caller of [`Host::settle`] may hold: resetting the landed
 /// lists and looking at what queues hold are left to [`late_helper`].
 fn relay_worker() {
+    if crate::queue::strict_wait_evidence() { crate::queue::no_drain_here(); }
     crate::cores::keep_on_fast_cores("victory-relay");
     let Some(host) = host() else {
         return;
@@ -6078,6 +6086,7 @@ impl Host {
         }
         LINE_MOVED.notify_all();
         LINE_LANDED.notify_all();
+        crate::queue::landing_moved();
     }
 
     /// After a submission ran, for copies in the card's memory: the pieces
@@ -6467,6 +6476,7 @@ impl Host {
     /// the merge writes the copies' CPU side, which a flight still on the
     /// card may be writing too.
     fn settle(&self, submitted: &mut u64, why: usize) {
+        let _queue_scope = crate::queue::NoInline::strict();
         if !late() {
             return;
         }
@@ -6629,6 +6639,7 @@ impl Host {
         if counted {
             self.log_messages();
             submitting(0, 0);
+            crate::queue::landing_moved();
             // What was settled may be what a queue stands at, and the
             // caller may not be one that looks (a read-back, a present).
             if why != WHY_CARD_DONE {
@@ -6686,6 +6697,7 @@ impl Host {
     }
 
     fn submit_with_landing<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool, synchronous_receipt: Option<&mut Option<Landing>>, synchronous_owner: Option<&crate::list::Detached>) -> Submitted<'a> {
+        let _queue_scope = crate::queue::NoInline::strict();
         let section_access = runs.iter().any(|run| run.deferred().section_access());
         let ring_access = section_access && runs.iter().any(|run|run.deferred().original_ring_access());
         let exact_store = runs.iter().any(|run| run.deferred().writes.iter().any(DeferredStore::exact));
@@ -13016,7 +13028,10 @@ impl Host {
             let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
-            let slot = if late_free_present() && !read_now {
+            // The title queue cannot publish a successor until the
+            // present copy itself is fence-confirmed. Its private ahead
+            // receipt is not returned to that consumer yet.
+            let slot = if late_free_present() && !read_now && !crate::queue::strict_wait_evidence() {
                 p.ahead.iter().position(|(_, flight)| flight.is_none()).or_else(|| {
                     let list = self.new_list().ok()?;
                     list.close();

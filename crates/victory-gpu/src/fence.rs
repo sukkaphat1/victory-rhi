@@ -130,6 +130,13 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::told("an event asked for", this as usize, value);
     if event.is_null() {
+        #[cfg(windows)]
+        if !crate::queue::blocking_fence_allowed() {
+            // The exact unmet value cannot be promised by a nested
+            // consumer of the native work that must produce it.
+            tracing::warn!(value, "strict reentrant blocking fence wait refused");
+            return E_NOTIMPL;
+        }
         // With submissions sent to the card and not waited for
         // (`crate::host::late`) the signal may be behind them: they are
         // settled, which sets it.
