@@ -575,6 +575,10 @@ static RANGE_DEFAULT: Shadow = Shadow::new(
     },
 );
 
+pub(super) fn resolver_publish_sites() -> [&'static Site; 3] {
+    [&RANGE_SELECT.site.site, &RANGE_DEFAULT.site.site, &RANGE_PACK.site.site]
+}
+
 /// All of them, with their wrappers.
 fn all() -> [(&'static Shadow, usize); 27] {
     [

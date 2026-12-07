@@ -574,25 +574,37 @@ pub fn b_node<H: Host>(h: &mut H, ctx: usize, tex: usize) -> usize {
         let nsub = h.r16(rec + 0x80);
         let size = node_size_b(nsub);
         node = pool_alloc(h, ctx, size);
-        // 0x4DBE5E0: {next 0, texture, bits zero}
-        h.w64(node, 0);
-        h.w64(node + 8, tex as u64);
-        zero(h, node + 0x10, (size - 0x10) as usize);
-        h.w64(rec + slot * 8 + 0x28, node as u64);
-        if rec_epoch != epoch {
-            h.w64(rec + slot * 8, 0);
-            h.w32(rec + idx * 4 + 0x50, epoch);
-        }
-        h.w64(node, 0);
+        init_b(h, tex, rec, idx, slot, epoch, rec_epoch, node, size);
         let tail = h.r64(ctx + CTX_TAIL_B) as usize;
-        h.w64(tail, node as u64);
-        h.w64(ctx + CTX_TAIL_B, node as u64);
+        link_b(h, ctx, node, tail);
     }
     node
 }
 
+/// Shared initialization of an already reserved B node.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn init_b<H: Host>(h: &mut H, tex: usize, rec: usize,
+    idx: usize, slot: usize, epoch: u32, rec_epoch: u32, node: usize, size: u64) {
+    // 0x4DBE5E0: {next 0, texture, bits zero}
+    h.w64(node, 0);
+    h.w64(node + 8, tex as u64);
+    zero(h, node + 0x10, (size - 0x10) as usize);
+    h.w64(rec + slot * 8 + 0x28, node as u64);
+    if rec_epoch != epoch {
+        h.w64(rec + slot * 8, 0);
+        h.w32(rec + idx * 4 + 0x50, epoch);
+    }
+    h.w64(node, 0);
+}
+
+/// Shared publication into the original recording context's exact tail.
+pub(super) fn link_b<H: Host>(h: &mut H, ctx: usize, node: usize, tail: usize) {
+    h.w64(tail, node as u64);
+    h.w64(ctx + CTX_TAIL_B, node as u64);
+}
+
 /// `0x4DBE440 (node, index, usage)`: the 9 bits of subresource `index`.
-fn set_bits_b<H: Host>(h: &mut H, node: usize, index: u32, usage: u16) {
+pub(super) fn set_bits_b<H: Host>(h: &mut H, node: usize, index: u32, usage: u16) {
     let b = index.wrapping_mul(9);
     let rdx = (u64::from(b) + 0x88) >> 3;
     let at = node.wrapping_add(rdx as usize).wrapping_sub(7);

@@ -83,7 +83,7 @@ fn prepare(ctx: usize, tex: usize, old: u32, new: u32, range: Range) -> Option<u
 /// this call. All writes have been bounded and there is no external
 /// callback between admission and publication. Unexpected callback
 /// selection is a contract failure, not permission to replay the emit.
-struct NoCallbacks;
+pub(super) struct NoCallbacks;
 impl Host for NoCallbacks {
     fn r8(&self, a: usize) -> u8 { rd(a) }
     fn r16(&self, a: usize) -> u16 { rd(a) }

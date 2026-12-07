@@ -35,10 +35,12 @@ static TLS_INDEX: AtomicUsize = AtomicUsize::new(usize::MAX);
 static NODE_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static STATE_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static EMIT_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PUBLISH_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static NODES_REPLACED: AtomicUsize = AtomicUsize::new(0);
 static NODES_FALLBACK: AtomicUsize = AtomicUsize::new(0);
 static STATES_REPLACED: AtomicUsize = AtomicUsize::new(0);
 static EMITS_REPLACED: AtomicUsize = AtomicUsize::new(0);
+static PUBLISHES_REPLACED: AtomicUsize = AtomicUsize::new(0);
 
 static A: Shadow = Shadow::new("TRACK_RESOLVE_A", ShadowSite {
     site: Site {
@@ -372,8 +374,14 @@ impl StateEffects for NativeStateEffects {
         unsafe { ((self.context + model::CTX_MODE) as *const u8).read_volatile() }
     }
     fn publish(&mut self, usage: u32, range: Range) {
-        // Existing chain B entry keeps its mode/no-chain and allocation
-        // rules; no new node or scheduler protocol is inferred here.
+        // The barrier and state write have already happened. Admission
+        // is against the live post-emission context; fallback is ONLY
+        // the original B leaf, never replay of the preceding state step.
+        if PUBLISH_SUPPORTED.load(Relaxed)
+            && super::layer_tracker::resolver_try_publish(self.base,self.context,self.texture,range,usage) {
+            PUBLISHES_REPLACED.fetch_add(1, Relaxed);
+            return;
+        }
         let f: extern "win64" fn(usize, usize, *const u8, u32) =
             unsafe { std::mem::transmute(self.base + RECORD_B) };
         f(self.context, self.texture, range.to_bytes().as_ptr(), usage);
@@ -527,6 +535,8 @@ pub(super) fn install(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
                 STATE_SUPPORTED.store(node_ok && super::layer_tracker::resolver_native_leaves(base, size), Relaxed);
                 EMIT_SUPPORTED.store(STATE_SUPPORTED.load(Relaxed)
                     && super::layer_tracker::resolver_emit_supported(base,size), Relaxed);
+                PUBLISH_SUPPORTED.store(STATE_SUPPORTED.load(Relaxed)
+                    && super::layer_tracker::resolver_publish_supported(base,size), Relaxed);
                 if !node_ok {
                     eprintln!("VIctory: TRACK_RESOLVE_A node dependencies mismatched; retaining original node resolver");
                 }
@@ -547,9 +557,9 @@ pub(super) fn summary() -> Option<String> {
         .map(|s| format!("{} replaced={} fallback={}", s.name,
             s.stats.matches.load(Relaxed), s.stats.skipped.load(Relaxed))).collect();
     if A.stats.installed.load(Relaxed) {
-        lines.push(format!("TRACK_RESOLVE_A nodes replaced={} fallback={} sealed_state_steps={} sealed_emits={}",
+        lines.push(format!("TRACK_RESOLVE_A nodes replaced={} fallback={} sealed_state_steps={} sealed_emits={} sealed_b_publishes={}",
             NODES_REPLACED.load(Relaxed), NODES_FALLBACK.load(Relaxed), STATES_REPLACED.load(Relaxed),
-            EMITS_REPLACED.load(Relaxed)));
+            EMITS_REPLACED.load(Relaxed), PUBLISHES_REPLACED.load(Relaxed)));
     }
     (!lines.is_empty()).then(|| lines.join("; "))
 }

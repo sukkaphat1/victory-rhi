@@ -452,6 +452,165 @@ fn b195_resolver_emit_refuses_malformed_groups_and_unsupported_inputs() {
     assert!(crate::layer_tracker::resolver_try_emit(0,0,1,0x10000001,FULL));
 }
 
+struct BPublishFixture {
+    ctx: Vec<u128>,
+    arena: Vec<u128>,
+    records: Vec<u128>,
+    tex: Box<[u8;0x44]>,
+    table: Box<[usize;1]>,
+}
+impl BPublishFixture {
+    fn new(nsub:u16) -> Self {
+        let mut f=Self {ctx:vec![0;(0x47a48+15)/16],arena:vec![0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdu128;0x100],
+            records:vec![0;(0x84+12*nsub as usize*8+15)/16],tex:Box::new([0;0x44]),
+            table:Box::new([0])};
+        f.table[0]=f.record();
+        f.tex[0x10..0x12].copy_from_slice(&0x980u16.to_le_bytes());
+        f.tex[0x12..0x14].copy_from_slice(&1u16.to_le_bytes());
+        f.tex[0x3c..0x3e].copy_from_slice(&(if nsub==1 {1u16} else {nsub/2}).to_le_bytes());
+        f.tex[0x3e]=2; f.tex[0x3f]=1;
+        f.tex[0x42]=if nsub==1 {1} else {2};
+        let c=f.ctx(); let a=f.base(); let r=f.record(); let pool=c+CTX_POOL;
+        let root=a+0x108;
+        f.put(c+0xc,1u8); f.put(c+CTX_MODE,2u8);
+        f.put(c+CTX_INDEX,3u32); f.put(c+CTX_SLOT,1u32); f.put(c+CTX_EPOCH,7u32);
+        f.put(pool,a); f.put(pool+8,0x1000u32); f.put(pool+0xc,0x100u32);
+        f.put(pool+0x10,0x178u32); f.put(pool+0x14,7u32);
+        f.put(pool+0x20,(7u64<<32)|0x100);
+        f.put(pool+0x40,root);
+        f.put(a+0x100,0u32);
+        for off in (0..0x70).step_by(8) {f.put(root+off,0usize);}
+        f.put(root,pool); f.put(c+LIST_GFX+0x58,root+0x58);
+        f.put(c+CTX_TAIL_A,c+0x47a38); f.put(c+CTX_TAIL_B,c+0x47a40);
+        f.put(r+0x80,nsub); f.put(r+0x50+12,6u32);
+        f.put(r+8,0xdeadusize); f.put(r+0x30,0xbeefusize);
+        f
+    }
+    fn ctx(&self)->usize {self.ctx.as_ptr() as usize}
+    fn base(&self)->usize {self.arena.as_ptr() as usize}
+    fn record(&self)->usize {self.records.as_ptr() as usize}
+    fn texture(&self)->usize {self.tex.as_ptr() as usize}
+    fn get<T:Copy>(&self,at:usize)->T {unsafe {(at as *const T).read_unaligned()}}
+    fn put<T:Copy>(&mut self,at:usize,v:T) {unsafe {(at as *mut T).write_unaligned(v)}}
+    fn publish(&mut self,range:Range,usage:u32)->bool {
+        crate::layer_tracker::resolver_try_publish_layout(self.ctx(),1,self.table.as_ptr() as usize,
+            self.ctx(),self.texture(),range,usage)
+    }
+    fn snapshot(&self)->(Vec<u128>,Vec<u128>,Vec<u128>,[u8;0x44]) {
+        (self.ctx.clone(),self.arena.clone(),self.records.clone(),*self.tex)
+    }
+    fn compare(&mut self,range:Range,usage:u32) {
+        let mut fake=Fake::default();
+        let c=self.ctx(); let b=self.base(); let r=self.record(); let t=self.texture();
+        // Only model-readable/writable context fields need to be mirrored.
+        for (at,len) in [(c,0x10),(c+CTX_INDEX,8),(c+CTX_POOL,0x50),
+            (c+CTX_MODE,1),(c+CTX_SLOT,4),(c+CTX_TAIL_A,16),(c+0x47a38,16),
+            (b,self.arena.len()*16),(r,self.records.len()*16),(t,0x44)] {
+            fake.put(at,unsafe {std::slice::from_raw_parts(at as *const u8,len)});
+        }
+        fake.put64(RECORD_TABLE,self.table.as_ptr() as u64);
+        fake.put64(self.table.as_ptr() as usize,r as u64);
+        publish_b(&mut fake,c,t,range,usage);
+        assert!(fake.effects.is_empty(),"fixture must use callback-free model");
+        let mut expected=self.snapshot();
+        for (at,v) in fake.wrote {
+            let write=|words:&mut Vec<u128>,off:usize| {
+                let bytes=unsafe {std::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8,words.len()*16)};
+                bytes[off]=v;
+            };
+            if (c..c+self.ctx.len()*16).contains(&at) {write(&mut expected.0,at-c);}
+            else if (b..b+self.arena.len()*16).contains(&at) {write(&mut expected.1,at-b);}
+            else if (r..r+self.records.len()*16).contains(&at) {write(&mut expected.2,at-r);}
+            else {panic!("unexpected model write {at:#x}");}
+        }
+        assert!(self.publish(range,usage));
+        assert!(self.snapshot()==expected,"live context/arena/record differed from model");
+    }
+    fn refuse(&mut self,range:Range,usage:u32) {
+        let before=self.snapshot();
+        assert!(!self.publish(range,usage));
+        assert!(self.snapshot()==before,"refusal must precede all B writes");
+    }
+}
+
+#[test]
+fn b196_resolver_b_fast_allocation_epoch_and_existing_packed_update_match_model() {
+    let mut f=BPublishFixture::new(4);
+    let range=Range {w0:0x21,w1:0x21,w2:0x2000}; // last subresource
+    let c=f.ctx(); let r=f.record(); let node=f.base()+0x178;
+    f.compare(range,0x105);
+    assert_eq!(f.get::<usize>(r+0x30),node);
+    assert_eq!(f.get::<usize>(r+8),0);
+    assert_eq!(f.get::<u32>(r+0x50+12),7);
+    assert_eq!(f.get::<usize>(c+0x47a40),node);
+    assert_eq!(f.get::<usize>(c+CTX_TAIL_B),node);
+    assert_eq!(f.get::<u32>(c+CTX_POOL+0x10),0x178+node_size_b(4) as u32);
+    let cursor=f.get::<u32>(c+CTX_POOL+0x10);
+    f.compare(Range {w0:0,w1:0x21,w2:0x2000},0x49);
+    f.compare(range,0x101);
+    assert_eq!(f.get::<u32>(c+CTX_POOL+0x10),cursor);
+    assert_eq!(f.get::<usize>(node+8),f.texture());
+
+    // A live pending A node of this same record must survive the
+    // separate B allocation; the current epoch is not reset.
+    let mut f=BPublishFixture::new(4);
+    let c=f.ctx(); let r=f.record(); let a=f.base()+0x178;
+    f.put(a,0usize);
+    f.put(a+8,f.texture());
+    f.put(r+8,a); f.put(r+0x30,0usize); f.put(r+0x50+12,7u32);
+    f.put(c+0x47a38,a); f.put(c+CTX_TAIL_A,a);
+    f.put(c+CTX_POOL+0x10,0x178+node_size_a(4) as u32);
+    let a_before=unsafe {std::slice::from_raw_parts(a as *const u8,node_size_a(4) as usize)}.to_vec();
+    f.compare(range,0x105);
+    assert_eq!(f.get::<usize>(r+8),a);
+    assert_eq!(unsafe {std::slice::from_raw_parts(a as *const u8,a_before.len())},a_before);
+    f.compare(range,0x49);
+}
+
+#[test]
+fn b196_resolver_b_suppression_and_pressure_refuse_without_partial_allocation() {
+    let mut f=BPublishFixture::new(1);
+    let c=f.ctx(); let pool=c+CTX_POOL;
+    f.put(c+CTX_NO_CHAIN_B,1u8);
+    let before=f.snapshot();
+    assert!(f.publish(FULL,5));
+    assert!(f.snapshot()==before);
+    f.put(c+CTX_NO_CHAIN_B,0u8);
+    f.put(pool+0x10,0xff0u32);
+    f.refuse(FULL,5); // native wrap/wait
+    f.put(pool+0x10,0x178u32);
+    f.compare(FULL,5);
+    // Existing packed publication remains possible with no new space.
+    f.put(pool+0x10,0xff0u32);
+    f.compare(FULL,0x105);
+}
+
+#[test]
+fn b196_resolver_b_refuses_disconnected_stale_or_cross_chain_identity() {
+    let mut f=BPublishFixture::new(1);
+    let c=f.ctx(); let r=f.record();
+    f.put(c+CTX_TAIL_B,f.base()+0x180);
+    f.refuse(FULL,5);
+    f.put(c+CTX_TAIL_B,c+0x47a40);
+    f.compare(FULL,5);
+    let node=f.get::<usize>(r+0x30);
+    f.put(r+0x30,node+8);
+    f.refuse(FULL,5);
+    f.put(r+0x30,node);
+    f.put(c+0x47a38,node);
+    f.put(c+CTX_TAIL_A,node);
+    f.put(r+8,node);
+    f.refuse(FULL,5);
+    f.put(c+0x47a38,0usize);
+    f.put(c+CTX_TAIL_A,c+0x47a38);
+    f.put(r+8,0usize);
+    f.put(node,node);
+    f.refuse(FULL,5);
+    f.put(node,0usize);
+    f.put(c+LIST_GFX+0x58,node);
+    f.refuse(FULL,5);
+}
+
 #[test]
 fn b194_resolver_state_leaf_matches_existing_tracker_core_on_single_entries() {
     // Use the model's virtual emitter to observe its actual range and
