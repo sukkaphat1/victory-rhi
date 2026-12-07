@@ -84,6 +84,10 @@ pub(crate) struct Staging {
     /// A worker/recovery-derived native identity always takes the strict
     /// prelude path, including after its staging cache is replaced.
     strict_snapshot: bool,
+    /// Geometry made exclusively for a fresh settled required fallback.
+    /// Unlike an optional mirrorless cache entry, this recording-local
+    /// source may keep its legacy allocation policy on nonsettled replay.
+    required_geometry: bool,
     /// When a list last recorded a use of it (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
     /// How many bytes of the texture's memory were mapped when a list last
@@ -163,6 +167,20 @@ fn strict_mirrorless_eligible(enabled: bool, strict: bool, reserved: bool,
     required_recovery: bool, state: u8) -> bool {
     enabled && strict && !reserved && !required_recovery
         && matches!(state, ahead::DONE | ahead::RECOVERED)
+}
+
+fn strict_frozen_bounded(has_buffer: bool, required_geometry: bool) -> bool {
+    !has_buffer && !required_geometry
+}
+
+#[test]
+fn cpu_b201_required_geometry_origin_preserves_mirrorless_policy() {
+    // A consumer becoming mandatory does not change a cached source's
+    // origin. Only the newly constructed recording-local geometry has
+    // the legacy replay policy.
+    assert!(strict_frozen_bounded(false, false));
+    assert!(!strict_frozen_bounded(false, true));
+    assert!(!strict_frozen_bounded(true, false));
 }
 
 #[test]
@@ -665,7 +683,7 @@ pub(crate) fn test_ring_staging(at:usize,len:usize,serial:u64,late:bool)->Arc<St
         mips:1,first:0,level0:0,read:len,serial,holds:Arc::new(Mutex::new(None)),
         once:AtomicBool::new(false),bytes:0,memory:at as *const u8,_heap_backing:None,
         last:Mutex::default(),dirty:AtomicBool::new(false),uploaded:AtomicBool::new(false),
-        strict_snapshot:false,used:AtomicU64::new(0),expected:AtomicU64::new(0),on_demand:late,exact:AtomicBool::new(false)})
+        strict_snapshot:false,required_geometry:false,used:AtomicU64::new(0),expected:AtomicU64::new(0),on_demand:late,exact:AtomicBool::new(false)})
 }
 
 /// A texture writeback shares the existing CPU capture allocation when
@@ -2783,7 +2801,7 @@ impl PreludeUpload {
                 let single_recovery = self.required_fallback && self.copy.single_native_recovery();
                 let settled = if single_recovery { settled } else { None };
                 let Some((decision, frozen)) = self.staging.freeze_strict_direct(list, prior, receipt,
-                    self.required_fallback, single_recovery, settled) else {
+                    self.required_fallback, settled) else {
                     return PreludeRefresh::Refused;
                 };
                 if !self.required_fallback && !current() { return PreludeRefresh::Refused; }
@@ -3814,14 +3832,14 @@ impl Staging {
     /// For a required fallback, leave any retained mirror and its Last
     /// metadata untouched; strict replays use native proof and fresh reads.
     fn freeze_strict_direct(&self, list: &HostList, prior: SnapshotProof, receipt:Option<crate::port::RingFillSource>,
-        required: bool, single_recovery: bool, settled: Option<&crate::host::SettledPrivateSubmission<'_>>)
+        required: bool, settled: Option<&crate::host::SettledPrivateSubmission<'_>>)
         -> Option<(SnapshotDecision, Option<StrictCopySource>)> {
-        if !self.strict_snapshot || self.on_demand { return None; }
+        if !self.strict_snapshot || self.on_demand || (self.required_geometry && !required) { return None; }
         // A fresh settled recovery's geometry belongs only to its
         // recorded required intent. A later nonsettled replay may still
         // use the legacy required allocation; an optional mirrorless
         // cache entry always keeps its B199 reserve policy.
-        let bounded = self.buffer.is_none() && !single_recovery;
+        let bounded = strict_frozen_bounded(self.buffer.is_some(), self.required_geometry);
         let bytes = usize::try_from(self.bytes).ok()?;
         let capture = |read: &mut [u8]| {
             let finish=|read:&[u8],got:usize| freeze_snapshot_payload(prior, self.first, read, got, |read| {
@@ -4883,7 +4901,7 @@ fn staging_for_recovery(resource: This, copy: &crate::resource::HostTexture, fir
     // A fresh settled required intent uses only geometry: do not expose
     // its allocation policy through the ordinary staging cache. Replays
     // retain this Arc on their own recording.
-    if settled.is_some() && s.buffer.is_none() { return Some(s); }
+    if s.required_geometry { return Some(s); }
     map.insert(resource as usize, s.clone());
     Some(s)
 }
@@ -5133,6 +5151,7 @@ fn make_staging_bounded_inner<C>(resource: This, copy: &crate::resource::HostTex
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),
         strict_snapshot: strict,
+        required_geometry,
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),
         on_demand,
@@ -5525,7 +5544,7 @@ impl Staging {
             once: std::sync::atomic::AtomicBool::new(false),
             bytes: self.bytes, memory: self.memory, _heap_backing: self._heap_backing.clone(),
             last: Mutex::default(), dirty: std::sync::atomic::AtomicBool::new(false),
-            uploaded: std::sync::atomic::AtomicBool::new(true), strict_snapshot: true,
+            uploaded: std::sync::atomic::AtomicBool::new(true), strict_snapshot: true, required_geometry: false,
             used: std::sync::atomic::AtomicU64::new(self.used.load(Relaxed)),
             expected: std::sync::atomic::AtomicU64::new(0), on_demand: false,
             exact: std::sync::atomic::AtomicBool::new(false),
