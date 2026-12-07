@@ -18,6 +18,8 @@ const RESOLVE_NODE: usize = 0x4e3b090;
 const RECORD_COUNT: usize = 0xa943ab8;
 const MAX_SUBRESOURCES: usize = 2048;
 const TRACK: usize = 0x4dbd6c0;
+const EMIT_GFX: usize = 0x4dbe2c0;
+const RECORD_B: usize = 0x4dbe2f0;
 const BEGIN_FIXUP: usize = 0x36bc0;
 const FINISH_FIXUP: usize = 0x4e9e100;
 const CLOSE_FIXUP: usize = 0x60780;
@@ -31,8 +33,10 @@ const TLS_LOAD: [u8; 9] = [0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0, 0, 0];
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static TLS_INDEX: AtomicUsize = AtomicUsize::new(usize::MAX);
 static NODE_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static STATE_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static NODES_REPLACED: AtomicUsize = AtomicUsize::new(0);
 static NODES_FALLBACK: AtomicUsize = AtomicUsize::new(0);
+static STATES_REPLACED: AtomicUsize = AtomicUsize::new(0);
 
 static A: Shadow = Shadow::new("TRACK_RESOLVE_A", ShadowSite {
     site: Site {
@@ -272,6 +276,103 @@ fn plan_layout(node: usize, table: usize, count: usize, context: usize) -> Optio
     Some(NodePlan { texture, payload, context, shape })
 }
 
+// The ordinary tracker core emits before writing the state word, then
+// re-reads mode to decide whether to record B. Keep that exact order
+// and never call the whole tracker after an emitted transition.
+struct StateStep {
+    cell: usize,
+    old: u32,
+    new: u32,
+    normalized: u32,
+    range: Range,
+    need: bool,
+}
+trait StateEffects {
+    fn emit(&mut self, old: u32, new: u32, range: Range);
+    fn store(&mut self, cell: usize, new: u32);
+    fn mode(&self) -> u8;
+    fn publish(&mut self, usage: u32, range: Range);
+}
+impl StateStep {
+    fn run(self, probe: bool, effects: &mut impl StateEffects) -> bool {
+        if !self.need || probe { return self.need; }
+        effects.emit(self.old, self.new, self.range);
+        effects.store(self.cell, self.new);
+        if effects.mode() == 2 {
+            effects.publish(self.normalized, self.range);
+        }
+        true
+    }
+}
+
+fn state_step(base: usize, ctx: usize, tex: usize, range: Range,
+    usage: u16, flag: u32) -> Option<StateStep> {
+    let default = read::<usize>(base.checked_add(DEFAULT_CONTEXT)?)?;
+    let count = read::<usize>(base.checked_add(RECORD_COUNT)?)?;
+    let table = read::<usize>(base.checked_add(model::RECORD_TABLE)?)?;
+    state_step_layout(base, default, count, table, base.checked_add(model::USAGE_STATE)?,
+        ctx, tex, range, usage, flag)
+}
+
+fn state_step_layout(base: usize, default: usize, count: usize, table: usize,
+    usage_table: usize, ctx: usize, tex: usize, range: Range,
+    usage: u16, flag: u32) -> Option<StateStep> {
+    // Only the existing default graphics context is supported. The
+    // original core remains responsible for arbitrary virtual classes.
+    if ctx == 0 || default != ctx || flag > 1 || usage > 0x1ff || usage & 0x3f > 0x22 {
+        return None;
+    }
+    let vtable = read::<usize>(ctx)?;
+    if vtable == 0 || read::<usize>(vtable.checked_add(0x10)?)?
+        != base.checked_add(model::EMIT_GFX_THUNK)? { return None; }
+    let mode = read::<u8>(ctx.checked_add(model::CTX_MODE)?)?;
+    let idx = read::<u32>(ctx.checked_add(model::CTX_INDEX)?)? as usize;
+    let epoch = read::<u32>(ctx.checked_add(model::CTX_EPOCH)?)?;
+    if mode > 2 || idx >= 12 { return None; }
+    let id = usize::from(read::<u16>(tex.checked_add(0x12)?)?);
+    if id == 0 || id > count || table == 0 { return None; }
+    let record = read::<usize>(table.checked_add((id-1)*8)?)?;
+    if record == 0 { return None; }
+    let nsub = usize::from(read::<u16>(record.checked_add(0x80)?)?);
+    if nsub == 0 || nsub > MAX_SUBRESOURCES { return None; }
+    let flags = read::<u16>(tex.checked_add(0x10)?)?;
+    let [lo, hi, dim, format, _, _, levels] = read::<[u8; 7]>(tex.checked_add(0x3c)?)?;
+    let (index, range, pm) = model::resolver_one_range(nsub, flags,
+        RangeTex { array: u16::from_le_bytes([lo,hi]), dim, format, levels }, range)?;
+    let cell = record.checked_add(0x84)?.checked_add((idx*nsub + index)*8)?;
+    let [old, state_epoch] = read::<[u32;2]>(cell)?;
+    // An unknown column, or an alias exit which can change other
+    // records recursively, remains on the original tracker.
+    if state_epoch != epoch || old & 0xffff == 0x1c || !writable(cell, 4) { return None; }
+    let usage_table = read::<[u32;35]>(usage_table)?;
+    let (need, new, normalized) = model::resolver_one_state(mode, old, usage,
+        flag as u8, pm, |id| usage_table[id as usize]);
+    Some(StateStep { cell, old, new, normalized, range, need })
+}
+
+struct NativeStateEffects { base: usize, context: usize, texture: usize }
+impl StateEffects for NativeStateEffects {
+    fn emit(&mut self, old: u32, new: u32, range: Range) {
+        // Same checked entry and list-relative signature as t_emit_gfx.
+        let f: extern "win64" fn(usize, usize, u32, u32, *const u8) =
+            unsafe { std::mem::transmute(self.base + EMIT_GFX) };
+        f(self.context + model::LIST_GFX, self.texture, old, new, range.to_bytes().as_ptr());
+    }
+    fn store(&mut self, cell: usize, new: u32) {
+        unsafe { (cell as *mut u32).write_unaligned(new); }
+    }
+    fn mode(&self) -> u8 {
+        unsafe { ((self.context + model::CTX_MODE) as *const u8).read_volatile() }
+    }
+    fn publish(&mut self, usage: u32, range: Range) {
+        // Existing chain B entry keeps its mode/no-chain and allocation
+        // rules; no new node or scheduler protocol is inferred here.
+        let f: extern "win64" fn(usize, usize, *const u8, u32) =
+            unsafe { std::mem::transmute(self.base + RECORD_B) };
+        f(self.context, self.texture, range.to_bytes().as_ptr(), usage);
+    }
+}
+
 struct LiveFixup { base: usize, context: usize, texture: usize }
 impl Fixup for LiveFixup {
     fn pending(&mut self) -> bool {
@@ -280,6 +381,15 @@ impl Fixup for LiveFixup {
         unsafe { ((self.base + FIXUP_PENDING) as *const u8).read_volatile() == 1 }
     }
     fn track(&mut self, usage: u16, flag: u32, range: Range, probe: bool) -> bool {
+        if STATE_SUPPORTED.load(Relaxed) && super::tracker_dispatch::resolver_scoped() {
+            if let Some(step) = state_step(self.base, self.context, self.texture, range, usage, flag) {
+                let mut effects = NativeStateEffects {
+                    base: self.base, context: self.context, texture: self.texture,
+                };
+                STATES_REPLACED.fetch_add(1, Relaxed);
+                return step.run(probe, &mut effects);
+            }
+        }
         type Track = extern "win64" fn(usize, u32, usize, *const u8, usize, usize) -> u32;
         let f: Track = unsafe { std::mem::transmute(self.base + TRACK) };
         let bytes = range.to_bytes();
@@ -407,6 +517,7 @@ pub(super) fn install(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
                 TLS_INDEX.store(t.index as usize, Relaxed);
                 let node_ok = node_dependencies(base, size);
                 NODE_SUPPORTED.store(node_ok, Relaxed);
+                STATE_SUPPORTED.store(node_ok && super::layer_tracker::resolver_native_leaves(base, size), Relaxed);
                 if !node_ok {
                     eprintln!("VIctory: TRACK_RESOLVE_A node dependencies mismatched; retaining original node resolver");
                 }
@@ -427,8 +538,8 @@ pub(super) fn summary() -> Option<String> {
         .map(|s| format!("{} replaced={} fallback={}", s.name,
             s.stats.matches.load(Relaxed), s.stats.skipped.load(Relaxed))).collect();
     if A.stats.installed.load(Relaxed) {
-        lines.push(format!("TRACK_RESOLVE_A nodes replaced={} fallback={}",
-            NODES_REPLACED.load(Relaxed), NODES_FALLBACK.load(Relaxed)));
+        lines.push(format!("TRACK_RESOLVE_A nodes replaced={} fallback={} sealed_state_steps={}",
+            NODES_REPLACED.load(Relaxed), NODES_FALLBACK.load(Relaxed), STATES_REPLACED.load(Relaxed)));
     }
     (!lines.is_empty()).then(|| lines.join("; "))
 }
@@ -485,6 +596,149 @@ mod tests {
         host.events.clear();
         resolve_entries(NodeRange::Single, |_| (0,1), &mut host);
         assert_eq!(host.events, vec![Pending, Probe(0,1,model::FULL)]);
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum StateEvent {
+        Probe, Begin, Record, Emit(u32,u32,Range), Store(usize,u32), Publish(u32,Range),
+    }
+    struct StateFixture {
+        ctx: Vec<u8>,
+        _vtable: Box<[usize;3]>,
+        tex: [u8;0x44],
+        record: Vec<u8>,
+        nsub: usize,
+        index: usize,
+        pending: bool,
+        change_on_begin: bool,
+        change_on_emit: bool,
+        events: Vec<StateEvent>,
+    }
+    const FIXTURE_BASE: usize = 0x100000;
+    impl StateFixture {
+        fn new(nsub: usize, index: usize) -> Self {
+            let vtable = Box::new([0, 0, FIXTURE_BASE + model::EMIT_GFX_THUNK]);
+            let mut ctx = vec![0; model::CTX_MODE+1];
+            ctx[..8].copy_from_slice(&(vtable.as_ptr() as usize).to_le_bytes());
+            ctx[model::CTX_INDEX..model::CTX_INDEX+4].copy_from_slice(&3u32.to_le_bytes());
+            ctx[model::CTX_EPOCH..model::CTX_EPOCH+4].copy_from_slice(&7u32.to_le_bytes());
+            ctx[model::CTX_MODE] = 1;
+            let mut tex = [0;0x44];
+            tex[0x10..0x12].copy_from_slice(&0x980u16.to_le_bytes());
+            tex[0x12..0x14].copy_from_slice(&1u16.to_le_bytes());
+            tex[0x3c..0x3e].copy_from_slice(&(if nsub == 1 {1u16} else {2u16}).to_le_bytes());
+            tex[0x3e] = 2;
+            tex[0x3f] = 1;
+            tex[0x42] = if nsub == 1 {1} else {2};
+            let mut record = vec![0; 0x84 + 12*nsub*8];
+            record[0x80..0x82].copy_from_slice(&(nsub as u16).to_le_bytes());
+            for i in 0..nsub {
+                let at = 0x84 + (3*nsub+i)*8;
+                record[at..at+4].copy_from_slice(&5u32.to_le_bytes());
+                record[at+4..at+8].copy_from_slice(&7u32.to_le_bytes());
+            }
+            Self { ctx, _vtable:vtable, tex, record, nsub, index, pending:false,
+                change_on_begin:false, change_on_emit:false, events:vec![] }
+        }
+        fn offset(&self) -> usize { 0x84 + (3*self.nsub+self.index)*8 }
+        fn state(&self) -> u32 {
+            u32::from_le_bytes(self.record[self.offset()..self.offset()+4].try_into().unwrap())
+        }
+        fn set_state(&mut self, value: u32) {
+            let at = self.offset();
+            self.record[at..at+4].copy_from_slice(&value.to_le_bytes());
+        }
+        fn plan(&self, range: Range, usage: u16, flag: u32) -> Option<StateStep> {
+            let ctx = self.ctx.as_ptr() as usize;
+            let table = [self.record.as_ptr() as usize];
+            let usages: [u32;35] = std::array::from_fn(|i| i as u32);
+            state_step_layout(FIXTURE_BASE, ctx, 1, table.as_ptr() as usize,
+                usages.as_ptr() as usize, ctx, self.tex.as_ptr() as usize, range, usage, flag)
+        }
+    }
+    impl StateEffects for StateFixture {
+        fn emit(&mut self, old: u32, new: u32, range: Range) {
+            assert_eq!(self.state(), old, "native emitter observes pre-transition state");
+            self.events.push(StateEvent::Emit(old,new,range));
+            if self.change_on_emit { self.ctx[model::CTX_MODE] = 2; }
+        }
+        fn store(&mut self, cell: usize, new: u32) {
+            assert_eq!(cell, self.record.as_ptr() as usize+self.offset());
+            self.set_state(new);
+            self.events.push(StateEvent::Store(self.index,new));
+        }
+        fn mode(&self) -> u8 { self.ctx[model::CTX_MODE] }
+        fn publish(&mut self, usage: u32, range: Range) {
+            assert!(matches!(self.events.last(), Some(StateEvent::Store(..))));
+            self.events.push(StateEvent::Publish(usage,range));
+        }
+    }
+    impl Fixup for StateFixture {
+        fn pending(&mut self) -> bool { self.pending }
+        fn track(&mut self, usage: u16, flag: u32, range: Range, probe: bool) -> bool {
+            self.events.push(if probe {StateEvent::Probe} else {StateEvent::Record});
+            self.plan(range,usage,flag).expect("admitted state leaf").run(probe,self)
+        }
+        fn begin(&mut self) {
+            self.events.push(StateEvent::Begin);
+            self.pending = true;
+            if self.change_on_begin {
+                self.set_state(8);
+                self.ctx[model::CTX_MODE] = 0;
+            }
+        }
+    }
+
+    #[test]
+    fn b194_state_leaf_reprobes_live_column_and_publishes_after_native_emit_and_store() {
+        use StateEvent::*;
+        let mut f = StateFixture::new(1,0);
+        f.change_on_begin = true;
+        f.change_on_emit = true;
+        let before = f.record.clone();
+        assert!(f.plan(model::FULL,0x104,0).unwrap().run(true,&mut f));
+        assert_eq!(f.record,before);
+        assert!(f.events.is_empty());
+        resolve_entries(NodeRange::Single, |_| (0x104,0), &mut f);
+        assert_eq!(f.events, [Probe,Begin,Record,
+            Emit(8,0x10000002,model::FULL),Store(0,0x10000002),Publish(0x102,model::FULL)]);
+        let mut expected = before;
+        let at = f.offset();
+        expected[at..at+4].copy_from_slice(&0x10000002u32.to_le_bytes());
+        assert_eq!(f.record,expected, "only state word of default context changes");
+    }
+
+    #[test]
+    fn b194_state_leaf_exact_concrete_range_and_pre_mutation_refusals() {
+        use StateEvent::*;
+        let mut f = StateFixture::new(4,3);
+        let range = Range {w0:0x21,w1:0x21,w2:0x2002};
+        let one = Range {w0:0x21,w1:0x21,w2:0x2000};
+        let before = f.record.clone();
+        assert!(!f.plan(range,5,0).unwrap().run(true,&mut f));
+        assert!(!f.plan(range,5,0).unwrap().run(false,&mut f));
+        assert_eq!(f.record,before);
+        assert!(f.events.is_empty());
+        assert!(f.plan(range,5,1).unwrap().run(false,&mut f));
+        assert_eq!(f.events,[Emit(5,5,one),Store(3,5)]);
+        assert_eq!(f.record,before);
+        for bad in [model::FULL, Range {w1:0x22,..range},
+            Range {w2:0xf002,..range}, Range {w0:0x41,..range}] {
+            assert!(f.plan(bad,5,0).is_none());
+        }
+        assert!(f.plan(range,0x23,0).is_none());
+        assert!(f.plan(range,5,2).is_none());
+        f.ctx[model::CTX_MODE] = 3;
+        assert!(f.plan(range,5,0).is_none());
+        f.ctx[model::CTX_MODE] = 1;
+        f.set_state(0x1c);
+        assert!(f.plan(range,5,0).is_none());
+        f.set_state(5);
+        let at = f.offset()+4;
+        f.record[at..at+4].copy_from_slice(&6u32.to_le_bytes());
+        let stale = f.record.clone();
+        assert!(f.plan(range,5,0).is_none());
+        assert_eq!(f.record,stale);
     }
 
     #[test]

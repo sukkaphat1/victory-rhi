@@ -935,6 +935,33 @@ fn plane_mask(r: Range) -> u32 {
     ((1u32 << width) - 1) << ((r.w0 >> 4) & 1)
 }
 
+/// The resolver supplies either the full sentinel for a single
+/// subresource or the concrete inverse of one packed A entry. Use the
+/// same range selection and narrowing as the ordinary tracker core.
+pub(super) fn resolver_one_range(nsub: usize, flags: u16, fields: RangeTex,
+    range: Range) -> Option<(usize, Range, u32)> {
+    let selected = Range::from_bytes(batch2::range_select(range.to_bytes(), flags, &fields));
+    let pm = plane_mask(selected);
+    if range == FULL && nsub == 1 { return Some((0, FULL, pm)); }
+    if range.w2 >= 0xf000 || flags & 0x1f80 != 0x980 { return None; }
+    let rect = Rect::of(selected)?;
+    if rect.slices != 1 || rect.mips != 1 || rect.levels == 0 || rect.first_mip >= rect.levels {
+        return None;
+    }
+    let index = rect.first_slice.checked_mul(rect.levels)?.checked_add(rect.first_mip)? as usize;
+    (index < nsub).then(|| (index, selected.one(rect.first_slice, rect.first_mip), pm))
+}
+
+/// Shared tracker decision: preserve the unnormalised usage for the
+/// compatibility predicate and normalise only the new state.
+pub(super) fn resolver_one_state(mode: u8, old: u32, usage: u16, flag: u8,
+    pm: u32, table: impl Fn(u32) -> u32) -> (bool, u32, u32) {
+    let normalized = normalise(mode, u32::from(usage));
+    let new = state_word(normalized, table(normalized & 0x3f));
+    let need = flag != 0 || need_barrier(mode, old, u32::from(usage), pm, table);
+    (need, new, normalized)
+}
+
 /// `0x4DBD6C0` / `0x4DBDA30 (ctx, flag, tex, range, usage, probe)`: move the subresources of the range to the usage.
 /// With `flag` the move is unconditional, with `probe` nothing is emitted (the result says whether something
 /// would). Returns whether a barrier was (or would be) needed.

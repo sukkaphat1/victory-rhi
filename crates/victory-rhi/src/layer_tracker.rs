@@ -1242,6 +1242,21 @@ pub(super) fn compatible_track_entry(base: usize) -> bool {
     BASE.load(Relaxed) == base && matches!(INSTALLED.load(Relaxed), 1 | 2)
 }
 
+/// The resolver's narrow state-cell leaf retains these existing original
+/// graphics emit and B-publication entrypoints and their documented ABI.
+/// Keep the layer's own replacement and comparison modes authoritative.
+pub(super) fn resolver_native_leaves(base: usize, size: usize) -> bool {
+    use super::tracker_close::read;
+    if mode() != Mode::Off { return false; }
+    [(0x4DBDA30usize, TRACK_CORE_BYTES), (0x4DBE2C0, EMIT_THUNK_BYTES),
+        (0x4DBF3C0, EMIT_GFX_BYTES), (0x4DBE2F0, PUBLISH_B_BYTES)]
+        .into_iter().all(|(rva, expected)| {
+            rva.checked_add(expected.len()).is_some_and(|end| end <= size)
+                && base.checked_add(rva).and_then(read::<[u8; 16]>)
+                    .is_some_and(|bytes| bytes.as_slice() == expected)
+        })
+}
+
 /// The summary line figures (none when the layer is not installed).
 #[cfg(feature = "diagnostics")]
 pub(super) fn summary() -> Option<String> {

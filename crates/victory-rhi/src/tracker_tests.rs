@@ -325,6 +325,49 @@ fn column(f: &Fake, rec: usize, nsub: usize) -> Vec<(u32, u32)> {
 }
 
 #[test]
+fn b194_resolver_state_leaf_matches_existing_tracker_core_on_single_entries() {
+    // Use the model's virtual emitter to observe its actual range and
+    // exact old/new state arguments without executing a native command.
+    // Mode 2 suppresses B allocation here; the resolver's separate
+    // live-leaf fixture exercises the retained B callback order.
+    for (levels, array, range, index) in [
+        (1,1,FULL,0),
+        (2,2,Range {w0:0x21,w1:0x21,w2:0x2002},3),
+        (2,2,Range {w0:0x31,w1:0x31,w2:0x2002},3),
+    ] {
+        let nsub = usize::from(levels)*usize::from(array);
+        let fields = RangeTex { array, dim:2, format:1, levels };
+        let (selected, emit_range, pm) = resolver_one_range(nsub,0x980,fields,range).unwrap();
+        assert_eq!(selected,index);
+        for mode in 0..=2 {
+            for flag in 0..=1 {
+                for old in [1,2,5,0x14,0x15,0x10000005,0x20000005,0x30000005] {
+                    for usage in [0,3,4,12,13,31,0x105,0x145,0x85] {
+                        let mut f = world(0xDEAD00);
+                        f.put(CTX+CTX_MODE,&[mode]);
+                        f.put(CTX+CTX_NO_CHAIN_B,&[1]);
+                        let (tex,rec) = texture(&mut f,0,levels,array,old,7);
+                        let (need,new,_) = resolver_one_state(mode,old,usage,flag,pm,|id| id);
+                        assert_eq!(track(&mut f,CTX,flag,tex,range,usage,1),need);
+                        assert!(f.wrote.is_empty() && f.effects.is_empty(), "probe must not emit or write");
+                        assert_eq!(track(&mut f,CTX,flag,tex,range,usage,0),need);
+                        let mut expected = vec![(old,7);nsub];
+                        if need { expected[index] = (new,7); }
+                        assert_eq!(column(&f,rec,nsub),expected);
+                        if need {
+                            assert_eq!(f.virtual_ranges,[emit_range]);
+                            assert_eq!(f.effects,[format!("virtual 0xdead00 {old:#x} {new:#x}")]);
+                        } else {
+                            assert!(f.virtual_ranges.is_empty() && f.wrote.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_known_texture_with_the_same_usage_changes_nothing() {
     let mut f = world(EMIT_GFX_THUNK);
     let (tex, rec) = texture(&mut f, 0, 1, 1, 5, 7);
