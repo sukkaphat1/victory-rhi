@@ -57,6 +57,7 @@
                       "descriptor::host::cpu_cross_consumer_flip_retry_has_new_generation",
                       "descriptor::host::cpu_sparse_descriptor20_coexisting_generations_keep_ordinary_available",
                       "descriptor::host::native_dynamic_cbv_extent_checks_padded_twin",
+                      "descriptor::host::cpu_b195_card_constant_claim_rejects_recycled_slot_and_wrong_phase",
                       "descriptor::host::private_version74_tests::cpu_private74_invalid_spans_do_not_publish_versions",
                       "descriptor::host::private_version74_tests::cpu_private74_seal_is_exact_and_reuse_changes_version",
                       "descriptor::host::shared_use71_tests::cpu_static71_heap_destruction_and_replacement_are_independent",

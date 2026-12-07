@@ -1256,24 +1256,21 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     Some(f(host))
 }
 
-/// Makes dynamic slot `index` of the host heap behind the title heap at
-/// `heap`, if that heap still exists, the constant buffer view of `size`
-/// bytes of `buffer` at `gpu`.
+/// Resolve only the registered wrapper named by an exact constant
+/// recording claim. The host verifies the heap id and allocation claim.
 #[cfg(windows)]
-pub(crate) fn constant_slot(
-    heap: usize,
-    index: u32,
-    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-    gpu: u64,
-    size: u32,
-) {
+pub(crate) fn with_card_constant(
+    slot: &std::sync::Arc<host::CardConstantSlot>,
+    f: impl FnOnce(&host::HostHeap) -> bool,
+) -> bool {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
+    if heaps.iter().any(|&(_, _, h)| h == slot.heap)
         // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        && let Some(Some(host)) = unsafe { &*(slot.heap as *const Heap) }.host.get()
     {
-        host.constant_at(index, buffer, gpu, size);
+        return f(host);
     }
+    false
 }
 
 #[cfg(windows)]

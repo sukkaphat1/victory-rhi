@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use super::*;
+use crate::descriptor::host::CardConstantSlot;
 use crate::shadow::Shadow;
 
 /// The stage (`VICTORY_CARD_STEPS`; off by default): `1` constant buffers
@@ -224,7 +225,7 @@ const MOST: usize = 12288;
 pub(super) enum FillTo {
     /// A descriptor slot that shows the fill's memory, and nothing else does
     /// (title heap, slot): it is made to show our buffer instead.
-    Slot(usize, u32),
+    Slot(Arc<CardConstantSlot>),
     /// A buffer the card can write, filled from its beginning.
     Buffer(ID3D12Resource),
 }
@@ -636,7 +637,7 @@ enum To {
     /// A host copy, and the title address.
     Copy(Arc<Shadow>, usize),
     /// A descriptor slot (title heap, slot).
-    Slot(usize, u32),
+    Slot(Arc<CardConstantSlot>),
     /// A buffer's beginning.
     Buffer(ID3D12Resource),
 }
@@ -666,7 +667,9 @@ fn record(
         }
     }
     let both = |b: &ID3D12Resource| dests.iter().any(|d| d.as_raw() == b.as_raw());
-    let constants = source | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+    // Constant descriptors may also have a raw SRV twin.
+    let constants = source | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     let mut barriers = vec![transition(between, dest, constants)];
     barriers.extend(sources.iter().map(|b| transition(b, source, if both(b) { dest } else { common })));
     let done: Vec<D3D12_RESOURCE_BARRIER> = dests.iter().map(|b| transition(b, dest, common)).collect();
@@ -727,6 +730,7 @@ pub(super) struct Taken {
     own: Own,
     steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
+    constants: Vec<Arc<CardConstantSlot>>,
 }
 
 impl Taken {
@@ -750,6 +754,14 @@ impl Taken {
 
     /// The submission has run and landed: the list and its buffer are free.
     pub(super) fn landed(self) {
+        // A pooled intermediate may be overwritten by another flight.
+        // Restore each exact recording binding after its native fence,
+        // before the intermediate is made available to another user.
+        for slot in &self.constants {
+            if !crate::descriptor::with_card_constant(slot, |heap| heap.rewrite_card_constant(slot, None)) {
+                super::fail(format_args!("card constant slot lost its exact landing claim"));
+            }
+        }
         // The host copies its steps held go; its commands stay until the
         // next use resets it.
         drop(std::mem::take(&mut *self.own.list.deferred()));
@@ -762,7 +774,7 @@ impl Host {
     /// now is reads of title memory that can all be done on the card
     /// ([`stage`]), the list that does them. `None` if nothing is in the
     /// way or the old wait is due. Under the submission lock.
-    pub(super) fn card_steps(&self, runs: &[&HostList]) -> Option<Taken> {
+    pub(super) fn card_steps(&self, runs: &[&HostList], exclusive: bool) -> Option<Taken> {
         if stage() == 0 || !relay_exact() {
             return None;
         }
@@ -777,7 +789,7 @@ impl Host {
         let taken = if copied_read(&copies, runs) {
             Err("a copy done on the card is read through another host copy")
         } else {
-            self.take_steps(&written, runs)
+            self.take_steps(&written, runs, exclusive)
         };
         match taken {
             Ok(taken) => taken,
@@ -792,7 +804,7 @@ impl Host {
         }
     }
 
-    fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
+    fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList], exclusive: bool) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (mut does, steps) = does_of(written, runs);
         let by_source = placed_reads() && read_behind_placed(&mut does, written) > 0;
@@ -821,13 +833,15 @@ impl Host {
         // is looked for once, as long as no copy is added to the writers.
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
         let mut room = HashMap::default();
+        let mut constants = Vec::new();
+        let mut constant_indices = std::collections::BTreeSet::new();
         let mut end = 0u64;
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
-                continue;
+                return Err("selected card step has no memory ranges");
             };
             let (Does::Copy { len, .. } | Does::Fill { len, .. }) = does[i] else {
-                continue;
+                return Err("selected card step is not a copy or fill");
             };
             if len == 0 {
                 return Err("nothing to read");
@@ -844,7 +858,7 @@ impl Host {
             let at = match places.get(&place) {
                 Some(&at) => at,
                 None => {
-                    if end + len as u64 > BETWEEN {
+                    if end.checked_add(len as u64).is_none_or(|end| end > BETWEEN) {
                         return Err("too much at once");
                     }
                     if !mapped(src, src + len, &mut room) {
@@ -877,9 +891,17 @@ impl Host {
                     To::Copy(to, dst)
                 }
                 _ => match fill_to(runs, steps[i]) {
-                    Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
+                    Some(FillTo::Slot(slot)) => {
+                        if !exclusive || runs.len() != 1 || runs[0].deferred().detached_replay
+                            || usize::try_from(slot.size).ok() != Some(len)
+                            || !constant_indices.insert((slot.heap, slot.index)) {
+                            return Err("card constant lacks one exclusive slot occurrence");
+                        }
+                        constants.push(slot.clone());
+                        To::Slot(slot)
+                    }
                     Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
-                    None => continue,
+                    None => return Err("selected card fill lost its destination"),
                 },
             };
             ops.push(Op {
@@ -894,6 +916,16 @@ impl Host {
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
         };
+        // Preflight every patch before recording any producer or
+        // modifying any descriptor. Refusal leaves CPU fills intact.
+        let gpu = unsafe { own.between.GetGPUVirtualAddress() };
+        for op in &ops {
+            if let To::Slot(slot) = &op.to
+                && !gpu.checked_add(op.at).is_some_and(|at| crate::descriptor::with_card_constant(slot,
+                    |heap| heap.preflight_card_constant(slot, &own.between, at))) {
+                return Err("card constant slot or intermediate extent changed");
+            }
+        }
         // First every refresh, then the writes: the bytes compared with are
         // the title's. (One step for each host copy, over all that is read of
         // it: a flush brings a copy up to date from the first range asked for
@@ -941,8 +973,6 @@ impl Host {
             record(level == 0, &own.list.list, &own.between, &reads, &writes);
         }
         own.list.close();
-        // SAFETY: a live buffer.
-        let gpu = unsafe { own.between.GetGPUVirtualAddress() };
         spent.next("steps on the card: the slots");
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
@@ -950,11 +980,15 @@ impl Host {
         let parts = if ops.len() < 256 { 1 } else { 8 };
         crate::land::each_under(parts, &|part| {
             for op in &ops {
-                if let To::Slot(heap, index) = &op.to
-                    && *index as usize / 4 % parts == part
+                if let To::Slot(slot) = &op.to
+                    && slot.index as usize / 4 % parts == part
                 {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+                    // After any patch has been applied, fallback would
+                    // leave mixed descriptor contents. Fail closed.
+                    if !crate::descriptor::with_card_constant(slot, |heap|
+                        heap.rewrite_card_constant(slot, Some((&own.between, gpu + op.at)))) {
+                        super::fail(format_args!("card constant slot changed after preflight"));
+                    }
                 }
             }
         });
@@ -969,6 +1003,7 @@ impl Host {
             own,
             steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
             copied,
+            constants,
         }))
     }
 

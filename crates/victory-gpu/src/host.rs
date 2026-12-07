@@ -4762,6 +4762,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+pub(crate) fn card_constant_slots() -> bool { card_steps::stage() > 0 && !crate::queue::strict_wait_evidence() }
 mod deferred_store;
 use deferred_store::DeferredStore;
 pub(crate) use deferred_store::ordered as ordered_value_stores;
@@ -6797,7 +6798,8 @@ impl Host {
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
-        let own = if late && !strict && !private_spans { self.card_steps(runs) } else { None };
+        let exclusive = synchronous_owner.is_some_and(|o| o.exclusive_readback_owner());
+        let own = if late && !strict && !private_spans { self.card_steps(runs, exclusive) } else { None };
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
         let mut waited_for_flights = waited_for_cpu_landing;
@@ -9283,11 +9285,11 @@ impl HostList {
 
     /// As [`HostList::defer_fill`], for upload memory that only `slot` (a
     /// title heap's address, and the slot) shows.
-    pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
+    pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: Option<Arc<crate::descriptor::host::CardConstantSlot>>) {
         let mut deferred = self.deferred();
         deferred.hold_ring_fill(src as usize, len);
         deferred.hold_native_range(src as usize, len);
-        deferred.copies.push(Step::Fill(dst as usize, src as usize, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
+        deferred.copies.push(Step::Fill(dst as usize, src as usize, len, slot.map(card_steps::FillTo::Slot)));
     }
 
     /// As [`HostList::defer_fill`], for the beginning of a buffer

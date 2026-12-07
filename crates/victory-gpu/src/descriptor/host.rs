@@ -1010,6 +1010,57 @@ impl Made {
 
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Exact recording-owned constant descriptor, not just a heap address
+/// and a recycled dynamic index. Retain the old binding for restoration
+/// before returning the intermediate GPU buffer to its pool.
+pub(crate) struct CardConstantSlot {
+    pub(crate) heap: usize,
+    heap_id: u64,
+    pub(crate) index: u32,
+    pub(crate) size: u32,
+    original: ID3D12Resource,
+    gpu: u64,
+    upload: Option<std::sync::Arc<crate::host::UploadReservation>>,
+}
+
+struct CardSlotClaims<T>(std::collections::BTreeMap<u32, (std::sync::Weak<T>, bool)>);
+
+impl<T> Default for CardSlotClaims<T> {
+    fn default() -> Self { Self(Default::default()) }
+}
+
+impl<T> CardSlotClaims<T> {
+    fn current(&self, index: u32, slot: &std::sync::Arc<T>, patched: bool) -> bool {
+        self.0.get(&index).is_some_and(|(claim, state)|
+            *state == patched && claim.ptr_eq(&std::sync::Arc::downgrade(slot)))
+    }
+    fn set(&mut self, index: u32, slot: &std::sync::Arc<T>, patched: bool) {
+        self.0.insert(index, (std::sync::Arc::downgrade(slot), patched));
+    }
+    fn remove(&mut self, index: u32) {
+        self.0.remove(&index);
+    }
+}
+
+#[test]
+fn cpu_b195_card_constant_claim_rejects_recycled_slot_and_wrong_phase() {
+    let mut claims = CardSlotClaims::default();
+    let original = std::sync::Arc::new(());
+    let replacement = std::sync::Arc::new(());
+    claims.set(3, &original, false);
+    assert!(claims.current(3, &original, false));
+    assert!(!claims.current(3, &replacement, false));
+    assert!(!claims.current(3, &original, true));
+    claims.set(3, &original, true);
+    assert!(claims.current(3, &original, true));
+    assert!(!claims.current(3, &original, false));
+    claims.remove(3);
+    claims.set(3, &replacement, false);
+    assert!(!claims.current(3, &original, true));
+    assert!(claims.current(3, &replacement, false));
+    assert!(!claims.current(4, &replacement, false));
+}
+
 pub(crate) struct HostHeap {
     /// Identity of this host heap instance, checked by [`release`] so a stale
     /// list resetting after a title heap was replaced at the same address does
@@ -1079,6 +1130,7 @@ pub(crate) struct HostHeap {
     /// VICTORY_SLOT_HOLDS is disabled. The slot and raw twin are retired
     /// together before the dynamic range can be reused.
     native_constant_slots: Mutex<std::collections::BTreeSet<u32>>,
+    card_constant_slots: std::sync::OnceLock<Mutex<CardSlotClaims<CardConstantSlot>>>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -3404,6 +3456,7 @@ impl HostHeap {
             blocked_static: Default::default(),
             upload_ranges: Default::default(),
             native_constant_slots: Default::default(),
+            card_constant_slots: Default::default(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -5031,6 +5084,12 @@ impl HostHeap {
         let mut native_released = Vec::new();
         let mut texture_released = Vec::new();
         if let Some(slots) = guard.1.get_mut(at as usize..end) {
+            if let Some(claims) = self.card_constant_slots.get() {
+                let mut claims = claims.lock().unwrap_or_else(|e| e.into_inner());
+                for (offset, taken) in slots.iter().enumerate() {
+                    if *taken { claims.remove(first + offset as u32); }
+                }
+            }
             // Dynamic table ownership ends here (completed or abandoned
             // recording). The slot's old ring range must not occupy upload
             // memory until the allocator eventually cycles back to it.
@@ -5513,6 +5572,7 @@ impl HostHeap {
     /// see.
     fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
         self.forget_buffer_binding(to);
+        self.forget_card_constant(to);
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
@@ -5566,6 +5626,7 @@ impl HostHeap {
 
     /// The raw twin of slot `index` is a null view again.
     fn clear_twin(&self, index: u32) {
+        self.forget_card_constant(index);
         if let Some(made) = self.twins.get(index as usize)
             && made.swap(false, std::sync::atomic::Ordering::Relaxed)
         {
@@ -5840,6 +5901,73 @@ impl HostHeap {
         self.constant_at_owned(index, buffer, gpu, size, upload, holds);
     }
 
+    /// The ordinary CPU fill remains authoritative unless a complete,
+    /// exclusive, aligned dynamic slot claim can be captured.
+    pub(crate) fn recorded_constant_at(&self, heap: usize, index: u32, buffer: &ID3D12Resource, gpu: u64,
+        size: u32, upload: Option<std::sync::Arc<crate::host::UploadReservation>>) -> Option<std::sync::Arc<CardConstantSlot>> {
+        if !crate::host::card_constant_slots() || !size.is_multiple_of(256) || size == 0 {
+            self.constant_at_with_upload(index, buffer, gpu, size, upload);
+            return None;
+        }
+        let slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.card_slot_allocated(&slots.1, index) || !Self::card_constant_extent(buffer, gpu, size) {
+            drop(slots);
+            self.constant_at_with_upload(index, buffer, gpu, size, upload);
+            return None;
+        }
+        if !self.constant_at_owned(index, buffer, gpu, size, upload.clone(), true) { return None; }
+        let slot = std::sync::Arc::new(CardConstantSlot {
+            heap, heap_id: self.id, index, size, original: buffer.clone(), gpu, upload,
+        });
+        self.card_constant_slots.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).set(index, &slot, false);
+        Some(slot)
+    }
+
+    fn card_constant_extent(buffer: &ID3D12Resource, gpu: u64, size: u32) -> bool {
+        // SAFETY: the exact native resource is held by the recording.
+        let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
+        native_constant_extent(base, width, gpu, size)
+    }
+
+    fn card_slot_allocated(&self, slots: &[bool], index: u32) -> bool {
+        !self.sampler && index.checked_sub(self.count).and_then(|at| slots.get(at as usize)) == Some(&true)
+            && self.writable_slot(index)
+    }
+
+    fn card_claim_current(&self, slots: &[bool], slot: &std::sync::Arc<CardConstantSlot>, patched: bool) -> bool {
+        self.id == slot.heap_id && self.card_slot_allocated(slots, slot.index)
+            && self.card_constant_slots.get().is_some_and(|claims|
+                claims.lock().unwrap_or_else(|e| e.into_inner()).current(slot.index, slot, patched))
+    }
+
+    pub(crate) fn preflight_card_constant(&self, slot: &std::sync::Arc<CardConstantSlot>, buffer: &ID3D12Resource, gpu: u64) -> bool {
+        let slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        self.card_claim_current(&slots.1, slot, false) && Self::card_constant_extent(buffer, gpu, slot.size)
+    }
+
+    /// Apply only the same live recording claim; the allocation lock
+    /// prevents concurrent retirement/reuse. The move-owned recording
+    /// excludes another legitimate writer to this dynamic slot.
+    pub(crate) fn rewrite_card_constant(&self, slot: &std::sync::Arc<CardConstantSlot>,
+        replacement: Option<(&ID3D12Resource, u64)>) -> bool {
+        let slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.card_claim_current(&slots.1, slot, replacement.is_none()) { return false; }
+        let (buffer, gpu, upload) = match replacement {
+            Some((buffer, gpu)) => (buffer, gpu, None),
+            None => (&slot.original, slot.gpu, slot.upload.clone()),
+        };
+        if !Self::card_constant_extent(buffer, gpu, slot.size)
+            || !self.constant_at_owned(slot.index, buffer, gpu, slot.size, upload, true) { return false; }
+        self.card_constant_slots.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).set(slot.index, slot, replacement.is_some());
+        true
+    }
+
+    fn forget_card_constant(&self, index: u32) {
+        if let Some(claims) = self.card_constant_slots.get() {
+            claims.lock().unwrap_or_else(|e| e.into_inner()).remove(index);
+        }
+    }
+
     /// Section-backed/dedicated copies are never allowed to outlive their
     /// slot's retained native resource. The legacy scratch opt-out is not
     /// permission to drop these owners.
@@ -5860,13 +5988,14 @@ impl HostHeap {
         let mut native = self.native_constant_slots.lock().unwrap_or_else(|e| e.into_inner());
         // Never rewrite an earlier recording's GPU snapshot.
         if !native.insert(index) { return false; }
-        self.constant_at_owned(index, buffer, gpu, size, None, true);
-        true
+        if self.constant_at_owned(index, buffer, gpu, size, None, true) { return true; }
+        native.remove(&index);
+        false
     }
 
-    fn constant_at_owned(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32, upload: Option<std::sync::Arc<crate::host::UploadReservation>>, holds: bool) {
-        if !self.writable_slot(index) { return; }
-        let Some(host) = host() else { return };
+    fn constant_at_owned(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32, upload: Option<std::sync::Arc<crate::host::UploadReservation>>, holds: bool) -> bool {
+        if !self.writable_slot(index) { return false; }
+        let Some(host) = host() else { return false };
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
             SizeInBytes: constant_bytes(size),
@@ -5903,6 +6032,7 @@ impl HostHeap {
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
         self.keep_with_upload(index, holds.then(|| buffer.clone()), upload);
+        true
     }
 
     /// Where a descriptor for slot `index` is made, then [`HostHeap::put`]:
@@ -5916,6 +6046,7 @@ impl HostHeap {
     /// `index`.
     fn put(&self, index: u32) {
         self.forget_buffer_binding(index);
+        self.forget_card_constant(index);
         self.copy_to(index, 0);
     }
 
@@ -5930,6 +6061,7 @@ impl HostHeap {
 
     /// The raw twin this thread made last goes to that of slot `index`.
     fn put_twin(&self, index: u32) {
+        self.forget_card_constant(index);
         if self.twin(index).is_some() {
             self.copy_to(self.raw + index, 1);
         }

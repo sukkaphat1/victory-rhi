@@ -6383,9 +6383,9 @@ impl State {
                             host.make_null(index);
                             continue;
                         };
-                        let slot = (std::ptr::from_ref(heap) as usize, index);
+                        let slot = host.recorded_constant_at(std::ptr::from_ref(heap) as usize,
+                            index, &buffer, gpu, size, upload);
                         list.defer_constants(to, address as *const u8, size as usize, slot);
-                        host.constant_at_with_upload(index, &buffer, gpu, size, upload);
                     }
                     Some(view) => {
                         let sparse_slot = sparse_table && group.sparse_read_slots.binary_search(&k).is_ok();
