@@ -2653,3 +2653,49 @@ metadata. No GPU or title executes. Raw CPU copy destinations, opaque
 callbacks, direct guest CPU writes, and post-issue original ring
 mutation are outside this proof. This is a narrower recording lifetime
 fix, not completion of original ring relocation or strict pressure.
+
+### B190: recorded raw ring Copy endpoints
+
+The deferred title-to-title Copy fallback has two raw addresses. Checking
+only the source, or checking after the legacy write, cannot protect a
+newly published destination from a retained old command. Under the
+existing shared ring candidate, record both endpoint receipts together
+under the mapping lease and ring reader. The same immutable Deferred
+range table covers subsequent Fill and Copy uses; a tracked Copy is not
+joined to its neighbor because that would change its recorded extent.
+These recordings select the existing isolated synchronous section route
+and do not promote raw Copy operations to late/card steps. Existing
+CPU/GPU command-position conflict checks still apply.
+They additionally compare the retained raw ring range against earlier GPU
+section reads/writes; a transiently absent virtual alias cannot erase the
+recorded physical dependency during preflight.
+
+Before an actual CPU Copy, verify both recorded endpoints and capture the
+current mapping epoch and publication stamp. Prepare the existing kernel
+writer (physical producer notice, alias/dirty tracking, guarded destination)
+outside either leaf. Reacquire the same mapping epoch and the publication
+reader, compare the stamp and both receipts again, then perform a complete
+kernel read into private scratch followed by the kernel write while both
+leases remain held. The scratch preserves the original source even for
+physically overlapping aliases at different virtual addresses. This
+candidate bounds each snapshot at 16 MiB; larger copies, inaccessible
+sources, or uncertain destinations refuse rather than guess an ABI or
+silently use sparse zero filling. No materialization, arbitrary callback,
+or retry takes place in the locked byte-transfer interval. A failed
+kernel destination write remains terminal (the kernel may have copied a
+prefix); a failed source read cannot change title bytes. The normal
+post-copy journal notifications and the final native issue receipt checks
+remain in place. Default-off operation retains its existing copy and
+joining behavior.
+
+CPU fixtures exercise a real five-view section and independent overlapping
+alias, both directions between ring and ordinary memory, a prepublication
+recording, same-physical republication of either endpoint, a reset during
+writer preparation, unreadable source and unmapped destination alias.
+The Deferred fixture also exercises actual checked CPU copy ordering,
+receipt retention/reset and the default-disabled route. No GPU/title work
+is executed. The ordinary endpoint receipt proves exclusion from the ring,
+not a general allocation generation for all private title memory. This
+does not resolve opaque CPU callbacks, arbitrary guest writes, unsupported
+intra-list GPU-to-CPU dependencies, post-issue ring mutation or original
+backing relocation/strict pressure. No admission gate is opened.

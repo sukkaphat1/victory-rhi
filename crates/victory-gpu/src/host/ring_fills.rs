@@ -34,10 +34,87 @@ impl Deferred {
         if len==0 || !crate::port::ring_fill_tracking() {return;}
         let source=crate::port::RingFillSource::record(at,len)
             .unwrap_or_else(||fail(format_args!("unproved raw ring fill source {at:#x}+{len:#x}")));
+        self.hold_ring_range(at,len,source);
+    }
+
+    /// Capture both raw title Copy endpoints atomically. The existing
+    /// receipt table also covers cached Fill sources at those addresses.
+    pub(super) fn hold_ring_copy(&mut self,dst:usize,src:usize,len:usize)->bool {
+        if len==0 || !crate::port::ring_fill_tracking() {return false;}
+        let (to,from)=crate::port::RingFillSource::record_copy(dst,src,len)
+            .unwrap_or_else(||fail(format_args!("unproved raw ring copy {src:#x}->{dst:#x}+{len:#x}")));
+        self.hold_ring_range(dst,len,to);
+        self.hold_ring_range(src,len,from);
+        true
+    }
+
+    fn hold_ring_range(&mut self,at:usize,len:usize,source:crate::port::RingFillSource) {
         if self.ring_fills.get(&(at,len)).is_some_and(|old|*old!=source) {
-            fail(format_args!("raw ring fill source changed within a recording {at:#x}+{len:#x}"));
+            fail(format_args!("raw ring CPU range changed within a recording {at:#x}+{len:#x}"));
         }
         self.ring_fills.insert((at,len),source);
     }
 
+    /// Run the tracked Copy itself, not a post-hoc identity comparison.
+    /// Return false only when neither endpoint was tracked. An incomplete
+    /// receipt must never select the unchecked legacy destination write.
+    pub(super) fn copy_ring_ranges(&self,dst:usize,src:usize,len:usize)->bool {
+        match (self.ring_fills.get(&(dst,len)),self.ring_fills.get(&(src,len))) {
+            (None,None) if len==0 || !crate::port::ring_fill_tracking()=>false,
+            (Some(&to),Some(&from))=>{
+                crate::port::RingFillSource::copy_title_checked(to,from)
+                    .unwrap_or_else(||fail(format_args!("raw ring copy lost its recorded endpoint {src:#x}->{dst:#x}+{len:#x}")));
+                true
+            }
+            _=>fail(format_args!("incomplete raw ring copy receipt {src:#x}->{dst:#x}+{len:#x}")),
+        }
+    }
+
+    pub(super) fn ring_range_conflicts(&self,at:usize,len:usize,spans:&[crate::inplace::SectionBytes])->bool {
+        self.ring_fills.get(&(at,len)).is_some_and(|range|range.conflicts(spans))
+    }
+
+}
+
+#[test]
+fn cpu_b190_deferred_copy_receipts_follow_recording_lifetime() {
+    const CHILD:&str="VICTORY_TEST_B190_DEFERRED_COPY_CHILD";
+    let Some(mode)=std::env::var_os(CHILD) else {
+        for mode in ["0","1"] {
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","host::ring_fills::cpu_b190_deferred_copy_receipts_follow_recording_lifetime","--nocapture"])
+                .env(CHILD,mode).env("VICTORY_PORT_CONSTANTS","1")
+                .env("VICTORY_PORT_SECTION_ORDER","1").env("VICTORY_RING_SHARED_BACKING",mode)
+                .output().unwrap();
+            assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+        }
+        return;
+    };
+    let mut deferred=Deferred::default();
+    let input=[0x78u8;16];
+    let mut middle=[0u8;16];
+    let mut output=[0u8;16];
+    let (src,mid,dst)=(input.as_ptr() as usize,middle.as_mut_ptr() as usize,output.as_mut_ptr() as usize);
+    let tracked=mode=="1";
+    assert_eq!(deferred.hold_ring_copy(mid,src,16),tracked);
+    deferred.copies.push(Step::Copy(mid,src,16));
+    assert_eq!(deferred.hold_ring_copy(dst,mid,16),tracked);
+    deferred.copies.push(Step::Copy(dst,mid,16));
+    assert_eq!(deferred.section_access(),tracked);
+    assert_eq!(deferred.original_ring_access(),tracked);
+    assert!(!deferred.synchronous_replayable());
+    {
+        let _mapping=crate::watch::title_memory_reading_now().unwrap();
+        assert!(deferred.section_mappings_current());
+    }
+    for step in &deferred.copies {
+        let &Step::Copy(to,from,len)=step else {unreachable!()};
+        assert_eq!(deferred.copy_ring_ranges(to,from,len),tracked);
+    }
+    assert_eq!(middle,if tracked {input} else {[0;16]});
+    assert_eq!(output,middle);
+    let old=std::mem::take(&mut deferred);
+    assert!(deferred.ring_fills.is_empty());
+    assert_eq!(old.ring_fills.len(),if tracked {3} else {0});
+    assert_eq!(old.section_access(),tracked);
 }

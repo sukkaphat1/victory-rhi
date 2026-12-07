@@ -2767,7 +2767,7 @@ struct Deferred {
     /// CPU pointers in deferred operations also name native allocations.
     /// Hold their exact owner through abandonment or fence-confirmed reset.
     native_owners: std::collections::HashMap<u64, std::sync::Arc<crate::resource::NativeTitleBuffer>>,
-    /// Raw CPU upload fills retain their recording-time ring receipt,
+    /// Raw CPU fills and copies retain their recording-time ring receipt,
     /// including the explicit absence of a ring publication.
     ring_fills: std::collections::HashMap<(usize,usize),crate::port::RingFillSource>,
     /// Ordinary shadow endpoints of a native GPU copy participate in the
@@ -2962,9 +2962,12 @@ impl Deferred {
             } else { false };
             let reads = |at, len| Span::new(at, len)
                 .is_some_and(|span| earlier.cpu_read_conflicts(span))
+                || self.ring_range_conflicts(at,len,&section_writes)
                 || crate::inplace::section_cpu_conflict(&section_writes, at, len);
             let writes = |at, len| Span::new(at, len)
                 .is_some_and(|span| earlier.cpu_write_conflicts(span))
+                || self.ring_range_conflicts(at,len,&section_writes)
+                || self.ring_range_conflicts(at,len,&section_reads)
                 || crate::inplace::section_cpu_conflict(&section_writes, at, len)
                 || crate::inplace::section_cpu_conflict(&section_reads, at, len);
             let conflict = match step {
@@ -9302,13 +9305,14 @@ impl HostList {
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize) {
         let mut deferred = self.deferred();
+        let tracked=deferred.hold_ring_copy(dst as usize,src as usize,len);
         deferred.hold_native_range(src as usize, len);
         deferred.hold_native_range(dst as usize, len);
         COPIES_JOINED[0].fetch_add(1, Ordering::Relaxed);
         // A copy that goes on where the one recorded just before it ended,
         // source and destination both: with `join_copies` the two are one
         // step.
-        if let Some(Step::Copy(d, s, n)) = deferred.copies.last_mut()
+        if !tracked && let Some(Step::Copy(d, s, n)) = deferred.copies.last_mut()
             && continues((*d, *s, *n), (dst as usize, src as usize, len))
         {
             COPIES_JOINED[1].fetch_add(1, Ordering::Relaxed);
@@ -10789,7 +10793,9 @@ impl HostList {
                         crate::heap_marks::prep_wrote();
                     }
                     crate::port::copied(dst, src, len);
-                    copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                    if !deferred.copy_ring_ranges(dst,src,len) {
+                        copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                    }
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
                     // What the card holds there may be another value although

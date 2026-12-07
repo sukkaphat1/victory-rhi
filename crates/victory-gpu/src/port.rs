@@ -251,13 +251,75 @@ impl RingFillSource {
     pub(crate) fn record(at:usize,len:usize)->Option<Self> {
         let _mapping=crate::watch::title_memory_reading_now()?;
         let _issue=ring_issue_guard()?;
+        Self::record_leased(at,len)
+    }
+
+    fn record_leased(at:usize,len:usize)->Option<Self> {
         Some(Self {at,len,receipt:ring_fill_receipt(at,len)?})
+    }
+
+    /// A title-to-title Copy records both endpoints in one publication
+    /// and mapping interval. Neither endpoint may be restamped later.
+    pub(crate) fn record_copy(dst:usize,src:usize,len:usize)->Option<(Self,Self)> {
+        let _mapping=crate::watch::title_memory_reading_now()?;
+        let _issue=ring_issue_guard()?;
+        Some((Self::record_leased(dst,len)?,Self::record_leased(src,len)?))
+    }
+
+    /// The destination is title memory, unlike the private upload in
+    /// copy_checked. An optimistic copy followed by validation would
+    /// already have overwritten the new publication. Prepare its write
+    /// watcher outside the leaf locks, then revalidate *before* touching
+    /// bytes and hold both leases through the actual kernel read/write.
+    pub(crate) fn copy_title_checked(dst:Self,src:Self)->Option<()> {
+        Self::copy_title_prepared(dst,src,crate::watch::kernel_writing)
+    }
+
+    fn copy_title_prepared<G>(dst:Self,src:Self,prepare:impl FnOnce(usize,usize)->G)->Option<()> {
+        // A full private snapshot handles even overlapping physical
+        // aliases. Bound the scratch for this experimental CPU route;
+        // do not guess direction for scattered/unknown ordinary views.
+        const MAX_SNAPSHOT:usize=16<<20;
+        if dst.len!=src.len || dst.len==0 || dst.len>MAX_SNAPSHOT {return None;}
+        let (epoch,stamp)={
+            let _mapping=crate::watch::title_memory_reading_now()?;
+            let _issue=ring_issue_guard()?;
+            if !dst.current() || !src.current() {return None;}
+            (crate::watch::changes(),ring_publication_stamp()?)
+        };
+        let mut bytes=Vec::new();
+        bytes.try_reserve_exact(src.len).ok()?;
+        bytes.resize(src.len,0u8);
+        // Includes the exact physical producer notification and prevents
+        // a refresh from re-protecting the destination during this copy.
+        // Materialization and descriptor callbacks must be outside both
+        // mapping/publication leaves. A mapping change refuses this path.
+        let writer=prepare(dst.at,dst.len);
+        let copied={
+            let mapping=crate::watch::title_memory_reading_at_epoch(epoch)?;
+            let _issue=ring_issue_guard()?;
+            if ring_publication_stamp()?!=stamp || !dst.current() || !src.current() {return None;}
+            // No soft-view lookup, user-mode fault, sparse zeros, or
+            // callbacks after these checks. A failed source read cannot
+            // modify any title bytes. A failed kernel destination write
+            // is terminal, never retried against a new mapping.
+            crate::host::read_private_landing(&mapping,src.at,&mut bytes)
+                && crate::host::write_private_landing(&mapping,dst.at,&bytes)
+        };
+        drop(writer);
+        copied.then_some(())
     }
 
     /// The caller already owns the title mapping lease (and, at native
     /// issue, the publication reader). Never restamp a retained fill.
     pub(crate) fn current(self)->bool {
         ring_fill_receipt(self.at,self.len)==Some(self.receipt)
+    }
+
+    /// Physical overlap of the retained recording, independent of a
+    /// transient disappearance of its virtual alias during preflight.
+    pub(crate) fn conflicts(self,spans:&[crate::inplace::SectionBytes])->bool {
+        self.receipt.is_some_and(|(_,bytes)|spans.iter().any(|&other|bytes.overlaps(other)))
     }
 
     /// Returns true for an exact ring read, false for a successfully
@@ -1151,7 +1213,7 @@ mod tests {
             assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
             return;
         }
-        real_ring_fixture(false,false);
+        real_ring_fixture(false,false,false);
     }
 
     #[test]
@@ -1166,7 +1228,7 @@ mod tests {
             assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
             return;
         }
-        real_ring_fixture(true,false);
+        real_ring_fixture(true,false,false);
     }
 
     #[test]
@@ -1181,10 +1243,25 @@ mod tests {
             assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
             return;
         }
-        real_ring_fixture(false,true);
+        real_ring_fixture(false,true,false);
     }
 
-    fn real_ring_fixture(occurrences:bool,raw_fills:bool) {
+    #[test]
+    fn cpu_b190_raw_ring_copy_checks_both_endpoints_before_writing() {
+        const CHILD:&str="VICTORY_TEST_B190_RING_COPY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","port::tests::cpu_b190_raw_ring_copy_checks_both_endpoints_before_writing","--nocapture"])
+                .env(CHILD,"1").env("VICTORY_PORT_CONSTANTS","1")
+                .env("VICTORY_PORT_SECTION_ORDER","1").env("VICTORY_RING_SHARED_BACKING","1")
+                .output().unwrap();
+            assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        real_ring_fixture(false,false,true);
+    }
+
+    fn real_ring_fixture(occurrences:bool,raw_fills:bool,raw_copies:bool) {
         use windows_sys::Win32::Foundation::{CloseHandle,INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         use crate::inplace::{title_memory_section,title_memory_section_gone,title_memory_view,
@@ -1236,10 +1313,69 @@ mod tests {
             ring_import_admitted(at,end,start,5*k,identity,0)
         };
         let startup=raw_fills.then(||RingFillSource::record(ring,16).unwrap());
+        let startup_copy=raw_copies.then(||RingFillSource::record_copy(ring+16,ring,16).unwrap());
         assert!(register_ring_section(section));
         assert!(admit(ring,ring+k,identity));
         // A same-section alias may reuse the real canonical allocation.
         assert!(admit(start+5*k,start+6*k,identity));
+        if let Some((startup_to,startup_from))=startup_copy {
+            let alias=unsafe {mem::MapViewOfFile(handle,mem::FILE_MAP_WRITE,0,(2*k) as u32,k)};
+            let at=alias.Value as usize;
+            assert_ne!(at,0);
+            title_memory_view(at,k,handle as usize,(2*k) as u64);
+            let original:[u8;32]=std::array::from_fn(|i|i as u8);
+            let set=||unsafe {std::ptr::copy_nonoverlapping(original.as_ptr(),ring as *mut u8,original.len())};
+            let contents=||unsafe {std::slice::from_raw_parts(ring as *const u8,32).to_vec()};
+            set();
+            assert_eq!(RingFillSource::copy_title_checked(startup_to,startup_from),None);
+            assert_eq!(contents(),original);
+            // Different VAs, overlapping physical bytes. The entire
+            // original source must be read before writing any destination.
+            let (to,from)=RingFillSource::record_copy(at+8,ring,16).unwrap();
+            assert_eq!(RingFillSource::copy_title_checked(to,from),Some(()));
+            let mut expected=original;
+            expected.copy_within(0..16,8);
+            assert_eq!(contents(),expected);
+            let mut ordinary=[0x9au8;16];
+            let (ring_to,ordinary_from)=RingFillSource::record_copy(at+16,ordinary.as_ptr() as usize,16).unwrap();
+            let (ordinary_to,ring_from)=RingFillSource::record_copy(ordinary.as_mut_ptr() as usize,ring,16).unwrap();
+            assert_eq!(RingFillSource::copy_title_checked(ring_to,ordinary_from),Some(()));
+            assert_eq!(&contents()[16..],&ordinary);
+            set();
+            assert_eq!(RingFillSource::copy_title_checked(ordinary_to,ring_from),Some(()));
+            assert_eq!(ordinary,original[..16]);
+            // The writer preparation happens outside the leaf locks. A
+            // transient reset there must not permit even the first byte.
+            assert_eq!(RingFillSource::copy_title_prepared(ring_to,ordinary_from,|dst,len|{
+                let writer=crate::watch::kernel_writing(dst,len);
+                retire_ring_section();
+                assert!(register_ring_section(section));
+                writer
+            }),None);
+            assert_eq!(contents(),original);
+            assert_eq!(RingFillSource::copy_title_checked(ring_to,ordinary_from),None);
+            ordinary.fill(0x65);
+            assert_eq!(RingFillSource::copy_title_checked(ordinary_to,ring_from),None);
+            assert_eq!(ordinary,[0x65;16]);
+            // A source with no readable pages cannot mutate the valid
+            // recorded destination. No sparse zero fallback is allowed.
+            let absent=unsafe {mem::VirtualAlloc(std::ptr::null(),k,mem::MEM_RESERVE,mem::PAGE_NOACCESS)};
+            assert!(!absent.is_null());
+            let (to,from)=RingFillSource::record_copy(ring+16,absent as usize,16).unwrap();
+            assert_eq!(RingFillSource::copy_title_checked(to,from),None);
+            assert_eq!(contents(),original);
+            assert_ne!(unsafe {mem::VirtualFree(absent,0,mem::MEM_RELEASE)},0);
+            let (to,from)=RingFillSource::record_copy(at+16,ring,16).unwrap();
+            let physical=to.receipt.unwrap().1;
+            assert!(to.conflicts(&[physical]));
+            assert!(!from.conflicts(&[physical]));
+            assert_ne!(unsafe {mem::UnmapViewOfFile(alias)},0);
+            assert_eq!(RingFillSource::copy_title_checked(to,from),None);
+            assert_eq!(contents(),original);
+            views_gone(at,k);
+            assert!(!crate::inplace::section_cpu_conflict(&[physical],at+16,16));
+            assert!(to.conflicts(&[physical]),"the retained dependency survives disappearance of its alias");
+        }
         if let Some(startup)=startup {
             // A real CPU alias, not just a matching numerical address.
             let alias=unsafe {mem::MapViewOfFile(handle,mem::FILE_MAP_WRITE,0,(2*k) as u32,k)};
