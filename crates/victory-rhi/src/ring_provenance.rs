@@ -884,7 +884,7 @@ unsafe fn lazy(site: &Shadow, l: usize) -> usize {
             return value;
         }
         if ROTATION_LAZY_CHECKED.load(Acquire) {
-            if let Some(value)=unsafe {ring_lazy::try_rotate_create(l,class,original)} {
+            if let Some(value)=unsafe {ring_lazy::try_rotate_create(l,class,original,&mut assisted)} {
                 return value;
             }
         }

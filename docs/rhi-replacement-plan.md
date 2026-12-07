@@ -2457,3 +2457,61 @@ target. Global spare-credit
 acquisition, arbitrary cache deficits and compute scheduler waits,
 unproved outer locks, and five-region ring relocation remain open.
 The strict all-busy gate remains false.
+
+### B186: actual scheduler deficit before checked rotation
+
+The immediate rotation preflight previously refused A <= B even when
+the current job's scheduler independently returned node credit shortly
+after the exhausted bump. This is separate from the embedded list-cache
+semaphore: a real cache entry or allocator slot is not node credit.
+
+For graphics and compute lazy entries, prove the complete existing
+rotation geometry, positive embedded-cache credit, packet reservation,
+and old-reference/mark ownership before considering a deficit. Using
+the checked ring lock's loader TLS slot, require the actual current
+recording context, initialized lock-owner identity, and a valid worker
+class. The context must be nondefault and still name the same aligned
+pressure word, distinct from the default X. The upper byte must describe
+the already-published scheduler phase with no parked class or other
+pressure flags. This is a narrow current-context binding check, not a
+complete scheduler-job registry or proof of arbitrary outer locks.
+
+Observe at most 128 yields or two milliseconds without retaining a
+pool lifetime lease, ring lock, ledger lock or allocator reservation.
+Only the same live word with a genuine A > B permits the existing
+rotation selection. Native redistribution/global-grant publication is
+authoritative; the observer never changes A, B, C, spare count, phase,
+or a class semaphore. Lost identity, invalid phase, timeout, or an
+unavailable slot refuses the optional path. The complete rotation
+preflight is repeated after observing credit. Recheck the same binding
+and ready credit at selection, before reserving a slot, and inside the
+actual host-owner callback immediately before the tagged-head CAS.
+After success the existing original-order B charge, mark and old
+reference release/ResetX continuation remains unchanged.
+
+If the real checked slot CAS path instead observes the pool's count
+sentinel, release the entire rotation transaction. Use the existing
+bounded exact pool-retirement/landing assistance at most once, sharing
+the current-bump and original-fallback assist budget. Retry the actual
+first-eligible selection only after an available head is observed;
+revalidate the same rotation plan and scheduler binding before any
+slot ownership transfer. The head observation alone is not a claim.
+Unknown topology, busy/unproved selected chain, lost credit, or another
+producer winning the slot still refuses. This also covers the compute
+class's independent landing path; no additional native wait is created.
+The scheduler observation and existing landing assist each have their
+own two-millisecond polling budget.
+
+CPU fixtures cover both class layouts, an independent real-word grant,
+default/foreign context, phase/parked rejection, timeout and withdrawal
+before the actual slot CAS, and the one-shot empty-pool retry. The checked source map describes a global
+spare debit and A/C increment but not the precise flush/grant order,
+manager synchronization, or recovery after partially committed
+two-word publication. No speculative spare debit or native scheduler
+wait registration is added. Native redistribution may not progress
+while an unknown outer lock is held; the optional observation does not
+guarantee progress and the original fallback retains its behavior.
+The original check/add protocol is not a universal atomic reservation
+against all native publishers. Full global-grant, parked-deficit,
+all-busy and five-region backing relocation contracts remain open.
+The strict pressure gate remains false.

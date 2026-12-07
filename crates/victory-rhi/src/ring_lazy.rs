@@ -264,6 +264,86 @@ fn rotation_credit_ready(word:u32)->bool {
     (word&0xff)>((word>>8)&0xff)
 }
 
+/// Only the already-published scheduler phase is admitted. A parked
+/// nibble, other pressure flags, or an unknown phase is a native
+/// scheduler operation we cannot replace with a bounded observation.
+fn scheduler_credit_state(word:u32)->Option<bool> {
+    (word&0xff00_0000==0x0200_0000).then(||rotation_credit_ready(word))
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct SchedulerBinding {
+    ctx:usize,
+    credit:usize,
+    worker:u8,
+}
+
+fn scheduler_binding(plan:Rotation,default_ctx:usize,default_credit:usize,
+    observed_ctx:usize,worker:u8,observed_credit:usize)->Option<SchedulerBinding> {
+    // A default-X resolver can temporarily swap TLS to another context;
+    // it does not prove the exclusive recording/job binding required here.
+    (default_ctx!=0 && plan.ctx!=0 && plan.credit!=0
+        && plan.ctx!=default_ctx && plan.credit!=default_credit
+        && plan.ctx==observed_ctx && plan.credit==observed_credit && worker<5)
+        .then_some(SchedulerBinding {ctx:plan.ctx,credit:plan.credit,worker})
+}
+
+fn sample_scheduler_credit(base:usize,plan:Rotation)->Option<(SchedulerBinding,u32)> {
+    use crate::tracker_close::read;
+    let (ctx,worker)=crate::ring_handout::current_scheduler_context(base)?;
+    if read::<u8>(plan.ctx+0xc)?!=1 {return None;}
+    let binding=scheduler_binding(plan,read(base+0x75defe8)?,base+0x75a4828,
+        ctx,worker,read(plan.ctx+0x12198)?)?;
+    read::<u32>(binding.credit)?;
+    let credit=unsafe { (&*(binding.credit as *const AtomicU32)).load(Acquire) };
+    Some((binding,credit))
+}
+
+/// This path never claims the parked nibble or spends global spare
+/// credit. The original scheduler may independently redistribute a
+/// real grant while the current recorder still owns its context.
+/// Only the exact same published word with actual A>B permits retry.
+fn observe_scheduler_grant(binding:SchedulerBinding,initial:u32,
+    mut sample:impl FnMut()->Option<(SchedulerBinding,u32)>,
+    mut pause:impl FnMut()->bool)->bool {
+    if scheduler_credit_state(initial)!=Some(false) {return false;}
+    loop {
+        let Some((now,credit))=sample() else {return false;};
+        if now!=binding {return false;}
+        match scheduler_credit_state(credit) {
+            Some(true)=>return true,
+            Some(false) if pause()=>{},
+            _=>return false,
+        }
+    }
+}
+
+fn recover_scheduler_deficit(base:usize,plan:Rotation,initial:u32)->Option<SchedulerBinding> {
+    if scheduler_credit_state(initial)!=Some(false) {return None;}
+    let (binding,observed)=sample_scheduler_credit(base,plan)?;
+    // The grant may have arrived between the failed native predicate
+    // and the first TLS-qualified sample.
+    if scheduler_credit_state(observed)==Some(true) {return Some(binding);}
+    if scheduler_credit_state(observed)!=Some(false) {return None;}
+    let deadline=std::time::Instant::now()+std::time::Duration::from_millis(2);
+    let mut polls=0;
+    observe_scheduler_grant(binding,initial,||sample_scheduler_credit(base,plan),|| {
+        polls+=1;
+        if polls>128 || std::time::Instant::now()>=deadline {return false;}
+        std::thread::yield_now();
+        true
+    }).then_some(binding)
+}
+
+fn scheduler_grant_matches(binding:SchedulerBinding,sample:Option<(SchedulerBinding,u32)>)->bool {
+    sample.is_some_and(|(now,credit)|
+        now==binding && scheduler_credit_state(credit)==Some(true))
+}
+
+fn scheduler_grant_still_ready(base:usize,plan:Rotation,binding:SchedulerBinding)->bool {
+    scheduler_grant_matches(binding,sample_scheduler_credit(base,plan))
+}
+
 fn rotation_bump_exhausted(backing:usize,node:Node,cursor:usize,room:u32)->bool {
     // For the exact 24-byte, align-8 request, the original relative
     // alignment charges 24 + the low three cursor-offset bits.
@@ -293,7 +373,7 @@ fn rotation_mark_tail(table:crate::ring_owner_release::Table,l:usize,ctx:usize,
     false
 }
 
-unsafe fn prepare_rotation(base:usize,l:usize,class:PoolClass)->Option<Rotation> {
+unsafe fn prepare_rotation_state(base:usize,l:usize,class:PoolClass)->Option<Rotation> {
     use crate::tracker_close::{read,writable};
     let i=class.index();
     let ctx=l.checked_sub(CTX_OFFSET[i])?;
@@ -306,8 +386,7 @@ unsafe fn prepare_rotation(base:usize,l:usize,class:PoolClass)->Option<Rotation>
         || !writable(ctx+0x121f8,8) {return None;}
     crate::ring_context_release::packet_reservation(l,class==PoolClass::Graphics)?;
     let credit=read::<usize>(ctx+0x12198)?;
-    if credit&3!=0 || !writable(credit,4)
-        || !rotation_credit_ready(unsafe { (&*(credit as *const AtomicU32)).load(Acquire) }) {return None;}
+    if credit==0 || credit&3!=0 || !writable(credit,4) {return None;}
     let table=crate::ring_owner_release::Table::live(base)?;
     let old=read::<usize>(l+0x88)?;
     let cursor=read::<usize>(l+0x90)?;
@@ -324,6 +403,12 @@ unsafe fn prepare_rotation(base:usize,l:usize,class:PoolClass)->Option<Rotation>
     let mark_tail=read::<usize>(ctx+0x121f8)?;
     if !rotation_mark_tail(table,l,ctx,mark_tail) {return None;}
     Some(Rotation {ctx,old,credit,mark_tail})
+}
+
+unsafe fn prepare_rotation(base:usize,l:usize,class:PoolClass)->Option<Rotation> {
+    let plan=unsafe {prepare_rotation_state(base,l,class)}?;
+    rotation_credit_ready(unsafe { (&*(plan.credit as *const AtomicU32)).load(Acquire) })
+        .then_some(plan)
 }
 
 /// New block has already been unlinked by the original lock's owner.
@@ -349,15 +434,52 @@ unsafe fn publish_rotation(l:usize,plan:Rotation,bump:PressureBump,release:impl 
     }
 }
 
+enum RotationAttempt<T> {
+    Rotated(T),
+    Empty,
+    Refused,
+}
+
+/// Retry only a real count-sentinel observation after dropping the
+/// entire first selection transaction. The same per-lazy assist budget
+/// is shared with current-bump and original fallback recovery.
+fn retry_rotation<T>(mut probe:impl FnMut()->RotationAttempt<T>,
+    mut recover:impl FnMut()->bool,assisted:&mut bool)->Option<T> {
+    loop {
+        match probe() {
+            RotationAttempt::Rotated(value)=>return Some(value),
+            RotationAttempt::Empty if !*assisted=>{
+                *assisted=true;
+                if !recover() {return None;}
+            }
+            RotationAttempt::Empty|RotationAttempt::Refused=>return None,
+        }
+    }
+}
+
 /// Rotate into the actual first eligible native block, with the exact
 /// old chain retired before the free-slot CAS. No node is unlinked on
-/// refusal. No scheduler wait or original block acquisition is replayed.
-pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original)->Option<usize> {
+/// refusal. A checked scheduler deficit may recover only by observing an
+/// actual independently returned credit, before taking any new lock.
+/// No scheduler wait or original block acquisition is replayed.
+pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original,
+    assisted:&mut bool)->Option<usize> {
     use crate::tracker_close::{read,writable};
     let base=BASE.load(Relaxed);
-    let plan=unsafe {prepare_rotation(base,l,class)}?;
-    let (at,(bump,pool,res,lease,producer))=crate::ring_handout::try_rotation(plan.ctx,|at|unsafe {
-        if prepare_rotation(base,l,class)!=Some(plan) || at==plan.old {return None;}
+    let plan=unsafe {prepare_rotation_state(base,l,class)}?;
+    let credit=unsafe { (&*(plan.credit as *const AtomicU32)).load(Acquire) };
+    let deficit=if rotation_credit_ready(credit) {None} else {
+        // This is the actual exhausted-bump path, after full context,
+        // cache, packet and owner-chain preflight. No pool lifetime,
+        // ring lock, ledger or slot has been claimed by this probe.
+        Some(recover_scheduler_deficit(base,plan,credit)?)
+    };
+    if unsafe {prepare_rotation(base,l,class)}!=Some(plan) {return None;}
+    let (at,(bump,pool,res,lease,producer))=retry_rotation(|| {
+      let mut empty=false;
+      let result=crate::ring_handout::try_rotation(plan.ctx,|at|unsafe {
+        if prepare_rotation(base,l,class)!=Some(plan) || at==plan.old
+            || deficit.is_some_and(|b|!scheduler_grant_still_ready(base,plan,b)) {return None;}
         let node=node_at(base,at)?;
         let token=read::<u64>(at+0x18)?;
         if token!=u64::MAX && !selected_fence_complete(base,token) {return None;}
@@ -393,9 +515,12 @@ pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original
         links.try_reserve(1).ok()?;
         // Exact credit check at the native selection position. The
         // original B charge occurs after the ring lock is released.
-        if !rotation_credit_ready((&*(plan.credit as *const AtomicU32)).load(Acquire)) {return None;}
-        let (res,producer)=match reserve_live_slot(pool,base+class.head()) {
+        if !rotation_credit_ready((&*(plan.credit as *const AtomicU32)).load(Acquire))
+            || deficit.is_some_and(|b|!scheduler_grant_still_ready(base,plan,b)) {return None;}
+        let (res,producer)=match reserve_live_slot_if(pool,base+class.head(),||
+            deficit.is_none_or(|b|scheduler_grant_still_ready(base,plan,b))) {
             Pop::Reserved(pair)=>pair,
+            Pop::Empty=>{empty=true; return None;},
             Pop::LostPublication=>fault("rotation lost committed allocator ownership"),
             _=>return None,
         };
@@ -403,7 +528,18 @@ pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original
         // node until unlink. Establish the new generation's empty ledger.
         *held.0.get_mut(&at).expect("preallocated rotation ledger")=Chain {node:next,links,complete:true};
         Some((PressureBump {node:next,previous:0,record,remaining},pool,res,lease,producer))
-    })?;
+      });
+      // No pool lifetime, owner or original ring lock survived an
+      // empty attempt. Independently retired prior slots remain real.
+      match result {
+          Some(value)=>RotationAttempt::Rotated(value),
+          None if empty=>RotationAttempt::Empty,
+          None=>RotationAttempt::Refused,
+      }
+    },|| {
+        crate::ring_handout::recover_for_original_lazy(class);
+        pool_head(class)==PoolHead::Available
+    },assisted)?;
     unsafe {
         if at!=bump.node.at || node_at(base,at)!=Some(bump.node) || get(at+0x40)!=plan.ctx {
             fault("rotation lost committed node identity");
@@ -666,10 +802,29 @@ unsafe fn pop_slot_with<T>(
 }
 
 fn reserve_live_slot(pool: PoolIdentity, head_at: usize) -> Pop<(Reservation, victory_gpu::list::AllocatorProducer)> {
+    reserve_live_slot_if(pool,head_at,||true)
+}
+
+fn guarded_owner_commit(admit:&mut impl FnMut()->bool,commit:&mut dyn FnMut()->bool,
+    refused:&mut bool)->bool {
+    *refused=!admit();
+    !*refused && commit()
+}
+
+/// Revalidate a scheduler grant inside the actual owner admission
+/// transaction, immediately before the tagged free-head CAS. A lost
+/// grant is ordinary refusal before ownership; no native B credit
+/// or scheduler word is changed by this check.
+fn reserve_live_slot_if(pool: PoolIdentity, head_at: usize, mut admit:impl FnMut()->bool)
+    -> Pop<(Reservation, victory_gpu::list::AllocatorProducer)> {
     unsafe {
         pop_slot_with(pool,head_at,|reservation,commit| {
-            match victory_gpu::list::reserve_allocator_pool(reservation.com,commit) {
+            let mut refused=false;
+            let result=victory_gpu::list::reserve_allocator_pool(reservation.com,||
+                guarded_owner_commit(&mut admit,commit,&mut refused));
+            match result {
                 victory_gpu::list::AllocatorPoolClaim::Reserved(producer) => Claim::Reserved((reservation,producer)),
+                victory_gpu::list::AllocatorPoolClaim::Contended if refused => Claim::Refused,
                 victory_gpu::list::AllocatorPoolClaim::Contended => Claim::Contended,
                 victory_gpu::list::AllocatorPoolClaim::Refused => Claim::Refused,
             }
@@ -986,6 +1141,151 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn b186_scheduler_deficit_observes_real_grant_for_both_classes() {
+        for class in PoolClass::ALL {
+            let ctx=0x20000+class.index()*0x80000;
+            let credit=AtomicU32::new(0x0202_0202);
+            let spare=AtomicU32::new(3);
+            let plan=Rotation {ctx,old:0x9000,credit:&credit as *const _ as usize,
+                mark_tail:0xa000};
+            let binding=scheduler_binding(plan,0x1000,0x2000,ctx,2,plan.credit).unwrap();
+            let sample=||Some((binding,credit.load(Acquire)));
+            let mut yields=0;
+            assert!(observe_scheduler_grant(binding,0x0202_0202,sample,|| {
+                yields+=1;
+                if yields==2 {
+                    // Fixture's independent native producer, not the
+                    // observation path, consumes spare and publishes A/C.
+                    assert_eq!(spare.fetch_sub(1,AcqRel),3);
+                    credit.fetch_add(0x10001,AcqRel);
+                }
+                yields<=2
+            }));
+            assert_eq!(yields,2);
+            assert_eq!(spare.load(Acquire),2);
+            assert_eq!(credit.load(Acquire),0x0203_0203);
+            assert!(scheduler_grant_matches(binding,sample()));
+            // The actual tagged slot claim must still succeed. The
+            // observation alone neither consumes B nor advances head.
+            let head=AtomicU64::new(0);
+            assert_eq!(tagged_pop_with(&head,1,|_|Some((1,class)),|class,commit| {
+                let mut refused=false;
+                if guarded_owner_commit(&mut ||scheduler_grant_matches(binding,sample()),
+                    commit,&mut refused) {Claim::Reserved(class)}
+                else if refused {Claim::Refused} else {Claim::Contended}
+            }),Pop::Reserved(class));
+            assert_eq!(head.load(Acquire),0x100000001);
+            assert_eq!(credit.load(Acquire),0x0203_0203);
+        }
+    }
+
+    #[test]
+    fn b186_scheduler_deficit_refuses_default_foreign_phase_and_timeout() {
+        let plan=Rotation {ctx:0x20000,old:0x9000,credit:0x30000,mark_tail:0xa000};
+        let binding=scheduler_binding(plan,0x1000,0x2000,plan.ctx,1,plan.credit).unwrap();
+        for (default_ctx,default_credit,ctx,worker,credit) in [
+            (plan.ctx,0x2000,plan.ctx,1,plan.credit),
+            (0x1000,plan.credit,plan.ctx,1,plan.credit),
+            (0x1000,0x2000,plan.ctx+8,1,plan.credit),
+            (0x1000,0x2000,plan.ctx,5,plan.credit),
+            (0x1000,0x2000,plan.ctx,1,plan.credit+4),
+            (0,0x2000,plan.ctx,1,plan.credit),
+        ] {
+            assert!(scheduler_binding(plan,default_ctx,default_credit,ctx,worker,credit).is_none());
+        }
+        for word in [0x0000_0202,0x0600_0202,0x0a00_0202,0x1200_0202,0x0300_0202] {
+            assert!(!observe_scheduler_grant(binding,word,||panic!("unknown initial phase"),
+                ||panic!("unexpected yield")));
+        }
+        assert!(!observe_scheduler_grant(binding,0x0200_0202,
+            ||Some((SchedulerBinding {worker:2,..binding},0x0200_0203)),
+            ||panic!("foreign binding must refuse")));
+        assert!(!observe_scheduler_grant(binding,0x0200_0202,
+            ||Some((binding,0x1200_0203)),||panic!("parked word must refuse")));
+        let credit=AtomicU32::new(0x0200_0302);
+        let mut polls=0;
+        assert!(!observe_scheduler_grant(binding,credit.load(Acquire),
+            ||Some((binding,credit.load(Acquire))),|| {polls+=1; polls<3}));
+        assert_eq!(polls,3);
+        assert_eq!(credit.load(Acquire),0x0200_0302);
+    }
+
+    #[test]
+    fn b186_scheduler_grant_withdrawn_at_owner_commit_leaves_head_unchanged() {
+        let binding=SchedulerBinding {ctx:0x20000,credit:0x30000,worker:3};
+        let credit=AtomicU32::new(0x0200_0203);
+        let head=AtomicU64::new(0);
+        let sample=||Some((binding,credit.load(Acquire)));
+        assert!(scheduler_grant_matches(binding,sample()));
+        let mut attempts=0;
+        let result=tagged_pop_with(&head,1,|_|Some((1,42)),|value,commit| {
+            attempts+=1;
+            // A competing native redistribution withdraws A before
+            // the checked owner invokes the real tagged-head CAS.
+            credit.store(0x0200_0202,Release);
+            let mut refused=false;
+            if guarded_owner_commit(&mut ||scheduler_grant_matches(binding,sample()),
+                commit,&mut refused) {Claim::Reserved(value)}
+            else if refused {Claim::Refused} else {Claim::Contended}
+        });
+        assert_eq!(result,Pop::Refused);
+        assert_eq!(attempts,1);
+        assert_eq!(head.load(Acquire),0);
+        assert_eq!(credit.load(Acquire),0x0200_0202);
+    }
+
+    #[test]
+    fn b186_rotation_retries_only_real_empty_pool_once_after_recovery() {
+        for class in PoolClass::ALL {
+            let head=AtomicU64::new(1);
+            let probes=std::cell::Cell::new(0);
+            let recoveries=std::cell::Cell::new(0);
+            let in_selection=std::cell::Cell::new(false);
+            let mut assisted=false;
+            let result=retry_rotation(|| {
+                assert!(!in_selection.replace(true));
+                probes.set(probes.get()+1);
+                let result=match tagged_pop_with(&head,1,|index| {
+                    assert_eq!(index,0);
+                    Some((1,class))
+                },|value,commit| {
+                    if commit() {Claim::Reserved(value)} else {Claim::Contended}
+                }) {
+                    Pop::Reserved(value)=>RotationAttempt::Rotated(value),
+                    Pop::Empty=>RotationAttempt::Empty,
+                    _=>RotationAttempt::Refused,
+                };
+                in_selection.set(false);
+                result
+            },|| {
+                assert!(!in_selection.get());
+                recoveries.set(recoveries.get()+1);
+                assert_eq!(head.load(Acquire),1);
+                // Independent native slot retirement publishes the
+                // free index; retry still needs the real tagged CAS.
+                head.store(0x100000000,Release);
+                true
+            },&mut assisted);
+            assert_eq!(result,Some(class));
+            assert_eq!(probes.get(),2);
+            assert_eq!(recoveries.get(),1);
+            assert!(assisted);
+            assert_eq!(head.load(Acquire),0x200000001);
+            assert_eq!(retry_rotation::<u32>(||RotationAttempt::Empty,
+                ||panic!("second assist must not run"),&mut assisted),None);
+        }
+        let mut assisted=false;
+        assert_eq!(retry_rotation::<u32>(||RotationAttempt::Refused,
+            ||panic!("unknown state is not empty"),&mut assisted),None);
+        assert!(!assisted);
+        let mut probes=0;
+        assert_eq!(retry_rotation::<u32>(|| {probes+=1;RotationAttempt::Empty},
+            ||false,&mut assisted),None);
+        assert_eq!(probes,1);
+        assert!(assisted);
     }
 
     #[test]

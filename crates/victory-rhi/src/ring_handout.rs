@@ -297,7 +297,7 @@ fn claim_idle_lock(word: &AtomicU64, owner: u32) -> bool {
         && word.compare_exchange(LOCK_IDLE, (u64::from(owner) << 32) | 1, AcqRel, Acquire).is_ok()
 }
 
-fn current_lock_owner() -> Option<u32> {
+fn current_tls_block() -> Option<usize> {
     let index = LOCK_TLS_INDEX.load(Relaxed);
     let array: usize;
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -306,8 +306,26 @@ fn current_lock_owner() -> Option<u32> {
     let array = 0usize;
     if index == usize::MAX || array == 0 { return None; }
     let block = super::tracker_close::read::<usize>(array.checked_add(index.checked_mul(8)?)?)?;
-    if block == 0 { return None; }
+    (block != 0).then_some(block)
+}
+
+fn current_lock_owner() -> Option<u32> {
+    let block = current_tls_block()?;
     super::tracker_close::read::<u32>(block.checked_add(TLS_LOCK_OWNER)?)
+}
+
+/// The checked loader TLS slot is shared by the native ring lock and
+/// recorder. Source map sections 12.2/12.4 identify the context and
+/// worker class fields. This is an identity observation, not a job
+/// registration, lock acquisition, or semaphore claim.
+pub(super) fn current_scheduler_context(base:usize)->Option<(usize,u8)> {
+    use super::tracker_close::read;
+    if !installed() || BASE.load(Relaxed)!=base {return None;}
+    let block=current_tls_block()?;
+    if read::<u32>(block.checked_add(TLS_LOCK_OWNER)?)?==u32::MAX {return None;}
+    let ctx=read::<usize>(block.checked_add(0x12a8)?)?;
+    let class=read::<u8>(block.checked_add(0x1294)?)?;
+    (ctx!=0 && class<5).then_some((ctx,class))
 }
 
 /// SAFETY: caller supplies the live, fingerprinted original lock and
