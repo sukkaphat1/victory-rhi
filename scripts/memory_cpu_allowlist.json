@@ -16,6 +16,8 @@
                       "host::awake::cpu_b188_awake_accepted_tail_retires_only_on_healthy_completion",
                       "host::upcheck::cpu_b188_upcheck_failed_signal_retains_exact_owners_until_drain_without_readback",
                       "host::upcheck::cpu_b188_upcheck_requires_accepted_original_and_healthy_monotonic_completion",
+                      "replay::upload::cpu_b191_replay_upload_requires_accepted_slot_and_exact_failed_tail_drain",
+                      "replay::upload::cpu_b191_replay_upload_quarantine_retains_whole_batch_until_proof",
                       "host::cpu_b170_card_copyback_epoch_requires_stable_declarations_and_issue",
                       "host::cpu_b174_card_epoch_admits_multiple_lists_only_as_one_stable_native_group",
                       "host::cpu_b176_late_writeback_receipt_requires_isolated_preparation_and_landing",

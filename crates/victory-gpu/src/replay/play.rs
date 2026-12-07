@@ -1399,13 +1399,21 @@ impl Player {
         Ok(())
     }
 
+    fn keep_upload_destination(&self, object: &Object, keep: &mut super::upload::Keep) -> Result<()> {
+        if let Place::Placed { heap, .. } = &self.frame.resources[object.index].place {
+            keep.heap(self._heaps.get(heap).context("replay upload destination lost its placed heap")?);
+        }
+        keep.resource(&object.res);
+        Ok(())
+    }
+
     /// Reads parts of files into upload memory and has `copy` record what
     /// is done with each.
     fn upload<T: Sync>(
         &mut self,
         parts: &[(T, u64, u64)],
         file: &File,
-        mut copy: impl FnMut(&Player, &ID3D12GraphicsCommandList, &[(&T, u64, u64)], &ID3D12Resource),
+        mut copy: impl FnMut(&Player, &ID3D12GraphicsCommandList, &[(&T, u64, u64)], &ID3D12Resource, &mut super::upload::Keep) -> Result<()>,
     ) -> Result<()> {
         // Batches of parts with their place in the buffer.
         let mut batches: Vec<Vec<(usize, u64)>> = vec![Vec::new()];
@@ -1427,20 +1435,11 @@ impl Player {
         if parts.is_empty() {
             return Ok(());
         }
-        let mut stagings: Vec<(ID3D12Resource, usize, u64)> = Vec::new();
-        for _ in 0..batches.len().min(2) {
-            let (b, data) = gpu::buffer(
-                &self.device,
-                D3D12_HEAP_TYPE_UPLOAD,
-                most,
-                D3D12_RESOURCE_FLAG_NONE,
-            )?;
-            stagings.push((b, data as usize, 0));
-        }
+        let count = batches.len().min(2);
+        let mut upload = super::upload::Upload::new(&self.device, &self.worker.queue, count, most)?;
         for (n, batch) in batches.iter().enumerate() {
-            let k = n % stagings.len();
-            self.worker.wait(stagings[k].2)?;
-            let map = stagings[k].1;
+            let k = n % count;
+            let map = upload.prepare(k)?;
             let next = AtomicUsize::new(0);
             let failed: std::sync::Mutex<Option<std::io::Error>> = std::sync::Mutex::default();
             std::thread::scope(|scope| {
@@ -1474,18 +1473,12 @@ impl Player {
                 .iter()
                 .map(|&(i, at)| (&parts[i].0, parts[i].1, at))
                 .collect();
-            let buffer = stagings[k].0.clone();
-            // The worker is another part of the player than `copy` uses.
-            let other = Worker::new(&self.device, &self.worker.queue)?;
-            let mut worker = std::mem::replace(&mut self.worker, other);
-            let sent = worker.send(|l| copy(self, l, &list, &buffer));
-            self.worker = worker;
-            stagings[k].2 = sent?;
+            upload.send(k, |l, staging, keep| copy(self, l, &list, staging, keep))?;
             if stepped {
-                self.worker.idle().with_context(|| format!("upload batch {n}"))?;
+                upload.finish().with_context(|| format!("upload batch {n}"))?;
             }
         }
-        self.worker.idle()?;
+        upload.finish()?;
         Ok(())
     }
 
@@ -1551,12 +1544,13 @@ impl Player {
             })?;
         }
         let file = File::open(self.folder.join("contents.bin"))?;
-        self.upload(&textures, &file, |player, list, parts, staging| {
+        self.upload(&textures, &file, |player, list, parts, staging, keep| {
             for (c, len, at) in parts {
                 let Some(o) = player.objects.get(&c.res) else {
                     continue;
                 };
                 let r = &player.frame.resources[o.index];
+                player.keep_upload_destination(o, keep)?;
                 if std::env::var_os("VICTORY_REPLAY_STEPS").is_some() {
                     tracing::info!("contents of {} ({}): first {} count {} bytes {}", r.id, r.name, c.first, c.count, len);
                 }
@@ -1586,6 +1580,7 @@ impl Player {
                     }
                 }
             }
+            Ok(())
         })?;
         // To the states of the frame's start.
         let mut back = Vec::new();
@@ -1649,13 +1644,15 @@ impl Player {
             .into_iter()
             .map(|d| (d.clone(), d.len, d.file))
             .collect();
-        self.upload(&first, &file, |player, list, parts, staging| {
+        self.upload(&first, &file, |player, list, parts, staging, keep| {
             for (d, len, at) in parts {
                 if let Some(o) = player.objects.get(&d.res) {
+                    player.keep_upload_destination(o, keep)?;
                     // SAFETY: an open list; live buffers.
                     unsafe { list.CopyBufferRegion(&o.res, d.at, staging, *at, *len) };
                 }
             }
+            Ok(())
         })?;
         // The later ones wait in a buffer of their own.
         let mut later: Vec<((u64, Delta), u64, u64)> = Vec::new();
@@ -1676,11 +1673,13 @@ impl Player {
                 D3D12_RESOURCE_FLAG_NONE,
             )?;
             self.deltas = Some(buffer.clone());
-            self.upload(&later, &file, |_, list, parts, staging| {
+            self.upload(&later, &file, |_, list, parts, staging, keep| {
+                keep.resource(&buffer);
                 for ((to, _), len, at) in parts {
                     // SAFETY: an open list; live buffers.
                     unsafe { list.CopyBufferRegion(&buffer, *to, staging, *at, *len) };
                 }
+                Ok(())
             })?;
         }
         Ok(())

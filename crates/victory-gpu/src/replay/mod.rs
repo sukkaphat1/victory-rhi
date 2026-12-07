@@ -14,4 +14,5 @@ mod pso;
 pub mod record;
 mod snap;
 mod states;
+mod upload;
 mod wire;
