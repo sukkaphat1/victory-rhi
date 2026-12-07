@@ -427,7 +427,10 @@ impl<B: Clone> Pool<B> {
     #[cfg(test)]
     fn take_fresh_with(&mut self, len: u64, align: u64, now: u64, limit: usize, make: impl FnMut() -> Growth<B>) -> Option<(Piece, B, bool)> {
         if !fresh_args_valid(len, align) { return None; }
-        self.reclaim(now, 0, true);
+        self.mature_returns(now, crate::host::submissions().1);
+        let found = self.cut_fresh(len, align);
+        self.trim_empty(0, true);
+        if found.is_some() { return found; }
         self.take_fresh_reclaimed(len, align, now, limit, make)
     }
 
@@ -441,13 +444,22 @@ impl<B: Clone> Pool<B> {
     }
 
     fn cut_fresh(&mut self, len: u64, align: u64) -> Option<(Piece, B, bool)> {
-        let (i, start) = self.blocks.iter_mut().enumerate().find_map(|(i, b)| {
-            let b = b.as_mut()?;
-            Some((i, b.free.take_from(len, align, b.used_to)?))
-        })?;
+        // Use an already live/resting backing before keeping a wholly
+        // idle one alive. In either case the floor excludes every byte
+        // previously offered to CreatePlacedResource.
+        let (i, start) = self.cut_fresh_pass(len, align, true)
+            .or_else(|| self.cut_fresh_pass(len, align, false))?;
         let b = self.blocks[i].as_mut()?;
         b.used_to = start + len;
         Some((Piece { block: i, start, len }, b.memory.clone(), false))
+    }
+
+    fn cut_fresh_pass(&mut self, len: u64, align: u64, live_only: bool) -> Option<(usize, u64)> {
+        self.blocks.iter_mut().enumerate().find_map(|(i, b)| {
+            let b = b.as_mut()?;
+            if live_only && b.free.whole(BLOCK) { return None; }
+            Some((i, b.free.take_from(len, align, b.used_to)?))
+        })
     }
 
     fn add_fresh(&mut self, memory: B, len: u64, align: u64) -> (Piece, B, bool) {
@@ -835,8 +847,25 @@ fn may_take_fresh_from<B: Clone>(pool: &Mutex<Pool<B>>, width: u64, limit: usize
 fn take_fresh_from<B: Clone>(pool: &Mutex<Pool<B>>, len: u64, align: u64, limit: usize,
     clock: impl Fn() -> (u64, u64), nonlocal: bool, make: impl FnOnce() -> Growth<B>) -> Option<(Piece, B, bool)> {
     if !fresh_args_valid(len, align) { return None; }
-    let mut p = reclaim_for_allocation(pool, &clock, Some(0), nonlocal, |_, _| false);
-    if let Some(found) = p.cut_fresh(len, align) { return Some(found); }
+    let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
+    let (tick, finished) = clock();
+    p.mature_returns(tick, finished);
+    // Reserve a never-issued tail before the zero-spare sweep. An idle
+    // heap may have an untouched tail that requires no alias barrier;
+    // destroying it before this handout needlessly commits a new heap.
+    // The reserved piece prevents detachment of its exact backing.
+    let found = p.cut_fresh(len, align);
+    let retired = p.detach_excess(0, true);
+    if retired.len != 0 {
+        drop(p);
+        retired.release(nonlocal);
+        if found.is_some() { return found; }
+        // Other callers may have supplied a tail while Release ran.
+        p = pool.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = p.cut_fresh(len, align) { return Some(found); }
+    } else if found.is_some() {
+        return found;
+    }
     if p.charged_blocks() >= limit || clock().0 < p.retry_growth_at { return None; }
 
     // Adapt the unlock-before-native-growth policy from
@@ -1324,6 +1353,96 @@ fn cpu_b200_native_cap_counts_detached_owners_until_release() {
         assert_eq!(owner.0, 3);
         assert_eq!(pool.lock().unwrap().charged_blocks(), NATIVE_BUFFER_BLOCKS);
     }
+}
+
+#[test]
+fn cpu_b206_native_untouched_tail_survives_allocation_sweep() {
+    use std::sync::Arc;
+    static UNLINKED: AtomicUsize = AtomicUsize::new(0);
+    struct Owner(u8, Option<Box<dyn Fn()>>);
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            if let Some(release) = &self.1 { release(); }
+        }
+    }
+    let pool = Arc::new(Mutex::new(Pool::<Arc<Owner>>::new_native(&UNLINKED)));
+    let releases = Arc::new(AtomicUsize::new(0));
+    let weak = Arc::downgrade(&pool);
+    let count = releases.clone();
+    let len = BLOCK / 4;
+    let failed = {
+        let mut p = pool.lock().unwrap();
+        p.add(Arc::new(Owner(1, None)), 0);
+        let (failed, _, _) = p.cut_fresh(len, 512).unwrap();
+        // B205's failed placement has returned after native teardown.
+        // Its historical range remains ineligible even after aging.
+        p.give_after(failed, 0, 7);
+        let i = p.add(Arc::new(Owner(2, Some(Box::new(move || {
+            let pool = weak.upgrade().unwrap();
+            let p = pool.try_lock().expect("surplus retirement runs unlocked");
+            assert_eq!((p.blocks(), p.charged_blocks()), (1, 2));
+            let b = p.blocks[0].as_ref().expect("selected backing survives");
+            assert_eq!(b.used_to, 2 * len);
+            assert!(!b.free.whole(BLOCK));
+            count.fetch_add(1, Ordering::Relaxed);
+        })))), 0);
+        let b = p.blocks[i].as_mut().unwrap();
+        assert_eq!(b.free.take(BLOCK, 512), Some(0));
+        b.used_to = BLOCK;
+        p.give_after(Piece { block: i, start: 0, len: BLOCK }, 0, 7);
+        p.retry_growth_at = u64::MAX;
+        failed
+    };
+    // Preflight allows the exact untouched tail. The previous actual
+    // allocation sweep detached both aged heaps and then refused growth
+    // during backoff, forcing the exact committed fallback.
+    assert!(may_take_fresh_from(&pool, len, 2, || (REST, 7), true));
+    let (next, owner, again) = take_fresh_from(&pool, len, 512, 2, || (REST, 7), true,
+        || panic!("untouched tail must not require a new heap")).unwrap();
+    assert_eq!((next.block, next.start, owner.0, again), (failed.block, len, 1, false));
+    assert_eq!(releases.load(Ordering::Relaxed), 1);
+    assert_eq!(UNLINKED.load(Ordering::Acquire), 0);
+    {
+        let mut p = pool.lock().unwrap();
+        let b = p.blocks[next.block].as_ref().unwrap();
+        assert_eq!(b.free.0.get(&0), Some(&len));
+        assert_eq!(p.retry_growth_at, u64::MAX);
+        let (tail, _, _) = p.cut_fresh(BLOCK / 2, 512).unwrap();
+        assert_eq!(tail.start, 2 * len);
+        assert!(p.cut_fresh(512, 512).is_none(), "old failed hole is not a fresh tail");
+        p.give_after(next, REST, 8);
+        p.give_after(tail, REST, 9);
+    }
+    assert_eq!(try_sweep_pool(&pool, 2 * REST, 8, Some(0), true), 0);
+    drop(owner);
+    assert_eq!(try_sweep_pool(&pool, 2 * REST, 9, Some(0), true), 1);
+    assert_eq!(pool.lock().unwrap().charged_blocks(), 0);
+    // A normal completed sweep still retains zero native idle spares.
+}
+
+#[test]
+fn cpu_b206_native_live_tail_precedes_idle_backing() {
+    let pool = Mutex::new(Pool::new(0));
+    let len = BLOCK / 4;
+    {
+        let mut p = pool.lock().unwrap();
+        let i = p.add(1u8, 0);
+        let b = p.blocks[i].as_mut().unwrap();
+        assert_eq!(b.free.take(len, 512), Some(0));
+        b.used_to = len;
+        p.give_after(Piece { block: i, start: 0, len }, 0, 7);
+        let i = p.add(2u8, 0);
+        let b = p.blocks[i].as_mut().unwrap();
+        assert_eq!(b.free.take(len, 512), Some(0));
+        b.used_to = len;
+        // Second block's prior owner remains live.
+    }
+    let (piece, owner, again) = take_fresh_from(&pool, len, 512, 2, || (REST, 7), false,
+        || panic!("live tail fits")).unwrap();
+    assert_eq!((piece.block, piece.start, owner, again), (1, len, 2, false));
+    let p = pool.lock().unwrap();
+    assert!(p.blocks[0].is_none());
+    assert_eq!(p.blocks(), 1);
 }
 
 #[test]
