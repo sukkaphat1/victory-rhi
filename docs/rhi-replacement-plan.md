@@ -2776,3 +2776,49 @@ staging/prelude refreshes, opaque Run callbacks, unsupported intra-list
 GPU-to-CPU dependencies, arbitrary guest writes and post-issue ring
 mutation remain outside this proof. Original backing relocation and
 strict pressure admission remain incomplete; no gate is opened.
+
+### B193: general texture staging and committed prelude ring sources
+
+Both ordinary texture refresh recording paths (`defer_texture` and
+`defer_prelude_upload`) now retain the exact source range receipt and
+the existing staging/native owners in the recording. The existing
+section admission, retained physical conflict checks and final issue
+lease apply to the actual `Step::Texture`, not just to movie planes.
+The tracked general staging path cannot enter the speculative front
+or wide texture refresh queues. Instead it reads the complete recorded
+range at its step through the kernel into the existing per-thread
+capture scratch, detiles into the existing staging allocation, and
+rechecks the mapping epoch, ring publication and source receipt before
+accepting the snapshot hash. There is no sparse-zero/raw-pointer
+fallback or hash/watch-based skip for this experimental route. The
+direct-list upload is recorded even when the legacy cache was clean;
+otherwise the newly checked content could arrive a list late. Multiple
+recordings of the same native texture in one list refuse in this mode,
+because one mutable staging allocation cannot preserve two different
+command-position snapshots. No duplicate staging payload is allocated.
+
+Strict committed prelude preparation likewise uses the retained receipt
+for its full capture, including the mirrorless direct detile path.
+It retains the pre-existing strict upload ownership and digest reuse
+contract. Since those captures run after the CPU steps, a later deferred
+Copy, Placed or opaque Run after a tracked late-capture texture refuses
+at section preflight rather than silently reordering that read. The
+ordinary prelude uses the staging content captured at the actual step.
+Reserved mapping callbacks cannot yet share the original ring issue
+lease: a tracked reserved prelude refuses before freezing its mapping.
+The sparse-to-ordinary required fallback is also refused under ring
+tracking because it appends a new recording intent after admission;
+capturing a fresh receipt there would not prove the old sparse consumer.
+These are explicit limitations, not new admission gates. Default-off
+texture refresh, sparse fallback and partial-read behavior are retained.
+
+CPU fixtures cover the actual Deferred Texture recording, staging
+retention/reset and late-source ordering refusal in both modes, plus
+real five-view backing and alias capture through the general texture
+scratch/footprint detiler, changed bytes, stale publication, inaccessible
+and unmapped sources. No native GPU texture is created in these fixtures.
+Ordinary tracked sources must be completely kernel readable; repeated
+mutable texture occurrences, reserved mappings, sparse recovery, worker
+capture, arbitrary title writes and post-issue ring mutation remain
+outside the demonstrated contract. Original backing relocation and
+strict ring pressure remain incomplete.

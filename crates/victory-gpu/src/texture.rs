@@ -632,6 +632,42 @@ fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
     READ.with(|read| read.borrow_mut().required(size, f))
 }
 
+/// Reuse the normal capture scratch. The source receipt is revalidated
+/// both before the complete kernel read and after the private transform.
+fn with_ring_texture_bytes<R>(size:usize,source:crate::port::RingFillSource,
+    finish:impl FnOnce(&[u8])->Option<R>)->Option<R> {
+    with_reserved_read(size,|read|source.with_host_scratch(read,finish)?)
+}
+
+#[cfg(test)]
+pub(crate) fn test_ring_texture_capture(layout:&victory_formats::texture::Layout,
+    source:crate::port::RingFillSource,dest:&mut [u8],pitch:u32)->Option<Digest> {
+    let mip=&layout.mips[0];
+    let footprint=D3D12_PLACED_SUBRESOURCE_FOOTPRINT {Offset:0,
+        Footprint:D3D12_SUBRESOURCE_FOOTPRINT {Width:mip.width,Height:mip.height,Depth:1,RowPitch:pitch,
+            ..Default::default()}};
+    with_ring_texture_bytes(layout.size as usize,source,|read|
+        detile_into_footprints(layout,0,1,&[footprint],&[mip.height],read,dest).then(||digest(read)))
+}
+
+/// Geometry-only CPU fixture. No native buffer or resource is created;
+/// the real Deferred recording path still owns the staging reference.
+#[cfg(test)]
+pub(crate) fn test_ring_staging(at:usize,len:usize,serial:u64,late:bool)->Arc<Staging> {
+    use victory_formats::texture::{Desc,Dimension,Layout,Swizzle};
+    use std::sync::atomic::{AtomicBool,AtomicU64};
+    let layout=Layout::new(&Desc {dimension:Dimension::Tex2d,width:16,height:4,depth:1,
+        mips:1,element_bytes:1,block:1,samples:1,swizzle:Swizzle::LINEAR}).unwrap();
+    Arc::new(Staging {buffer:None,base:0,_piece:None,
+        #[cfg(feature="diagnostics")]
+        size:0,
+        data:std::ptr::null_mut(),footprints:Vec::new(),rows:Vec::new(),row_bytes:Vec::new(),layout,
+        mips:1,first:0,level0:0,read:len,serial,holds:Arc::new(Mutex::new(None)),
+        once:AtomicBool::new(false),bytes:0,memory:at as *const u8,_heap_backing:None,
+        last:Mutex::default(),dirty:AtomicBool::new(false),uploaded:AtomicBool::new(false),
+        strict_snapshot:false,used:AtomicU64::new(0),expected:AtomicU64::new(0),on_demand:late,exact:AtomicBool::new(false)})
+}
+
 /// A texture writeback shares the existing CPU capture allocation when
 /// idle. Never retain a new large writeback-only high-water mark, and
 /// never overwrite a capture that is still in use. Local overflow
@@ -1744,6 +1780,9 @@ pub(crate) fn upload_from_copy_required(
     settled: Option<&crate::host::SettledPrivateSubmission<'_>>,
 ) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
+    // This intent is appended after submission admission. A fresh ring
+    // receipt here would restamp an already recorded sparse consumer.
+    if crate::port::ring_fill_tracking() { return false; }
     if first != 0 {
         return false;
     }
@@ -1967,7 +2006,7 @@ pub(crate) fn upload_from_copy(list: &HostList, resource: This, first: u32, copy
     // frame was recorded before that check). During a one-shot bake we
     // always record the copy so any change found at submission lands in
     // VRAM before the bake draw executes.
-    if !baking && staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed) {
+    if !crate::port::ring_fill_tracking() && !baking && staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexSkipped, 1);
         list.defer_texture(staging);
@@ -2587,9 +2626,13 @@ impl PreludeUpload {
     /// list's prelude records the copy into the host texture, with what the
     /// list's own upload noted when it was recorded (a host copy grown, the
     /// levels on demand given memory, what the host copy holds).
-    pub(crate) fn finish_refresh(&mut self, list: &HostList, snapshots: &mut SnapshotPlan) -> PreludeRefresh {
+    pub(crate) fn finish_refresh(&mut self, list: &HostList, snapshots: &mut SnapshotPlan,
+        receipt:Option<crate::port::RingFillSource>) -> PreludeRefresh {
         use std::sync::atomic::Ordering::Relaxed;
         if self.is_reserved() {
+            // Reserved mapping callbacks cannot run with the original
+            // ring issue leaf. Do not claim this unproved combination.
+            if receipt.is_some() {return PreludeRefresh::Refused;}
             // A sparse snapshot has its own mapping and exact native
             // completion proof. Never reuse a committed B56 digest alone.
             match self.freeze_reserved(list, snapshots.reserved_may_reuse(self.copy.serial),
@@ -2644,13 +2687,18 @@ impl PreludeUpload {
                         && ahead_snapshot_covers(resource, &self.copy, &self.staging, 0)
                 });
                 if !current() { return PreludeRefresh::Refused; }
-                let Some((decision, frozen)) = self.staging.freeze_strict_direct(list, prior) else {
+                let Some((decision, frozen)) = self.staging.freeze_strict_direct(list, prior,receipt) else {
                     return PreludeRefresh::Refused;
                 };
                 if !current() { return PreludeRefresh::Refused; }
                 self.strict_source = frozen;
                 decision
-            } else { self.staging.refresh_ahead_for_list(prior) };
+            } else {
+                let Some(decision)=self.staging.refresh_ahead_for_list(prior,receipt) else {
+                    return PreludeRefresh::Refused;
+                };
+                decision
+            };
             if !self.fallback_replay_current() { return PreludeRefresh::Refused; }
             match decision {
                 SnapshotDecision::Reuse(_) => {
@@ -3552,6 +3600,27 @@ impl Staging {
         (self.memory as usize, self.read)
     }
 
+    pub(crate) fn staging_serial(&self)->u64 {self.serial}
+    pub(crate) fn late_source_capture(&self)->bool {self.strict_snapshot || self.on_demand}
+
+    /// The tracked texture occurrence is prepared exactly at its Step,
+    /// not by the cache-wide speculative refresh or write-watch skip.
+    /// Keep the existing staging payload and existing capture scratch.
+    pub(crate) fn refresh_ring(&self,source:crate::port::RingFillSource) {
+        if self.strict_snapshot || self.on_demand {return;}
+        let started=std::time::Instant::now();
+        let mut last=self.last.lock().unwrap_or_else(|e|e.into_inner());
+        let hash=with_ring_texture_bytes(self.read,source,|read|
+            self.detile_snapshot(read).then(||digest(read)))
+            .unwrap_or_else(||crate::host::fail(format_args!("tracked texture lost its recorded source or detile")));
+        last.hash=Some(hash);
+        last.asked=0;
+        last.partial=None;
+        self.exact.store(false,std::sync::atomic::Ordering::Relaxed);
+        crate::host::PREPARING[2].fetch_add(started.elapsed().as_micros() as u64,std::sync::atomic::Ordering::Relaxed);
+        crate::host::PREPARING[3].fetch_add(self.read as u64,std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// The host copy holds what the staging buffer was filled from
     /// ([`unchanged`]).
     fn note_held(&self) {
@@ -3607,11 +3676,11 @@ impl Staging {
     /// The ordinary queue owns the copy now. Read the full footprint under
     /// the mapping lock, zeroing absent pages as the ordinary sparse path
     /// does. Only a full, byte-equal snapshot may avoid a second GPU copy.
-    fn refresh_ahead_for_list(&self, prior: SnapshotProof) -> SnapshotDecision {
-        let _mapped = crate::watch::title_memory_reading();
+    fn refresh_ahead_for_list(&self, prior: SnapshotProof,receipt:Option<crate::port::RingFillSource>) -> Option<SnapshotDecision> {
+        let _mapped = receipt.is_none().then(crate::watch::title_memory_reading);
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         with_read(self.read, |read| {
-            let got = crate::host::read_there(self.memory, read);
+            let mut finish=|read:&[u8],got:usize| {
             let hash = digest(read);
             let current = (got == read.len()).then_some((self.first, hash));
             let decision = snapshot_decision(prior, current);
@@ -3628,6 +3697,13 @@ impl Staging {
             // A sparse fallback is fully initialized but is not evidence
             // of unchanged title content; leave it eligible for a retry.
             decision
+            };
+            if let Some(source)=receipt {
+                source.with_host_scratch(read,|read|finish(read,read.len()))
+            } else {
+                let got=crate::host::read_there(self.memory,read);
+                Some(finish(read,got))
+            }
         })
     }
 
@@ -3635,16 +3711,12 @@ impl Staging {
     /// straight into the immutable list-owned upload only if required.
     /// Partial reads keep the existing zero-fill policy but never prove
     /// digest reuse. No source mapping lock spans GPU allocation.
-    fn freeze_strict_direct(&self, list: &HostList, prior: SnapshotProof)
+    fn freeze_strict_direct(&self, list: &HostList, prior: SnapshotProof,receipt:Option<crate::port::RingFillSource>)
         -> Option<(SnapshotDecision, Option<(ID3D12Resource, u64)>)> {
         if !self.strict_snapshot || self.on_demand || self.buffer.is_some() { return None; }
         let bytes = usize::try_from(self.bytes).ok()?;
         with_reserved_read(self.read, |read| {
-            let got = {
-                let _mapped = crate::watch::title_memory_reading();
-                read.fill(0);
-                crate::host::read_there(self.memory, read)
-            };
+            let finish=|read:&[u8],got:usize| {
             let hash = digest(read);
             let current = (got == read.len()).then_some((self.first, hash));
             let decision = snapshot_decision(prior, current);
@@ -3660,6 +3732,17 @@ impl Staging {
             if !self.detile_into(read, dest) { return None; }
             MIRRORLESS[2].fetch_add(self.bytes, std::sync::atomic::Ordering::Relaxed);
             Some((decision, Some((buffer, base))))
+            };
+            if let Some(source)=receipt {
+                source.with_host_scratch(read,|read|finish(read,read.len()))?
+            } else {
+                let got={
+                    let _mapped=crate::watch::title_memory_reading();
+                    read.fill(0);
+                    crate::host::read_there(self.memory,read)
+                };
+                finish(read,got)
+            }
         })
     }
 

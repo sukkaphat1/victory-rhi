@@ -1265,7 +1265,7 @@ mod tests {
             assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
             return;
         }
-        real_ring_fixture(false,false,false,false,false);
+        real_ring_fixture(false,false,false,false,false,false);
     }
 
     #[test]
@@ -1280,7 +1280,7 @@ mod tests {
             assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
             return;
         }
-        real_ring_fixture(true,false,false,false,false);
+        real_ring_fixture(true,false,false,false,false,false);
     }
 
     #[test]
@@ -1295,7 +1295,7 @@ mod tests {
             assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
             return;
         }
-        real_ring_fixture(false,true,false,false,false);
+        real_ring_fixture(false,true,false,false,false,false);
     }
 
     #[test]
@@ -1310,7 +1310,7 @@ mod tests {
             assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
             return;
         }
-        real_ring_fixture(false,false,true,false,false);
+        real_ring_fixture(false,false,true,false,false,false);
     }
 
     #[test]
@@ -1325,7 +1325,7 @@ mod tests {
             assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
             return;
         }
-        real_ring_fixture(false,false,false,true,false);
+        real_ring_fixture(false,false,false,true,false,false);
     }
 
     #[test]
@@ -1340,10 +1340,25 @@ mod tests {
             assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
             return;
         }
-        real_ring_fixture(false,false,false,false,true);
+        real_ring_fixture(false,false,false,false,true,false);
     }
 
-    fn real_ring_fixture(occurrences:bool,raw_fills:bool,raw_copies:bool,raw_hosts:bool,placed_plane:bool) {
+    #[test]
+    fn cpu_b193_general_texture_capture_uses_recorded_ring_alias() {
+        const CHILD:&str="VICTORY_TEST_B193_RING_TEXTURE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","port::tests::cpu_b193_general_texture_capture_uses_recorded_ring_alias","--nocapture"])
+                .env(CHILD,"1").env("VICTORY_PORT_CONSTANTS","1")
+                .env("VICTORY_PORT_SECTION_ORDER","1").env("VICTORY_RING_SHARED_BACKING","1")
+                .output().unwrap();
+            assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        real_ring_fixture(false,false,false,false,false,true);
+    }
+
+    fn real_ring_fixture(occurrences:bool,raw_fills:bool,raw_copies:bool,raw_hosts:bool,placed_plane:bool,texture:bool) {
         use windows_sys::Win32::Foundation::{CloseHandle,INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         use crate::inplace::{title_memory_section,title_memory_section_gone,title_memory_view,
@@ -1401,6 +1416,43 @@ mod tests {
         assert!(admit(ring,ring+k,identity));
         // A same-section alias may reuse the real canonical allocation.
         assert!(admit(start+5*k,start+6*k,identity));
+        if texture {
+            use victory_formats::texture::{Desc,Dimension,Layout,Swizzle};
+            let layout=Layout::new(&Desc {dimension:Dimension::Tex2d,width:16,height:4,depth:1,
+                mips:1,element_bytes:4,block:1,samples:1,swizzle:Swizzle::SW_4KB_S}).unwrap();
+            let len=layout.size as usize;
+            assert!(len<=k);
+            let alias=unsafe {mem::MapViewOfFile(handle,mem::FILE_MAP_WRITE,0,(2*k) as u32,k)};
+            let at=alias.Value as usize;
+            assert_ne!(at,0);
+            title_memory_view(at,k,handle as usize,(2*k) as u64);
+            let source=RingFillSource::record(at,len).unwrap();
+            let mut tiled=vec![0u8;len];
+            let linear:Vec<u8>=(0..256).map(|i|i as u8).collect();
+            layout.tile(&mut tiled,0,0,&linear,64,256).unwrap();
+            unsafe {std::ptr::copy_nonoverlapping(tiled.as_ptr(),ring as *mut u8,len)};
+            let mut out=vec![0u8;1024];
+            let hash=crate::texture::test_ring_texture_capture(&layout,source,&mut out,256).unwrap();
+            for row in 0..4 {assert_eq!(&out[row*256..row*256+64],&linear[row*64..row*64+64]);}
+            unsafe {(ring as *mut u8).write_bytes(0,len)};
+            let changed=crate::texture::test_ring_texture_capture(&layout,source,&mut out,256).unwrap();
+            assert_ne!(hash,changed);
+            for row in 0..4 {assert!(out[row*256..row*256+64].iter().all(|&b|b==0));}
+            retire_ring_section();
+            assert!(register_ring_section(section));
+            out.fill(0x7e);
+            assert!(crate::texture::test_ring_texture_capture(&layout,source,&mut out,256).is_none());
+            assert!(out.iter().all(|&b|b==0x7e));
+            let fresh=RingFillSource::record(at,len).unwrap();
+            let mut old=0;
+            assert_ne!(unsafe {mem::VirtualProtect(at as *const _,k,mem::PAGE_NOACCESS,&mut old)},0);
+            assert!(crate::texture::test_ring_texture_capture(&layout,fresh,&mut out,256).is_none());
+            assert!(out.iter().all(|&b|b==0x7e));
+            assert_ne!(unsafe {mem::VirtualProtect(at as *const _,k,old,&mut old)},0);
+            assert_ne!(unsafe {mem::UnmapViewOfFile(alias)},0);
+            assert!(crate::texture::test_ring_texture_capture(&layout,fresh,&mut out,256).is_none());
+            views_gone(at,k);
+        }
         if placed_plane {
             use victory_formats::texture::{Desc,Dimension,Layout,Swizzle};
             let alias=unsafe {mem::MapViewOfFile(handle,mem::FILE_MAP_WRITE,0,(2*k) as u32,k)};

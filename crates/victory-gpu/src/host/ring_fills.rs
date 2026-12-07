@@ -20,7 +20,7 @@ impl Deferred {
     /// section read/write under the title mapping read guard. Merely
     /// retaining the resource cannot validate a remapped raw address.
     pub(super) fn section_mappings_current(&self) -> bool {
-        self.ring_fills.values().all(|source|source.current()) && self.copies.iter().all(|step| match step {
+        self.ring_fills.values().all(|source|source.current()) && self.tracked_texture_order_current() && self.copies.iter().all(|step| match step {
             Step::Refresh(shadow, at, len) | Step::GpuWrite(shadow, at, len)
                 if shadow.ordered_section() && *len != 0 =>
                     shadow.section_bytes(*at, *len).is_some_and(|expected|
@@ -28,6 +28,23 @@ impl Deferred {
                             shadow.ring_occurrence())),
             _ => true,
         })
+    }
+
+    /// Strict prelude capture runs after all deferred CPU steps. A
+    /// later title mutation would reorder that read relative to its
+    /// recorded position. Without a private command-position snapshot,
+    /// conservatively refuse even an apparently unrelated destination.
+    fn tracked_texture_order_current(&self)->bool {
+        let mut later_write=false;
+        for step in self.copies.iter().rev() {
+            match step {
+                Step::Copy(..)|Step::Placed(_)|Step::Run(_)=>later_write=true,
+                Step::Texture(staging) if later_write && staging.late_source_capture()
+                    && self.ring_fills.contains_key(&staging.memory())=>return false,
+                _=>{},
+            }
+        }
+        true
     }
 
     pub(super) fn hold_ring_fill(&mut self, at:usize,len:usize) {
@@ -58,6 +75,30 @@ impl Deferred {
             }
             work(receipt);
         })));
+    }
+
+    pub(super) fn record_texture_read(&mut self,staging:std::sync::Arc<crate::texture::Staging>) {
+        let (at,len)=staging.memory();
+        if self.hold_ring_read(at,len).is_some() {
+            // A second mutable staging upload for the same native
+            // texture cannot preserve two command-position contents.
+            // Do not allocate a second payload or silently use the last.
+            if self.copies.iter().any(|step| matches!(step,Step::Texture(old)
+                if old.staging_serial()==staging.staging_serial())) {
+                fail(format_args!("multiple tracked texture occurrences require immutable sources"));
+            }
+        }
+        self.hold_native_range(at,len);
+        self.copies.push(Step::Texture(staging));
+    }
+
+    pub(super) fn texture_ring_source(&self,staging:&crate::texture::Staging)->Option<crate::port::RingFillSource> {
+        let range=staging.memory();
+        let receipt=self.ring_fills.get(&range).copied();
+        if range.1!=0 && receipt.is_none() && crate::port::ring_fill_tracking() {
+            fail(format_args!("missing recorded texture ring source"));
+        }
+        receipt
     }
 
     /// Capture both raw title Copy endpoints atomically. The existing
@@ -130,6 +171,49 @@ pub(super) fn run_host_read(from:usize,len:usize,receipt:Option<crate::port::Rin
         // before recording, and the mapping cannot move under the read.
         work(unsafe {std::slice::from_raw_parts(from as *const u8,len)});
     }
+}
+
+#[test]
+fn cpu_b193_deferred_texture_retains_recorded_source_and_staging() {
+    const CHILD:&str="VICTORY_TEST_B193_DEFERRED_TEXTURE_CHILD";
+    let Some(mode)=std::env::var_os(CHILD) else {
+        for mode in ["0","1"] {
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","host::ring_fills::cpu_b193_deferred_texture_retains_recorded_source_and_staging","--nocapture"])
+                .env(CHILD,mode).env("VICTORY_PORT_CONSTANTS","1")
+                .env("VICTORY_PORT_SECTION_ORDER","1").env("VICTORY_RING_SHARED_BACKING",mode)
+                .output().unwrap();
+            assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+        }
+        return;
+    };
+    let tracked=mode=="1";
+    let mut input=[1u8,2,3,4];
+    let staging=crate::texture::test_ring_staging(input.as_ptr() as usize,input.len(),17,false);
+    let weak=std::sync::Arc::downgrade(&staging);
+    let mut deferred=Deferred::default();
+    deferred.record_texture_read(staging);
+    let Step::Texture(recorded)=&deferred.copies[0] else {panic!("not an actual Texture step")};
+    let receipt=deferred.texture_ring_source(recorded);
+    assert_eq!(receipt.is_some(),tracked);
+    assert_eq!(deferred.section_access(),tracked);
+    assert_eq!(deferred.original_ring_access(),tracked);
+    input[0]=9;
+    if let Some(source)=receipt {
+        let mut scratch=[0u8;4];
+        assert_eq!(source.with_host_scratch(&mut scratch,|bytes|assert_eq!(bytes,[9,2,3,4])),Some(()));
+    }
+    let retired=std::mem::take(&mut deferred);
+    assert!(deferred.ring_fills.is_empty());
+    assert!(weak.upgrade().is_some());
+    drop(retired);
+    assert!(weak.upgrade().is_none());
+    let late=crate::texture::test_ring_staging(input.as_ptr() as usize,input.len(),18,true);
+    deferred.record_texture_read(late);
+    deferred.copies.push(Step::Run(Box::new(||{})));
+    assert_eq!(deferred.tracked_texture_order_current(),!tracked);
+    deferred.copies.swap(0,1);
+    assert!(deferred.tracked_texture_order_current());
 }
 
 #[test]

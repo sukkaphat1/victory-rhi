@@ -10101,10 +10101,7 @@ impl HostList {
     /// Brings a texture's staging buffer up to date when the list is
     /// submitted, keeping it alive until the list is reset.
     pub(crate) fn defer_texture(&self, staging: std::sync::Arc<crate::texture::Staging>) {
-        let (at, len) = staging.memory();
-        let mut deferred = self.deferred();
-        deferred.hold_native_range(at, len);
-        deferred.copies.push(Step::Texture(staging));
+        self.deferred().record_texture_read(staging);
     }
 
     /// [`HostList::defer_texture`] of a texture whose upload the list's
@@ -10112,10 +10109,7 @@ impl HostList {
     /// (`crate::texture::prelude_uploads`; [`HostList::prelude_uploads`]).
     pub(crate) fn defer_prelude_upload(&self, upload: crate::texture::PreludeUpload) {
         let mut deferred = self.deferred();
-        let staging = upload.staging();
-        let (at, len) = staging.memory();
-        deferred.hold_native_range(at, len);
-        deferred.copies.push(Step::Texture(staging));
+        deferred.record_texture_read(upload.staging());
         deferred.prelude_uploads.push(upload);
     }
 
@@ -10544,7 +10538,8 @@ impl HostList {
                 if reserved {
                     checkpoints.entry(serial).or_insert_with(|| snapshots.checkpoint_reserved(serial));
                 }
-                match upload.finish_refresh(self, snapshots) {
+                let receipt=self.deferred().texture_ring_source(&upload.staging());
+                match upload.finish_refresh(self, snapshots, receipt) {
                     crate::texture::PreludeRefresh::Upload(first) => ready.push((upload, first)),
                     crate::texture::PreludeRefresh::Reuse => {},
                     crate::texture::PreludeRefresh::Refused => {
@@ -10807,7 +10802,10 @@ impl HostList {
                     continue;
                 }
                 Step::Texture(staging) => {
-                    if batch.texture_due(staging) {
+                    if let Some(receipt)=deferred.texture_ring_source(staging) {
+                        batch.fill();
+                        staging.refresh_ring(receipt);
+                    } else if batch.texture_due(staging) {
                         batch.due.push(staging.clone());
                         if !wide_textures() {
                             batch.refresh_textures();
@@ -11521,7 +11519,7 @@ impl Batch {
                         self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
                     }
                     Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
-                    Step::Texture(staging) if wide_textures() => {
+                    Step::Texture(staging) if wide_textures() && !crate::port::ring_fill_tracking() => {
                         if self.texture_due(staging) {
                             due.push(staging.clone());
                         }
