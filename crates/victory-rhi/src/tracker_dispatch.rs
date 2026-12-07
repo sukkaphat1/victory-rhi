@@ -148,6 +148,7 @@ trait Host {
     fn invoke(&mut self, callback: usize, arg: usize);
     fn release(&mut self, root: usize);
     fn verify_packet(&self, _index: usize, _packet: usize, _phase: Phase) -> bool { true }
+    fn verify_root(&self) -> bool { true }
 }
 
 fn has_credit(value: u64) -> bool {
@@ -282,13 +283,16 @@ fn dispatch(host: &mut impl Host, root: usize) -> Result<(), &'static str> {
     let read = host.dword(base + READ_INDEX);
     let occupancy = write.wrapping_sub(read).wrapping_add(if write < read { RING_SIZE } else { 0 });
     let flush = prior_flags & 1 != 0 || occupancy >= 32;
+    if !host.verify_root() { return Err("root occurrence changed before callback"); }
     let callback = host.word(root + 0x18) as usize;
     if callback != 0 {
         let arg = host.word(root + 0x20) as usize;
         let count = host.dword(base + CALLBACK_COUNT);
         if count >= RING_SIZE {
             host.flush();
+            if !host.verify_root() { return Err("root occurrence changed during callback flush"); }
             host.invoke(callback, arg);
+            if !host.verify_root() { return Err("root occurrence changed during callback"); }
             host.release(root);
             host.put_byte(base + DEPTH, host.byte(base + DEPTH).wrapping_sub(1));
             return Ok(());
@@ -298,6 +302,7 @@ fn dispatch(host: &mut impl Host, root: usize) -> Result<(), &'static str> {
         host.put_dword(base + CALLBACK_COUNT, count + 1);
     }
     if flush { host.flush(); }
+    if !host.verify_root() { return Err("root occurrence changed before release"); }
     host.release(root);
     host.put_byte(base + DEPTH, host.byte(base + DEPTH).wrapping_sub(1));
     Ok(())
@@ -344,6 +349,9 @@ impl Live {
 impl Host for Live {
     fn verify_packet(&self, index: usize, packet: usize, phase: Phase) -> bool {
         self.3.as_ref().is_none_or(|proof| proof.current(self.0, index, packet, phase))
+    }
+    fn verify_root(&self) -> bool {
+        self.3.as_ref().is_none_or(|proof| proof.root_current())
     }
     fn base(&self) -> usize { self.0 }
     fn byte(&self, at: usize) -> u8 { self.get(at) }
@@ -451,7 +459,8 @@ fn preflight(base: usize, root: usize) -> Option<Option<Proof>> {
         read::<u64>(base + INDEX_BASE)?;
     }
     let count = chain_count(read(root + 0x58)?, 0x70, 0x78)?;
-    Proof::admit(base, root, count)
+    Proof::admit(base, root, count, || Some(read::<u8>(base+DEPTH)? == 0
+        && read::<u8>(base+super::tracker_resolve::FIXUP_PENDING)? == 1))
 }
 
 extern "win64" fn replace(root: usize) {
@@ -574,7 +583,22 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     #[derive(Default)]
-    struct Fake { data: BTreeMap<usize,u8>, credits: u64, trace: Vec<(&'static str,u64)>, fail_cas: bool, pressure_probe: bool, reject_publication: bool }
+    struct Fake { data: BTreeMap<usize,u8>, credits: u64, trace: Vec<(&'static str,u64)>, fail_cas: bool, pressure_probe: bool, reject_publication: bool,
+        root_receipt: Option<(usize,u64)>, rebind_on: Option<&'static str>,
+        late_callback: Option<(&'static str,usize,usize)>, invoked_arg: Option<usize> }
+    impl Fake {
+        fn callback_event(&mut self, event:&'static str) {
+            if let Some((root,token))=self.root_receipt {
+                if self.rebind_on==Some(event) {self.put_word(root+8,token.wrapping_add(1));}
+                if let Some((when,callback,arg))=self.late_callback {
+                    if when==event {
+                        self.put_word(root+0x18,callback as u64);
+                        self.put_word(root+0x20,arg as u64);
+                    }
+                }
+            }
+        }
+    }
     impl Host for Fake {
         fn base(&self) -> usize { 0 }
         fn byte(&self, at: usize) -> u8 { *self.data.get(&at).unwrap_or(&0) }
@@ -596,8 +620,8 @@ mod tests {
             self.trace.push(("credit",1)); Ok(())
         }
         fn wait_credit(&mut self, _: &mut u64) -> bool { self.trace.push(("wait",1)); true }
-        fn flush(&mut self) { self.trace.push(("flush",0)); }
-        fn resolve(&mut self, n: usize) { self.trace.push(("resolve",n as u64)); }
+        fn flush(&mut self) { self.trace.push(("flush",0)); self.callback_event("flush"); }
+        fn resolve(&mut self, n: usize) { self.trace.push(("resolve",n as u64)); self.callback_event("resolve"); }
         fn resolve_with_pressure(&mut self, n: usize, eligible: bool,
             _index: usize, _packet: usize) -> Result<(), &'static str> {
             if eligible && self.pressure_probe { self.trace.push(("pressure_probe",n as u64)); }
@@ -607,11 +631,12 @@ mod tests {
         fn publish(&mut self, n: usize, _index: usize) { self.trace.push(("publish",n as u64)); assert_eq!(self.byte(PENDING),1); }
         fn stamp(&mut self, n: usize) -> u32 { self.trace.push(("stamp",n as u64)); 0x1234 }
         fn attach(&mut self, _: usize, n: usize, serial: u64) { self.trace.push(("attach",n as u64)); self.put_word(0x900,serial); }
-        fn invoke(&mut self, n: usize, _: usize) { self.trace.push(("invoke",n as u64)); }
+        fn invoke(&mut self, n: usize, arg: usize) { self.trace.push(("invoke",n as u64)); self.invoked_arg=Some(arg); self.callback_event("invoke"); }
         fn release(&mut self, root: usize) { self.trace.push(("release",self.word(root))); }
         fn verify_packet(&self, _index: usize, _packet: usize, phase: Phase) -> bool {
-            !(self.reject_publication && matches!(phase, Phase::Publish) && self.byte(PENDING) == 1)
+            self.verify_root() && !(self.reject_publication && matches!(phase, Phase::Publish) && self.byte(PENDING) == 1)
         }
+        fn verify_root(&self)->bool {self.root_receipt.is_none_or(|(root,token)|self.word(root+8)==token)}
     }
     #[test]
     fn b178_pressure_probe_only_precedes_outer_unflagged_resolver() {
@@ -702,6 +727,43 @@ mod tests {
         assert!(!f.trace.iter().any(|x| x.0=="resolve"));
         assert_eq!(&f.trace[f.trace.len()-3..],&[("flush",0),("invoke",0x88),("release",0x99)]);
         assert_eq!(f.byte(DEPTH),1);
+    }
+    #[test]
+    fn b207_dispatcher_checks_admitted_root_after_pending_resolve_and_callback_flush() {
+        let root=0x1000;
+        let packet=0x2000;
+        for (event,overflow,error) in [
+            ("resolve",true,"packet occurrence changed during resolve"),
+            ("flush",true,"root occurrence changed during callback flush"),
+            ("invoke",true,"root occurrence changed during callback"),
+            ("flush",false,"root occurrence changed before release"),
+        ] {
+            let mut f=Fake{credits:ONE_CREDIT,root_receipt:Some((root,7)),rebind_on:Some(event),..Fake::default()};
+            f.put_word(root,0x99); f.put_word(root+8,7);
+            f.put_word(root+0x58,packet as u64);
+            f.put_word(root+0x18,0x88); f.put_word(root+0x20,0x77);
+            f.put_byte(packet+1,1);
+            if overflow {f.put_dword(CALLBACK_COUNT,RING_SIZE);}
+            assert_eq!(dispatch(&mut f,root),Err(error));
+            assert!(!f.trace.iter().any(|e|e.0=="release"));
+            assert_eq!(f.trace.iter().any(|e|e.0=="invoke"),event=="invoke");
+            assert_eq!(f.dword(WRITE_INDEX),if event=="resolve" {0} else {1});
+        }
+        // The resolver may legitimately change fields which are read
+        // later. The overflow callback's already-loaded arguments, on
+        // the other hand, must survive its original preceding flush.
+        for when in ["resolve","flush"] {
+            let mut f=Fake{credits:ONE_CREDIT,root_receipt:Some((root,7)),
+                late_callback:Some((when,0x55,0x44)),..Fake::default()};
+            f.put_word(root,0x99); f.put_word(root+8,7);
+            f.put_word(root+0x58,packet as u64);
+            f.put_word(root+0x18,0x88); f.put_word(root+0x20,0x77);
+            f.put_dword(CALLBACK_COUNT,RING_SIZE);
+            dispatch(&mut f,root).unwrap();
+            let (callback,arg)=if when=="resolve" {(0x55,0x44)} else {(0x88,0x77)};
+            assert_eq!(f.invoked_arg,Some(arg));
+            assert_eq!(&f.trace[f.trace.len()-3..],&[("flush",0),("invoke",callback),("release",0x99)]);
+        }
     }
     #[test]
     fn dispatcher_credit_loss_requires_real_wait_not_fabricated_slot() {

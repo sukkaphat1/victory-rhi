@@ -64,8 +64,28 @@ impl Packet {
     }
 }
 
+enum PacketReceipt {
+    Tracked(Packet),
+    // The empty-chain resolver can close an existing fix-up. Only its
+    // sealed packet topology is required; owner/stamp/retirement fields
+    // still belong to the original late reads.
+    Pending { at: usize, next: usize },
+}
+impl PacketReceipt {
+    fn at(&self) -> usize {
+        match self { Self::Tracked(p) => p.at, Self::Pending {at,..} => *at }
+    }
+    fn current(&self) -> bool {
+        match self {
+            Self::Tracked(p) => Packet::read(p.at) == Some(*p),
+            Self::Pending {at,next} => read::<[usize;2]>(*at+0x50)==Some([0,0])
+                && read::<usize>(*at+0x70)==Some(*next),
+        }
+    }
+}
+
 struct Occurrence {
-    packet: Packet,
+    packet: PacketReceipt,
     a: Vec<Node>,
     b: Vec<Node>,
 }
@@ -110,10 +130,12 @@ fn chain(section: &DispatchSection, table: Table, extents: &mut Vec<(usize, usiz
 }
 
 impl Proof {
-    /// The ordinary no-tracker path needs no new allocation. A tracked
-    /// root must prove every packet and both chains before the dispatcher
-    /// touches depth, indices, credits, callbacks, or state columns.
-    pub(super) fn admit(base: usize, root: usize, count: usize) -> Option<Option<Self>> {
+    /// The ordinary no-tracker path needs no new allocation. An outer
+    /// resolver with an existing pending fix-up can recurse even when
+    /// both chains are empty; bind that sealed root before dispatch.
+    /// Tracked roots additionally prove both chains before mutation.
+    pub(super) fn admit(base: usize, root: usize, count: usize,
+        pending: impl FnOnce() -> Option<bool>) -> Option<Option<Self>> {
         let mut at = read::<usize>(root.checked_add(0x58)?)?;
         let mut tracked = false;
         for _ in 0..count {
@@ -123,11 +145,14 @@ impl Proof {
             at = links[4];
         }
         if at != 0 { return None; }
-        if !tracked { return Some(None); }
-        Some(Some(Self::capture(root, Table::live(base)?, count)?))
+        if !tracked {
+            if count == 0 || !pending()? { return Some(None); }
+            return Some(Some(Self::capture(root, None, count)?));
+        }
+        Some(Some(Self::capture(root, Some(Table::live(base)?), count)?))
     }
 
-    fn capture(root: usize, table: Table, count: usize) -> Option<Self> {
+    fn capture(root: usize, table: Option<Table>, count: usize) -> Option<Self> {
         if count == 0 || count >= MAX_CHAIN { return None; }
         let section = DispatchSection::read(root)?;
         let mut extents = Vec::new();
@@ -137,11 +162,20 @@ impl Proof {
         let mut at = read::<usize>(root.checked_add(0x58)?)?;
         for _ in 0..count {
             add_extent(&section, &mut extents, at, 0x78)?;
-            let packet = Packet::read(at)?;
-            let a = chain(&section, table, &mut extents, packet.links[0], true)?;
-            let b = chain(&section, table, &mut extents, packet.links[1], false)?;
-            at = packet.links[4];
-            occurrences.push(Occurrence { packet, a, b });
+            let occurrence = if let Some(table) = table {
+                let packet = Packet::read(at)?;
+                let a = chain(&section, table, &mut extents, packet.links[0], true)?;
+                let b = chain(&section, table, &mut extents, packet.links[1], false)?;
+                at = packet.links[4];
+                Occurrence { packet: PacketReceipt::Tracked(packet), a, b }
+            } else {
+                if read::<[usize;2]>(at+0x50)? != [0,0] { return None; }
+                let next = read::<usize>(at+0x70)?;
+                let packet = PacketReceipt::Pending {at,next};
+                at = next;
+                Occurrence { packet, a: Vec::new(), b: Vec::new() }
+            };
+            occurrences.push(occurrence);
         }
         if at != 0 { return None; }
         // Reject shared/cyclic heads and partial aliases across any
@@ -155,7 +189,7 @@ impl Proof {
 
     pub(super) fn current(&self, base: usize, index: usize, at: usize, phase: Phase) -> bool {
         let Some(occ) = self.occurrences.get(index) else { return false; };
-        if !self.section.current() || occ.packet.at != at || Packet::read(at) != Some(occ.packet) {
+        if !self.root_current() || occ.packet.at() != at || !occ.packet.current() {
             return false;
         }
         let nodes = match phase {
@@ -183,9 +217,11 @@ impl Proof {
     }
 
     fn packet_current(&self, index: usize) -> bool {
-        self.section.current() && self.occurrences.get(index)
-            .is_some_and(|occ| Packet::read(occ.packet.at) == Some(occ.packet))
+        self.root_current() && self.occurrences.get(index)
+            .is_some_and(|occ| occ.packet.current())
     }
+
+    pub(super) fn root_current(&self) -> bool { self.section.current() }
 }
 
 // A nested fix-up dispatcher can establish its own occurrence without
@@ -316,7 +352,7 @@ mod tests {
         fn b(&self) -> usize { self.root + 0x108 }
         fn second(&self) -> usize { self.root + 0x128 }
         fn table(&self) -> Table { Table { at: self.entries.as_ptr() as usize, count: 1 } }
-        fn capture(&self) -> Option<Proof> { Proof::capture(self.root, self.table(), 2) }
+        fn capture(&self) -> Option<Proof> { Proof::capture(self.root, Some(self.table()), 2) }
     }
 
     #[test]
@@ -328,8 +364,8 @@ mod tests {
             let proof = f.capture().expect("owned sealed root");
             assert!(proof.section.current());
             assert_eq!(proof.occurrences.len(), 2);
-            assert_eq!(proof.occurrences[0].packet.at, f.packet());
-            assert_eq!(proof.occurrences[0].packet.serial, 0x42);
+            assert_eq!(proof.occurrences[0].packet.at(), f.packet());
+            assert!(matches!(&proof.occurrences[0].packet, PacketReceipt::Tracked(p) if p.serial == 0x42));
             assert_eq!(proof.occurrences[0].a[0].at, f.a());
             assert_eq!(proof.occurrences[0].b[0].at, f.b());
             assert!(Proof::current_nodes(f.table(), &proof.occurrences[0].a));
@@ -346,10 +382,10 @@ mod tests {
             assert!(!Proof::current_nodes(f.table(), &proof.occurrences[0].b));
             // Rebound native list, serial, or root generation is detected.
             put(f.packet() + 8, 0x5678usize);
-            assert!(Packet::read(f.packet()) != Some(proof.occurrences[0].packet));
+            assert!(!proof.occurrences[0].packet.current());
             put(f.packet() + 8, 0x1234usize);
             put(f.packet() + 0x20, 0x43u64);
-            assert!(Packet::read(f.packet()) != Some(proof.occurrences[0].packet));
+            assert!(!proof.occurrences[0].packet.current());
             put(f.root + 8, f.token + (1 << 32));
             assert!(!proof.section.current());
         }
@@ -384,6 +420,41 @@ mod tests {
             assert!(!after_with_table(Phase::Resolve, f.a(), || Some(f.table())));
         }
         assert!(!scoped());
+    }
+
+    #[test]
+    fn b207_pending_only_dispatch_binds_sealed_topology_without_freezing_late_fields() {
+        for wrap in [false,true] {
+            let f=Fixture::new(wrap);
+            put(f.packet()+0x50,[0usize;2]);
+            assert!(matches!(Proof::admit(0,f.root,2,||Some(false)),Some(None)));
+            let proof=Rc::new(Proof::admit(0,f.root,2,||Some(true)).unwrap().unwrap());
+            assert!(proof.current(0,0,f.packet(),Phase::Resolve));
+            assert!(proof.current(0,1,f.second(),Phase::Publish));
+            {
+                let _walk=WalkScope::enter(Some(&proof),0,Phase::Resolve);
+                assert!(end(Phase::Resolve));
+                // These are live reads by dispatch after the native
+                // continuation, not a frozen tracker-node identity.
+                put(f.root+0x18,[0x11usize,0x22]);
+                put(f.packet()+0x60,[0x33usize,0x44]);
+                put(f.packet()+0x20,0x55u64);
+                assert!(end(Phase::Resolve));
+                put(f.packet()+0x50,f.a());
+                assert!(!end(Phase::Resolve));
+                put(f.packet()+0x50,0usize);
+                put(f.packet()+0x70,0usize);
+                assert!(!end(Phase::Resolve));
+                put(f.packet()+0x70,f.second());
+                put(f.root+8,f.token+(1<<32));
+                assert!(!end(Phase::Resolve));
+                assert!(!proof.root_current());
+            }
+            assert!(Proof::admit(0,f.root,2,||Some(true)).is_none());
+        }
+        let f=Fixture::new(false);
+        put(f.root+0x58,0usize);
+        assert!(matches!(Proof::admit(0,f.root,0,||panic!("empty packet chain cannot resolve")),Some(None)));
     }
 
     #[test]

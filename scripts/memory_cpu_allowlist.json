@@ -744,6 +744,8 @@
                       "tracker_dispatch::resolver_owner::tests::b193_scoped_walk_preserves_parent_occurrence_and_refuses_rebound_node",
                       "tracker_dispatch::resolver_owner::tests::b193_sealed_graphics_proof_refuses_cross_packet_alias_cycles_foreign_and_truncated_nodes",
                       "tracker_dispatch::tests::b193_dispatcher_refuses_rebound_final_state_after_enqueue_without_replay_or_release",
+                      "tracker_dispatch::resolver_owner::tests::b207_pending_only_dispatch_binds_sealed_topology_without_freezing_late_fields",
+                      "tracker_dispatch::tests::b207_dispatcher_checks_admitted_root_after_pending_resolve_and_callback_flush",
                       "tracker_model::tests::b152_compute_alias_never_initializes_unknown_entries",
                       "tracker_model::tests::b152_compute_alias_member_finishes_before_root_barrier_flush",
                       "batch3::barrier_recording_test::b155_compute_overflow_sends_exact_live_groups_and_clears_after_callback",
