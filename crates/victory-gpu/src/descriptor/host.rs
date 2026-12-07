@@ -6087,29 +6087,20 @@ impl HostHeap {
 
     /// Check the incremental sweep cache against publication metadata
     /// in one lock acquisition. Drop old strong owners outside the lock.
-    pub(crate) fn retain_buffer_ranges(&self, ranges: &mut [Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>]) {
-        let mut removed = Vec::new();
-        if let Some(bindings) = self.buffer_bindings.get() {
+    pub(crate) fn retain_buffer_ranges(&self, ranges: &mut crate::draw::HeapRanges<std::sync::Arc<crate::shadow::Shadow>>) {
+        let removed = if let Some(bindings) = self.buffer_bindings.get() {
             let bindings = bindings.lock().unwrap_or_else(|e| e.into_inner());
-            for (index, range) in ranges.iter_mut().enumerate() {
-                if let Some((shadow, from, to)) = range
-                    && !bindings.get(&(index as u32)).is_some_and(|binding| binding.matches(shadow, *from, *to))
-                {
-                    removed.extend(range.take());
-                    self.changed.put(index as u32);
-                }
-            }
+            ranges.retain_removed(|index, (shadow, from, to)|
+                bindings.get(&index).is_some_and(|binding| binding.matches(shadow, *from, *to)))
         } else {
-            removed.extend(ranges.iter_mut().filter_map(Option::take));
-        }
+            ranges.retain_removed(|_, _| false)
+        };
+        for (index, _) in &removed { self.changed.put(*index); }
+        drop(removed);
         // Original ring publication can retire independently of descriptor
         // rewrites. Never carry a stale ring owner into a new refresh.
-        for (index, range) in ranges.iter_mut().enumerate() {
-            if range.as_ref().is_some_and(|(shadow, _, _)| !shadow.ring_recording_current()) {
-                removed.extend(range.take());
-                self.changed.put(index as u32);
-            }
-        }
+        let removed = ranges.retain_removed(|_, (shadow, _, _)| shadow.ring_recording_current());
+        for (index, _) in &removed { self.changed.put(*index); }
         drop(removed);
     }
 
