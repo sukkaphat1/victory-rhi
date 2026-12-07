@@ -299,6 +299,7 @@ fn texture_range(tex: usize, range: Range) -> Option<Range> {
     )))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Column {
     base: usize,
     nsub: usize,
@@ -430,6 +431,95 @@ fn plan_node(table: Table, usage_table: usize, default: usize, node: usize) -> O
         }
     }
     Some(plan)
+}
+
+// The sealed B resolver may use the already checked publication model
+// without installing a second hook. Keep the original/check switches
+// authoritative; never bypass their diagnostics or a patched child.
+fn publication_dependencies(mut check: impl FnMut(usize, usize, u64) -> bool) -> bool {
+    [
+        (PUBLISH_NODE.site.site.site.rva, PUBLISH_NODE.span, PUBLISH_NODE.hash),
+        (0x4DBE210, 0xAF, 0x444d9916bc2dbe8e),
+        (0x4DA9B40, 0x2A, 0x2cb924678990c7b2),
+        (0x4DA9B70, 0xFB, 0x849d435a747aa758),
+        (0x4DA9B00, 0x31, 0xfc4aeeb97b087e27),
+        (PUBLISH_RANGE.site.site.site.rva, PUBLISH_RANGE.span, PUBLISH_RANGE.hash),
+    ].into_iter().all(|(at, len, hash)| check(at,len,hash))
+}
+
+pub(super) fn resolver_publish_supported(base: usize, size: usize) -> bool {
+    if Mode::of(PUBLISH_NODE.site.name)!=Mode::Off
+        || Mode::of(PUBLISH_RANGE.site.name)!=Mode::Off || Mode::of("RANGE_PACK")!=Mode::Off
+        || base==0 || base.checked_add(size).is_none() || size<model::RECORD_TABLE+8 {
+        return false;
+    }
+    publication_dependencies(|at,len,hash| {
+        at.checked_add(len).is_some_and(|end| end<=size)
+            && base.checked_add(at).and_then(|address| read_bytes(address,len))
+                .is_some_and(|bytes| super::ring_outer::fingerprint(&bytes)==hash)
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PublicationColumn {
+    default: usize,
+    texture: usize,
+    id: u16,
+    index: u32,
+    epoch: u32,
+    column: Column,
+    geometry: Option<[u8;5]>,
+}
+impl PublicationColumn {
+    fn capture(table: Table, default: usize, node: usize) -> Option<Self> {
+        if default==0 || node==0 {return None;}
+        let texture=read::<usize>(node.checked_add(8)?)?;
+        let id=read::<u16>(texture.checked_add(0x12)?)?;
+        let index=read(default.checked_add(model::CTX_INDEX)?)?;
+        let epoch=read(default.checked_add(model::CTX_EPOCH)?)?;
+        let column=Column::of(table,texture,index)?;
+        let geometry=if column.nsub==1 {None} else {
+            let [lo,hi,dim,format,_,_,levels]=read::<[u8;7]>(texture.checked_add(0x3c)?)?;
+            Some([lo,hi,dim,format,levels])
+        };
+        Some(Self {default,texture,id,index,epoch,column,geometry})
+    }
+    fn matches_plan(self, plan:&Plan)->bool {
+        plan.column==Some((self.column.base,self.column.nsub*8))
+            && plan.writes.chunks_exact(2).remainder().is_empty()
+            && plan.writes.chunks_exact(2).all(|pair| {
+                pair[0].at.checked_sub(self.column.base).is_some_and(|offset|
+                    offset%8==0 && offset/8<self.column.nsub)
+                    && pair[0].at.checked_add(4)==Some(pair[1].at)
+                    && pair[1].value==self.epoch
+            })
+    }
+}
+
+/// True means the complete callback-free model has already published.
+/// False permits the original child only while the scoped receipt still
+/// names this occurrence. No native fallback after a publication store.
+pub(super) fn resolver_try_publish_node(base:usize,node:usize)->bool {
+    use super::tracker_dispatch::{resolver_after,Phase};
+    if !super::tracker_dispatch::resolver_scoped()
+        || super::tracker_dispatch::original_chain_scope()
+        || !resolver_after(base,Phase::Publish,node) {return false;}
+    let capture=|| PublicationColumn::capture(Table::global(base)?,read(base+DEFAULT_CONTEXT)?,node);
+    publish_checked(capture, |owner| Table::global(base).and_then(|table|
+        plan_node(table,base+model::USAGE_STATE,owner.default,node)),
+        || resolver_after(base,Phase::Publish,node))
+}
+
+fn publish_checked(capture:impl Fn()->Option<PublicationColumn>,
+    make_plan:impl FnOnce(PublicationColumn)->Option<Plan>, current:impl Fn()->bool)->bool {
+    let Some(owner)=capture() else {return false;};
+    let Some(plan)=make_plan(owner) else {return false;};
+    if !owner.matches_plan(&plan) || capture()!=Some(owner)
+        || !current() {return false;}
+    for w in plan.writes {
+        unsafe {(w.at as *mut u32).write_unaligned(w.value)};
+    }
+    true
 }
 
 fn execute(entry: &Entry, plan: Option<Plan>, original: impl FnOnce()) {
@@ -732,6 +822,58 @@ mod tests {
         );
     }
     #[test]
+    fn b203_sealed_b_publication_exact_column_and_prewrite_refusal() {
+        let tex=texture(1,2,2);
+        let mut record=vec![0x33u8;0x84+12*4*8];
+        put16(&mut record,0x80,4);
+        let records=[record.as_mut_ptr() as usize];
+        let table=Table {ptr:records.as_ptr() as usize,count:1};
+        let usage=usage_table();
+        let mut context=vec![0;model::CTX_EPOCH+4];
+        put32(&mut context,model::CTX_INDEX,2);
+        put32(&mut context,model::CTX_EPOCH,9);
+        let default=context.as_mut_ptr() as usize;
+        let mut node=[0u8;0x10+5];
+        put_ptr(&mut node,8,tex.as_ptr() as usize);
+        for (i,u) in [0x81u16,0,0x142,0x103].into_iter().enumerate() {
+            for bit in 0..9 {
+                if u&(1<<bit)!=0 {
+                    let at=i*9+bit;
+                    node[0x10+at/8]|=1<<(at%8);
+                }
+            }
+        }
+        let node=node.as_ptr() as usize;
+        let capture=||PublicationColumn::capture(table,default,node);
+        let make=|owner:PublicationColumn|plan_node(table,usage.as_ptr() as usize,owner.default,node);
+        let before=record.clone();
+        assert!(!publish_checked(capture,make,||false));
+        assert_eq!(record,before);
+        assert!(!publish_checked(capture,|owner| {
+            let plan=make(owner)?;
+            // Context rebind after preparation must refuse before a write.
+            unsafe {((default+model::CTX_EPOCH) as *mut u32).write_unaligned(10)};
+            Some(plan)
+        },||true));
+        assert_eq!(record,before);
+        put32(&mut context,model::CTX_EPOCH,9);
+        assert!(publish_checked(capture,make,||true));
+        let start=0x84+2*4*8;
+        let mut expected=before;
+        for (i,value) in [(0,0x30000101),(2,0x20000102),(3,0x10000103)] {
+            put32(&mut expected,start+i*8,value);
+            put32(&mut expected,start+i*8+4,9);
+        }
+        assert_eq!(record,expected);
+        // Every original dependency is required, not just the outer B entry.
+        let mut deps=Vec::new();
+        assert!(publication_dependencies(|at,_,_| {deps.push(at);true}));
+        assert_eq!(deps.len(),6);
+        for missing in deps {
+            assert!(!publication_dependencies(|at,_,_|at!=missing));
+        }
+    }
+    #[test]
     fn tracker_close39_trampolines_and_refusal_before_write() {
         for (e, _) in entries() {
             let s = &e.site.site;
@@ -910,18 +1052,7 @@ pub(super) fn install(base: usize, size: usize) {
         }
         // The node model folds the original decode/inverse-range helpers.
         if std::ptr::eq(entry, &PUBLISH_NODE)
-            && ![
-                (0x4DA9B40, 0x2A, 0x2cb924678990c7b2),
-                (0x4DA9B70, 0xFB, 0x849d435a747aa758),
-                (0x4DA9B00, 0x31, 0xfc4aeeb97b087e27),
-                (
-                    PUBLISH_RANGE.site.site.site.rva,
-                    PUBLISH_RANGE.span,
-                    PUBLISH_RANGE.hash,
-                ),
-            ]
-            .into_iter()
-            .all(|(a, n, h)| check(a, n, h))
+            && !publication_dependencies(check)
         {
             continue;
         }

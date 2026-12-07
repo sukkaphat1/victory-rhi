@@ -36,6 +36,8 @@ static NODE_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 static STATE_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static EMIT_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PUBLISH_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static B_NODE_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static B_NODES_REPLACED: AtomicUsize = AtomicUsize::new(0);
 static NODES_REPLACED: AtomicUsize = AtomicUsize::new(0);
 static NODES_FALLBACK: AtomicUsize = AtomicUsize::new(0);
 static STATES_REPLACED: AtomicUsize = AtomicUsize::new(0);
@@ -577,7 +579,18 @@ extern "win64" fn resolve_b(head: usize) {
     }
     let base = BASE.load(Relaxed);
     let publish = child(base, PUBLISH_NODE);
-    walk_live(base, head, super::tracker_dispatch::Phase::Publish, |node| publish(node));
+    walk_live(base, head, super::tracker_dispatch::Phase::Publish, |node| {
+        if B_NODE_SUPPORTED.load(Relaxed)
+            && super::tracker_dispatch::resolver_scoped() {
+            if super::tracker_close::resolver_try_publish_node(base,node) {
+                B_NODES_REPLACED.fetch_add(1,Relaxed);
+                return;
+            }
+            if !super::tracker_dispatch::resolver_after(base,
+                super::tracker_dispatch::Phase::Publish,node) {stop_rebound_chain();}
+        }
+        publish(node);
+    });
     B.stats.matches.fetch_add(1, Relaxed);
 }
 
@@ -607,6 +620,7 @@ pub(super) fn install(base: usize, size: usize, tls: Option<StaticTlsInfo>) {
     }
     if Mode::of(B.name) == Mode::On {
         if read::<[u8; 0x26]>(base + B_RVA).is_some_and(|code| fingerprint(&code) == 0x1c1ff5ff23e45b9a) {
+            B_NODE_SUPPORTED.store(super::tracker_close::resolver_publish_supported(base,size),Relaxed);
             let _ = shadow::install_replacement(base, size, &B, resolve_b as *const () as usize);
         } else { eprintln!("VIctory: TRACK_RESOLVE_B fingerprint mismatch; original retained"); }
     }
@@ -621,6 +635,9 @@ pub(super) fn summary() -> Option<String> {
         lines.push(format!("TRACK_RESOLVE_A nodes replaced={} fallback={} sealed_state_steps={} sealed_emits={} sealed_b_publishes={}",
             NODES_REPLACED.load(Relaxed), NODES_FALLBACK.load(Relaxed), STATES_REPLACED.load(Relaxed),
             EMITS_REPLACED.load(Relaxed), PUBLISHES_REPLACED.load(Relaxed)));
+    }
+    if B.stats.installed.load(Relaxed) {
+        lines.push(format!("TRACK_RESOLVE_B sealed_nodes_published={}", B_NODES_REPLACED.load(Relaxed)));
     }
     (!lines.is_empty()).then(|| lines.join("; "))
 }
