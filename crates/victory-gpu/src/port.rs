@@ -322,6 +322,28 @@ impl RingFillSource {
         self.receipt.is_some_and(|(_,bytes)|spans.iter().any(|&other|bytes.overlaps(other)))
     }
 
+    /// A private host transformation (e.g. rectangle expansion) may
+    /// consume only this exact recorded range, never a raw title pointer.
+    /// The transform runs unlocked on an immutable snapshot; refuse a
+    /// changed mapping/publication before its output can be issued.
+    pub(crate) fn with_host_bytes(self,work:impl FnOnce(&[u8]))->Option<()> {
+        let mut bytes=Vec::new();
+        bytes.try_reserve_exact(self.len).ok()?;
+        bytes.resize(self.len,0u8);
+        let (epoch,stamp)={
+            let mapping=crate::watch::title_memory_reading_now()?;
+            let _issue=ring_issue_guard()?;
+            if !self.current() {return None;}
+            let stamp=ring_publication_stamp()?;
+            if !crate::host::read_private_landing(&mapping,self.at,&mut bytes) {return None;}
+            (crate::watch::changes(),stamp)
+        };
+        work(&bytes);
+        let _mapping=crate::watch::title_memory_reading_at_epoch(epoch)?;
+        let _issue=ring_issue_guard()?;
+        (ring_publication_stamp()?==stamp && self.current()).then_some(())
+    }
+
     /// Returns true for an exact ring read, false for a successfully
     /// checked ordinary fill, or None if the recording receipt was lost.
     /// Never hold either leaf across the ordinary materialization path.
@@ -1213,7 +1235,7 @@ mod tests {
             assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
             return;
         }
-        real_ring_fixture(false,false,false);
+        real_ring_fixture(false,false,false,false);
     }
 
     #[test]
@@ -1228,7 +1250,7 @@ mod tests {
             assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
             return;
         }
-        real_ring_fixture(true,false,false);
+        real_ring_fixture(true,false,false,false);
     }
 
     #[test]
@@ -1243,7 +1265,7 @@ mod tests {
             assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
             return;
         }
-        real_ring_fixture(false,true,false);
+        real_ring_fixture(false,true,false,false);
     }
 
     #[test]
@@ -1258,10 +1280,25 @@ mod tests {
             assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
             return;
         }
-        real_ring_fixture(false,false,true);
+        real_ring_fixture(false,false,true,false);
     }
 
-    fn real_ring_fixture(occurrences:bool,raw_fills:bool,raw_copies:bool) {
+    #[test]
+    fn cpu_b191_ring_host_transform_uses_exact_snapshot() {
+        const CHILD:&str="VICTORY_TEST_B191_RING_HOST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","port::tests::cpu_b191_ring_host_transform_uses_exact_snapshot","--nocapture"])
+                .env(CHILD,"1").env("VICTORY_PORT_CONSTANTS","1")
+                .env("VICTORY_PORT_SECTION_ORDER","1").env("VICTORY_RING_SHARED_BACKING","1")
+                .output().unwrap();
+            assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        real_ring_fixture(false,false,false,true);
+    }
+
+    fn real_ring_fixture(occurrences:bool,raw_fills:bool,raw_copies:bool,raw_hosts:bool) {
         use windows_sys::Win32::Foundation::{CloseHandle,INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         use crate::inplace::{title_memory_section,title_memory_section_gone,title_memory_view,
@@ -1314,10 +1351,49 @@ mod tests {
         };
         let startup=raw_fills.then(||RingFillSource::record(ring,16).unwrap());
         let startup_copy=raw_copies.then(||RingFillSource::record_copy(ring+16,ring,16).unwrap());
+        let startup_host=raw_hosts.then(||RingFillSource::record(ring,12).unwrap());
         assert!(register_ring_section(section));
         assert!(admit(ring,ring+k,identity));
         // A same-section alias may reuse the real canonical allocation.
         assert!(admit(start+5*k,start+6*k,identity));
+        if let Some(startup_host)=startup_host {
+            let alias=unsafe {mem::MapViewOfFile(handle,mem::FILE_MAP_WRITE,0,(2*k) as u32,k)};
+            let at=alias.Value as usize;
+            assert_ne!(at,0);
+            title_memory_view(at,k,handle as usize,(2*k) as u64);
+            let unexpected=|_:&[u8]|panic!("unproved source must not reach the transform");
+            assert_eq!(startup_host.with_host_bytes(unexpected),None);
+            let source=RingFillSource::record(at,12).unwrap();
+            let vertices:[u8;12]=[1f32,2f32,5f32].into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>().try_into().unwrap();
+            unsafe {std::ptr::copy_nonoverlapping(vertices.as_ptr(),ring as *mut u8,vertices.len())};
+            let mut out=[0u8;24];
+            assert_eq!(source.with_host_bytes(|bytes|{
+                assert_eq!(bytes,vertices);
+                crate::primitive::expand_rects(bytes,&mut out,4,&[(0,41)]);
+            }),Some(()));
+            assert_eq!(out.chunks_exact(4).map(|v|f32::from_le_bytes(v.try_into().unwrap())).collect::<Vec<_>>(),[1.,2.,5.,1.,5.,4.]);
+            // A transform must not hold the mapping/publication leaves.
+            // Even a transient republication before it returns refuses
+            // the prepared upload, though the source bytes were private.
+            assert_eq!(source.with_host_bytes(|bytes|{
+                retire_ring_section();
+                assert!(register_ring_section(section));
+                unsafe {(ring as *mut u8).write_bytes(0x79,12)};
+                assert_eq!(bytes,vertices);
+            }),None);
+            assert_eq!(source.with_host_bytes(unexpected),None);
+            let fresh=RingFillSource::record(at,12).unwrap();
+            assert_eq!(fresh.with_host_bytes(|bytes|assert_eq!(bytes,[0x79;12])),Some(()));
+            // Actual mapped source becomes unreadable without changing
+            // geometry; the exact kernel read must refuse, not zero-fill.
+            let mut old=0;
+            assert_ne!(unsafe {mem::VirtualProtect(at as *const _,k,mem::PAGE_NOACCESS,&mut old)},0);
+            assert_eq!(fresh.with_host_bytes(unexpected),None);
+            assert_ne!(unsafe {mem::VirtualProtect(at as *const _,k,old,&mut old)},0);
+            assert_ne!(unsafe {mem::UnmapViewOfFile(alias)},0);
+            assert_eq!(fresh.with_host_bytes(unexpected),None);
+            views_gone(at,k);
+        }
         if let Some((startup_to,startup_from))=startup_copy {
             let alias=unsafe {mem::MapViewOfFile(handle,mem::FILE_MAP_WRITE,0,(2*k) as u32,k)};
             let at=alias.Value as usize;

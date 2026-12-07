@@ -31,10 +31,22 @@ impl Deferred {
     }
 
     pub(super) fn hold_ring_fill(&mut self, at:usize,len:usize) {
-        if len==0 || !crate::port::ring_fill_tracking() {return;}
+        let _=self.hold_ring_read(at,len);
+    }
+
+    pub(super) fn hold_ring_read(&mut self,at:usize,len:usize)->Option<crate::port::RingFillSource> {
+        if len==0 || !crate::port::ring_fill_tracking() {return None;}
         let source=crate::port::RingFillSource::record(at,len)
-            .unwrap_or_else(||fail(format_args!("unproved raw ring fill source {at:#x}+{len:#x}")));
+            .unwrap_or_else(||fail(format_args!("unproved raw ring CPU read source {at:#x}+{len:#x}")));
         self.hold_ring_range(at,len,source);
+        Some(source)
+    }
+
+    pub(super) fn record_host_read(&mut self,from:usize,len:usize,work:impl Fn(&[u8])+Send+'static) {
+        let end=from.checked_add(len).unwrap_or_else(||fail(format_args!("overflowing deferred host read")));
+        let receipt=self.hold_ring_read(from,len);
+        self.hold_native_range(from,len);
+        self.copies.push(Step::Host(Box::new(move || run_host_read(from,len,receipt,&work)),(from,end)));
     }
 
     /// Capture both raw title Copy endpoints atomically. The existing
@@ -74,6 +86,68 @@ impl Deferred {
         self.ring_fills.get(&(at,len)).is_some_and(|range|range.conflicts(spans))
     }
 
+}
+
+/// Execute a host-only transform of a recorded title range. The legacy
+/// path retains the original one-allocation kernel read / pinned fallback.
+/// The opted-in path uses the same one snapshot, but never dereferences
+/// a title pointer or invokes the transform under the publication leaves.
+pub(super) fn run_host_read(from:usize,len:usize,receipt:Option<crate::port::RingFillSource>,work:impl FnOnce(&[u8])) {
+    if len==0 {work(&[]);return;}
+    if let Some(source)=receipt {
+        source.with_host_bytes(work).unwrap_or_else(||
+            fail(format_args!("raw ring host read lost its recorded source {from:#x}+{len:#x}")));
+        return;
+    }
+    if crate::port::ring_fill_tracking() {
+        fail(format_args!("missing raw ring host read receipt {from:#x}+{len:#x}"));
+    }
+    let mut read=vec![0u8;len];
+    if super::read_into(from as *const u8,&mut read) {
+        work(&read);
+    } else {
+        let _mapping=crate::watch::title_memory_reading();
+        // SAFETY: this legacy caller validated its title buffer range
+        // before recording, and the mapping cannot move under the read.
+        work(unsafe {std::slice::from_raw_parts(from as *const u8,len)});
+    }
+}
+
+#[test]
+fn cpu_b191_deferred_host_read_runs_recorded_transform() {
+    const CHILD:&str="VICTORY_TEST_B191_DEFERRED_HOST_CHILD";
+    let Some(mode)=std::env::var_os(CHILD) else {
+        for mode in ["0","1"] {
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","host::ring_fills::cpu_b191_deferred_host_read_runs_recorded_transform","--nocapture"])
+                .env(CHILD,mode).env("VICTORY_PORT_CONSTANTS","1")
+                .env("VICTORY_PORT_SECTION_ORDER","1").env("VICTORY_RING_SHARED_BACKING",mode)
+                .output().unwrap();
+            assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+        }
+        return;
+    };
+    let mut deferred=Deferred::default();
+    let mut input=[1u8,3,9];
+    let from=input.as_ptr() as usize;
+    let output=std::sync::Arc::new(std::sync::Mutex::new([0u8;6]));
+    let out=output.clone();
+    deferred.record_host_read(from,input.len(),move |bytes|
+        crate::primitive::expand_rects(bytes,&mut *out.lock().unwrap(),1,&[]));
+    let tracked=mode=="1";
+    assert_eq!(deferred.ring_fills.contains_key(&(from,input.len())),tracked);
+    assert_eq!(deferred.section_access(),tracked);
+    assert_eq!(deferred.original_ring_access(),tracked);
+    // This is submission-time data, not a recording-time snapshot.
+    input[0]=7;
+    let Step::Host(work,range)=&deferred.copies[0] else {panic!("missing actual recorded Host step")};
+    assert_eq!(*range,(from,from+input.len()));
+    work();
+    assert_eq!(*output.lock().unwrap(),[7,3,9,7,9,7]);
+    let old=std::mem::take(&mut deferred);
+    assert!(deferred.ring_fills.is_empty());
+    assert_eq!(old.ring_fills.len(),usize::from(tracked));
+    run_host_read(0,0,None,|bytes|assert!(bytes.is_empty()));
 }
 
 #[test]

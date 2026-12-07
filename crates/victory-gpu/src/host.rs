@@ -10079,10 +10079,8 @@ impl HostList {
 
     /// As [`HostList::defer_host`], for work that reads `len` bytes of title
     /// memory at `from`.
-    pub(crate) fn defer_host_read(&self, from: usize, len: usize, work: impl Fn() + Send + 'static) {
-        let mut deferred = self.deferred();
-        deferred.hold_native_range(from, len);
-        deferred.copies.push(Step::Host(Box::new(work), (from, from + len)));
+    pub(crate) fn defer_host_read(&self, from: usize, len: usize, work: impl Fn(&[u8]) + Send + 'static) {
+        self.deferred().record_host_read(from,len,work);
     }
 
     /// Brings a texture's staging buffer up to date when the list is

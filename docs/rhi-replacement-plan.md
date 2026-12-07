@@ -2699,3 +2699,39 @@ not a general allocation generation for all private title memory. This
 does not resolve opaque CPU callbacks, arbitrary guest writes, unsupported
 intra-list GPU-to-CPU dependencies, post-issue ring mutation or original
 backing relocation/strict pressure. No admission gate is opened.
+
+### B191: deferred rectangle CPU source ownership
+
+The CPU rectangle fallback was not a Fill or Copy: `draw::rectangles`
+recorded `Step::Host` with its vertex range and an opaque closure. It
+retained the native allocation but could read a newer original ring
+publication at submission (including through an independent alias),
+then expand those vertices into the list's upload allocation. A failed
+kernel read could even fall back to dereferencing the title VA.
+
+The actual `defer_host_read` recording now captures the same immutable
+ring range receipt as Fill/Copy and retains it until recording reset.
+The rectangle transformation receives the bytes from the recorded
+source as a slice rather than performing its own raw title read. With
+the existing candidate requested, one private snapshot is read in full
+under the mapping lease and publication reader, with the exact receipt
+revalidated before the read. A failed kernel read never reaches the
+transform. The pure host transform runs after releasing both leaves;
+reacquire the same mapping epoch and publication stamp and revalidate
+the receipt before returning, refusing a transient republish before
+native issue. The existing synchronous section admission, final issue
+checks and retained physical CPU/GPU conflict scan now cover this Host
+step too. No extra per-vertex payload allocation is introduced: the
+legacy rectangle code already used one full private read buffer. Default
+operation retains its prior kernel read and pinned raw fallback.
+
+Two exact CPU fixtures exercise the actual Deferred Host recording and
+primitive expansion in both modes, submission-time rather than record-
+time bytes, reset ownership, a real five-view section and independent
+alias, startup/stale publication refusal, unreadable and unmapped source
+refusal, and a republish during the unlocked host transform. The ordinary
+tracked path deliberately requires a complete existing kernel-readable
+source; it does not materialize a soft view or retry an uncertain range.
+This does not cover `Step::Placed`, movie planes, general texture staging,
+arbitrary `Step::Run` or the original post-issue ring mutation/relocation
+contract. All admission gates remain closed as before.
