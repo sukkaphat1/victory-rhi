@@ -342,6 +342,46 @@ impl Ring {
         }
         NodeAvailability::Refused
     }
+
+    /// Class-slot progress is independent of the traversal reserve.
+    /// A completed or independently landing exact slot on any ordinary
+    /// linked node can support the rotation, even at index zero or one.
+    /// Ready here means only observed progress, not a published head.
+    /// The caller must validate the topology and hold the original lock.
+    unsafe fn rotation_pool_availability<T>(&self,
+        mut head:impl FnMut()->super::ring_provenance::PoolHead,
+        mut poll:impl FnMut(u64),
+        mut obligation:impl FnMut(usize,u64)->NodeAvailability<T>)->NodeAvailability<T> {
+        use super::ring_provenance::PoolHead;
+        let mut wait=None;
+        let mut at=unsafe {get(self.head+8)};
+        for _ in 0..self.count {
+            match head() {
+                PoolHead::Available=>return NodeAvailability::Ready,
+                PoolHead::Unknown=>return NodeAvailability::Refused,
+                PoolHead::Empty=>{}
+            }
+            if at==self.head {break;}
+            let token=unsafe {get(at+0x18)} as u64;
+            if token>>56<=4 {
+                poll(token);
+                match obligation(at,token) {
+                    NodeAvailability::Ready=>return match head() {
+                        PoolHead::Unknown=>NodeAvailability::Refused,
+                        _=>NodeAvailability::Ready,
+                    },
+                    NodeAvailability::Wait(ticket) if wait.is_none()=>wait=Some(ticket),
+                    _=>{}
+                }
+            }
+            at=unsafe {get(at+8)};
+        }
+        match head() {
+            PoolHead::Available=>NodeAvailability::Ready,
+            PoolHead::Empty=>wait.map_or(NodeAvailability::Refused,NodeAvailability::Wait),
+            PoolHead::Unknown=>NodeAvailability::Refused,
+        }
+    }
 }
 
 type Lock = unsafe extern "win64" fn(usize);
@@ -449,14 +489,19 @@ pub(super) fn recover_for_rotation(class:super::ring_provenance::PoolClass,
             let Some(_guard)=try_pressure_lock(base) else {return NodeAvailability::Refused;};
             let count=((base+COUNT) as *const u32).read_unaligned() as usize;
             let Some(ring)=Ring::new(base+HEAD,get(base+TABLE),count).filter(|r|r.validate()) else {return NodeAvailability::Refused;};
-            let need_slot=match provenance::pool_head(class) {
-                PoolHead::Available=>false,PoolHead::Empty=>true,PoolHead::Unknown=>return NodeAvailability::Refused,
-            };
+            if provenance::pool_head(class)==PoolHead::Unknown {return NodeAvailability::Refused;}
             let done:Done=std::mem::transmute(base+FENCE_DONE);
-            ring.rotation_availability(|token|done(token)!=0,
+            let node=ring.rotation_availability(|token|done(token)!=0,
                 |at,token|provenance::rotation_selected_chain(at,token),|at,token|
-                provenance::rotation_landing_for_node(at,token,class,need_slot),|at,token|
-                provenance::rotation_reserve_landing(at,token))
+                provenance::rotation_landing_for_node(at,token),|at,token|
+                provenance::rotation_reserve_landing(at,token));
+            // A node receipt does not imply a free slot in the caller's
+            // class. Before waiting for it, prove the separate class
+            // obligation on this same validated topology. The proof is
+            // discarded; it can never authorize a future pop.
+            require_rotation_pool(node,||ring.rotation_pool_availability(
+                ||provenance::pool_head(class),|token| {done(token);},
+                |at,token|provenance::rotation_pool_obligation(at,token,class)))
         }
     },|| {
         // No selection guard survives this call. Independently return
@@ -468,10 +513,37 @@ pub(super) fn recover_for_rotation(class:super::ring_provenance::PoolClass,
         match provenance::pool_head(class) {
             PoolHead::Available=>NodeAvailability::Ready,
             PoolHead::Unknown=>NodeAvailability::Refused,
-            PoolHead::Empty=>find_pool_landing(class,true)
-                .map_or(NodeAvailability::Refused,NodeAvailability::Wait),
+            PoolHead::Empty=> {
+                // Re-observe the actual class obligation under the
+                // original lock, not a stale pre-wait class receipt.
+                let progress=unsafe {
+                    let Some(_guard)=try_pressure_lock(base) else {return NodeAvailability::Refused;};
+                    let count=((base+COUNT) as *const u32).read_unaligned() as usize;
+                    let Some(ring)=Ring::new(base+HEAD,get(base+TABLE),count).filter(|r|r.validate()) else {return NodeAvailability::Refused;};
+                    let done:Done=std::mem::transmute(base+FENCE_DONE);
+                    ring.rotation_pool_availability(||provenance::pool_head(class),
+                        |token| {done(token);},|at,token|provenance::rotation_pool_obligation(at,token,class))
+                };
+                if matches!(progress,NodeAvailability::Ready) {
+                    // Ready is only proof of a retireable slot (or an
+                    // observed head). Drop the ring guard, retire if
+                    // needed, and require a real published head.
+                    if provenance::pool_head(class)==PoolHead::Empty {
+                        let _=replenish_for_lazy(class);
+                    }
+                    if provenance::pool_head(class)==PoolHead::Available {NodeAvailability::Ready}
+                    else {NodeAvailability::Refused}
+                } else {progress}
+            },
         }
     },|wait,deadline|wait.wait_until(deadline))
+}
+
+fn require_rotation_pool<T>(node:NodeAvailability<T>,
+    pool:impl FnOnce()->NodeAvailability<T>)->NodeAvailability<T> {
+    if matches!(node,NodeAvailability::Wait(_))
+        && matches!(pool(),NodeAvailability::Refused) {NodeAvailability::Refused}
+    else {node}
 }
 
 /// One budget for node-fence, actual selected serial-chain and independent
@@ -1042,6 +1114,98 @@ mod tests {
                 assert_eq!((at,token),(ring.table+2*STRIDE,13));
                 Some(token)
             },|_,_|panic!("no earlier selected node"))},NodeAvailability::Wait(13)));
+    }
+
+    #[test]
+    fn b201_cross_class_candidate_requires_independent_slot_and_real_head() {
+        use super::super::ring_provenance::{PoolClass,PoolHead};
+        use std::cell::Cell;
+        // Neither fence is initially complete. The first two nodes can
+        // supply a class slot but cannot satisfy the traversal reserve.
+        // Node 2 has only the other class's serial chain.
+        for (requested,other) in [(PoolClass::Graphics,PoolClass::Compute),
+                                  (PoolClass::Compute,PoolClass::Graphics)] {
+            let mut f=Fixture::new(&[11,IN_USE,13,5u64<<56|14]);
+            let ring=f.ring();
+            let before=f.nodes.clone();
+            let old_head=*f.head;
+            let state=Cell::new(0);
+            let head=Cell::new(PoolHead::Empty);
+            let class_at=|at| if at==ring.table {requested} else {other};
+            let done=|token| token==13 && state.get()>=1 || token==11 && state.get()>=2;
+            let obligation=|at,token| {
+                assert!(token==11 || token==13);
+                if class_at(at)!=requested {return NodeAvailability::Refused;}
+                if state.get()>=2 {NodeAvailability::Ready} else {NodeAvailability::Wait(11)}
+            };
+            let ready=recover_rotation_progress(std::time::Instant::now()+std::time::Duration::from_secs(1),
+                ||true,||unsafe {
+                    let node=ring.rotation_availability(done,|at,token| {
+                        assert_eq!((at,token),if state.get()==1 {(ring.table+2*STRIDE,13)} else {(ring.table,11)});
+                        NodeAvailability::Ready
+                    },|at,token| {
+                        assert_eq!((at,token),(ring.table+2*STRIDE,13));
+                        assert_eq!(class_at(at),other);
+                        Some(13)
+                    },|_,_|panic!("no earlier eligible node"));
+                    require_rotation_pool(node,||ring.rotation_pool_availability(||head.get(),|_|{},obligation))
+                },||unsafe {
+                    let _=ring.replenish_pool(||head.get(),done,|at| {
+                        if class_at(at)==requested {
+                            assert_eq!(state.get(),2);
+                            head.set(PoolHead::Available);
+                            true
+                        } else {false}
+                    });
+                    if head.get()==PoolHead::Available {NodeAvailability::Ready}
+                    else {ring.rotation_pool_availability(||head.get(),|_|{},obligation)}
+                },|ticket,_| {
+                    assert_eq!(ticket,if state.get()==0 {13} else {11});
+                    state.set(state.get()+1);
+                    true
+                });
+            assert!(ready);
+            assert_eq!(state.get(),2);
+            assert_eq!(head.get(),PoolHead::Available);
+            assert_eq!(f.nodes,before);
+            assert_eq!(*f.head,old_head);
+            // The actual selector re-evaluates the earlier completion.
+            // It does not blindly unlink the waited-on reserve node.
+            assert!(matches!(unsafe {ring.rotate_attempt(7,done,|at| {
+                assert_eq!(at,ring.table);
+                assert_eq!(head.get(),PoolHead::Available);
+                head.set(PoolHead::Empty);
+                Some(42)
+            })},RotationSelection::Rotated(at,42) if at==ring.table));
+            assert!(unsafe {ring.validate()});
+        }
+    }
+
+    #[test]
+    fn b201_cross_class_wait_refuses_missing_class_and_unknown_head() {
+        use super::super::ring_provenance::PoolHead;
+        let mut f=Fixture::new(&[11,IN_USE,13,5u64<<56|14]);
+        let ring=f.ring();
+        let before=f.nodes.clone();
+        let old_head=*f.head;
+        let mut sampled=Vec::new();
+        let rejected=unsafe {require_rotation_pool(NodeAvailability::Wait(13),
+            ||ring.rotation_pool_availability(||PoolHead::Empty,|_|{},|at,token| {
+                sampled.push((at,token));
+                // A reserve fence or a passed/foreign serial is not
+                // proof that the requested class can return a slot.
+                NodeAvailability::Refused
+            }))};
+        assert!(matches!(rejected,NodeAvailability::Refused));
+        assert_eq!(sampled,[(ring.table,11),(ring.table+2*STRIDE,13)]);
+        assert!(matches!(unsafe {require_rotation_pool(NodeAvailability::Wait(13),
+            ||ring.rotation_pool_availability(||PoolHead::Unknown,|_|panic!("unknown head"),
+                |_,_|panic!("unknown head")))},NodeAvailability::Refused));
+        assert!(matches!(unsafe {require_rotation_pool(NodeAvailability::Wait(13),
+            ||ring.rotation_pool_availability(||PoolHead::Available,|_|panic!("actual free head"),
+                |_,_|panic!("actual free head")))},NodeAvailability::Wait(13)));
+        assert_eq!(f.nodes,before);
+        assert_eq!(*f.head,old_head);
     }
 
     #[test]

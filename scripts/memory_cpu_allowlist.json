@@ -708,6 +708,8 @@
                       "ring_handout::tests::b198_rotation_recovery_refuses_unknown_chain_changed_grant_and_third_wait",
                       "ring_handout::tests::b199_early_selection_waits_only_for_later_reserve_fence_and_independent_slot",
                       "ring_handout::tests::b199_reserve_only_never_skips_unknown_selected_chain_or_unproved_fence",
+                      "ring_handout::tests::b201_cross_class_candidate_requires_independent_slot_and_real_head",
+                      "ring_handout::tests::b201_cross_class_wait_refuses_missing_class_and_unknown_head",
                       "tracker_resolve::tests::resolver_chain_refuses_cycle_or_unreadable_link",
                       "tracker_resolve::tests::resolver_walk_reads_next_after_callback",
                       "tracker_resolve::tests::resolver_context_restored_after_recursive_finish",

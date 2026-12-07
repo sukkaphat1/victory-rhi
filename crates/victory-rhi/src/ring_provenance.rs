@@ -2441,18 +2441,18 @@ pub(super) unsafe fn rotation_selected_chain(at:usize,token:u64)
 
 /// Original linked node, complete serial chain and actual ordinary
 /// fence producer. Never infer completion from a queued packet number.
-/// If the requested allocator pool is empty, require a still-current
-/// serial of that exact class among this node's proven owners as well.
-pub(super) unsafe fn rotation_landing_for_node(at:usize,token:u64,class:PoolClass,need_slot:bool)
+/// The requested allocator pool is a separate obligation: the actual
+/// first selected node can have only the other class's serial records.
+pub(super) unsafe fn rotation_landing_for_node(at:usize,token:u64)
     ->Option<super::ring_handout::PoolLanding> {
     use super::ring_handout::PoolLanding;
     let mut wait=None;
     let valid=unsafe {with_chain(at,|base,lifetime,_,_,stamps| {
         if token>>56>4 || get(at+0x18) as u64!=token || stamps.is_empty() {return false;}
-        if need_slot && !stamps.iter().any(|s|s.pool.class==class && slot_for(base,lifetime,s).is_some_and(|slot|
-            get(slot.at)==s.com && slot.current()==s.link.serial
-            && slot.completed().wrapping_add(1)==s.link.serial
-            && !serial_passed(slot.completed(),s.link.serial))) {return false;}
+        let fence=if selected_fence_complete(base,token) {None} else {
+            let Some(fence)=ordinary_fence_landing(base,token) else {return false;};
+            Some(PoolLanding::Fence(fence))
+        };
         let Some(allocator)=complete_chain_landing(stamps,|s|ready(base,lifetime,s),|s| {
             let slot=slot_for(base,lifetime,s)?;
             if get(slot.at)!=s.com || slot.current()!=s.link.serial
@@ -2462,11 +2462,57 @@ pub(super) unsafe fn rotation_landing_for_node(at:usize,token:u64,class:PoolClas
         }) else {return false;};
         // An allocator can land independently first. The next scan
         // still requires the exact native node fence, and vice versa.
-        wait=allocator.map(PoolLanding::Allocator).or_else(||
-            ordinary_fence_landing(base,token).map(PoolLanding::Fence));
+        wait=allocator.map(PoolLanding::Allocator).or(fence);
         true
     })};
     valid.then_some(wait).flatten()
+}
+
+/// A distinct linked node may independently supply the requested class
+/// even while the native selector has no eligible reserve witness.
+/// This observation is NOT a free-head credit. It requires a currently
+/// unretired exact slot of that class, its own ordinary fence and its
+/// own host epoch. Unlike selecting a node, known partial records can
+/// prove a slot without claiming the unknown siblings.
+pub(super) unsafe fn rotation_pool_obligation(at:usize,token:u64,class:PoolClass)
+    ->super::ring_handout::NodeAvailability<super::ring_handout::PoolLanding> {
+    use super::ring_handout::{NodeAvailability,PoolLanding};
+    let mut availability=NodeAvailability::Refused;
+    let valid=unsafe {with_pool_records(at,|base,lifetime,_,_,_,stamps| {
+        if token>>56>4 || get(at+0x18) as u64!=token {return false;}
+        // No actual fence producer means no independent class-slot
+        // progress, even if its allocator flight is already landing.
+        let fence_complete=selected_fence_complete(base,token);
+        let mut fence=if fence_complete {None} else {
+            let Some(fence)=ordinary_fence_landing(base,token) else {return false;};
+            Some(fence)
+        };
+        for s in stamps.filter(|s|s.pool.class==class) {
+            let Some(slot)=slot_for(base,lifetime,s) else {continue;};
+            if get(slot.at)!=s.com || slot.current()!=s.link.serial
+                || slot.completed().wrapping_add(1)!=s.link.serial
+                || serial_passed(slot.completed(),s.link.serial) {continue;}
+            // Prefer a real retireable slot over any wait for this
+            // node. Never count a passed/previously returned serial.
+            if ready(base,lifetime,s) {
+                if fence_complete {
+                    availability=NodeAvailability::Ready;
+                    return true;
+                }
+                if matches!(availability,NodeAvailability::Refused) {
+                    if let Some(fence)=fence.take() {
+                        availability=NodeAvailability::Wait(PoolLanding::Fence(fence));
+                    }
+                }
+            } else if matches!(availability,NodeAvailability::Refused) {
+                if let Some(wait)=s.epoch.bounded_landing_wait(s.com) {
+                    availability=NodeAvailability::Wait(PoolLanding::Allocator(wait));
+                }
+            }
+        }
+        !matches!(availability,NodeAvailability::Refused)
+    })};
+    if valid {availability} else {NodeAvailability::Refused}
 }
 
 fn ordinary_fence_landing(base:usize,token:u64)->Option<victory_gpu::FenceLandingWait> {
