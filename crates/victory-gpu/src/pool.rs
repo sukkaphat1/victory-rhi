@@ -222,11 +222,16 @@ impl Ripe {
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
 
 /// The free ranges of a block: start and length, never two that touch.
-struct Ranges(BTreeMap<u64, u64>);
+struct Ranges {
+    spans: BTreeMap<u64, u64>,
+    // Sum of spans, maintained by the same cut/merge operations. Budget
+    // queries scan blocks, not every fragmented range or COM reference.
+    bytes: u64,
+}
 
 impl Ranges {
     fn new(size: u64) -> Ranges {
-        Ranges(BTreeMap::from([(0, size)]))
+        Ranges { spans: BTreeMap::from([(0, size)]), bytes: size }
     }
 
     /// The lowest place for `len` bytes at a multiple of `align`.
@@ -235,48 +240,44 @@ impl Ranges {
     }
 
     fn take_from(&mut self, len: u64, align: u64, floor: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+        let (start, size, at) = self.spans.iter().find_map(|(&start, &size)| {
             let at = start.max(floor).checked_next_multiple_of(align)?;
             (at + len <= start + size).then_some((start, size, at))
         })?;
-        self.0.remove(&start);
+        self.spans.remove(&start);
         if at > start {
-            self.0.insert(start, at - start);
+            self.spans.insert(start, at - start);
         }
         if at + len < start + size {
-            self.0.insert(at + len, start + size - at - len);
+            self.spans.insert(at + len, start + size - at - len);
         }
+        self.bytes -= len;
         Some(at)
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
-        if let Some((&before, &size)) = self.0.range(..start).next_back()
+        self.bytes += len;
+        if let Some((&before, &size)) = self.spans.range(..start).next_back()
             && before + size == start
         {
-            self.0.remove(&before);
+            self.spans.remove(&before);
             (start, len) = (before, len + size);
         }
-        if let Some(size) = self.0.remove(&(start + len)) {
+        if let Some(size) = self.spans.remove(&(start + len)) {
             len += size;
         }
-        self.0.insert(start, len);
+        self.spans.insert(start, len);
     }
 
     fn whole(&self, size: u64) -> bool {
-        self.0.get(&0) == Some(&size)
+        self.spans.get(&0) == Some(&size)
     }
 
     // Authoritative currently reusable bytes, but only for blocks with
     // an aligned contiguous fit. Resting ranges are not in this map.
     fn fitting_free(&self, len: u64, align: u64) -> Option<u64> {
-        let mut total = 0;
-        let mut fits = false;
-        for (&start, &size) in &self.0 {
-            total += size;
-            fits |= start.checked_next_multiple_of(align)
-                .is_some_and(|at| at + len <= start + size);
-        }
-        fits.then_some(total)
+        self.spans.iter().any(|(&start, &size)| start.checked_next_multiple_of(align)
+            .is_some_and(|at| at + len <= start + size)).then_some(self.bytes)
     }
 }
 
@@ -771,6 +772,10 @@ impl<B: Clone> Pool<B> {
         self.blocks.iter().flatten().count()
     }
 
+    fn reusable_bytes(&self) -> u64 {
+        self.blocks.iter().flatten().map(|b| b.free.bytes).sum()
+    }
+
     fn charged_blocks(&self) -> usize {
         self.blocks() + self.retiring.map_or(0, |n| n.load(Ordering::Acquire))
     }
@@ -1052,11 +1057,11 @@ fn cpu_b203_staging_fullest_fit_requires_contiguous_alignment() {
     p.add(3u8, 0);
     // The fullest block has enough total free bytes, but neither range
     // fits the alignment/length. Never combine noncontiguous bytes.
-    p.blocks[0].as_mut().unwrap().free = Ranges(BTreeMap::from([(512, 4096), (8192, 2048)]));
+    p.blocks[0].as_mut().unwrap().free = Ranges { spans: BTreeMap::from([(512, 4096), (8192, 2048)]), bytes: 6144 };
     p.blocks[0].as_mut().unwrap().used_to = BLOCK;
     for i in 1..=2 {
         let b = p.blocks[i].as_mut().unwrap();
-        b.free = Ranges(BTreeMap::from([(4096, 8192)]));
+        b.free = Ranges { spans: BTreeMap::from([(4096, 8192)]), bytes: 8192 };
         b.used_to = BLOCK;
     }
     let (piece, owner, again) = p.take_existing(4096, 4096, 0, 0).unwrap();
@@ -1410,7 +1415,7 @@ fn cpu_b206_native_untouched_tail_survives_allocation_sweep() {
     {
         let mut p = pool.lock().unwrap();
         let b = p.blocks[next.block].as_ref().unwrap();
-        assert_eq!(b.free.0.get(&0), Some(&len));
+        assert_eq!(b.free.spans.get(&0), Some(&len));
         assert_eq!(p.retry_growth_at, u64::MAX);
         let (tail, _, _) = p.cut_fresh(BLOCK / 2, 512).unwrap();
         assert_eq!(tail.start, 2 * len);
@@ -1777,6 +1782,52 @@ fn cpu_b207_native_recovery_preserves_completed_sweep() {
 }
 
 #[test]
+fn cpu_b208_texture_budget_counts_only_reusable_ranges() {
+    let pool = Mutex::new(Pool::new(2));
+    let quarter = BLOCK / 4;
+    let assert_room = |expected| {
+        let p = pool.lock().unwrap();
+        assert_eq!(p.reusable_bytes(), expected);
+        assert_eq!(p.reusable_bytes(), p.blocks.iter().flatten()
+            .flat_map(|b| b.free.spans.values()).copied().sum::<u64>());
+    };
+    let (first, second) = {
+        let mut p = pool.lock().unwrap();
+        let first = p.take_ripe_reclaimed(quarter, 512, 0, Ripe::ALL,
+            || Growth::Made(1u8)).unwrap().0;
+        let second = p.take_ripe_reclaimed(quarter, 512, 0, Ripe::ALL,
+            || panic!("existing range fits")).unwrap().0;
+        (first, second)
+    };
+    // Both reservations are excluded before any placed resource exists.
+    assert_room(2 * quarter);
+    // Native creation fails before a notice can be attached.
+    let result = finish_placement((), false, Some(()), || (),
+        |_, _| panic!("failed placement cannot attach"),
+        || pool.lock().unwrap().give_after(first, 0, 7));
+    assert!(result.is_none());
+    // A published texture also goes through the ordinary return queue.
+    pool.lock().unwrap().give_after(second, 0, 8);
+    assert_room(2 * quarter);
+    assert_eq!(try_sweep_pool(&pool, REST - 1, 8, Some(2), false), 0);
+    assert_room(2 * quarter);
+    assert_eq!(try_sweep_pool(&pool, REST, 6, Some(2), false), 0);
+    assert_room(2 * quarter);
+    assert_eq!(try_sweep_pool(&pool, REST, 7, Some(2), false), 0);
+    assert_room(3 * quarter);
+    let reused = pool.lock().unwrap().take_existing(quarter, 512, REST, 7).unwrap().0;
+    assert_eq!(reused, first);
+    assert_room(2 * quarter);
+    pool.lock().unwrap().give_after(reused, REST, 9);
+    assert_eq!(try_sweep_pool(&pool, 2 * REST, 8, Some(2), false), 0);
+    assert_room(3 * quarter);
+    assert_eq!(try_sweep_pool(&pool, 2 * REST, 9, Some(2), false), 0);
+    assert_room(BLOCK);
+    assert_eq!(try_sweep_pool(&pool, 2 * REST, 9, Some(0), false), 1);
+    assert_room(0);
+}
+
+#[test]
 fn cpu_b123_return_collection_preserves_pending_order_and_age() {
     let mut pool = Pool::new(1);
     pool.add(3u8, 0);
@@ -2131,13 +2182,14 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Bytes of the pieces textures hold now.
-static HELD: AtomicU64 = AtomicU64::new(0);
-
-/// Bytes of the texture blocks no texture holds: the card's memory in use
-/// by us that new textures take first.
+/// Reusable bytes in retained texture blocks, as used by the VRAM budget.
+/// Adapted from Hydra's exact free-range accounting (GPL-3.0,
+/// ToLIManl/VIctory-Hydra @ 60d36c72792e60643b6905947444af4ea98c0c58,
+/// pool.rs texture_room). A range is charged from reservation until its
+/// return matures, including failed native placement and unlanded work.
+/// Keep the range totals under the same lock as the allocator.
 pub(crate) fn texture_room() -> u64 {
-    (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+    lock(&TEXTURES).reusable_bytes()
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -2411,7 +2463,6 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             if let Some(kind) = gone.native {
                 lock(kind.pool()).give_after(gone.piece, now(), after);
             } else {
-                HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
                 lock(&TEXTURES).give_after(gone.piece, now(), after);
             }
         }
@@ -2612,9 +2663,6 @@ fn finish_placement<B, R, N>(heap: B, created: bool, buffer: Option<R>,
 }
 
 fn placed_reclaim_notice(piece: Piece, native: Option<NativeKind>) -> IUnknown {
-    if native.is_none() {
-        HELD.fetch_add(piece.len, Ordering::Relaxed);
-    }
     let raw = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, native }));
     // SAFETY: our COM notice starts with exactly one owned reference.
     unsafe { IUnknown::from_raw(raw.cast()) }
@@ -2630,7 +2678,7 @@ fn return_failed_placement(piece: Piece, native: Option<NativeKind>) {
 
 #[test]
 fn cpu_b205_placement_failure_retains_piece_until_native_teardown() {
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use std::rc::Rc;
     type Events = RefCell<Vec<&'static str>>;
     struct Probe<'a> {
@@ -2642,7 +2690,7 @@ fn cpu_b205_placement_failure_retains_piece_until_native_teardown() {
         fn drop(&mut self) {
             let pool = self.pool.try_lock().expect("native teardown is unlocked");
             assert!(pool.resting.is_empty(), "piece returned before native teardown");
-            assert!(pool.blocks[0].as_ref().unwrap().free.0.is_empty());
+            assert!(pool.blocks[0].as_ref().unwrap().free.spans.is_empty());
             self.events.borrow_mut().push(self.name);
         }
     }
@@ -2650,12 +2698,10 @@ fn cpu_b205_placement_failure_retains_piece_until_native_teardown() {
         events: &'a Events,
         pool: &'a Mutex<Pool<u8>>,
         piece: Piece,
-        held: &'a Cell<u64>,
     }
     impl Drop for Notice<'_> {
         fn drop(&mut self) {
             self.events.borrow_mut().push("notice");
-            self.held.set(self.held.get() - self.piece.len);
             self.pool.lock().unwrap().give_after(self.piece, 0, 7);
         }
     }
@@ -2676,7 +2722,6 @@ fn cpu_b205_placement_failure_retains_piece_until_native_teardown() {
             (piece, other)
         };
         let events = Events::new(Vec::new());
-        let held = Cell::new(0);
         let external = RefCell::new(None);
         let probe = |name| Probe { name, events: &events, pool: &pool };
         let buffer = (mode != 1).then(|| Resource {
@@ -2684,8 +2729,7 @@ fn cpu_b205_placement_failure_retains_piece_until_native_teardown() {
         });
         let published = finish_placement(probe("heap"), mode != 0, buffer, || {
             assert!(mode >= 2);
-            held.set(piece.len);
-            Rc::new(Notice { events: &events, pool: &pool, piece, held: &held })
+            Rc::new(Notice { events: &events, pool: &pool, piece })
         }, |resource, notice| {
             if mode >= 3 {
                 *resource.notice.borrow_mut() = Some(notice.clone());
@@ -2701,7 +2745,7 @@ fn cpu_b205_placement_failure_retains_piece_until_native_teardown() {
         if mode == 4 {
             let (heap, buffer) = published.expect("successful attachment publishes");
             assert!(pool.lock().unwrap().resting.is_empty());
-            assert_eq!(held.get(), piece.len);
+            assert_eq!(pool.lock().unwrap().reusable_bytes(), 0);
             drop(heap);
             drop(buffer);
             assert_eq!(*events.borrow(), ["heap", "resource", "notice"]);
@@ -2710,7 +2754,7 @@ fn cpu_b205_placement_failure_retains_piece_until_native_teardown() {
             if mode == 3 {
                 assert_eq!(*events.borrow(), ["resource", "heap"]);
                 assert!(pool.lock().unwrap().resting.is_empty());
-                assert_eq!(held.get(), piece.len);
+                assert_eq!(pool.lock().unwrap().reusable_bytes(), 0);
                 drop(external.borrow_mut().take());
             }
             let expected: &[&str] = match mode {
@@ -2720,8 +2764,8 @@ fn cpu_b205_placement_failure_retains_piece_until_native_teardown() {
             };
             assert_eq!(&*events.borrow(), expected);
         }
-        assert_eq!(held.get(), 0);
         let mut p = pool.lock().unwrap();
+        assert_eq!(p.reusable_bytes(), 0);
         assert_eq!(p.resting.len(), 1, "one exact return obligation");
         assert_eq!(p.resting.front(), Some(&(REST, 7, piece)));
         assert!(!p.mature_returns(REST - 1, 7));
@@ -2729,6 +2773,7 @@ fn cpu_b205_placement_failure_retains_piece_until_native_teardown() {
         assert_eq!(p.resting.len(), 1);
         p.mature_returns(REST, 7);
         assert!(p.resting.is_empty());
+        assert_eq!(p.reusable_bytes(), piece.len);
         assert!(p.cut_fresh(512, 512).is_none(), "failed placed range is not a fresh tail");
         p.give_after(other, 0, 8);
         assert!(p.mature_returns(REST, 8));
