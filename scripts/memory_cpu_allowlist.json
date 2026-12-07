@@ -28,6 +28,8 @@
                       "host::late_landing::cpu_b183_landing_dependencies_cover_callbacks_and_relay_suffix",
                       "host::late_landing::cpu_b184_pending_callback_alias_blocks_actual_wait_and_preparation",
                       "host::late_landing::cpu_b188_strict_shader_and_callback_occurrences_refuse_shared_fetch",
+                      "host::late_landing::cpu_b194_readback_issue_stays_pending_across_older_relay_prefix",
+                      "host::late_landing::cpu_b194_readback_disjoint_preparation_and_list_end_publication_order",
                       "host::late_landing::cpu_b188_relay_compare_source_uses_exact_generation_and_union",
                       "host::late_landing::cpu_b189_strict_preparation_and_publication_callbacks_preserve_occurrence_boundary",
                       "host::landing_receipt::cpu_b189_split_landing_retains_every_exact_native_receipt",

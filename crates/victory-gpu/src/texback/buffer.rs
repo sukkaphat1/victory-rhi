@@ -1,5 +1,5 @@
 //! Exact destination ownership of ordinary texture-to-buffer CPU callbacks.
-use super::{ReadbackMap, Ticket, TICKETS, track_range};
+use super::{ExactDestination, ReadbackMap, Ticket, TICKETS, track_range};
 use crate::object::This;
 use std::sync::{Arc, atomic::Ordering};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -46,7 +46,7 @@ impl Rows {
 struct BufferTarget {
     _owner: ResourceOwner,
     ticket: Arc<Ticket>,
-    epoch: u64,
+    destination: ExactDestination,
     rows: Rows,
 }
 
@@ -64,21 +64,18 @@ impl BufferTarget {
         // Register before native commands are emitted, with the mapping
         // stable. Never wait for a remapping writer under a list lock.
         let mapping = crate::watch::title_memory_reading_now()?;
-        let epoch = crate::watch::changes();
-        if !epoch.is_multiple_of(2) || !native_destination(at, rows.extent) { return None; }
+        let destination = ExactDestination::capture(at, rows.extent, &mapping)?;
         let ticket = track_range(resource as usize, base, at, end);
         drop(mapping);
-        Some(Self { _owner: owner, ticket, epoch, rows })
+        Some(Self { _owner: owner, ticket, destination, rows })
     }
 
     fn range(&self) -> (usize, usize) { (self.ticket.at, self.ticket.end) }
 
     fn fits_source(&self, size: u64) -> bool { self.rows.source_extent as u64 <= size }
 
-    fn current(&self) -> bool {
-        self.ticket.valid.load(Ordering::Acquire)
-            && crate::watch::private_changes_disjoint(self.epoch, self.ticket.at, self.rows.extent)
-            && native_destination(self.ticket.at, self.rows.extent)
+    fn current(&self, mapping: &crate::watch::Reading) -> bool {
+        self.destination.current(&self.ticket, mapping)
     }
 
     fn publish<G>(&self, source: &[u8], prepare: impl FnOnce(usize, usize) -> G) -> bool {
@@ -86,15 +83,15 @@ impl BufferTarget {
         // Check before guard publication, then again after it: guard
         // publication may materialize or race a change of title mapping.
         {
-            let Some(_mapping) = crate::watch::title_memory_reading_now() else { return false; };
+            let Some(mapping) = crate::watch::title_memory_reading_now() else { return false; };
             let Ok(_tickets) = TICKETS.try_lock() else { return false; };
-            if !self.current() { return false; }
+            if !self.current(&mapping) { return false; }
         }
         let write = prepare(self.ticket.at, self.rows.extent);
         let landed = {
             let Some(mapping) = crate::watch::title_memory_reading_now() else { return false; };
             let Ok(_tickets) = TICKETS.try_lock() else { return false; };
-            if !self.current() { return false; }
+            if !self.current(&mapping) { return false; }
             // No user-mode access, materialization, or retry outside the
             // identity lease. Padding in either footprint stays untouched.
             (0..self.rows.rows).all(|line| {
@@ -147,7 +144,7 @@ enum Destination {
 impl BufferDestination {
     pub(crate) fn for_recording(resource: This, offset: u64, shape: [usize; 3]) -> Option<Self> {
         Self::select(resource, offset, shape, crate::resource::native_title_used()
-            || crate::port::ordering() || crate::port::ordering_used())
+            || crate::port::ordering() || crate::port::ordering_used() || crate::queue::strict_wait_evidence())
     }
 
     fn select(resource: This, offset: u64, shape: [usize; 3], ordered: bool) -> Option<Self> {
@@ -166,7 +163,7 @@ impl BufferDestination {
         Some(Self(Destination::Legacy { at, rows, _owner: owner }))
     }
 
-    fn exact(&self) -> bool { matches!(&self.0, Destination::Exact(_)) }
+    pub(crate) fn exact(&self) -> bool { matches!(&self.0, Destination::Exact(_)) }
 
     pub(crate) fn range(&self) -> (usize, usize) {
         match &self.0 {
@@ -216,14 +213,28 @@ impl BufferDestination {
 pub(crate) struct BufferBack {
     buffer: ID3D12Resource,
     target: BufferDestination,
+    // The command's original native source, retained through landing.
+    _source: Option<Arc<crate::resource::HostTexture>>,
 }
 
 impl BufferBack {
-    pub(crate) fn new(buffer: ID3D12Resource, target: BufferDestination) -> Self {
-        Self { buffer, target }
+    pub(crate) fn new(buffer: ID3D12Resource, target: BufferDestination, source: Arc<crate::resource::HostTexture>) -> Self {
+        let _source = target.exact().then_some(source);
+        Self { buffer, target, _source }
     }
 
     pub(crate) fn range(&self) -> (usize, usize) { self.target.range() }
+
+    pub(crate) fn exact_preflight(&self) -> bool {
+        let Destination::Exact(target) = &self.target.0 else { return false; };
+        let Some(mapping) = crate::watch::title_memory_reading_now() else { return false; };
+        let Ok(_tickets) = TICKETS.try_lock() else { return false; };
+        target.current(&mapping)
+    }
+
+    pub(crate) fn private_readback(&self) -> bool {
+        matches!(&self.target.0, Destination::Exact(target) if target.destination.spans.is_empty())
+    }
 
     pub(crate) fn land(&self) -> bool {
         let rows = self.target.rows();

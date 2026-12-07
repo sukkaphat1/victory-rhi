@@ -653,6 +653,12 @@ mod cut_owner42_tests {
 
 #[cfg(windows)]
 impl Detached {
+    /// Only a move-owned recording can promise that its private readback
+    /// buffers cannot be issued again before the relay has consumed them.
+    pub(crate) fn exclusive_readback_owner(&self) -> bool {
+        matches!(&self.body, DetachedBody::Single { .. })
+    }
+
     fn single(host: crate::host::HostList, uploads: Vec<Upload>, state: crate::draw::State, allocator: Option<AllocatorTicket>) -> Self {
         Self { body: DetachedBody::Single { host, uploads, state }, thin_resources: None, allocator }
     }
@@ -2151,7 +2157,8 @@ extern "system" fn copy_texture_region(
             static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             let made = read_back(list, dst, x, y, z, src, source_box);
-            if crate::resource::ordered_shared_buffer(dst.resource) && let Err(reason) = made {
+            if (crate::resource::ordered_shared_buffer(dst.resource) || crate::queue::strict_wait_evidence())
+                && let Err(reason) = made {
                 crate::host::fail(format_args!("unsupported native texture readback: {reason}"));
             }
             if n <= 16 || n.is_multiple_of(4096) || made.is_err() {
@@ -2513,6 +2520,33 @@ fn read_back(
     if !target.fits_source(size) { return Err("read-back source extent overflow"); }
     let texture_copy = crate::resource::host_copy(src.resource).ok_or("no host texture")?;
     let texture = &texture_copy.texture;
+    if target.exact() {
+        // The CPU callback copies all rows. Do not accept an uninitialized
+        // portion of the scratch buffer from a partial or incompatible copy.
+        use windows::Win32::Graphics::Direct3D12::*;
+        let desc = unsafe { texture.GetDesc() };
+        let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 0 };
+        let known = unsafe { host.device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO,
+            (&raw mut info).cast(), size_of::<D3D12_FEATURE_DATA_FORMAT_INFO>() as u32) }.is_ok();
+        let count = u32::from(desc.MipLevels).checked_mul(u32::from(desc.DepthOrArraySize));
+        // The subresource member of the copy-location union is a u32.
+        let sub = src.footprint.offset as u32;
+        if !known || info.PlaneCount != 1 || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || desc.SampleDesc.Count != 1 || src.kind != 0 || !source_box.is_null()
+            || count.is_none_or(|n| sub >= n) { return Err("unsupported exact full readback"); }
+        let mut layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut native_rows = 0u32;
+        let mut native_row = 0u64;
+        let mut total = 0u64;
+        unsafe { host.device.GetCopyableFootprints(&desc, sub, 1, 0, Some(&mut layout),
+            Some(&mut native_rows), Some(&mut native_row), Some(&mut total)); }
+        if layout.Offset != 0 || total == 0 || total == u64::MAX || total > size
+            || !dst.footprint.matches_host_shape(&layout.Footprint)
+            || native_row != row || u64::from(native_rows) != rows
+            || u64::from(layout.Footprint.RowPitch) != row.max(1).next_multiple_of(256) {
+            return Err("exact full readback footprint mismatch");
+        }
+    }
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
@@ -2525,6 +2559,7 @@ fn read_back(
     ensure_state_copy(list, texture_copy.clone(), COPY_SOURCE);
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
+    if target.exact() { from.footprint.offset = u64::from(src.footprint.offset as u32); }
     let mut to = dst;
     to.resource = buffer.as_raw().cast_const().cast();
     to.footprint = footprint;
@@ -2543,7 +2578,7 @@ fn read_back(
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
-    list.defer_read_back(buffer, target);
+    list.defer_read_back(buffer, target, texture_copy);
     Ok(())
 }
 

@@ -478,6 +478,10 @@ impl Back {
         let Ok(_tickets) = TICKETS.try_lock() else { return false; };
         destination.current(&self.ticket, &mapping)
     }
+
+    pub(crate) fn private_readback(&self) -> bool {
+        self.exact.as_ref().is_some_and(|(destination, _)| destination.spans.is_empty())
+    }
 }
 
 /// Records a host copy from a texture already in COPY_SOURCE.

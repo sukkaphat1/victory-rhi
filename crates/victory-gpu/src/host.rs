@@ -3676,6 +3676,9 @@ struct Line {
     /// Retain CPU landing destinations even while the relay has taken the
     /// corresponding flight out of line. Only landing clears these.
     cpu_landing: Vec<(usize, usize)>,
+    // A strict readback may already be executing before its Flight is
+    // appended. Keep its exact occurrence visible across prefix landing.
+    issuing_readbacks: Option<(u64, Vec<(usize, usize)>)>,
     /// Host lists in the flights.
     lists: usize,
     /// The value signalled on the host's fence behind the last flight.
@@ -3705,6 +3708,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     line: Vec::new(),
     written: Vec::new(),
     cpu_landing: Vec::new(),
+    issuing_readbacks: None,
     lists: 0,
     target: 0,
     settling: false,
@@ -4534,11 +4538,11 @@ fn relay_worker() {
                 if card_steps::stage() > 0 {
                     line.landing = card_steps::writers(&items);
                 }
-                break Ok(items);
+                break Ok((items, completed));
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok((items, completed)) => host.relay_land(items, &mut fetch, completed),
             Err(target) => {
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
@@ -4762,7 +4766,7 @@ mod deferred_store;
 use deferred_store::DeferredStore;
 pub(crate) use deferred_store::ordered as ordered_value_stores;
 mod late_landing;
-use late_landing::{cpu_landing_blocked, hand_back, pending_cpu_landing_ranges, serial_cpu_landing};
+use late_landing::{cpu_landing_blocked, hand_back, serial_cpu_landing, read_backs};
 mod native_order;
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
@@ -4978,28 +4982,6 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
 pub(crate) fn walls_trace() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WALLS_TRACE").is_some_and(|v| v == "1" || v == "2"))
-}
-
-/// After `list` has run: the texels its read-backs copied into host
-/// buffers of ours go to the title's memory (`HostList::defer_read_back`).
-///
-/// A submission that is waited for did this itself. One sent ahead
-/// ([`late`]) did not, at any stage: the flights' lists were settled
-/// without it, so the title read a buffer nobody wrote, as before read-backs
-/// were made (the exposure metering's two small float targets, every frame).
-fn read_backs(list: &HostList) {
-    // Textures shaders wrote that the title reads on the CPU
-    // ([`crate::texback`]).
-    for back in &list.deferred().texture_backs {
-        if !crate::texback::land(back) {
-            fail(format_args!("deferred texture readback lost its destination or publication proof"));
-        }
-    }
-    for back in &list.deferred().backs {
-        if !back.land() {
-            fail(format_args!("deferred buffer readback lost its destination or publication proof"));
-        }
-    }
 }
 
 /// `VICTORY_HOST_MESH=0`: mesh programs are emulated even on a GPU that
@@ -5926,7 +5908,7 @@ impl Host {
     /// then, in the line's order, each flight's read-backs, its
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
-    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>, mut observed: u64) {
         let landing = std::time::Instant::now();
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         {
@@ -6005,12 +5987,19 @@ impl Host {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
+                    let exact_readbacks = crate::queue::strict_wait_evidence() && !flight.cpu_landing_ranges.is_empty();
+                    if exact_readbacks {
+                        observed = self.confirm_relay_readback(&flight, observed);
+                    }
                     if let Some(mut reads) = flight.private_reads.take()
                         && !reads.land(&self.fence, flight.fence) {
                         fail(format_args!("private static readers lost their exact native landing"));
                     }
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
+                    }
+                    if exact_readbacks {
+                        observed = self.confirm_relay_readback(&flight, observed);
                     }
                     if let Some(card) = flight.card {
                         self.card_done(card);
@@ -6055,6 +6044,7 @@ impl Host {
                 line: items,
                 written,
                 cpu_landing,
+                issuing_readbacks,
                 lists,
                 settling,
                 poke,
@@ -6080,7 +6070,7 @@ impl Host {
             join_ranges(written, ranges);
             // The drained prefix's CPU callbacks have all returned. Any
             // flight appended while it was landing retains its own ranges.
-            *cpu_landing = pending_cpu_landing_ranges(items);
+            *cpu_landing = late_landing::pending_with_issue(items, issuing_readbacks.as_ref());
             *settling = false;
             // The landed lists are reset, and what queues hold looked at,
             // by the helper thread (they take locks a waiter may hold).
@@ -6089,6 +6079,16 @@ impl Host {
         LINE_MOVED.notify_all();
         LINE_LANDED.notify_all();
         crate::queue::landing_moved();
+    }
+
+    fn confirm_relay_readback(&self, flight: &Flight, observed: u64) -> u64 {
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        if !late_landing::relay_readback_fence(flight.fence, observed, completed,
+            unsafe { self.device.GetDeviceRemovedReason() }.is_ok())
+            || crate::watch::soft().is_some() {
+            fail(format_args!("strict relay readback lost healthy native completion or private landing contract"));
+        }
+        completed
     }
 
     /// After a submission ran, for copies in the card's memory: the pieces
@@ -6287,9 +6287,11 @@ impl Host {
         // The original packet consumer batches fix-up and dependent
         // lists into one ExecuteX. Strict preparation must still observe
         // each preceding occurrence's actual fence and CPU state effects.
+        let immutable_readbacks = strict && lists.len() == 1 && order == [0]
+            && parts.is_empty() && late_landing::immutable_readback_owner(&lists[0]);
         if (strict && (!late() || order.len() > 1)) || serial_recording_execution(crate::resource::native_title_used(),
             order.iter().map(|&i| lists[i].host().needs_serial_execution()))
-            || order.iter().any(|&i| late_landing::strict_boundary(lists[i].host()))
+            || (!immutable_readbacks && order.iter().any(|&i| late_landing::strict_boundary(lists[i].host())))
             || serial_cpu_landing(order.iter().map(|&i| lists[i].host().deferred().has_cpu_landing())) {
             // Do not detach/recycle between repeated uses of one recording.
             // Synchronous submission settles older flights and confirms this
@@ -6339,7 +6341,8 @@ impl Host {
         for &i in &order { lists[i].allocator_started(); }
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, parts, true)
+            let owner = (lists.len() == 1 && order == [0] && parts.is_empty()).then(|| &lists[0]);
+            self.submit_with_landing(&runs, parts, true, None, owner)
         };
         let Submitted::Sent(mut submitted, sent) = sent else {
             fail(format_args!("detached host submission returned without a fence obligation"));
@@ -6350,6 +6353,11 @@ impl Host {
         let receipt=crate::queue::strict_wait_evidence().then(||std::sync::Arc::new(LandingReceipt::new(sent.number)));
         let most = {
             let mut line = line();
+            if crate::queue::strict_wait_evidence()
+                && !late_landing::attach_readbacks(&mut line, sent.number, &sent.cpu_landing_ranges) {
+                drop(line);
+                fail(format_args!("strict late flight does not match its pre-issue readback reservation"));
+            }
             let Line { line: items, written, cpu_landing, lists: flying, target, .. } = &mut *line;
             join_ranges(cpu_landing, sent.cpu_landing_ranges.iter().copied());
             join_ranges(
@@ -6707,7 +6715,12 @@ impl Host {
         let ring_access = section_access && runs.iter().any(|run|run.deferred().original_ring_access());
         let exact_store = runs.iter().any(|run| run.deferred().writes.iter().any(DeferredStore::exact));
         let strict_boundary = runs.iter().any(|run| late_landing::strict_boundary(run));
-        if strict_boundary && (late || runs.len() != 1) {
+        let strict = crate::queue::strict_wait_evidence();
+        let sync_landing = strict && !late && runs.iter().any(|run| run.deferred().has_cpu_landing());
+        let immutable_readbacks = strict && late && runs.len() == 1 && parts.is_empty()
+            && synchronous_owner.is_some_and(|owner| std::ptr::eq(owner.host(), runs[0])
+                && late_landing::immutable_readback_owner(owner));
+        if strict_boundary && ((late && !immutable_readbacks) || runs.len() != 1) {
             fail(format_args!("strict copyback requires an isolated command occurrence"));
         }
         if exact_store && (late || runs.len() != 1 || !crate::queue::strict_wait_evidence()) {
@@ -6738,6 +6751,11 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let early_landing = strict && cpu_landing_blocked(runs, true, immutable_readbacks);
+        if early_landing { self.settle(&mut submitted, WHY_READ); }
+        if strict_boundary && runs.iter().any(|run| !late_landing::exact_readbacks_current(run)) {
+            fail(format_args!("strict readback destination changed before preparation"));
+        }
         let private_spans = private_span_group(runs.iter().map(|run| {
             let deferred = run.deferred();
             (std::ptr::from_ref(*run) as usize, !deferred.private_spans.is_empty(),
@@ -6763,8 +6781,9 @@ impl Host {
         // A CPU landing callback is not a GPU producer that card_steps
         // can substitute. Wait before descriptor reads or CPU preparation,
         // even with the experimental title-fill heuristic enabled.
-        let waited_for_cpu_landing = late && cpu_landing_blocked(runs);
-        if waited_for_cpu_landing { self.settle(&mut submitted, WHY_READ); }
+        let legacy_landing = late && !strict && cpu_landing_blocked(runs, false, false);
+        if legacy_landing { self.settle(&mut submitted, WHY_READ); }
+        let waited_for_cpu_landing = early_landing || legacy_landing;
         // The round of the heaps' records asked for when the title submitted
         // these lists, if that is known (`crate::heap_marks`, 0: not).
         let heaps_mark = if late && !waited_for_cpu_landing { crate::heap_marks::needed() } else { 0 };
@@ -6778,7 +6797,7 @@ impl Host {
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
-        let own = if late && !private_spans { self.card_steps(runs) } else { None };
+        let own = if late && !strict && !private_spans { self.card_steps(runs) } else { None };
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
         let mut waited_for_flights = waited_for_cpu_landing;
@@ -6802,8 +6821,8 @@ impl Host {
         if exact_store && runs.iter().any(|run| run.deferred().writes.iter().any(|store| !store.preflight())) {
             fail(format_args!("ordered value store destination changed before preparation"));
         }
-        if strict_boundary && runs.iter().any(|run| run.deferred().texture_backs.iter().any(|back| !back.exact_preflight())) {
-            fail(format_args!("strict texture readback destination changed before preparation"));
+        if strict_boundary && runs.iter().any(|run| !late_landing::exact_readbacks_current(run)) {
+            fail(format_args!("strict readback destination changed before preparation"));
         }
         ahead.part(13);
         // Descriptors the title copied into placed heaps directly, before
@@ -7033,8 +7052,11 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
+        if late && strict && (!declared.is_empty() || !picked.written.is_empty() || !picked.looked.is_empty()) {
+            fail(format_args!("strict late flight cannot use a mutable shader shadow"));
+        }
         let card = self.card_before(&declared, &picked, flown);
-        if exact_store { deferred_store::begin_sync(runs); }
+        if sync_landing { deferred_store::begin_sync(runs); }
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
             two_queues::place(probe, this_submission, card.is_some(), own.is_some(), runs.len(), finished);
@@ -7137,6 +7159,7 @@ impl Host {
                 reads.begin(&self.queue, &self.fence, *submitted, section_epoch, ||
                     section_epoch.is_none() || runs.iter().all(|run| run.deferred().section_mappings_current()))
                     .unwrap_or_else(|| fail(format_args!("private static reader native issue refused"))));
+            if immutable_readbacks { late_landing::begin_readback_issue(this_submission, runs); }
             // SAFETY: closed lists; the fence is ours.
             let issue_epoch = crate::watch::changes();
             let signalled = unsafe {
@@ -7443,7 +7466,7 @@ impl Host {
             let preludes = std::mem::take(&mut list.deferred().reserved_preludes);
             drop(preludes);
         }
-        if exact_store {
+        if sync_landing {
             deferred_store::finish_sync();
         }
         if exact_store || strict_boundary {
@@ -9317,11 +9340,12 @@ impl HostList {
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
-    pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, target: crate::texback::BufferDestination) {
+    pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, target: crate::texback::BufferDestination,
+        source: Arc<crate::resource::HostTexture>) {
         let (from, to) = target.range();
         let mut deferred = self.deferred();
         deferred.hold_native_range(from, to - from);
-        deferred.backs.push(crate::texback::BufferBack::new(buffer, target));
+        deferred.backs.push(crate::texback::BufferBack::new(buffer, target, source));
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.

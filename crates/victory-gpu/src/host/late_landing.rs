@@ -112,11 +112,71 @@ pub(super) fn pending_cpu_landing_ranges(items: &[Late]) -> Vec<(usize, usize)> 
     ranges
 }
 
-pub(super) fn cpu_landing_blocked(runs: &[&HostList]) -> bool {
+pub(super) fn pending_with_issue(items: &[Late], issuing: Option<&(u64, Vec<(usize, usize)>)>) -> Vec<(usize, usize)> {
+    let mut pending = pending_cpu_landing_ranges(items);
+    if let Some((_, ranges)) = issuing { join_ranges(&mut pending, ranges.iter().copied()); }
+    pending
+}
+
+pub(super) fn begin_readback_issue(number: u64, runs: &[&HostList]) {
+    let mut ranges = Vec::new();
+    for run in runs { join_ranges(&mut ranges, run.deferred().cpu_landing_ranges()); }
+    if !register_readback_issue(&mut line(), number, ranges) {
+        super::fail(format_args!("strict late readback lost its pre-issue reservation"));
+    }
+}
+
+fn register_readback_issue(state: &mut Line, number: u64, ranges: Vec<(usize, usize)>) -> bool {
+    if number == 0 || ranges.is_empty() || state.issuing_readbacks.is_some() { return false; }
+    join_ranges(&mut state.cpu_landing, ranges.iter().copied());
+    state.issuing_readbacks = Some((number, ranges));
+    true
+}
+
+/// Called under LINE while appending the exact accepted flight. Do not
+/// remove its pending bytes: the landing thread still owns publication.
+pub(super) fn attach_readbacks(state: &mut Line, number: u64, ranges: &[(usize, usize)]) -> bool {
+    match &state.issuing_readbacks {
+        None => ranges.is_empty(),
+        Some((expected, pending)) if *expected == number && pending == ranges => {
+            state.issuing_readbacks = None;
+            true
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn cpu_landing_blocked(runs: &[&HostList], strict: bool, immutable_readbacks: bool) -> bool {
     // Never hold the line lock while taking a recording's deferred lock.
     let pending = line().cpu_landing.clone();
-    !pending.is_empty() && (pending.iter().any(|&(from, to)| crate::descriptor::in_shader_heap(from, to - from))
-        || runs.iter().any(|run| run.deferred().pending_cpu_landing_conflicts(&pending)))
+    if pending.is_empty() { return false; }
+    if strict {
+        // Other strict work may have opaque preparation or direct memory
+        // effects. Only another immutable readback producer is allowed to
+        // overlap a pending CPU landing, and then only on disjoint bytes.
+        if !immutable_readbacks || !pending.iter().all(|&(a, b)| crate::watch::committed_private(a, b - a)) {
+            return true;
+        }
+        return pending.iter().any(|&(from, to)| crate::descriptor::in_shader_heap(from, to - from))
+            || runs.iter().any(|run| {
+                let deferred = run.deferred();
+                strict_readback_conflicts(&deferred, &pending)
+            });
+    }
+    pending.iter().any(|&(from, to)| crate::descriptor::in_shader_heap(from, to - from))
+        || runs.iter().any(|run| run.deferred().pending_cpu_landing_conflicts(&pending))
+}
+
+fn strict_readback_conflicts(deferred: &Deferred, pending: &[(usize, usize)]) -> bool {
+    let Some(mapping) = crate::watch::title_memory_reading_now() else { return true; };
+    let Some(physical) = PhysicalLanding::capture(pending, &mapping) else { return true; };
+    // A known private producer has no section aliases. Any remap or
+    // uncertain current backing takes the old settle path.
+    !physical.spans.is_empty()
+        || deferred.cpu_landing_ranges().any(|(a, b)| {
+            touches(pending, a, b) || physical.conflicts(a, b - a)
+        })
+        || deferred.cpu_landing_conflicts_by(pending, |at, len| physical.conflicts(at, len))
 }
 
 fn virtual_wait_pending(state: &Line, from: usize, to: usize) -> bool {
@@ -172,6 +232,167 @@ fn requires_exact_landing(deferred: &Deferred, picked: bool) -> bool {
         || !deferred.before_submit.is_empty() || !deferred.after_submit.is_empty()
         || !deferred.recorded_host_writes.is_empty()
         || deferred.copies.iter().any(|step| matches!(step, Step::GpuWrite(..) | Step::Run(..) | Step::Host(..)))
+}
+
+/// A recorded readback buffer captures the bytes at its own GPU copy
+/// command, unlike a later fetch from a shared shader shadow. Only the
+/// move-owned recording can make its scratch immutable until CPU landing.
+pub(super) fn immutable_readback_owner(owner: &crate::list::Detached) -> bool {
+    if !owner.exclusive_readback_owner() || !super::relay() || super::two_queues::on()
+        || crate::resource::native_title_used() || crate::watch::soft().is_some() {
+        return false;
+    }
+    let run = owner.host();
+    let picked = crate::picked::marked(run);
+    let ranges = {
+        let deferred = run.deferred();
+        if !readback_only(&deferred, picked)
+            || !deferred.backs.iter().all(crate::texback::BufferBack::private_readback)
+            || !deferred.texture_backs.iter().all(crate::texback::Back::private_readback) {
+            return false;
+        }
+        let mut ranges = deferred.cpu_landing_ranges().take(257).collect::<Vec<_>>();
+        if ranges.len() > 256 { return false; }
+        ranges.sort_unstable();
+        ranges
+    };
+    ranges.into_iter().all(|(a, b)| !crate::descriptor::in_shader_heap(a, b - a))
+}
+
+fn readback_only(deferred: &Deferred, picked: bool) -> bool {
+    !picked && (!deferred.backs.is_empty() || !deferred.texture_backs.is_empty())
+        && deferred.writes.is_empty() && deferred.back_wanted.is_empty()
+        && deferred.before_submit.is_empty() && deferred.after_submit.is_empty()
+        && deferred.recorded_host_writes.is_empty() && !deferred.one_shot
+        && !deferred.detached_replay && !deferred.section_access() && deferred.native_owners.is_empty()
+        && deferred.private_spans.is_empty() && deferred.sparse_descriptor_pins.is_empty()
+        && deferred.prelude_uploads.is_empty() && deferred.reserved_writes.is_empty()
+        && deferred.reserved_preludes.is_empty()
+        && deferred.copies.iter().all(|step| matches!(step, Step::Fill(..) | Step::Refresh(..)))
+}
+
+pub(super) fn exact_readbacks_current(run: &HostList) -> bool {
+    let deferred = run.deferred();
+    deferred.backs.iter().all(crate::texback::BufferBack::exact_preflight)
+        && deferred.texture_backs.iter().all(crate::texback::Back::exact_preflight)
+}
+
+pub(super) fn relay_readback_fence(target: u64, observed: u64, completed: u64, healthy: bool) -> bool {
+    healthy && target != 0 && observed != u64::MAX && observed >= target
+        && completed != u64::MAX && completed >= observed
+}
+
+pub(super) fn read_backs(list: &HostList) {
+    let buffers = || {
+        for back in &list.deferred().backs {
+            if !back.land() {
+                super::fail(format_args!("deferred buffer readback lost its destination or publication proof"));
+            }
+        }
+    };
+    let textures = || {
+        for back in &list.deferred().texture_backs {
+            if !crate::texback::land(back) {
+                super::fail(format_args!("deferred texture readback lost its destination or publication proof"));
+            }
+        }
+    };
+    ordered_readbacks(crate::queue::strict_wait_evidence(), buffers, textures);
+}
+
+fn ordered_readbacks(strict: bool, buffers: impl FnOnce(), textures: impl FnOnce()) {
+    // Explicit CopyTextureRegion commands run before textures_back records
+    // its list-end snapshots. Landing must follow that same order.
+    if strict { buffers(); textures(); } else { textures(); buffers(); }
+}
+
+#[test]
+fn cpu_b194_readback_issue_stays_pending_across_older_relay_prefix() {
+    let mut memory = [0u8; 128];
+    let at = memory.as_mut_ptr() as usize;
+    let first = (at + 8, at + 16);
+    let next = (at + 32, at + 40);
+    let flight = |number, range| Late::Run(Flight {
+        number, fence: number, lists: Vec::new(), order: Vec::new(), card: None,
+        back: Vec::new(), write_epochs: FlightWriteEpochs::default(), own: None,
+        texture_back_ranges: Vec::new(), cpu_landing_ranges: vec![range], private_reads: None,
+    });
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            let mut state = line();
+            state.line.clear();
+            state.cpu_landing.clear();
+            state.issuing_readbacks = None;
+        }
+    }
+    let _clear = Clear;
+    {
+        let mut state = line();
+        assert!(state.line.is_empty() && state.cpu_landing.is_empty() && state.issuing_readbacks.is_none());
+        state.line.push(flight(1, first));
+        state.cpu_landing = vec![first];
+        assert!(register_readback_issue(&mut state, 2, vec![next]));
+        assert!(!register_readback_issue(&mut state, 3, vec![first]));
+    }
+    let mut observed = [0xCC; 8];
+    // The new native occurrence has not yet entered the flight vector.
+    assert!(!read_wait_observed(next.0 as *const u8, &mut observed));
+    assert_eq!(observed, [0xCC; 8]);
+    {
+        let mut state = line();
+        state.line.clear();
+        // Production prefix recomputation while the submitter still owns
+        // the new flight and its accepted fence is not yet published.
+        state.cpu_landing = pending_with_issue(&state.line, state.issuing_readbacks.as_ref());
+        assert_eq!(state.cpu_landing, [next]);
+        assert!(!attach_readbacks(&mut state, 1, &[next]));
+        assert!(!attach_readbacks(&mut state, 2, &[first]));
+    }
+    memory[8..16].fill(0x11);
+    assert!(read_wait_observed(first.0 as *const u8, &mut observed));
+    assert_eq!(observed, [0x11; 8]);
+    assert!(!read_wait_observed(next.0 as *const u8, &mut observed));
+    {
+        let mut state = line();
+        assert!(attach_readbacks(&mut state, 2, &[next]));
+        state.line.push(flight(2, next));
+        assert_eq!(pending_with_issue(&state.line, state.issuing_readbacks.as_ref()), [next]);
+        state.line.clear(); // relay has taken the accepted flight in hand
+    }
+    assert!(!read_wait_observed(next.0 as *const u8, &mut observed));
+    memory[32..40].fill(0x22);
+    line().cpu_landing.clear(); // only after its CPU callback returned
+    assert!(read_wait_observed(next.0 as *const u8, &mut observed));
+    assert_eq!(observed, [0x22; 8]);
+    assert!(relay_readback_fence(2, 3, 4, true));
+    assert!(!relay_readback_fence(2, 3, 2, true));
+    assert!(!relay_readback_fence(2, 3, u64::MAX, true));
+    assert!(!relay_readback_fence(2, 3, 4, false));
+}
+
+#[test]
+fn cpu_b194_readback_disjoint_preparation_and_list_end_publication_order() {
+    use crate::queue::Written;
+    let mut memory = [0u8; 128];
+    let at = memory.as_mut_ptr() as usize;
+    let pending = [(at + 16, at + 32)];
+    let mut consumer = Deferred::default();
+    consumer.copies.push(Step::Fill(at + 96, at + 32, 8, None));
+    consumer.writes.push(super::DeferredStore::legacy(at + 48, Written::Value(1), 8));
+    assert!(!strict_readback_conflicts(&consumer, &pending));
+    consumer.copies.push(Step::Fill(at + 96, at + 31, 8, None));
+    assert!(strict_readback_conflicts(&consumer, &pending));
+    consumer.copies.pop();
+    consumer.writes.push(super::DeferredStore::legacy(at + 24, Written::Value(2), 8));
+    assert!(strict_readback_conflicts(&consumer, &pending));
+    // Two immutable source callbacks target the same bytes in this list.
+    // The explicit command's data precedes the close-time shader snapshot.
+    let output = std::cell::Cell::new(0);
+    ordered_readbacks(true, || output.set(1), || { assert_eq!(output.get(), 1); output.set(2); });
+    assert_eq!(output.get(), 2);
+    ordered_readbacks(false, || { assert_eq!(output.get(), 3); output.set(4); }, || output.set(3));
+    assert_eq!(output.get(), 4);
 }
 
 /// A compare range may join several declarations, but must name the same
