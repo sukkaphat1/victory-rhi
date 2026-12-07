@@ -964,3 +964,28 @@ sources, not proof for arbitrary native mappings, soft source pages,
 untracked native VM transitions, or all GPU/CPU consumers. The seven
 admission gates remain closed pending the remaining contracts and
 physical validation.
+
+B185 extends qualified physical capture to actual HLE soft views.
+The existing strict reader and a metadata-only source probe share the
+same nonblocking lookup and exact section/offset validation. A logical
+run must still be an inaccessible native reserved range; the retained
+hidden section window must be committed, mapped and readable for every
+requested byte. Missing backing, conflicting metadata, a writable
+native alias, or an unavailable registry refuses the speculative path.
+Neither probe nor capture can allocate, commit or materialize pages.
+The reader retains the actual Slice through the kernel copy; final
+issue rechecks all projected source ranges while holding the existing
+physical writer and import receipts. This permits known soft aliases,
+not arbitrary writable mappings, and does not change any hard gate.
+The HLE materialization registration introduced in B184 remains the
+transition boundary before a logical address can become writable.
+
+Reviewed the pinned GPL-3.0-or-later Hydra `soft_read` implementation:
+it retains the section owner but calls `Section::window` (which may
+commit) and can materialize on failure. B185 reuses the existing
+section-window mechanism without those speculative side effects.
+CPU tests cover real HLE placeholder/window qualification, exact
+offset refusal, registry contention and subsequent materialization,
+and a GPU test provider with real backing exercises the actual capture,
+physical producer and native-import issue path. Arbitrary direct
+native VM calls and untracked writes remain outside the proof.

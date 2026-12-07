@@ -2843,8 +2843,8 @@ impl ReadOnlySource {
     pub(crate) fn current(&self) -> bool {
         self.epoch == changes() && self.epoch.is_multiple_of(2)
             && self.aliases.stamp.current()
-            && self.ranges.iter().all(|range| committed_capture_protection(range.start, range.len(), true))
-            && self.aliases.ranges.iter().all(|range| readonly_mapped(range.start, range.len()))
+            && self.ranges.iter().all(|range| qualified_source(range.start, range.len(), false))
+            && self.aliases.ranges.iter().all(|range| qualified_source(range.start, range.len(), true))
             && self.aliases.stamp.current()
             && self.epoch == changes()
     }
@@ -2928,6 +2928,30 @@ fn readonly_mapped(at: usize, len: usize) -> bool {
     true
 }
 
+/// Each run is either a real read-only native mapping or a positively
+/// qualified inaccessible soft placeholder. An HLE refusal is not a
+/// native run. Physical aliases may not be independent private pages.
+fn qualified_source(at: usize, len: usize, physical_only: bool) -> bool {
+    let Some(end) = at.checked_add(len).filter(|&end| end > at) else { return false; };
+    let mut cursor = at;
+    while cursor < end {
+        let (logical, n) = if let Some(soft) = soft() {
+            let Some(run) = (soft.existing_source)(cursor, end-cursor) else { return false; };
+            run
+        } else { (false, end-cursor) };
+        if n == 0 || n > end-cursor { return false; }
+        if logical {
+            if !crate::inplace::capture_native_backing(cursor, n, true) { return false; }
+        } else if physical_only {
+            if !readonly_mapped(cursor, n) { return false; }
+        } else if !committed_capture_protection(cursor, n, true) {
+            return false;
+        }
+        cursor += n;
+    }
+    true
+}
+
 /// Read existing native or soft-owned source bytes into one immutable
 /// scratch. Never open a section window, commit missing pages, or call
 /// the legacy materializer from this lease. A refusal abandons only the
@@ -2984,14 +3008,16 @@ impl PrivateSourceRead {
             return committed_private(at, len);
         }
         let Some(aliases) = crate::inplace::source_aliases(std::iter::once(at..at+len)) else { return false; };
-        committed_capture_protection(at, len, true)
-            && aliases.ranges.iter().all(|range| readonly_mapped(range.start, range.len()))
+        qualified_source(at, len, false)
+            && aliases.ranges.iter().all(|range| qualified_source(range.start, range.len(), true))
             && aliases.stamp.current()
     }
 
     pub(crate) fn read(&self, at: usize, dst: &mut [u8]) -> bool {
         self.committed(at, dst.len())
-            && crate::host::read_private_landing(&self.reading, at, dst)
+            && if self.producer.section_backed() {
+                read_existing_capture(&self.reading, at, dst)
+            } else { crate::host::read_private_landing(&self.reading, at, dst) }
     }
 
     pub(crate) fn epoch(&self) -> u64 { self.epoch }
@@ -3008,6 +3034,78 @@ impl PrivateSourceRead {
 /// are safe independent backing.
 pub(crate) fn private_source_committed(at: usize, len: usize) -> bool {
     PrivateSourceRead::new(at, len).is_some_and(|source| source.committed(at, len) && source.current())
+}
+
+#[test]
+fn cpu_b185_soft_source_capture_uses_physical_producer_and_import_receipts() {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, VirtualAlloc, VirtualFree,
+        VirtualProtect, FILE_MAP_WRITE, MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE, PAGE_READONLY,
+    };
+    use test_books::{books, IN_BOOKS, QUALIFIED_BOOKS};
+    const P: usize = 65536;
+    let section = unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(),
+        PAGE_READWRITE, 0, P as u32, std::ptr::null()) };
+    assert!(!section.is_null());
+    let hidden = unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, P) };
+    let alias = unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, P) };
+    let logical = unsafe { VirtualAlloc(std::ptr::null(), P, MEM_RESERVE, PAGE_READWRITE) };
+    assert!(!hidden.Value.is_null() && !alias.Value.is_null() && !logical.is_null());
+    let (at, mapped) = (logical as usize, alias.Value as usize);
+    unsafe { hidden.Value.cast::<u8>().write_bytes(0x67, P); }
+    let mut old = 0;
+    assert_ne!(unsafe { VirtualProtect(alias.Value, P, PAGE_READONLY, &mut old) }, 0);
+    crate::inplace::title_memory_section(section as usize, P as u64, true);
+    crate::inplace::title_memory_view(at, P, section as usize, 0);
+    crate::inplace::title_memory_view(mapped, P, section as usize, 0);
+    books();
+    IN_BOOKS.lock().unwrap().push((at, P, hidden.Value as usize));
+    // A test-only provider with a retained real section and reserved VA.
+    // The production HLE qualification is exercised by its own test.
+    QUALIFIED_BOOKS.lock().unwrap().push((at, section as usize));
+    let mut out = [0u8; 32];
+    let source = PrivateSourceRead::new(at, P).unwrap();
+    assert!(source.read(at+16, &mut out));
+    assert_eq!(out, [0x67; 32]);
+    assert!(source.current());
+    let receipt = source.into_producer();
+    let proof = ReadOnlySource::new(vec![at+16..at+48]).unwrap();
+    {
+        let reading = title_memory_reading_now().unwrap();
+        let issue = crate::inplace::private_producer_issue([&receipt], &reading).unwrap();
+        assert!(proof.current());
+        assert!(crate::port::physical_capture_issue().is_none());
+        drop(issue);
+    }
+    // A DirectStorage writer through the retained hidden view must
+    // invalidate both the real and the logical source occurrence.
+    let producer = crate::inplace::begin_physical_section_write([(section as usize, 16, 32)]);
+    assert!(!receipt.current());
+    assert!(PrivateSourceRead::new(at, P).is_none());
+    unsafe { hidden.Value.cast::<u8>().add(16).write_bytes(0x29, 32); }
+    drop(producer);
+    let source = PrivateSourceRead::new(at, P).unwrap();
+    assert!(source.read(at+16, &mut out));
+    assert_eq!(out, [0x29; 32]);
+    let receipt = source.into_producer();
+    // A native alias becoming writable disqualifies the logical source.
+    {
+        let _permission = crate::inplace::begin_source_protection_change(mapped, P);
+        assert_ne!(unsafe { VirtualProtect(alias.Value, P, PAGE_READWRITE, &mut old) }, 0);
+    }
+    assert!(!proof.current());
+    assert!(!receipt.current());
+    assert!(ReadOnlySource::new(vec![at+16..at+48]).is_none());
+    QUALIFIED_BOOKS.lock().unwrap().retain(|&(base, _)| base != at);
+    IN_BOOKS.lock().unwrap().retain(|&(base, _, _)| base != at);
+    crate::inplace::views_gone(at, P);
+    crate::inplace::views_gone(mapped, P);
+    crate::inplace::title_memory_section_gone(section as usize);
+    assert_ne!(unsafe { VirtualFree(logical, 0, MEM_RELEASE) }, 0);
+    assert_ne!(unsafe { UnmapViewOfFile(alias) }, 0);
+    assert_ne!(unsafe { UnmapViewOfFile(hidden) }, 0);
+    assert_ne!(unsafe { CloseHandle(section) }, 0);
 }
 
 #[test]
@@ -3801,6 +3899,10 @@ pub struct SoftViews {
     /// Nonblocking, no materialization, window creation or commitment.
     /// None is refusal; otherwise the same run convention as read.
     pub read_existing: fn(usize, &mut [u8]) -> Option<(bool, usize)>,
+    /// Strict source qualification without copying. A positive logical
+    /// run requires exact existing committed backing and a real
+    /// inaccessible placeholder. None means unknown, not native memory.
+    pub existing_source: fn(usize, usize) -> Option<(bool, usize)>,
     /// `(address, bytes)`: the parts of the range such views show, in
     /// order, those that touch as one: `(address, bytes)`.
     pub runs: fn(usize, usize) -> Vec<(usize, usize)>,
@@ -4017,6 +4119,9 @@ pub(crate) mod test_books {
     /// What that runtime keeps in its books alone: address, bytes, and
     /// where their pages are (0: nowhere, never read); apart from each other.
     pub(crate) static IN_BOOKS: std::sync::Mutex<Vec<(usize, usize, usize)>> = std::sync::Mutex::new(Vec::new());
+    // Only this explicit CPU fixture has an actual retained section and
+    // reserved title address. Other synthetic books remain unqualified.
+    pub(crate) static QUALIFIED_BOOKS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
 
     /// Its hooks: the views are [`IN_BOOKS`], read from their pages; it
     /// makes none real itself.
@@ -4048,6 +4153,18 @@ pub(crate) mod test_books {
                 }
                 let next = views.iter().map(|v| v.0).filter(|&base| base > at).min();
                 Some((false, next.map_or(out.len(), |next| (next - at).min(out.len()))))
+            },
+            existing_source: |at, len| {
+                let views = IN_BOOKS.try_lock().ok()?;
+                if let Some(&(base, bytes, pages)) = views.iter().find(|v| v.0 <= at && at < v.0.saturating_add(v.1)) {
+                    let qualified = QUALIFIED_BOOKS.try_lock().ok()?;
+                    let &(_, handle) = qualified.iter().find(|&&(start, _)| start == base)?;
+                    let n = (base.checked_add(bytes)?-at).min(len);
+                    if pages == 0 || !crate::inplace::capture_section_matches(at, n, handle, (at-base) as u64) { return None; }
+                    return Some((true, n));
+                }
+                let next = views.iter().map(|v| v.0).filter(|&base| base > at).min();
+                Some((false, next.map_or(len, |next| (next-at).min(len))))
             },
             runs: |at, len| {
                 let views = IN_BOOKS.lock().unwrap_or_else(|e| e.into_inner());

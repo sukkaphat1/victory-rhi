@@ -2743,6 +2743,7 @@ fn use_soft_views() {
         fault: |at, code| materialize_for(at, 1, Touch::Fault(code)),
         read: soft_read,
         read_existing: soft_read_existing,
+        existing_source: soft_existing_source,
         runs: soft_runs,
     });
 }
@@ -2991,10 +2992,10 @@ fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
 /// Read a soft-owned view without materializing or committing anything.
 /// Called under the GPU title mapping lease, so never wait for LAZY or
 /// PHYSICAL. The cloned Slice keeps its actual section/window alive.
-fn soft_read_existing(at: usize, out: &mut [u8]) -> Option<(bool, usize)> {
-    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let len = out.len();
+/// Return a retained existing window, or a native run up to the next
+/// logical view. Never wait for the physical registry, allocate a view,
+/// or make an uncommitted page real during speculative source proof.
+fn soft_existing_run(at: usize, len: usize) -> Option<(Option<(Slice, usize)>, usize)> {
     if len == 0 || at.checked_add(len).is_none() { return None; }
     let found = {
         let lazy = LAZY.try_read().ok()?;
@@ -3005,7 +3006,7 @@ fn soft_read_existing(at: usize, out: &mut [u8]) -> Option<(bool, usize)> {
     };
     let (base, size, slice) = match found {
         Ok(view) => view,
-        Err(n) => return Some((false, n)),
+        Err(n) => return Some((None, n)),
     };
     let n = (base.checked_add(size)? - at).min(len);
     let (first, within) = ((at - base) / PAGE, (at - base) % PAGE);
@@ -3020,6 +3021,45 @@ fn soft_read_existing(at: usize, out: &mut [u8]) -> Option<(bool, usize)> {
         return None;
     }
     let src = window.checked_add(offset)?;
+    // A logical view is not evidence that the title cannot currently
+    // write through its VA. Require an actual reserved placeholder
+    // throughout the exact run, and a real committed hidden window.
+    use windows_sys::Win32::System::Memory::{
+        VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_RESERVE, MEM_COMMIT,
+        MEM_MAPPED, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+    };
+    for (start, hidden) in [(at, false), (src, true)] {
+        let end = start.checked_add(n)?;
+        let mut cursor = start;
+        while cursor < end {
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            if unsafe { VirtualQuery(cursor as *const _, &mut info, size_of_val(&info)) }
+                != size_of_val(&info) || info.BaseAddress as usize > cursor { return None; }
+            if hidden {
+                if info.State != MEM_COMMIT || info.Type != MEM_MAPPED
+                    || !matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE) { return None; }
+            } else if info.State != MEM_RESERVE || !matches!(info.Protect, 0 | PAGE_NOACCESS) {
+                return None;
+            }
+            let next = (info.BaseAddress as usize).checked_add(info.RegionSize)?
+                .min(end);
+            if next <= cursor { return None; }
+            cursor = next;
+        }
+    }
+    Some((Some((slice, src)), n))
+}
+
+fn soft_existing_source(at: usize, len: usize) -> Option<(bool, usize)> {
+    let (window, n) = soft_existing_run(at, len)?;
+    Some((window.is_some(), n))
+}
+
+fn soft_read_existing(at: usize, out: &mut [u8]) -> Option<(bool, usize)> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let (window, n) = soft_existing_run(at, out.len())?;
+    let Some((_owner, src)) = window else { return Some((false, n)); };
     let mut done = 0;
     if unsafe { ReadProcessMemory(GetCurrentProcess(), src as *const _, out.as_mut_ptr().cast(), n, &mut done) } == 0
         || done != n { return None; }
@@ -4719,6 +4759,39 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(a.len(), a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(b.len(), b.as_ptr()), 1);
         assert_eq!(ranges(&target)[2], (handle_a, (3 * PAGE) as u64, 26));
+    }
+
+    #[test]
+    fn cpu_b185_soft_source_proof_requires_existing_exact_inaccessible_view() {
+        let pages = allocate(2);
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE,
+            MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!at.is_null());
+        assert_eq!(map_pages(at, 2, pages.as_ptr(), true), at);
+        let base = at as usize;
+        assert!(write_physical(&pages[..1], 0, &vec![0x68; PAGE]));
+        let mut out = [0; 32];
+        assert_eq!(soft_existing_source(base+16, out.len()), Some((true, out.len())));
+        assert_eq!(soft_read_existing(base+16, &mut out), Some((true, out.len())));
+        assert_eq!(out, [0x68; 32]);
+        let held = LAZY.write().unwrap();
+        assert!(soft_existing_source(base+16, 32).is_none());
+        drop(held);
+        // A logical record without matching physical generation/offset
+        // cannot certify source bytes even if its window is committed.
+        let (size, original) = LAZY.write().unwrap().remove(&base).unwrap();
+        let mut wrong = original.clone();
+        wrong.index += 1;
+        LAZY.write().unwrap().insert(base, (size, wrong));
+        assert!(soft_existing_source(base+16, 32).is_none());
+        LAZY.write().unwrap().insert(base, (size, original));
+        assert_eq!(soft_existing_source(base+16, 32), Some((true,32)));
+        assert!(materialize_for(base, PAGE, Touch::Asked));
+        assert_eq!(soft_existing_source(base+16, 32), Some((false,32)));
+        assert_eq!(soft_read_existing(base+16, &mut out), Some((false,32)));
+        assert_eq!(map_pages(at, 2, std::ptr::null(), true), at);
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+        assert_ne!(title_virtual_free(at, 0, MEM_RELEASE), 0);
     }
 
     #[test]
