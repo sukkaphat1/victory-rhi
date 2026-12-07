@@ -4027,6 +4027,11 @@ pub(crate) fn requires_preparation(state: u8) -> bool {
 const MOST: u64 = 96 << 20;
 /// Bytes and textures of one submission at most.
 const BATCH: (u64, usize) = (16 << 20, 64);
+// A prediction has no waiting consumer. A due descriptor may defer one
+// pass, whereas an ordinary list can be blocked on the exact native copy.
+const PREDICTED: u8 = 0;
+const DUE: u8 = 1;
+const LIST_WAIT: u8 = 2;
 
 /// Whether it is on (`VICTORY_UPLOAD_AHEAD`; off).
 pub(crate) fn on() -> bool {
@@ -4047,6 +4052,7 @@ pub(crate) struct Job {
     _resource: crate::resource::TextureIdentityPin,
     asked: std::time::Instant,
     charge: u64,
+    priority: AtomicU8,
     then: Mutex<Callbacks>,
 }
 
@@ -4140,6 +4146,31 @@ static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static COMPLETED_UPLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
 static COMPLETED_UPLOAD_PAYLOAD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+// Observe promotions at dequeue, including those made after send().
+// Preserve FIFO within a priority and never extend a demanded batch
+// with purely speculative work. One oversized texture may run alone.
+fn take_upload_batch<T>(queue: &mut VecDeque<T>, jobs: &mut Vec<T>,
+    priority: impl Fn(&T) -> u8, size: impl Fn(&T) -> u64) {
+    let mut minimum = PREDICTED;
+    let mut bytes = 0u64;
+    while jobs.len() < BATCH.1 && bytes < BATCH.0 {
+        let mut best = None;
+        for (index, job) in queue.iter().enumerate() {
+            let rank = priority(job);
+            if rank >= minimum && best.is_none_or(|(_, old)| rank > old) {
+                best = Some((index, rank));
+                if rank == LIST_WAIT { break; }
+            }
+        }
+        let Some((index, rank)) = best else { break };
+        let Some(total) = bytes.checked_add(size(&queue[index])) else { break };
+        if !jobs.is_empty() && total > BATCH.0 { break; }
+        jobs.push(queue.remove(index).expect("selected queued upload"));
+        bytes = total;
+        minimum = rank;
+    }
+}
+
 /// [logical copy bytes, unmeasured commands] after genuine worker completion.
 pub(crate) fn completed_upload_payload() -> [u64; 2] {
     super::read_upload_traffic(&COMPLETED_UPLOAD_PAYLOAD)
@@ -4164,7 +4195,7 @@ pub(crate) fn take_existing_exact(resource: This, expected: &Arc<HostTexture>, f
     if !on() || DISABLED.load(Acquire) {
         return None;
     }
-    claim_copy(resource, expected.clone(), first, there, max_charge)
+    claim_copy(resource, expected.clone(), first, there, max_charge, PREDICTED)
 }
 
 fn retained_charge(staging: u64, destination: u64, limit: u64) -> Option<u64> {
@@ -4205,10 +4236,10 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     }
     workers()?;
     let copy = crate::resource::ahead_candidate(resource)?;
-    claim_copy(resource, copy, first, there, u64::MAX)
+    claim_copy(resource, copy, first, there, u64::MAX, DUE)
 }
 
-fn claim_copy(resource: This, copy: Arc<HostTexture>, first: u32, there: u64, max_charge: u64) -> Option<Taken> {
+fn claim_copy(resource: This, copy: Arc<HostTexture>, first: u32, there: u64, max_charge: u64, priority: u8) -> Option<Taken> {
     let turned_down = || {
         STATS[4].fetch_add(1, Relaxed);
         None
@@ -4218,7 +4249,10 @@ fn claim_copy(resource: This, copy: Arc<HostTexture>, first: u32, there: u64, ma
     if copy.ahead.load(Acquire) == PENDING {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         return way.iter().find(|(serial, job)| *serial == copy.serial && Arc::ptr_eq(&job.copy, &copy)
-            && job.charge <= max_charge && current()).map(|(_, job)| Taken::Known(job.clone()));
+            && job.charge <= max_charge && current()).map(|(_, job)| {
+                job.priority.fetch_max(priority, AcqRel);
+                Taken::Known(job.clone())
+            });
     }
     let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
     let destination = copy.ahead_bytes();
@@ -4274,7 +4308,7 @@ fn claim_copy(resource: This, copy: Arc<HostTexture>, first: u32, there: u64, ma
         refuse(&copy.ahead);
         return turned_down();
     };
-    let job = Arc::new(Job { staging, copy: copy.clone(), resource: resource as usize, _resource: resource_pin, charge, asked: std::time::Instant::now(), then: Mutex::new(Callbacks::Pending(Vec::new())) });
+    let job = Arc::new(Job { staging, copy: copy.clone(), resource: resource as usize, _resource: resource_pin, charge, asked: std::time::Instant::now(), priority: AtomicU8::new(priority), then: Mutex::new(Callbacks::Pending(Vec::new())) });
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         if DISABLED.load(Acquire) || job.copy.ahead.load(Acquire) != PENDING || !current()
@@ -4285,6 +4319,8 @@ fn claim_copy(resource: This, copy: Arc<HostTexture>, first: u32, there: u64, ma
         }
         way.push((job.copy.serial, job.clone()));
         IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
+        // A list may already be waiting on PENDING before registration.
+        LANDED.notify_all();
     }
     Some(Taken::New(job))
 }
@@ -4481,6 +4517,10 @@ pub(crate) fn listed(copy: &HostTexture) -> bool {
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
     while state.load(Acquire) == PENDING && started.elapsed().as_millis() < 1000 {
+        if let Some((_, job)) = way.iter().find(|(serial, job)|
+            *serial == copy.serial && std::ptr::eq(job.copy.as_ref(), copy)) {
+            job.priority.fetch_max(LIST_WAIT, AcqRel);
+        }
         way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
     }
     let abandoned = abandon(state);
@@ -4639,13 +4679,8 @@ impl Worker {
                 if DISABLED.load(Acquire) {
                     return;
                 }
-                let mut bytes = 0;
-                while bytes < BATCH.0 && jobs.len() < BATCH.1
-                    && let Some(job) = queue.pop_front()
-                {
-                    bytes += job.staging.read as u64;
-                    jobs.push(job);
-                }
+                take_upload_batch(&mut queue, &mut jobs,
+                    |job| job.priority.load(Acquire), |job| job.staging.read as u64);
             }
             jobs.retain(|job| {
                 let valid = job.copy.ahead.load(Acquire) == PENDING
@@ -4845,6 +4880,42 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_b196_ahead_dequeue_observes_live_promotion_and_keeps_priority_batches_separate() {
+        let job = |id, rank, bytes| (id, AtomicU8::new(rank), bytes);
+        let mut queue = VecDeque::from([
+            job(0, PREDICTED, 1), job(1, PREDICTED, 1),
+            job(2, DUE, 1), job(3, DUE, 1), job(4, PREDICTED, 1),
+        ]);
+        // Promote an already queued prediction, then a due job with a
+        // waiting list. A later speculative lookup must not demote either.
+        queue[1].1.fetch_max(DUE, AcqRel);
+        queue[3].1.fetch_max(LIST_WAIT, AcqRel);
+        queue[3].1.fetch_max(PREDICTED, AcqRel);
+        let mut batch = Vec::new();
+        let select = |queue: &mut VecDeque<(u32, AtomicU8, u64)>, batch: &mut Vec<_>|
+            take_upload_batch(queue, batch, |job| job.1.load(Acquire), |job| job.2);
+        select(&mut queue, &mut batch);
+        assert_eq!(batch.drain(..).map(|job| job.0).collect::<Vec<_>>(), [3]);
+        select(&mut queue, &mut batch);
+        assert_eq!(batch.drain(..).map(|job| job.0).collect::<Vec<_>>(), [1, 2]);
+        select(&mut queue, &mut batch);
+        assert_eq!(batch.drain(..).map(|job| job.0).collect::<Vec<_>>(), [0, 4]);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn cpu_b196_ahead_dequeue_preserves_byte_limit_and_oversized_progress() {
+        let mut queue = VecDeque::from([(0, BATCH.0 + 1), (1, BATCH.0 - 1), (2, 2)]);
+        let mut batch = Vec::new();
+        for expected in [0, 1, 2] {
+            take_upload_batch(&mut queue, &mut batch, |_| DUE, |job| job.1);
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch.pop().unwrap().0, expected);
+        }
+        assert!(queue.is_empty());
+    }
 
     #[test]
     fn cpu_reserved_copy21_orders_mapping_alias_copy_and_consumer() {
