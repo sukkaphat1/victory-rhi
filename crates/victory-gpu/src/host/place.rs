@@ -782,15 +782,16 @@ impl HostList {
     }
 
     /// Native-owned ranges also need recording-local constant descriptors.
-    pub(crate) fn native_constant_sensitive(&self, address: u64, len: u64) -> bool {
+    pub(crate) fn native_constant_sensitive(&self, address: u64, len: u64,
+        captured: Option<Option<crate::shadow::BufferKey>>) -> bool {
         if crate::port::ordering_used()
             && crate::port::canonical_conflict(address as usize, len as usize) {
             return true;
         }
         if crate::port::ordering() && crate::port::wanted(address, len)
             && crate::inplace::native_section_span(address as usize, len as usize).is_some()
-            && let Some(key) = crate::shadow::pin_buffer(address, Some(len)) {
-            let _owner = ConstantOwner(key.resource);
+            && let Some(key) = captured.unwrap_or_else(|| crate::shadow::pin_buffer(address, Some(len))) {
+            let _owner = captured.is_none().then(|| ConstantOwner(key.resource));
             if crate::shadow::find_bound(Some(key), address, len, false)
                 .is_some_and(|shadow| shadow.ordered_section()) { return true; }
         }
@@ -804,15 +805,19 @@ impl HostList {
     /// the raw constant's exact canonical physical bytes.
     pub(crate) fn native_table_constant(
         &self, address: u64, len: u64, expected: Option<&std::sync::Arc<crate::resource::NativeTitleBuffer>>,
+        captured: Option<Option<crate::shadow::BufferKey>>,
     ) -> Option<(ID3D12Resource, u64)> {
-        let Some(key) = crate::shadow::pin_buffer(address, Some(len)) else {
+        // Some(None) is an explicitly unowned recorded address. It may
+        // use only the exact raw producer proof, never a later pin.
+        let key = captured.unwrap_or_else(|| crate::shadow::pin_buffer(address, Some(len)));
+        let Some(key) = key else {
             // No live Resource key is required when a preceding write
             // already identifies the same exact canonical physical bytes.
             // A captured direct-native generation may never use this path.
             if expected.is_some() { return None; }
             return self.raw_section_constant(address, len);
         };
-        let owner = ConstantOwner(key.resource);
+        let owner = captured.is_none().then(|| ConstantOwner(key.resource));
         let shadow = crate::shadow::find_bound(Some(key), address, len, false)?;
         // A fresh address lookup must not acquire a native generation
         // that was absent from the source descriptor's captured record.
@@ -825,7 +830,7 @@ impl HostList {
         } else {
             self.mixed_constant_view(&shadow, address, len)
         }?;
-        self.deferred().native_table_owners.push(owner);
+        self.deferred().native_table_owners.extend(owner);
         Some(snapshot)
     }
 

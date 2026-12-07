@@ -77,6 +77,7 @@
                       "descriptor::tests::views_survive_copies",
                       "draw::cpu_b84_fallback_private_heap_owner_survives_title_release",
                       "draw::cpu_b188_ordered_root_geometry_bounds_bias_and_raw_extent",
+                      "draw::cpu_b190_table_constant_retains_capture_without_reacquiring_owner",
                       "draw::cpu_b188_ordered_root_slot_rejects_replaced_or_missing_backing",
                       "draw::cpu_b188_direct_root_command_pins_owner_without_repinning_unowned_packet",
                       "draw::cpu_copy73_synchronous_dynamic_tables_survive_first_submission",

@@ -1098,6 +1098,85 @@ impl OrderedRoot {
     }
 }
 
+/// A table CBV has an explicit length, unlike a root address. Keep its
+/// recorded Resource reference without allocating a mirror merely to
+/// prepare an ordinary upload snapshot. The command-position GPU route
+/// may resolve only this key, never pin an address a second time.
+struct CapturedConstant {
+    address: u64,
+    len: u64,
+    key: Option<crate::shadow::BufferKey>,
+    width: Option<u64>,
+    _owner: Option<RootResourceOwner>,
+    native: Option<std::sync::Arc<crate::resource::NativeTitleBuffer>>,
+}
+
+impl CapturedConstant {
+    fn capture(address: u64, len: u64,
+        native: Option<&std::sync::Arc<crate::resource::NativeTitleBuffer>>) -> Option<Self> {
+        if address == 0 || !(1..=65536).contains(&len) { return None; }
+        let end = address.checked_add(len)?;
+        let key = crate::shadow::pin_buffer(address, Some(len));
+        let owner = key.map(|key| RootResourceOwner(key.resource));
+        let width = if let Some(key) = key {
+            let width = crate::shadow::bound_buffer_extent(key)?;
+            if address < key.start || end > key.start.checked_add(width)? { return None; }
+            Some(width)
+        } else {
+            if native.is_some() { return None; }
+            None
+        };
+        let capture = Self { address, len, key, width, _owner: owner, native: native.cloned() };
+        capture.owner_current().then_some(capture)
+    }
+
+    fn owner_current(&self) -> bool {
+        let range_current = match crate::resource::native_title_lease(self.address, self.len) {
+            crate::resource::NativeRange::Owned(owner, _) =>
+                self.native.as_ref().is_some_and(|expected| std::sync::Arc::ptr_eq(expected, &owner)),
+            crate::resource::NativeRange::Unknown => self.native.is_none(),
+            crate::resource::NativeRange::Conflict => false,
+        };
+        range_current && match self.key {
+            Some(key) => crate::shadow::bound_buffer_extent(key) == self.width,
+            None => self.native.is_none(),
+        }
+    }
+
+    fn record_current(&self, words: [u32; 3]) -> bool {
+        self.owner_current() && crate::descriptor::view_record_pinned(words)
+            .is_some_and(|(view, native)| view == View::Constant(self.address, self.len as u32)
+                && same_root_shadow(native.as_ref(), self.native.as_ref()))
+    }
+}
+
+#[test]
+fn cpu_b190_table_constant_retains_capture_without_reacquiring_owner() {
+    let resource = crate::resource::test_buffer(256);
+    let (data, width) = crate::resource::buffer_bytes(resource).unwrap();
+    let base = data as u64;
+    let capture = CapturedConstant::capture(base + 16, 128, None).unwrap();
+    let key = capture.key.unwrap();
+    assert_eq!(key.resource, resource as usize);
+    assert_eq!(capture.width, Some(width));
+    assert!(capture.owner_current());
+    let address = base + 16;
+    let mut slot = [0u32; 8];
+    let words = |slot: &[u32; 8]| [slot[0], slot[1], slot[2]];
+    crate::descriptor::create_cbv(std::ptr::null(),
+        &[address as u32, (address >> 32) as u32, 128, 0], slot.as_mut_ptr() as u64);
+    assert!(capture.record_current(words(&slot)));
+    crate::descriptor::create_cbv(std::ptr::null(),
+        &[address as u32, (address >> 32) as u32, 64, 0], slot.as_mut_ptr() as u64);
+    assert!(!capture.record_current(words(&slot)));
+    assert!(CapturedConstant::capture(base, 0, None).is_none());
+    assert!(CapturedConstant::capture(u64::MAX - 7, 16, None).is_none());
+    assert_eq!(crate::resource::resource_release(resource), 1);
+    assert!(capture.owner_current());
+    drop(capture);
+    assert!(crate::shadow::bound_buffer_extent(key).is_none());
+}
+
 #[test]
 fn cpu_b188_ordered_root_geometry_bounds_bias_and_raw_extent() {
     let g = ordered_root_geometry(0x1000, 256, 0x101c, 0x80001c, 0x800000, 256).unwrap();
@@ -1638,7 +1717,8 @@ fn root_view(list: &HostList, address: u64, srv: bool, key: Option<crate::shadow
     // An aligned CBV may still read beyond the earlier mixed producer's
     // extent. Record the exact full consumer before considering a direct
     // address, so subsequent copies cannot overwrite its input early.
-    if !srv && gpu.is_multiple_of(256) && crate::port::ordering_used()
+    if !srv && gpu.is_multiple_of(256)
+        && (crate::port::ordering_used() || crate::resource::native_title_used())
         && list.native_gpu_dependent(address, len)
     {
         if let Some((_, gpu)) = list.mixed_constant_view(&shadow, address, len) {
@@ -2612,7 +2692,14 @@ impl State {
                     .filter(|slot| ![SLOT_MEMORY,SLOT_STRIDES,SLOT_TABLE_STRIDES].contains(slot))
                     .chain(stage.root_uavs.iter().map(|&(slot,_)|slot)
                         .filter(|slot| ![SLOT_MESH_OUT,SLOT_FAULTS].contains(slot)))
+                    // A root CBV with an owned recorded key must also
+                    // retain the exact source through scratch/native use.
+                    // Unowned legacy root CBVs remain a separate path.
+                    .chain(stage.root_cbvs.iter().map(|&(slot,_)|slot).filter(|&slot|
+                        matches!(self.roots_ref(compute).get(usize::from(slot)),
+                            Some(Root::View(_,Some(_))))))
                     .chain(t.host.user_data.iter().filter(|u|u.root==RootType::Other(USER_VIEW_BIAS)).map(|u|u.slot));
+                let slots: Vec<_> = slots.collect();
                 for slot in slots {
                     if ordered_roots.contains_key(&slot) { continue; }
                     match self.ordered_root(list,compute,slot) {
@@ -2776,9 +2863,9 @@ impl State {
                         }
                         continue;
                     }
-                    let binding = if srv { ordered_roots.get(&slot).map(|b|b.as_ref()) } else { None };
+                    let binding = ordered_roots.get(&slot).map(|b|b.as_ref());
                     if ordered && srv && binding.is_none() { return false; }
-                    if binding.is_some_and(|b|!biased && b.geometry.bias!=0) { return false; }
+                    if srv && binding.is_some_and(|b|!biased && b.geometry.bias!=0) { return false; }
                     let Some(mut gpu) = root_view(list, address, srv, key, binding) else {
                         if binding.is_some() { return false; }
                         continue;
@@ -5751,13 +5838,21 @@ impl State {
                     (words, crate::descriptor::view_record_pinned(words))
                 }).collect::<Vec<_>>()
             });
+            let constant_sources = native_views.as_ref().map(|views| views.iter().map(|(_, view)|
+                match view {
+                    Some((View::Constant(at, len), native)) =>
+                        CapturedConstant::capture(*at, u64::from(*len), native.as_ref()).map(std::sync::Arc::new),
+                    _ => None,
+                }).collect::<Vec<_>>());
             let native_snapshot = native_views.as_ref().is_some_and(|views|
                 views.iter().any(|(words, view)| {
                     // Even a stale native token must bypass an earlier
                     // cached table with the same descriptor record words.
                     crate::descriptor::native_record_words(*words)
                         || match view {
-                            Some((View::Constant(at, len), _)) => list.native_constant_sensitive(*at, u64::from(*len)),
+                            // Address-only constants must not reuse a
+                            // prior recording's source owner on a cache hit.
+                            Some((View::Constant(..), _)) => true,
                             Some((_, Some(_))) => true,
                             Some((view, _)) => crate::descriptor::host::ordered_buffer_view(view),
                             None => words[0] != 0,
@@ -6060,7 +6155,14 @@ impl State {
                 match view {
                     Some(View::Constant(address, size)) => {
                         let len = u64::from(size);
-                        if expected_native.is_some() || list.native_constant_sensitive(address, len) {
+                        let capture = constant_sources.as_ref().and_then(|sources| sources[k as usize].as_ref());
+                        if ordered_buffers {
+                            let Some(source) = capture else { complete = false; break; };
+                            if !source.record_current(words) { complete = false; break; }
+                            list.keep_descriptor_pin(source.clone());
+                        }
+                        if expected_native.is_some() || list.native_constant_sensitive(address, len,
+                            capture.map(|source| source.key)) {
                             // If the preflight did not classify this table
                             // (e.g. a concurrent descriptor rewrite), never
                             // cache a command-position view as timeless.
@@ -6071,7 +6173,8 @@ impl State {
                                 host.make_null(index);
                                 continue;
                             }
-                            let snapshot = list.native_table_constant(address, len, expected_native);
+                            let snapshot = list.native_table_constant(address, len, expected_native,
+                                capture.map(|source| source.key));
                             if !snapshot.is_some_and(|(buffer, gpu)| host.native_constant_at(index, &buffer, gpu, size)) {
                                 host.make_null(index);
                                 complete = false;
@@ -6085,7 +6188,11 @@ impl State {
                         if *SECTION_CBV.get_or_init(|| std::env::var_os("VICTORY_NATIVE_SECTION_CBV").is_some_and(|v| v == "1"))
                             && (1..=65536).contains(&size)
                             && size.is_multiple_of(256)
-                            && let Some(shadow) = crate::shadow::find(address, u64::from(size))
+                            && let Some(shadow) = match capture {
+                                Some(source) => source.key.and_then(|key|
+                                    crate::shadow::find_bound(Some(key), address, len, false)),
+                                None => crate::shadow::find(address, len),
+                            }
                             && let Some(gpu) = shadow.section_constant_address(address, u64::from(size))
                         {
                             shadow.refresh(list, address, u64::from(size));
