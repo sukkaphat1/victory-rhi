@@ -673,6 +673,8 @@
                       "ring_provenance::ring_lazy::tests::b194_rotation_node_shortage_shares_single_assist_and_retries_real_selection",
                       "ring_provenance::ring_lazy::tests::b198_serial_landing_uses_the_same_one_shot_assist_and_real_retry",
                       "ring_provenance::ring_lazy::tests::b203_rotation_pool_shortage_uses_class_recovery_and_rechecks_grant",
+                      "ring_provenance::ring_lazy::tests::b205_direct_transfer_shares_pool_assist_and_preserves_immediate_pop",
+                      "ring_provenance::ring_lazy::tests::b205_direct_transfer_immediate_refusal_and_failed_wait",
                       "ring_backing::tests::b187_five_region_geometry_preserves_delta_and_low_inline_addresses",
                       "ring_backing::tests::b187_ring_indirect_is_exact_resource_and_record_extent",
                       "ring_backing::tests::b195_actual_context_cursor_uses_exact_node_and_rebased_delta",

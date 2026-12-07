@@ -913,16 +913,16 @@ unsafe fn lazy(site: &Shadow, l: usize) -> usize {
     if new_record && READY_LAZY_CHECKED.load(Acquire) && bounded_landing_progress_enabled() {
         ring_lazy::recover_embedded_cache(l,class);
     }
+    let mut assisted=false;
     if new_record && class == PoolClass::Graphics
         && PRESSURE_LAZY_CHECKED.load(Acquire) && READY_LAZY_CHECKED.load(Acquire)
         && bounded_landing_progress_enabled() {
         if let Some(target) = super::tracker_dispatch::pressure_target() {
-            if let Some(value) = unsafe { ring_lazy::try_pressure_create(l, original, &target) } {
+            if let Some(value) = unsafe { ring_lazy::try_pressure_create(l, original, &target,&mut assisted) } {
                 return value;
             }
         }
     }
-    let mut assisted=false;
     if new_record && READY_LAZY_CHECKED.load(Acquire) && bounded_landing_progress_enabled() {
         if let Some(value)=unsafe { ring_lazy::try_ready_create(l,class,original,&mut assisted) } {
             return value;

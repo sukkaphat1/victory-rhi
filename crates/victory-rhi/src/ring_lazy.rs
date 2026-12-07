@@ -687,18 +687,62 @@ unsafe fn reserve_retired_slot(slot: Slot, serial: u32) -> bool {
     true
 }
 
+enum DirectAttempt<T> { Reserved(T), Retry, Refused }
+
+/// The immediate direct transfer is a normal ownership probe. Only
+/// its optional continuation spends the per-lazy pool assist, shared
+/// with the ordinary pop, rotation and original fallback. No ticket
+/// wait can survive a refused observation or exceed the same deadline.
+fn retry_direct_transfer<T,W>(deadline:std::time::Instant,
+    assisted:&mut bool,mut probe:impl FnMut()->DirectAttempt<T>,
+    mut ticket:impl FnMut()->Option<W>,
+    mut wait:impl FnMut(W,std::time::Instant)->bool,
+    replenish:impl FnOnce())->Option<T> {
+    let mut started=false;
+    let mut waits=0;
+    let result=(|| {
+        for attempt in 0..32 {
+            if attempt!=0 && std::time::Instant::now()>=deadline {return None;}
+            match probe() {
+                DirectAttempt::Reserved(value)=>return Some(value),
+                DirectAttempt::Refused=>return None,
+                DirectAttempt::Retry=>{}
+            }
+            if attempt==31 || std::time::Instant::now()>=deadline || (!started && *assisted) {
+                return None;
+            }
+            started=true;
+            *assisted=true;
+            if let Some(obligation)=ticket() {
+                if waits==2 {return None;}
+                waits+=1;
+                if !wait(obligation,deadline) {return None;}
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        None
+    })();
+    // The direct target may never land while an unrelated class slot
+    // already has. Retain the usual final nonblocking pool scan, not
+    // a second independent wait budget or a manufactured free head.
+    if started && result.is_none() {replenish();}
+    result
+}
+
 /// Only on the actual outer resolve path after a targeted submission.
 /// Refusal before the ownership transaction leaves the native lazy
 /// publisher unchanged. Once committed, enter its already-allocated
 /// branch exactly once, with the exact new producer epoch.
-pub(super) unsafe fn try_pressure_create(l: usize, original: Original, target: &PressureTarget) -> Option<usize> {
+pub(super) unsafe fn try_pressure_create(l: usize, original: Original, target: &PressureTarget,
+    assisted:&mut bool) -> Option<usize> {
     let base=BASE.load(Relaxed);
     let bump=unsafe { prepare_pressure_bump(base,l) }?;
     let deadline=std::time::Instant::now()+std::time::Duration::from_millis(2);
-    let mut reserved=None;
-    for _ in 0..32 {
-        if pool_head(PoolClass::Graphics)!=PoolHead::Empty { return None; }
-        reserved=crate::ring_handout::with_completed_pressure_target(target,|| unsafe {
+    let (lease,producer)=retry_direct_transfer(deadline,assisted,|| {
+        if pool_head(PoolClass::Graphics)!=PoolHead::Empty
+            || unsafe {prepare_pressure_bump(base,l)}!=Some(bump) {return DirectAttempt::Refused;}
+        let reserved=crate::ring_handout::with_completed_pressure_target(target,|| unsafe {
             if prepare_pressure_bump(base,l)!=Some(bump) { return None; }
             claim_pressure_target(target,bump.node,bump.previous,|stamp,slot| {
                 match bump.backing {
@@ -707,13 +751,13 @@ pub(super) unsafe fn try_pressure_create(l: usize, original: Original, target: &
                 }
             })
         });
-        if reserved.is_some() { break; }
-        if std::time::Instant::now()>=deadline { break; }
-        if let Some(wait)=target.stamp.epoch.bounded_landing_wait(target.stamp.com) {
-            let _=wait.wait_until(deadline);
-        } else { std::thread::yield_now(); }
-    }
-    let (lease,producer)=reserved?;
+        reserved.map_or(DirectAttempt::Retry,DirectAttempt::Reserved)
+    },||target.stamp.epoch.bounded_landing_wait(target.stamp.com),
+        |wait,deadline|wait.wait_until(deadline),|| {
+            if unsafe {prepare_pressure_bump(base,l)}==Some(bump) {
+                let _=crate::ring_handout::replenish_for_lazy(PoolClass::Graphics);
+            }
+        })?;
     let res=Reservation { at:target.stamp.link.allocator,com:target.stamp.com,
         serial:target.stamp.link.serial.wrapping_add(1) };
     Some(unsafe { finish_current_bump(base,l,original,bump,target.stamp.pool,res,lease,producer) })
@@ -1513,6 +1557,78 @@ mod tests {
         }
         assert!(!recover_rotation_shortage(RotationShortage::Pool,||false,
             |_|panic!("withdrawn grant"),|_|panic!("withdrawn grant")));
+    }
+
+    #[test]
+    fn b205_direct_transfer_shares_pool_assist_and_preserves_immediate_pop() {
+        use std::cell::Cell;
+        use std::time::{Duration,Instant};
+        let head=AtomicU64::new(1);
+        let probes=Cell::new(0);
+        let waits=Cell::new(0);
+        let scans=Cell::new(0);
+        let mut assisted=false;
+        let deadline=Instant::now()+Duration::from_secs(60);
+        assert_eq!(retry_direct_transfer::<u32,u32>(deadline,&mut assisted,|| {
+            probes.set(probes.get()+1);
+            assert_eq!(head.load(Acquire),1);
+            DirectAttempt::Retry
+        },||Some(17),|ticket,until| {
+            assert_eq!((ticket,until),(17,deadline));
+            waits.set(waits.get()+1);
+            true
+        },|| {
+            scans.set(scans.get()+1);
+            // A different slot's actual completed retirement publishes
+            // the free head. The next ordinary pop must claim it.
+            head.store(0x100000000,Release);
+        }),None);
+        assert_eq!((probes.get(),waits.get(),scans.get()),(3,2,1));
+        assert!(assisted);
+        let pop=guarded_pop_with_recovery(||tagged_pop_with(&head,1,|index| {
+            assert_eq!(index,0);
+            Some((1,42))
+        },|value,commit| {
+            if commit() {Claim::Reserved(value)} else {Claim::Contended}
+        }),||panic!("direct continuation spent the pool assist"),&mut assisted);
+        assert_eq!(pop,Pop::Reserved(42));
+        assert_eq!(head.load(Acquire),0x200000001);
+        assert_eq!(guarded_pop_with_recovery(||tagged_pop::<u32>(&head,1,|_|panic!("sentinel")),
+            ||panic!("no second bounded pool assist"),&mut assisted),Pop::Empty);
+        assert_eq!(retry_rotation::<u32>(||RotationAttempt::Empty,
+            |_|panic!("no second rotation assist"),&mut assisted),None);
+        assert_eq!(super::super::original_with_pool_progress(true,!assisted,
+            ||PoolHead::Empty,||panic!("no second fallback assist"),||73),73);
+    }
+
+    #[test]
+    fn b205_direct_transfer_immediate_refusal_and_failed_wait() {
+        use std::time::{Duration,Instant};
+        let deadline=Instant::now()+Duration::from_secs(60);
+        let mut assisted=false;
+        assert_eq!(retry_direct_transfer::<u32,u32>(deadline,&mut assisted,
+            ||DirectAttempt::Reserved(9),||panic!("no ticket"),|_,_|panic!("no wait"),
+            ||panic!("no recovery")),Some(9));
+        assert!(!assisted);
+        assert_eq!(retry_direct_transfer::<u32,u32>(deadline,&mut assisted,
+            ||DirectAttempt::Refused,||panic!("no ticket"),|_,_|panic!("no wait"),
+            ||panic!("no recovery")),None);
+        assert!(!assisted);
+        assert_eq!(retry_direct_transfer::<u32,u32>(Instant::now(),&mut assisted,
+            ||DirectAttempt::Retry,||panic!("expired"),|_,_|panic!("expired"),
+            ||panic!("no recovery")),None);
+        assert!(!assisted);
+        let mut probes=0;
+        let mut scans=0;
+        assert_eq!(retry_direct_transfer::<u32,u32>(deadline,&mut assisted,|| {
+            probes+=1;
+            DirectAttempt::Retry
+        },||Some(1),|_,_|false,||scans+=1),None);
+        assert_eq!((probes,scans),(1,1));
+        assert!(assisted);
+        assert_eq!(retry_direct_transfer::<u32,u32>(deadline,&mut assisted,
+            ||DirectAttempt::Retry,||panic!("assist already spent"),|_,_|panic!("no wait"),
+            ||panic!("no second recovery")),None);
     }
 
     #[test]
