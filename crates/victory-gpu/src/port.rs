@@ -344,6 +344,24 @@ impl RingFillSource {
         self.receipt.is_some_and(|(_,bytes)|spans.iter().any(|&other|bytes.overlaps(other)))
     }
 
+    /// Two positive receipts of the same live ring publication can
+    /// prove a deferred title write disjoint from a late capture.
+    /// A non-ring receipt is not physical identity evidence. Caller
+    /// separately revalidates both against the current mapping.
+    pub(crate) fn disjoint_ring(self, other:Self)->bool {
+        let (Some((a,from)),Some((b,to)))=(self.receipt,other.receipt) else {return false;};
+        let (Some(end),Some(other_end))=(self.at.checked_add(self.len),
+            other.at.checked_add(other.len)) else {return false;};
+        a==b && from.same_section(to) && from.len()==self.len as u64
+            && to.len()==other.len as u64 && !from.overlaps(to)
+            && (end<=other.at || other_end<=self.at)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_receipt(at:usize,len:usize,stamp:u64,bytes:Option<crate::inplace::SectionBytes>)->Self {
+        Self {at,len,receipt:bytes.map(|bytes|(RingOccurrence(stamp),bytes))}
+    }
+
     /// A private host transformation (e.g. rectangle expansion) may
     /// consume only this exact recorded range, never a raw title pointer.
     /// The transform runs unlocked on an immutable snapshot; refuse a

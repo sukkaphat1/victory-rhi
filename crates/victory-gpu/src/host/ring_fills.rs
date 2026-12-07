@@ -67,16 +67,31 @@ impl Deferred {
     }
 
     /// Strict prelude capture runs after all deferred CPU steps. A
-    /// later title mutation would reorder that read relative to its
-    /// recorded position. Without a private command-position snapshot,
-    /// conservatively refuse even an apparently unrelated destination.
+    /// later overlapping title mutation would reorder that read.
+    /// Only positive same-publication physical receipts can prove
+    /// a later raw copy disjoint; unknown writers still refuse.
     fn tracked_texture_order_current(&self)->bool {
-        let mut later_write=false;
+        // Bound metadata and work under the existing mapping guard.
+        let mut writes=[None;32];
+        let mut count=0;
+        let mut unknown=false;
         for step in self.copies.iter().rev() {
             match step {
-                Step::Copy(..)|Step::CommittedCopy(..)|Step::Placed(_)|Step::Run(_)=>later_write=true,
-                Step::Texture(staging) if later_write && staging.late_source_capture()
-                    && self.ring_fills.contains_key(&staging.memory())=>return false,
+                Step::Copy(dst,_,len)|Step::CommittedCopy(dst,_,len) if !unknown=>{
+                    if count==writes.len() {unknown=true;continue;}
+                    if let Some(&receipt)=self.ring_fills.get(&(*dst,*len)) {
+                        writes[count]=Some(receipt);
+                        count+=1;
+                    } else {unknown=true;}
+                }
+                Step::Placed(_)|Step::Run(_)=>unknown=true,
+                Step::Texture(staging) if staging.late_source_capture()=>{
+                    if let Some(&source)=self.ring_fills.get(&staging.memory())
+                        && (unknown || writes[..count].iter().any(|write|
+                            !write.is_some_and(|dest|source.disjoint_ring(dest)))) {
+                        return false;
+                    }
+                }
                 _=>{},
             }
         }
@@ -186,6 +201,40 @@ impl Deferred {
 
 fn committed_copy_if(dst:usize,src:usize,len:usize,mut committed:impl FnMut(usize,usize)->bool,copy:impl FnOnce()) {
     if len!=0 && committed(src,len) && committed(dst,len) {copy();}
+}
+
+#[test]
+fn cpu_b204_late_texture_capture_accepts_only_proven_disjoint_ring_copies() {
+    use crate::inplace::SectionBytes;
+    use crate::port::RingFillSource;
+    let source=0x10000;
+    let dest=0x20000;
+    let len=64;
+    let staging=crate::texture::test_ring_staging(source,len,42,true);
+    let receipt=|at,stamp,section,offset|RingFillSource::test_receipt(at,len,stamp,
+        SectionBytes::new(section,offset,len as u64));
+    let mut d=Deferred::default();
+    d.copies.push(Step::Texture(staging));
+    d.ring_fills.insert((source,len),receipt(source,7,9,0));
+    d.copies.push(Step::Copy(dest,0x30000,len));
+    for (stamp,section,offset,allowed) in [
+        (7,9,64,true),(7,9,32,false),(8,9,64,false),(7,10,64,false),
+    ] {
+        d.ring_fills.insert((dest,len),receipt(dest,stamp,section,offset));
+        assert_eq!(d.tracked_texture_order_current(),allowed);
+    }
+    d.ring_fills.insert((dest,len),RingFillSource::test_receipt(dest,len,7,None));
+    assert!(!d.tracked_texture_order_current());
+    d.ring_fills.remove(&(dest,len));
+    assert!(!d.tracked_texture_order_current());
+    d.ring_fills.insert((dest,len),receipt(dest,7,9,64));
+    d.copies[1]=Step::CommittedCopy(dest,0x30000,len);
+    assert!(d.tracked_texture_order_current());
+    d.copies.push(Step::Run(Box::new(||{})));
+    assert!(!d.tracked_texture_order_current());
+    d.copies.pop();
+    for _ in 0..32 {d.copies.push(Step::Copy(dest,0x30000,len));}
+    assert!(!d.tracked_texture_order_current(),"bounded metadata overflow refuses");
 }
 
 #[cfg(test)]

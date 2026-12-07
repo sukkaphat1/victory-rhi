@@ -144,6 +144,7 @@
                       "port::tests::cpu_b192_ring_placed_mirror_and_movie_plane_use_exact_bytes",
                       "port::tests::cpu_b193_general_texture_capture_uses_recorded_ring_alias",
                       "host::ring_fills::cpu_b193_deferred_texture_retains_recorded_source_and_staging",
+                      "host::ring_fills::cpu_b204_late_texture_capture_accepts_only_proven_disjoint_ring_copies",
                       "host::ring_fills::cpu_b192_deferred_plane_and_placed_record_exact_ranges",
                       "host::ring_fills::cpu_b191_deferred_host_read_runs_recorded_transform",
                       "host::ring_fills::cpu_b190_deferred_copy_receipts_follow_recording_lifetime",
