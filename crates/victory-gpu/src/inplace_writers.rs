@@ -269,6 +269,11 @@ pub(crate) struct PhysicalSourceReadReceipt {
 }
 
 impl PhysicalSourceReadReceipt {
+    pub(crate) fn section_backed(&self) -> bool {
+        self.tracked.as_ref().is_some_and(|(source, _)| !source.spans.is_empty())
+            && self.native.is_some()
+    }
+
     pub(crate) fn current(&self) -> bool {
         let Some((source, epoch)) = &self.tracked else { return true; };
         let Ok(v) = VIEWS.try_read() else { return false; };
@@ -302,10 +307,13 @@ pub(crate) fn physical_source_read_receipt(at: usize, len: usize) -> Option<Phys
     })
 }
 
-/// Hold only the producer index during actual native issue. The caller
-/// already owns the stable title mapping lease. This path intentionally
-/// admits only independent private sources, not section-backed aliases.
-pub(crate) struct PrivateProducerIssue(#[allow(dead_code)] std::sync::MutexGuard<'static, WriterIndex>);
+/// Retain the producer index and, for physical sources, the import leaf
+/// through actual native issue. Never take REGIONS or a view writer
+/// while holding them. Drop the import leaf before the producer.
+pub(crate) struct PrivateProducerIssue {
+    _import: Option<crate::port::PhysicalCaptureIssue>,
+    _writers: std::sync::MutexGuard<'static, WriterIndex>,
+}
 
 pub(crate) fn private_producer_issue<'a>(
     receipts: impl IntoIterator<Item = &'a PhysicalSourceReadReceipt>,
@@ -315,17 +323,24 @@ pub(crate) fn private_producer_issue<'a>(
     let index = WRITERS.try_lock().ok()?;
     let mapping = crate::watch::changes();
     let mut any = false;
+    let mut import = None;
     for receipt in receipts {
         let (source, epoch) = receipt.tracked.as_ref()?;
-        if !source.spans.is_empty() || receipt.native.is_some()
-            || source.revision != v.view_revision || source.mapping != mapping
+        if source.revision != v.view_revision || source.mapping != mapping
             || !index.unchanged(source, *epoch) { return None; }
+        if source.spans.is_empty() {
+            if receipt.native.is_some() { return None; }
+        } else {
+            let native = receipt.native?;
+            if import.is_none() { import = Some(crate::port::physical_capture_issue()?); }
+            if !import.as_ref()?.current(&source.spans, native) { return None; }
+        }
         any = true;
     }
-    // The mapping lease protects the actual private backing. Do not
+    // The mapping lease protects the actual backing. Do not
     // retain the general view registry across native driver calls.
     drop(v);
-    (any && mapping % 2 == 0).then_some(PrivateProducerIssue(index))
+    (any && mapping % 2 == 0).then_some(PrivateProducerIssue { _import: import, _writers: index })
 }
 
 #[cfg(test)]

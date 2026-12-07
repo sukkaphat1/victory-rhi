@@ -2814,6 +2814,7 @@ pub(crate) fn readonly_private(at: usize, len: usize) -> bool {
 pub(crate) struct ReadOnlySource {
     epoch: u64,
     ranges: Vec<std::ops::Range<usize>>,
+    aliases: crate::inplace::SourceAliases,
 }
 
 impl ReadOnlySource {
@@ -2834,13 +2835,17 @@ impl ReadOnlySource {
         ranges.truncate(used);
         let epoch = changes();
         let _reading = title_memory_reading_at_epoch(epoch)?;
-        let proof = Self { epoch, ranges };
+        let aliases = crate::inplace::source_aliases(ranges.iter().cloned())?;
+        let proof = Self { epoch, ranges, aliases };
         proof.current().then_some(proof)
     }
 
     pub(crate) fn current(&self) -> bool {
         self.epoch == changes() && self.epoch.is_multiple_of(2)
-            && self.ranges.iter().all(|range| readonly_private(range.start, range.len()))
+            && self.aliases.stamp.current()
+            && self.ranges.iter().all(|range| committed_capture_protection(range.start, range.len(), true))
+            && self.aliases.ranges.iter().all(|range| readonly_mapped(range.start, range.len()))
+            && self.aliases.stamp.current()
             && self.epoch == changes()
     }
 }
@@ -2873,6 +2878,10 @@ fn private_protection(at: usize, len: usize, readonly: bool) -> bool {
 /// under the mapping lease. Every MEM_MAPPED byte must have registered
 /// physical provenance; private bytes must not be logical section views.
 fn committed_capture(at: usize, len: usize) -> bool {
+    committed_capture_protection(at, len, false)
+}
+
+fn committed_capture_protection(at: usize, len: usize, readonly: bool) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_PRIVATE, MEM_MAPPED, MEMORY_BASIC_INFORMATION,
         PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
@@ -2885,6 +2894,7 @@ fn committed_capture(at: usize, len: usize) -> bool {
             != size_of_val(&info) || info.State != MEM_COMMIT
             || !matches!(info.Type, MEM_PRIVATE | MEM_MAPPED)
             || !matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE)
+            || readonly && info.Protect != PAGE_READONLY
             || info.BaseAddress as usize > cursor { return false; }
         let Some(next) = (info.BaseAddress as usize).checked_add(info.RegionSize)
             .filter(|&next| next > cursor) else { return false; };
@@ -2893,6 +2903,27 @@ fn committed_capture(at: usize, len: usize) -> bool {
             return false;
         }
         cursor = stop;
+    }
+    true
+}
+
+/// The projected range is known to correspond to physical section
+/// bytes, not private memory at a reused VA or a logical placeholder.
+/// Refuse both until an actual committed read-only mapping is present.
+fn readonly_mapped(at: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQuery,
+    };
+    let Some(end) = at.checked_add(len).filter(|&end| end > at) else { return false; };
+    let mut cursor = at;
+    while cursor < end {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(cursor as *const _, &mut info, size_of_val(&info)) }
+            != size_of_val(&info) || info.State != MEM_COMMIT || info.Type != MEM_MAPPED
+            || info.Protect != PAGE_READONLY || info.BaseAddress as usize > cursor { return false; }
+        let Some(next) = (info.BaseAddress as usize).checked_add(info.RegionSize)
+            .filter(|&next| next > cursor) else { return false; };
+        cursor = next;
     }
     true
 }
@@ -2921,11 +2952,12 @@ pub(crate) fn read_existing_capture(reading: &Reading, at: usize, dst: &mut [u8]
     true
 }
 
-/// A sparse CPU capture of native private memory only. Unlike
+/// A sparse CPU capture of independent private or qualified read-only
+/// physical memory. Unlike
 /// texture::committed and host::read_into, none of these methods can
 /// materialize a view, take a guest fault, or invoke a mapping callback.
-/// The entire logical extent excludes registered physical views, but
-/// only the selected ranges actually need to be committed.
+/// For physical sources, all aliases of each selected range must be
+/// real read-only mappings. Omitted ranges need not be committed.
 pub(crate) struct PrivateSourceRead {
     reading: Reading,
     start: usize,
@@ -2939,14 +2971,22 @@ impl PrivateSourceRead {
         let end = start.checked_add(len).filter(|&end| start != 0 && end > start)?;
         let epoch = changes();
         let reading = title_memory_reading_at_epoch(epoch)?;
-        if !crate::inplace::no_shown_views_now(start, len) { return None; }
         let producer = crate::inplace::physical_source_read_receipt(start, len)?;
+        if !producer.section_backed() && !crate::inplace::no_shown_views_now(start, len) { return None; }
         Some(Self { reading, start, end, epoch, producer })
     }
 
     pub(crate) fn committed(&self, at: usize, len: usize) -> bool {
-        at >= self.start && at.checked_add(len).is_some_and(|end| end <= self.end)
-            && committed_private(at, len)
+        if at < self.start || len == 0 || at.checked_add(len).is_none_or(|end| end > self.end) {
+            return false;
+        }
+        if !self.producer.section_backed() {
+            return committed_private(at, len);
+        }
+        let Some(aliases) = crate::inplace::source_aliases(std::iter::once(at..at+len)) else { return false; };
+        committed_capture_protection(at, len, true)
+            && aliases.ranges.iter().all(|range| readonly_mapped(range.start, range.len()))
+            && aliases.stamp.current()
     }
 
     pub(crate) fn read(&self, at: usize, dst: &mut [u8]) -> bool {
@@ -2968,6 +3008,79 @@ impl PrivateSourceRead {
 /// are safe independent backing.
 pub(crate) fn private_source_committed(at: usize, len: usize) -> bool {
     PrivateSourceRead::new(at, len).is_some_and(|source| source.committed(at, len) && source.current())
+}
+
+#[test]
+fn cpu_b184_physical_source_requires_every_real_alias_readonly() {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, VirtualProtect, FILE_MAP_WRITE,
+        PAGE_READONLY, PAGE_READWRITE,
+    };
+    const P: usize = 65536;
+    let section = unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(),
+        PAGE_READWRITE, 0, (2*P) as u32, std::ptr::null()) };
+    assert!(!section.is_null());
+    let a = unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2*P) };
+    let b = unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2*P) };
+    assert!(!a.Value.is_null() && !b.Value.is_null());
+    let (at, alias) = (a.Value as usize, b.Value as usize);
+    unsafe { a.Value.cast::<u8>().write_bytes(0x5d, 2*P); }
+    crate::inplace::title_memory_section(section as usize, (2*P) as u64, true);
+    crate::inplace::title_memory_view(at, 2*P, section as usize, 0);
+    crate::inplace::title_memory_view(alias, 2*P, section as usize, 0);
+    let mut old = 0;
+    assert_ne!(unsafe { VirtualProtect(a.Value, P, PAGE_READONLY, &mut old) }, 0);
+    let mut out = [0; 64];
+    {
+        let source = PrivateSourceRead::new(at, 2*P).unwrap();
+        assert!(!source.read(at+16, &mut out), "different writable VA aliases these bytes");
+    }
+    assert!(ReadOnlySource::new(vec![at+16..at+80]).is_none());
+    {
+        let _permission = crate::inplace::begin_source_protection_change(alias, P);
+        assert_ne!(unsafe { VirtualProtect(b.Value, P, PAGE_READONLY, &mut old) }, 0);
+    }
+    let source = PrivateSourceRead::new(at, 2*P).unwrap();
+    assert!(source.read(at+16, &mut out));
+    assert_eq!(out, [0x5d; 64]);
+    assert!(!source.committed(at+P, 1));
+    let receipt = source.into_producer();
+    let selected = ReadOnlySource::new(vec![at+16..at+80]).unwrap();
+    assert!(receipt.section_backed());
+    assert!(selected.current());
+    {
+        let reading = title_memory_reading_now().unwrap();
+        let issue = crate::inplace::private_producer_issue([&receipt], &reading).unwrap();
+        assert!(selected.current());
+        assert!(crate::port::physical_capture_issue().is_none(), "import leaf held");
+        drop(issue);
+    }
+    // A physical write through the other title VA invalidates the
+    // producer even if read-only protection is restored afterwards.
+    {
+        let _permission = crate::inplace::begin_source_protection_change(alias+4095, 1);
+        assert_ne!(unsafe { VirtualProtect(b.Value, 4096, PAGE_READWRITE, &mut old) }, 0);
+        assert!(!selected.current());
+        unsafe { b.Value.cast::<u8>().add(16).write(0x31); }
+        assert_ne!(unsafe { VirtualProtect(b.Value, 4096, PAGE_READONLY, &mut old) }, 0);
+    }
+    assert!(selected.current());
+    assert!(!receipt.current());
+    let reading = title_memory_reading_now().unwrap();
+    assert!(crate::inplace::private_producer_issue([&receipt], &reading).is_none());
+    drop(reading);
+    // A new logical alias with no real mapping cannot supply proof.
+    let placeholder = 0x1843_0000_0000usize;
+    crate::inplace::title_memory_view(placeholder, P, section as usize, 0);
+    assert!(ReadOnlySource::new(vec![at+16..at+80]).is_none());
+    crate::inplace::views_gone(placeholder, P);
+    crate::inplace::views_gone(at, 2*P);
+    crate::inplace::views_gone(alias, 2*P);
+    crate::inplace::title_memory_section_gone(section as usize);
+    assert_ne!(unsafe { UnmapViewOfFile(a) }, 0);
+    assert_ne!(unsafe { UnmapViewOfFile(b) }, 0);
+    assert_ne!(unsafe { CloseHandle(section) }, 0);
 }
 
 #[test]
@@ -3097,7 +3210,9 @@ fn cpu_b182_existing_capture_requires_registered_native_backing() {
         assert!(receipt.current());
         assert!(!read_existing_capture(&reading, at+P-32, &mut out));
     }
-    assert!(PrivateSourceRead::new(at, 64).is_none());
+    let source = PrivateSourceRead::new(at, 64).unwrap();
+    assert!(!source.read(at, &mut out), "writable physical source is not sparse proof");
+    drop(source);
     crate::inplace::views_gone(at, P);
     crate::inplace::title_memory_section_gone(handle as usize);
     assert_ne!(unsafe { UnmapViewOfFile(view) }, 0);

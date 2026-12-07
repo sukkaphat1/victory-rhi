@@ -485,6 +485,88 @@ pub fn capture_section_matches(at: usize, len: usize, handle: usize, offset: u64
     capture_section_spans(&v, at, len).is_some_and(|spans| spans.as_slice() == [expected])
 }
 
+/// A projection of exact physical bytes onto all registered title views,
+/// including the original VA. The mapping epoch and registry revision
+/// bind the projection to one occurrence, not to an address forever.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SourceViewStamp {
+    mapping: u64,
+    revision: u64,
+}
+
+impl SourceViewStamp {
+    pub(crate) fn current(self) -> bool {
+        self.mapping.is_multiple_of(2) && self.mapping == crate::watch::changes()
+            && VIEWS.try_read().ok().is_some_and(|v| v.view_revision == self.revision)
+            && self.mapping == crate::watch::changes()
+    }
+}
+
+pub(crate) struct SourceAliases {
+    pub(crate) stamp: SourceViewStamp,
+    pub(crate) ranges: Vec<std::ops::Range<usize>>,
+}
+
+/// Resolve physical intersections before comparing virtual resource
+/// lifetimes or querying protection. No materialization, callbacks,
+/// or waiting for the view registry. A bounded failure never truncates
+/// the conflict set. Private-only sources avoid the full view scan.
+pub(crate) fn source_aliases(ranges: impl IntoIterator<Item = std::ops::Range<usize>>)
+    -> Option<SourceAliases> {
+    const MAX_SPANS: usize = 1024;
+    const MAX_ALIASES: usize = 4096;
+    const MAX_COMPARISONS: usize = 1_048_576;
+    let mapping = crate::watch::changes();
+    if !mapping.is_multiple_of(2) { return None; }
+    let v = VIEWS.try_read().ok()?;
+    if v.view_revision == u64::MAX { return None; }
+    let stamp = SourceViewStamp { mapping, revision: v.view_revision };
+    let mut physical = Vec::new();
+    for range in ranges {
+        let len = range.end.checked_sub(range.start).filter(|&len| len != 0)?;
+        let spans = capture_section_spans(&v, range.start, len)?;
+        if physical.len().checked_add(spans.len())? > MAX_SPANS { return None; }
+        physical.try_reserve(spans.len()).ok()?;
+        physical.extend(spans);
+    }
+    let mut aliases = Vec::<std::ops::Range<usize>>::new();
+    if !physical.is_empty() {
+        if v.views.len().checked_mul(physical.len())? > MAX_COMPARISONS { return None; }
+        for (&base, &(bytes, handle, offset, generation)) in &v.views {
+            if !physical.iter().any(|span| span.section.handle == handle) { continue; }
+            let stop = base.checked_add(bytes)?;
+            let shown = SectionBytes::with_identity(SectionIdentity { handle, generation }, offset, bytes as u64)?;
+            for &span in &physical {
+                if !span.overlaps(shown) { continue; }
+                // An unknown or stale registration cannot establish an
+                // independent physical alias even if the numeric handle matches.
+                if !span.same_section(shown) || registered_generation(&v, handle) != Some(generation) {
+                    return None;
+                }
+                let from = base.checked_add(usize::try_from(span.offset.max(offset) - offset).ok()?)?;
+                let to = base.checked_add(usize::try_from(span.end.min(shown.end) - offset).ok()?)?;
+                if from >= to || to > stop || aliases.len() >= MAX_ALIASES { return None; }
+                aliases.try_reserve(1).ok()?;
+                aliases.push(from..to);
+            }
+        }
+        // Adjacent physical aliases can share one VirtualQuery walk.
+        aliases.sort_unstable_by_key(|range| range.start);
+        let mut used = 0;
+        for i in 0..aliases.len() {
+            let range = aliases[i].clone();
+            if used != 0 && range.start <= aliases[used - 1].end {
+                aliases[used - 1].end = aliases[used - 1].end.max(range.end);
+            } else {
+                aliases[used] = range;
+                used += 1;
+            }
+        }
+        aliases.truncate(used);
+    }
+    (crate::watch::changes() == mapping).then_some(SourceAliases { stamp, ranges: aliases })
+}
+
 #[path = "inplace_writers.rs"]
 mod writers;
 pub use writers::{begin_physical_section_write, begin_source_protection_change,

@@ -3132,6 +3132,10 @@ fn materialize_for(at: usize, len: usize, touch: Touch) -> bool {
             continue;
         };
         // Its own placeholder is there ([`map_lazy`]).
+        // The mapping is physically the same bytes but becomes writable.
+        // Publish this permission transition before the actual native
+        // mapping exists, not after its watcher notification.
+        let _permission = victory_gpu::begin_source_protection_change(base, size);
         let made = show(base, size, &slice, true);
         if !made {
             // The placeholder remains and the lazy view still owns its

@@ -18,7 +18,11 @@ type Span = (u64, u64);
 /// the mutation history position, not a requirement that unrelated
 /// allocations stay completely still.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SpanReceipt { id: u64, epoch: u64 }
+pub(crate) struct SpanReceipt {
+    id: u64,
+    epoch: u64,
+    views: Option<crate::inplace::SourceViewStamp>,
+}
 
 #[derive(Clone, Copy)]
 struct Mutation { epoch: u64, span: Option<Span> }
@@ -120,7 +124,13 @@ impl Index {
         let _ = self.advance(span);
     }
 
+    #[cfg(test)]
     fn clear_receipt(&self, id: u64, native: Option<usize>) -> Option<SpanReceipt> {
+        self.clear_projected(id, native, None)
+    }
+
+    fn clear_projected(&self, id: u64, native: Option<usize>,
+        aliases: Option<&crate::inplace::SourceAliases>) -> Option<SpanReceipt> {
         if self.sealed { return None; }
         let own = self.records.get(&id)?;
         let (start, end) = own.span?;
@@ -128,14 +138,21 @@ impl Index {
         // No fixed lookback: an earlier allocation can contain the whole
         // source. Unknown extents cannot prove disjointness.
         if self.records.iter().any(|(&other, record)| other != id && record.live()
-            && overlaps((start, end), record.span)) {
+            && projected_overlap((start, end), aliases, record.span)) {
             return None;
         }
-        Some(SpanReceipt { id, epoch: self.epoch })
+        Some(SpanReceipt { id, epoch: self.epoch, views: aliases.map(|aliases| aliases.stamp) })
     }
 
+    #[cfg(test)]
     fn current(&self, receipt: SpanReceipt) -> bool {
+        self.current_projected(receipt, None)
+    }
+
+    fn current_projected(&self, receipt: SpanReceipt,
+        aliases: Option<&crate::inplace::SourceAliases>) -> bool {
         if self.sealed { return false; }
+        if receipt.views != aliases.map(|aliases| aliases.stamp) { return false; }
         let Some(own) = self.records.get(&receipt.id) else { return false; };
         let Some(span) = own.span else { return false; };
         if !own.owner_live || own.escaped { return false; }
@@ -147,10 +164,26 @@ impl Index {
         for step in 1..=delta {
             let epoch = receipt.epoch + step;
             let mutation = self.history[(epoch % MUTATION_HISTORY as u64) as usize];
-            if mutation.epoch != epoch || overlaps(span, mutation.span) { return false; }
+            if mutation.epoch != epoch || projected_overlap(span, aliases, mutation.span) { return false; }
         }
         true
     }
+
+    fn projection(&self, id: u64) -> Option<crate::inplace::SourceAliases> {
+        let (start, end) = self.records.get(&id)?.span?;
+        crate::inplace::source_aliases(std::iter::once(
+            usize::try_from(start).ok()?..usize::try_from(end).ok()?))
+    }
+
+    fn current_live(&self, receipt: SpanReceipt) -> bool {
+        self.projection(receipt.id).is_some_and(|aliases|
+            self.current_projected(receipt, Some(&aliases)) && aliases.stamp.current())
+    }
+}
+
+fn projected_overlap(span: Span, aliases: Option<&crate::inplace::SourceAliases>, other: Option<Span>) -> bool {
+    overlaps(span, other) || aliases.is_some_and(|aliases| aliases.ranges.iter()
+        .any(|range| overlaps((range.start as u64, range.end as u64), other)))
 }
 
 static INDEX: Mutex<Index> = Mutex::new(Index::new());
@@ -162,11 +195,14 @@ pub(crate) struct SpanOwner { id: u64 }
 
 impl SpanOwner {
     pub(super) fn clear_receipt(&self, native: Option<usize>) -> Option<SpanReceipt> {
-        INDEX.try_lock().ok()?.clear_receipt(self.id, native)
+        let index = INDEX.try_lock().ok()?;
+        let aliases = index.projection(self.id)?;
+        let receipt = index.clear_projected(self.id, native, Some(&aliases))?;
+        aliases.stamp.current().then_some(receipt)
     }
 
     pub(super) fn current(&self, receipt: SpanReceipt) -> bool {
-        self.id == receipt.id && INDEX.try_lock().ok().is_some_and(|index| index.current(receipt))
+        self.id == receipt.id && INDEX.try_lock().ok().is_some_and(|index| index.current_live(receipt))
     }
 
     pub(super) fn native(owner: Arc<Self>) -> NativeSpan {
@@ -294,10 +330,46 @@ pub(crate) struct IssueLease(#[allow(dead_code)] MutexGuard<'static, Index>);
 pub(crate) fn issue_for_receipts(receipts: impl IntoIterator<Item = SpanReceipt>) -> Option<IssueLease> {
     let index = INDEX.try_lock().ok()?;
     let mut receipts = receipts.into_iter();
-    if !index.current(receipts.next()?) || !receipts.all(|receipt| index.current(receipt)) {
+    if !index.current_live(receipts.next()?) || !receipts.all(|receipt| index.current_live(receipt)) {
         return None;
     }
     Some(IssueLease(index))
+}
+
+#[test]
+fn cpu_b184_resource_receipts_project_physical_aliases_and_transient_owners() {
+    use crate::inplace::{title_memory_section, title_memory_section_gone, title_memory_view, views_gone};
+    const P: usize = 65536;
+    let (a, b, handle) = (0x1841_0000_0000usize, 0x1842_0000_0000usize, 0x1841usize);
+    title_memory_section(handle, (2*P) as u64, true);
+    title_memory_view(a, 2*P, handle, 0);
+    title_memory_view(b, P, handle, 0);
+    let source = track((a+16) as u64, Some(64)).unwrap();
+    let adjacent = track((b+80) as u64, Some(16)).unwrap();
+    let old = source.clear_receipt(Some(0)).unwrap();
+    let conflicting = track((b+32) as u64, Some(16)).unwrap();
+    let native = SpanOwner::native(conflicting.clone());
+    assert!(source.clear_receipt(None).is_none());
+    drop(conflicting);
+    assert!(source.clear_receipt(None).is_none());
+    drop(native);
+    assert!(!source.current(old));
+    assert!(issue_for_receipts([old]).is_none());
+    let fresh = source.clear_receipt(Some(0)).unwrap();
+    assert!(issue_for_receipts([fresh]).is_some());
+    // Changing the physical projection invalidates prior receipts,
+    // even when no resource owner was added or removed.
+    views_gone(b, P);
+    title_memory_view(b, P, handle, P as u64);
+    assert!(!source.current(fresh));
+    let disjoint = track((b+32) as u64, Some(16)).unwrap();
+    assert!(source.clear_receipt(Some(0)).is_some());
+    drop(disjoint);
+    drop(adjacent);
+    drop(source);
+    views_gone(a, 2*P);
+    views_gone(b, P);
+    title_memory_section_gone(handle);
 }
 
 #[test]

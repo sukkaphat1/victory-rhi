@@ -262,6 +262,22 @@ pub(crate) fn physical_capture_current(spans: &[crate::inplace::SectionBytes], e
     SECTION_LIFETIMES.try_lock().ok().is_some_and(|owners| owners.capture_current(spans, epoch))
 }
 
+/// An import cannot publish its native heap while a physical source is
+/// being issued. The driver-side notice releases only a weak lifetime,
+/// so actual COM retirement does not need this lock.
+pub(crate) struct PhysicalCaptureIssue(std::sync::MutexGuard<'static, SectionLifetimes>);
+
+impl PhysicalCaptureIssue {
+    pub(crate) fn current(&self, spans: &[crate::inplace::SectionBytes], epoch: u64) -> bool {
+        !spans.is_empty() && self.0.capture_current(spans, epoch)
+            && self.0.capture_epoch(spans).is_some()
+    }
+}
+
+pub(crate) fn physical_capture_issue() -> Option<PhysicalCaptureIssue> {
+    Some(PhysicalCaptureIssue(SECTION_LIFETIMES.try_lock().ok()?))
+}
+
 /// Short-lived physical metadata snapshot, not native ownership.
 /// Keep common small sets on the stack; larger sets spill fallibly.
 /// Never truncate a conflict set on allocation failure.
@@ -952,6 +968,49 @@ mod tests {
         assert!(owners.snapshot().unwrap().conflicts(new_at, 1));
         views_gone(old_at, K64 as usize);
         views_gone(new_at, K64 as usize);
+        title_memory_section_gone(handle);
+    }
+
+    #[test]
+    fn cpu_b184_physical_issue_retains_import_exclusion_for_every_receipt() {
+        use crate::inplace::{physical_source_read_receipt, private_producer_issue,
+            title_memory_section, title_memory_section_gone, title_memory_view, views_gone};
+        let (at, handle) = (0x1844_0000_0000usize, 0x1844usize);
+        let k = K64 as usize;
+        title_memory_section(handle, 3*K64, true);
+        title_memory_view(at, 3*k, handle, 0);
+        let (_, _, identity, _) = native_section_backing(at, k).unwrap();
+        let first = physical_source_read_receipt(at+16, 32).unwrap();
+        let second = physical_source_read_receipt(at+k+16, 32).unwrap();
+        let disjoint = std::sync::Arc::new(());
+        assert!(SECTION_LIFETIMES.lock().unwrap().publish(identity, 2*K64, K64,
+            std::sync::Arc::downgrade(&disjoint), false).is_some());
+        let reading = crate::watch::title_memory_reading_now().unwrap();
+        let issue = private_producer_issue([&first, &second], &reading).unwrap();
+        assert!(SECTION_LIFETIMES.try_lock().is_err());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let owner = std::sync::Arc::new(());
+            started_tx.send(()).unwrap();
+            assert!(SECTION_LIFETIMES.lock().unwrap().publish(identity, K64, K64,
+                std::sync::Arc::downgrade(&owner), false).is_some());
+            done_tx.send(owner).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(done_rx.try_recv().is_err());
+        drop(issue);
+        let owner = done_rx.recv().unwrap();
+        thread.join().unwrap();
+        assert!(private_producer_issue([&first], &reading).is_some());
+        assert!(private_producer_issue([&first, &second], &reading).is_none());
+        drop(owner);
+        assert!(private_producer_issue([&second], &reading).is_none());
+        let fresh = physical_source_read_receipt(at+k+16, 32).unwrap();
+        assert!(private_producer_issue([&first, &fresh], &reading).is_some());
+        drop(reading);
+        drop(disjoint);
+        views_gone(at, 3*k);
         title_memory_section_gone(handle);
     }
 

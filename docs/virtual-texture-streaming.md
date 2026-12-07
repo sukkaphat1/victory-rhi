@@ -927,3 +927,40 @@ proof. The remaining untracked native allocation/protection paths,
 direct syscalls, physical aliases and arbitrary writable CPU sources
 are still outside this contract. Known permission transitions alone
 cannot justify opening the sparse admission gates.
+
+B184 extends that actual source capture and final issue path to known
+physical sections, without treating a second virtual address as a
+different allocation. The exact registered section generation and
+physical byte intersections are projected onto every current title
+view, including the original view. Resource-owner exclusion and its
+mutation history compare all those projected ranges; a transient owner
+at a different VA still invalidates the receipt. View revision and
+mapping epoch bind it to that occurrence. Private-only sources avoid
+scanning the physical aliases; bounded scan or allocation failure
+refuses rather than truncates proof.
+
+Selected section-backed source blocks may be captured from a real
+committed native mapping only when every registered overlapping title
+view is also committed MEM_MAPPED/PAGE_READONLY. Unselected mip pages
+need not be committed; a soft placeholder, writable alias, unknown
+generation, or unregistered mapped memory is not sufficient. The
+existing producer history covers physical writes and native permission
+transitions, including the HLE's previously unregistered transition
+from a lazy view to an actual writable mapping. At final native issue
+the producer lease also retains the physical import-ledger leaf, checks
+the accepted source spans against its mutation history and live native
+owners, and prevents new overlapping heap publication until issue and
+Signal return. No view registry writer or resource lock is held across
+those calls.
+
+Hydra's pinned `shown_elsewhere_in` and `views_of_section` are useful
+batched view queries for watch/landing work, but deliberately skip very
+high alias counts. They cannot serve as complete exclusion proof.
+Its lazy materializer also publishes the new writable mapping before
+notifying the GPU. Adapted the existing generation-qualified mapping
+registry and producer lease instead; no independent physical mirror.
+This is a CPU-validated path for known real read-only section-backed
+sources, not proof for arbitrary native mappings, soft source pages,
+untracked native VM transitions, or all GPU/CPU consumers. The seven
+admission gates remain closed pending the remaining contracts and
+physical validation.
