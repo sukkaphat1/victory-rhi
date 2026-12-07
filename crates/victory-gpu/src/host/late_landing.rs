@@ -270,6 +270,13 @@ fn cpu_b184_pending_callback_alias_blocks_actual_wait_and_preparation() {
     assert_eq!(out, [0xCD; 8]);
     assert!(super::read_wait_observed((alias + 24) as *const u8, &mut out));
     assert_eq!(out, [0; 8]);
+    // Removing only the metadata does not remove the real native alias.
+    // The unregistered MEM_MAPPED region must not be mistaken for an
+    // independent private consumer (even at a disjoint offset).
+    views_gone(alias, N);
+    assert!(!super::read_wait_observed((alias + 24) as *const u8, &mut out));
+    assert!(consumer.pending_cpu_landing_conflicts(&pending));
+    title_memory_view(alias, N, section as usize, 0);
     // An ambiguous registration is not a disjointness proof.
     title_memory_section(section as usize, N as u64, true);
     assert!(!super::read_wait_observed((alias + 24) as *const u8, &mut out));

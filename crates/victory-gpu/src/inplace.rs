@@ -467,7 +467,31 @@ fn capture_section_spans(v: &Views, at: usize, len: usize) -> Option<Vec<Section
 pub(crate) fn capture_section_spans_now(at: usize, len: usize, _mapping: &crate::watch::Reading)
     -> Option<Vec<SectionBytes>> {
     let v = VIEWS.try_read().ok()?;
-    capture_section_spans(&v, at, len)
+    let spans = capture_section_spans(&v, at, len)?;
+    // A gap in VIEWS is not automatically private memory: an actual
+    // unregistered mapped view may expose the pending producer's bytes.
+    // Resolve native regions without materializing or touching the bytes.
+    let end = at.checked_add(len)?;
+    let mut cursor = at;
+    while cursor < end {
+        let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { mem::VirtualQuery(cursor as *const _, &mut info, size_of_val(&info)) }
+            != size_of_val(&info) || info.BaseAddress as usize > cursor { return None; }
+        let stop = (info.BaseAddress as usize).checked_add(info.RegionSize)?
+            .min(end);
+        if stop <= cursor { return None; }
+        if info.Type == mem::MEM_MAPPED {
+            let known = capture_section_spans(&v, cursor, stop-cursor)?;
+            if known.iter().try_fold(0u64, |bytes, span| bytes.checked_add(span.len()))
+                != Some((stop-cursor) as u64) { return None; }
+        } else if info.Type == mem::MEM_IMAGE
+            || (info.State == mem::MEM_COMMIT && (info.Type != mem::MEM_PRIVATE
+                || !no_shown_views_in(&v.views, cursor, stop-cursor))) {
+            return None;
+        }
+        cursor = stop;
+    }
+    Some(spans)
 }
 
 /// A real mapped run must be entirely accounted for by current
