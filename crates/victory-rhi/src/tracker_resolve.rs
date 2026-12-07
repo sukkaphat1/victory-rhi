@@ -285,27 +285,58 @@ fn plan_layout(node: usize, table: usize, count: usize, context: usize) -> Optio
 // and never call the whole tracker after an emitted transition.
 struct StateStep {
     cell: usize,
+    owner: StateCellOwner,
     old: u32,
     new: u32,
     normalized: u32,
     range: Range,
     need: bool,
 }
+#[derive(Clone, Copy)]
+struct StateCellOwner {
+    texture_id: u16,
+    record: usize,
+    nsub: usize,
+    column: usize,
+    index: usize,
+    epoch: u32,
+}
+impl StateCellOwner {
+    // The emitter may change mode, but it must not rebind the state
+    // column whose pre-transition word we are about to replace.
+    fn current(self, default:usize, count:usize, table:usize, ctx:usize,
+        texture:usize, cell:usize, old:u32) -> bool {
+        if default!=ctx || table==0 || self.texture_id==0
+            || usize::from(self.texture_id)>count {return false;}
+        texture.checked_add(0x12).and_then(read::<u16>)==Some(self.texture_id)
+            && table.checked_add((usize::from(self.texture_id)-1)*8).and_then(read::<usize>)==Some(self.record)
+            && self.record.checked_add(0x80).and_then(read::<u16>)==Some(self.nsub as u16)
+            && ctx.checked_add(model::CTX_INDEX).and_then(read::<u32>)==Some(self.column as u32)
+            && ctx.checked_add(model::CTX_EPOCH).and_then(read::<u32>)==Some(self.epoch)
+            && self.record.checked_add(0x84+(self.column*self.nsub+self.index)*8)==Some(cell)
+            && read::<[u32;2]>(cell)==Some([old,self.epoch])
+            && writable(cell,4)
+    }
+}
 trait StateEffects {
     fn emit(&mut self, old: u32, new: u32, range: Range);
+    fn current(&self, step:&StateStep)->bool;
     fn store(&mut self, cell: usize, new: u32);
     fn mode(&self) -> u8;
     fn publish(&mut self, usage: u32, range: Range);
 }
 impl StateStep {
-    fn run(self, probe: bool, effects: &mut impl StateEffects) -> bool {
-        if !self.need || probe { return self.need; }
+    fn run(self, probe: bool, effects: &mut impl StateEffects) -> Option<bool> {
+        if !self.need || probe { return Some(self.need); }
         effects.emit(self.old, self.new, self.range);
+        // A barrier may already have been emitted. Never replay the
+        // original tracker or store into a rebound column on failure.
+        if !effects.current(&self) {return None;}
         effects.store(self.cell, self.new);
         if effects.mode() == 2 {
             effects.publish(self.normalized, self.range);
         }
-        true
+        Some(true)
     }
 }
 
@@ -351,10 +382,11 @@ fn state_step_layout(base: usize, default: usize, count: usize, table: usize,
     let usage_table = read::<[u32;35]>(usage_table)?;
     let (need, new, normalized) = model::resolver_one_state(mode, old, usage,
         flag as u8, pm, |id| usage_table[id as usize]);
-    Some(StateStep { cell, old, new, normalized, range, need })
+    Some(StateStep { cell, owner:StateCellOwner {texture_id:id as u16,record,nsub,
+        column:idx,index,epoch}, old, new, normalized, range, need })
 }
 
-struct NativeStateEffects { base: usize, context: usize, texture: usize }
+struct NativeStateEffects { base: usize, context: usize, texture: usize, node:usize }
 impl StateEffects for NativeStateEffects {
     fn emit(&mut self, old: u32, new: u32, range: Range) {
         if EMIT_SUPPORTED.load(Relaxed)
@@ -369,6 +401,14 @@ impl StateEffects for NativeStateEffects {
     }
     fn store(&mut self, cell: usize, new: u32) {
         unsafe { (cell as *mut u32).write_unaligned(new); }
+    }
+    fn current(&self, step:&StateStep)->bool {
+        if !super::tracker_dispatch::resolver_after(self.base,
+            super::tracker_dispatch::Phase::Resolve,self.node) {return false;}
+        let Some(default)=read::<usize>(self.base+DEFAULT_CONTEXT) else {return false;};
+        let Some(count)=read::<usize>(self.base+RECORD_COUNT) else {return false;};
+        let Some(table)=read::<usize>(self.base+model::RECORD_TABLE) else {return false;};
+        step.owner.current(default,count,table,self.context,self.texture,step.cell,step.old)
     }
     fn mode(&self) -> u8 {
         unsafe { ((self.context + model::CTX_MODE) as *const u8).read_volatile() }
@@ -388,7 +428,7 @@ impl StateEffects for NativeStateEffects {
     }
 }
 
-struct LiveFixup { base: usize, context: usize, texture: usize }
+struct LiveFixup { base: usize, context: usize, texture: usize, node:usize }
 impl Fixup for LiveFixup {
     fn pending(&mut self) -> bool {
         // Re-read after each callback. Begin or recursive fix-up activity
@@ -399,10 +439,10 @@ impl Fixup for LiveFixup {
         if STATE_SUPPORTED.load(Relaxed) && super::tracker_dispatch::resolver_scoped() {
             if let Some(step) = state_step(self.base, self.context, self.texture, range, usage, flag) {
                 let mut effects = NativeStateEffects {
-                    base: self.base, context: self.context, texture: self.texture,
+                    base: self.base, context: self.context, texture: self.texture, node:self.node,
                 };
                 STATES_REPLACED.fetch_add(1, Relaxed);
-                return step.run(probe, &mut effects);
+                return step.run(probe, &mut effects).unwrap_or_else(||stop_rebound_chain());
             }
         }
         type Track = extern "win64" fn(usize, u32, usize, *const u8, usize, usize) -> u32;
@@ -419,7 +459,7 @@ fn resolve_node(base: usize, node: usize) {
         child(base, RESOLVE_NODE)(node);
         return;
     };
-    let mut host = LiveFixup { base, context: plan.context, texture: plan.texture };
+    let mut host = LiveFixup { base, context: plan.context, texture: plan.texture, node };
     resolve_entries(plan.shape, |i| {
         // Keep the original live read order under the caller's arena
         // ownership, without retaining a Rust reference across callbacks.
@@ -632,6 +672,7 @@ mod tests {
         pending: bool,
         change_on_begin: bool,
         change_on_emit: bool,
+        rebind_on_emit: bool,
         events: Vec<StateEvent>,
     }
     const FIXTURE_BASE: usize = 0x100000;
@@ -658,7 +699,7 @@ mod tests {
                 record[at+4..at+8].copy_from_slice(&7u32.to_le_bytes());
             }
             Self { ctx, _vtable:vtable, tex, record, nsub, index, pending:false,
-                change_on_begin:false, change_on_emit:false, events:vec![] }
+                change_on_begin:false, change_on_emit:false, rebind_on_emit:false, events:vec![] }
         }
         fn offset(&self) -> usize { 0x84 + (3*self.nsub+self.index)*8 }
         fn state(&self) -> u32 {
@@ -681,6 +722,14 @@ mod tests {
             assert_eq!(self.state(), old, "native emitter observes pre-transition state");
             self.events.push(StateEvent::Emit(old,new,range));
             if self.change_on_emit { self.ctx[model::CTX_MODE] = 2; }
+            if self.rebind_on_emit {
+                self.ctx[model::CTX_EPOCH..model::CTX_EPOCH+4].copy_from_slice(&8u32.to_le_bytes());
+            }
+        }
+        fn current(&self, step:&StateStep)->bool {
+            let ctx=self.ctx.as_ptr() as usize;
+            let table=[self.record.as_ptr() as usize];
+            step.owner.current(ctx,1,table.as_ptr() as usize,ctx,self.tex.as_ptr() as usize,step.cell,step.old)
         }
         fn store(&mut self, cell: usize, new: u32) {
             assert_eq!(cell, self.record.as_ptr() as usize+self.offset());
@@ -697,7 +746,7 @@ mod tests {
         fn pending(&mut self) -> bool { self.pending }
         fn track(&mut self, usage: u16, flag: u32, range: Range, probe: bool) -> bool {
             self.events.push(if probe {StateEvent::Probe} else {StateEvent::Record});
-            self.plan(range,usage,flag).expect("admitted state leaf").run(probe,self)
+            self.plan(range,usage,flag).expect("admitted state leaf").run(probe,self).unwrap()
         }
         fn begin(&mut self) {
             self.events.push(StateEvent::Begin);
@@ -716,7 +765,7 @@ mod tests {
         f.change_on_begin = true;
         f.change_on_emit = true;
         let before = f.record.clone();
-        assert!(f.plan(model::FULL,0x104,0).unwrap().run(true,&mut f));
+        assert_eq!(f.plan(model::FULL,0x104,0).unwrap().run(true,&mut f),Some(true));
         assert_eq!(f.record,before);
         assert!(f.events.is_empty());
         resolve_entries(NodeRange::Single, |_| (0x104,0), &mut f);
@@ -735,11 +784,11 @@ mod tests {
         let range = Range {w0:0x21,w1:0x21,w2:0x2002};
         let one = Range {w0:0x21,w1:0x21,w2:0x2000};
         let before = f.record.clone();
-        assert!(!f.plan(range,5,0).unwrap().run(true,&mut f));
-        assert!(!f.plan(range,5,0).unwrap().run(false,&mut f));
+        assert_eq!(f.plan(range,5,0).unwrap().run(true,&mut f),Some(false));
+        assert_eq!(f.plan(range,5,0).unwrap().run(false,&mut f),Some(false));
         assert_eq!(f.record,before);
         assert!(f.events.is_empty());
-        assert!(f.plan(range,5,1).unwrap().run(false,&mut f));
+        assert_eq!(f.plan(range,5,1).unwrap().run(false,&mut f),Some(true));
         assert_eq!(f.events,[Emit(5,5,one),Store(3,5)]);
         assert_eq!(f.record,before);
         for bad in [model::FULL, Range {w1:0x22,..range},
@@ -759,6 +808,35 @@ mod tests {
         let stale = f.record.clone();
         assert!(f.plan(range,5,0).is_none());
         assert_eq!(f.record,stale);
+    }
+
+    #[test]
+    fn b201_state_leaf_refuses_rebound_column_after_emit_before_store() {
+        let mut f=StateFixture::new(1,0);
+        f.rebind_on_emit=true;
+        f.change_on_emit=true;
+        let before=f.record.clone();
+        let step=f.plan(model::FULL,0x104,0).unwrap();
+        assert_eq!(step.run(false,&mut f),None);
+        assert_eq!(f.record,before);
+        assert_eq!(f.events.len(),1);
+        assert!(matches!(f.events[0],StateEvent::Emit(..)));
+        let mut f=StateFixture::new(4,3);
+        let range=Range {w0:0x21,w1:0x21,w2:0x2002};
+        let step=f.plan(range,5,1).unwrap();
+        assert!(f.current(&step));
+        let ctx=f.ctx.as_ptr() as usize;
+        let tex=f.tex.as_ptr() as usize;
+        let other=f.record.clone();
+        let rebound=[other.as_ptr() as usize];
+        assert!(!step.owner.current(ctx,1,rebound.as_ptr() as usize,ctx,tex,step.cell,step.old));
+        let moved=[f.record.as_ptr() as usize];
+        assert!(step.owner.current(ctx,1,moved.as_ptr() as usize,ctx,tex,step.cell,step.old));
+        f.set_state(9);
+        assert!(!f.current(&step));
+        f.set_state(5);
+        f.ctx[model::CTX_INDEX..model::CTX_INDEX+4].copy_from_slice(&2u32.to_le_bytes());
+        assert!(!f.current(&step));
     }
 
     #[test]
