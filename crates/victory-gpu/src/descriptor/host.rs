@@ -942,6 +942,9 @@ pub(crate) struct HostHeap {
     flip_alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
+    // Only actual static buffer descriptors need this metadata. Keep a
+    // weak link to the exact shadow, not another resident mirror owner.
+    buffer_bindings: std::sync::OnceLock<Mutex<std::collections::HashMap<u32, StaticBufferBinding<crate::shadow::Shadow>>>>,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     step: u32,
@@ -3299,6 +3302,7 @@ impl HostHeap {
             flip_alive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
+            buffer_bindings: Default::default(),
             heap,
             cpu,
             step,
@@ -5430,6 +5434,7 @@ impl HostHeap {
     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
     /// see.
     fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        self.forget_buffer_binding(to);
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
@@ -5832,7 +5837,17 @@ impl HostHeap {
     /// The descriptor this thread made last ([`HostHeap::at`]) goes to slot
     /// `index`.
     fn put(&self, index: u32) {
+        self.forget_buffer_binding(index);
         self.copy_to(index, 0);
+    }
+
+    fn forget_buffer_binding(&self, index: u32) {
+        if index < self.count
+            && let Some(bindings) = self.buffer_bindings.get()
+            && bindings.lock().unwrap_or_else(|e| e.into_inner()).remove(&index).is_some()
+        {
+            self.changed.put(index);
+        }
     }
 
     /// The raw twin this thread made last goes to that of slot `index`.
@@ -5938,16 +5953,89 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
-        self.mirror_record(index, handle, for_draw, None)
+        self.mirror_record(index, handle, for_draw, None, false)
     }
 
     /// Immediate mirror of a checked descriptor transaction. The writer
     /// supplies the exact words it just published while pinning the heap.
     pub(super) fn mirror_snapshot(&self, index: u32, handle: u64, words: [u32; 3]) -> Option<View> {
-        self.mirror_record(index, handle, false, Some(words))
+        self.mirror_record(index, handle, false, Some(words), false)
     }
 
-    fn mirror_record(&self, index: u32, handle: u64, for_draw: bool, snapshot: Option<[u32; 3]>) -> Option<View> {
+    /// Refresh the exact shadow used when creating this static buffer
+    /// descriptor, never a second address lookup that could select a
+    /// different allocation. This does not freeze the mutable heap.
+    pub(crate) fn mirror_buffer(&self, index: u32, handle: u64) -> Option<(View, std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+        // SAFETY: the heap supplies the live title slot address.
+        let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let view = self.mirror_record(index, handle, true, Some(words), true)?;
+        if !ordered_buffer_view(&view) { return None; }
+        let _made = self.made.lock(index);
+        let key = record_key(handle);
+        if key == 0 || self.made.get(index) != Some(key)
+            || view_at(key as u32, (key >> 32) as u32).as_ref() != Some(&view)
+        {
+            self.changed.put(index);
+            return None;
+        }
+        let (shadow, address, len) = {
+            let bindings = self.buffer_bindings.get()?.lock().unwrap_or_else(|e| e.into_inner());
+            bindings.get(&index)?.range(key)?
+        };
+        use windows::core::Interface;
+        if self.kept_in(index).as_ref().map(Interface::as_raw) != Some(shadow.buffer.as_raw()) {
+            #[cfg(feature = "diagnostics")]
+            crate::draw::HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+            self.forget_buffer_binding(index);
+            return None;
+        }
+        if shadow.offset_in(address).is_none() || shadow.left(address) < len || !shadow.ring_recording_current() {
+            self.changed.put(index);
+            return None;
+        }
+        Some((view, shadow, address, len))
+    }
+
+    fn buffer_binding_current(&self, index: u32, key: u64) -> bool {
+        let owner = {
+            let Some(bindings) = self.buffer_bindings.get() else { return false; };
+            let bindings = bindings.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(binding) = bindings.get(&index).filter(|b| b.current(key)) else { return false; };
+            if binding.range.is_none() { return true; }
+            binding.range(key).map(|(shadow, _, _)| shadow)
+        };
+        owner.is_some_and(|shadow| shadow.ring_recording_current())
+    }
+
+    /// Check the incremental sweep cache against publication metadata
+    /// in one lock acquisition. Drop old strong owners outside the lock.
+    pub(crate) fn retain_buffer_ranges(&self, ranges: &mut [Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>]) {
+        let mut removed = Vec::new();
+        if let Some(bindings) = self.buffer_bindings.get() {
+            let bindings = bindings.lock().unwrap_or_else(|e| e.into_inner());
+            for (index, range) in ranges.iter_mut().enumerate() {
+                if let Some((shadow, from, to)) = range
+                    && !bindings.get(&(index as u32)).is_some_and(|binding| binding.matches(shadow, *from, *to))
+                {
+                    removed.extend(range.take());
+                    self.changed.put(index as u32);
+                }
+            }
+        } else {
+            removed.extend(ranges.iter_mut().filter_map(Option::take));
+        }
+        // Original ring publication can retire independently of descriptor
+        // rewrites. Never carry a stale ring owner into a new refresh.
+        for (index, range) in ranges.iter_mut().enumerate() {
+            if range.as_ref().is_some_and(|(shadow, _, _)| !shadow.ring_recording_current()) {
+                removed.extend(range.take());
+                self.changed.put(index as u32);
+            }
+        }
+        drop(removed);
+    }
+
+    fn mirror_record(&self, index: u32, handle: u64, for_draw: bool, snapshot: Option<[u32; 3]>, capture_buffer: bool) -> Option<View> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -6000,6 +6088,7 @@ impl HostHeap {
             && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
             && let Some(view) = view_at(i, generation)
             && self.made.get_serial(index) == Some(descriptor_candidate_serial(&view).unwrap_or(0))
+            && (!capture_buffer || !ordered_buffer_view(&view) || self.buffer_binding_current(index, key))
         {
             return Some(view);
         }
@@ -6036,7 +6125,9 @@ impl HostHeap {
             self.retry_publication(index, handle, key);
             return Some(view);
         }
-        if shown != key || self.made.get_serial(index) != Some(candidate_serial) || self.static_blocked(index) {
+        if shown != key || self.made.get_serial(index) != Some(candidate_serial) || self.static_blocked(index)
+            || (capture_buffer && ordered_buffer_view(&view) && !self.buffer_binding_current(index, key))
+        {
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
@@ -6130,10 +6221,12 @@ impl HostHeap {
                 note_before(index, shown, if later { "null, waits" } else { "at once" });
             }
             self.quick_is(index, 0);
+            self.forget_buffer_binding(index);
+            let mut buffer = None;
             let made = if later {
                 None
             } else {
-                make_twinned_capture_for(&view, self.at(index), self.twin(index), None, true, false, &mut identity)
+                make_twinned_capture_buffer_for(&view, self.at(index), self.twin(index), None, true, false, &mut identity, &mut buffer)
             };
             let (kept, serial, pin) = match made {
                 Some((kept, serial, pin)) => (Some(kept), serial, pin),
@@ -6161,6 +6254,14 @@ impl HostHeap {
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep_texture(index, kept.flatten(), pin);
+            if !later && ordered_buffer_view(&view) {
+                // The slot's made lock protects this publication. A null
+                // result is recorded too, so a refused descriptor is not
+                // recreated on every sweep.
+                self.buffer_bindings.get_or_init(Default::default).lock()
+                    .unwrap_or_else(|e| e.into_inner()).insert(index, StaticBufferBinding::new(key,
+                        buffer.as_ref().map(|b| (&b.shadow, b.address, b.len))));
+            }
             self.unblock_static(index);
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
@@ -6516,6 +6617,65 @@ struct BufferBinding {
     len: u64,
 }
 
+struct StaticBufferBinding<T> {
+    key: u64,
+    range: Option<(std::sync::Weak<T>, u64, u64)>,
+}
+
+impl<T> StaticBufferBinding<T> {
+    fn new(key: u64, binding: Option<(&std::sync::Arc<T>, u64, u64)>) -> Self {
+        Self { key, range: binding.map(|(owner, address, len)| (std::sync::Arc::downgrade(owner), address, len)) }
+    }
+
+    fn current(&self, key: u64) -> bool {
+        self.key == key && self.range.as_ref().is_none_or(|(shadow, _, _)| shadow.strong_count() != 0)
+    }
+
+    fn range(&self, key: u64) -> Option<(std::sync::Arc<T>, u64, u64)> {
+        if self.key != key { return None; }
+        let (shadow, address, len) = self.range.as_ref()?;
+        let shadow = shadow.upgrade()?;
+        if *len == 0 || address.checked_add(*len).is_none() { return None; }
+        Some((shadow, *address, *len))
+    }
+
+    fn matches(&self, shadow: &std::sync::Arc<T>, from: u64, to: u64) -> bool {
+        self.range.as_ref().is_some_and(|(owner, start, len)|
+            owner.as_ptr() == std::sync::Arc::as_ptr(shadow)
+                && *len != 0 && *start == from && start.checked_add(*len) == Some(to))
+    }
+}
+
+#[test]
+fn cpu_b191_static_buffer_capture_uses_exact_weak_owner_and_range() {
+    use std::sync::Arc;
+    let original = Arc::new(7u32);
+    let other = Arc::new(7u32);
+    let capture = StaticBufferBinding::new(11, Some((&original, 0x1000, 64)));
+    assert_eq!(Arc::strong_count(&original), 1);
+    assert!(capture.current(11));
+    assert!(!capture.current(12));
+    assert!(capture.range(12).is_none());
+    let (owner, at, len) = capture.range(11).unwrap();
+    assert!(Arc::ptr_eq(&owner, &original));
+    assert_eq!((at, len), (0x1000, 64));
+    assert!(capture.matches(&original, 0x1000, 0x1040));
+    assert!(!capture.matches(&other, 0x1000, 0x1040));
+    assert!(!capture.matches(&original, 0x1004, 0x1040));
+    assert!(!capture.matches(&original, 0x1000, 0x103f));
+    let invalid = StaticBufferBinding::new(11, Some((&original, u64::MAX, 2)));
+    assert!(invalid.range(11).is_none());
+    drop(owner);
+    drop(original);
+    assert!(!capture.current(11));
+    assert!(capture.range(11).is_none());
+    let null = StaticBufferBinding::<u32>::new(11, None);
+    assert!(null.current(11));
+    assert!(!null.current(12));
+    assert!(null.range(11).is_none());
+    assert!(!null.matches(&other, 0x1000, 0x1040));
+}
+
 pub(crate) struct OrderedBufferBinding {
     binding: BufferBinding,
     _owner: BufferResourceOwner,
@@ -6790,13 +6950,16 @@ fn buffer_srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
     explicit: Option<usize>,
+    capture: &mut Option<BufferBinding>,
 ) -> Option<Kept> {
     let shadow = match explicit {
         Some(resource) => explicit_buffer_shadow(resource, address, len)?,
         None => crate::shadow::find(address, len)?,
     };
     let binding = buffer_srv_bound(address, len, desc, at, twin, shadow, explicit.is_some(), false)?;
-    Some(Some(binding.shadow.buffer.clone()))
+    let kept = binding.shadow.buffer.clone();
+    *capture = Some(binding);
+    Some(Some(kept))
 }
 
 fn buffer_srv_bound(
@@ -6920,13 +7083,16 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
     explicit: Option<usize>,
+    capture: &mut Option<BufferBinding>,
 ) -> Option<Kept> {
     let shadow = match explicit {
         Some(resource) => explicit_buffer_shadow(resource, address, len)?,
         None => crate::shadow::find(address, len)?,
     };
     let binding = buffer_uav_bound(address, len, desc, at, twin, shadow, explicit.is_some(), false)?;
-    Some(Some(binding.shadow.buffer.clone()))
+    let kept = binding.shadow.buffer.clone();
+    *capture = Some(binding);
+    Some(Some(kept))
 }
 
 fn buffer_uav_bound(
@@ -7363,9 +7529,22 @@ fn make_twinned_capture_for(
     sparse_read: bool,
     identity: &mut Option<crate::resource::TextureIdentityPin>,
 ) -> Option<(Kept, Option<u64>, Option<std::sync::Arc<TextureDescriptorPin>>)> {
+    make_twinned_capture_buffer_for(view, at, twin, ahead_serial, static_slot, sparse_read, identity, &mut None)
+}
+
+fn make_twinned_capture_buffer_for(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    ahead_serial: Option<(u64, bool)>,
+    static_slot: bool,
+    sparse_read: bool,
+    identity: &mut Option<crate::resource::TextureIdentityPin>,
+    buffer: &mut Option<BufferBinding>,
+) -> Option<(Kept, Option<u64>, Option<std::sync::Arc<TextureDescriptorPin>>)> {
     let mut serial = None;
     let mut pin = None;
-    let kept = make_twinned_record(view, at, twin, ahead_serial, static_slot, sparse_read, &mut serial, &mut pin, identity)?;
+    let kept = make_twinned_record(view, at, twin, ahead_serial, static_slot, sparse_read, &mut serial, &mut pin, identity, buffer)?;
     Some((kept, serial, pin))
 }
 
@@ -7871,6 +8050,7 @@ fn make_twinned_record(
     made_serial: &mut Option<u64>,
     made_pin: &mut Option<std::sync::Arc<TextureDescriptorPin>>,
     identity: &mut Option<crate::resource::TextureIdentityPin>,
+    made_buffer: &mut Option<BufferBinding>,
 ) -> Option<Kept> {
     // Ahead completion applies only to a shader view of the exact texture,
     // including a placed shader view which resolves to it.
@@ -7922,7 +8102,7 @@ fn make_twinned_record(
                 }
                 let (data, len) = explicit_buffer_extent(resource as usize)?;
                 let explicit = (crate::port::ordering() || crate::resource::native_title_used()).then_some(resource as usize);
-                return buffer_srv(data, len, srv_desc(desc.as_ref()?), at, twin, explicit);
+                return buffer_srv(data, len, srv_desc(desc.as_ref()?), at, twin, explicit, made_buffer);
             }
             // Caller retains this lease until after its slot lock is gone,
             // including every early return. A final Release invalidates
@@ -8034,7 +8214,7 @@ fn make_twinned_record(
             if (crate::port::ordering() || crate::resource::native_title_used())
                 && let Some(desc) = desc.as_ref().filter(|d| d[1] == 1) {
                 let (data, len) = explicit_buffer_extent(resource as usize)?;
-                return buffer_uav(data, len, uav_desc(desc), at, twin, Some(resource as usize));
+                return buffer_uav(data, len, uav_desc(desc), at, twin, Some(resource as usize), made_buffer);
             }
             if reserved_view_refused(view) {
                 return None;
@@ -8042,7 +8222,7 @@ fn make_twinned_record(
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at, twin, None)
+                        buffer_uav(data as u64, len, uav_desc(desc), at, twin, None, made_buffer)
                     }
                     _ => None,
                 };
@@ -8111,7 +8291,7 @@ fn make_twinned_record(
         }
         View::Placed(unordered, resource, desc) => {
             if let Some(view) = placed_texture(view) {
-                return make_twinned_record(&view, at, None, ahead_serial, static_slot, false, made_serial, made_pin, identity);
+                return make_twinned_record(&view, at, None, ahead_serial, static_slot, false, made_serial, made_pin, identity, made_buffer);
             }
             if ahead_serial.is_some() {
                 return None;
@@ -8152,9 +8332,9 @@ fn make_twinned_record(
                 return None;
             }
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at, twin, None)
+                buffer_uav(address, len, uav_desc(words), at, twin, None, made_buffer)
             } else {
-                buffer_srv(address, len, srv_desc(words), at, twin, None)
+                buffer_srv(address, len, srv_desc(words), at, twin, None, made_buffer)
             }
         }
     }

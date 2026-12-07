@@ -40,6 +40,7 @@
                       "descriptor::host::cpu_b171_sparse_source_receipt_requires_exact_completed_mapping_epoch",
                       "descriptor::host::cpu_b186_ordered_buffer_record_keeps_exact_resource_and_rejects_stale_record",
                       "descriptor::host::cpu_b186_ordered_buffer_extent_refuses_malformed_placed_and_counter_views",
+                      "descriptor::host::cpu_b191_static_buffer_capture_uses_exact_weak_owner_and_range",
                       "descriptor::host::cpu_b97_interleaved_unpublished_ranges_compact_without_losing_coverage",
                       "descriptor::host::cpu_b97_remap_journal_independent_readers_do_not_lose_extensions",
                       "descriptor::host::cpu_b97_remap_journal_overflow_requires_laggard_rescan",

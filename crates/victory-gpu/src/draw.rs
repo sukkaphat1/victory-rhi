@@ -1815,14 +1815,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if host.copied_tabled(index, frame) {
             return None;
         }
-        let view = host.mirror(index, heap.handle(index)?, true)?;
-        // The copy the slot shows (`buffer_copy`), not the one the
-        // view's range alone would find.
-        let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
-        #[cfg(feature = "diagnostics")]
-        if host.shows(index, &shadow.buffer) == Some(false) {
-            HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
-        }
+        // The actual native descriptor creation supplies the source
+        // shadow and logical range together, under its slot lock.
+        let (view, shadow, address, len) = host.mirror_buffer(index, heap.handle(index)?)?;
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
         Some(((shadow, address, address + len), written))
     };
@@ -1850,14 +1845,22 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
         let range = shows.map(|(range, written)| {
             if written {
-                unordered.push(range.clone());
+                unordered.push((index, range.clone()));
             }
             range
         });
         ranges.set(index, range);
     }
+    // A native rewrite can occur after the changed-slot snapshot.
+    // Do not retain cached refresh spans that no longer match the
+    // actual published binding.
+    host.retain_buffer_ranges(&mut ranges.0);
     if crate::picked::on() {
-        crate::picked::shown(unordered, all);
+        crate::picked::shown(unordered.into_iter().filter_map(|(index, range)| {
+            ranges.0.get(index as usize).and_then(Option::as_ref)
+                .is_some_and(|(shadow, from, to)| std::sync::Arc::ptr_eq(shadow, &range.0)
+                    && (*from, *to) == (range.1, range.2)).then_some(range)
+        }).collect(), all);
     }
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();

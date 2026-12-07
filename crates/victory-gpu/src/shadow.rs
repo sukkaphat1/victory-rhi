@@ -4945,7 +4945,7 @@ impl Shadow {
         self.ring_occurrence
     }
 
-    fn ring_recording_current(&self)->bool {
+    pub(crate) fn ring_recording_current(&self)->bool {
         self.section.is_none_or(|bytes|crate::port::ring_shadow_current(
             self.start,self.len,bytes,self.ring_occurrence))
     }
