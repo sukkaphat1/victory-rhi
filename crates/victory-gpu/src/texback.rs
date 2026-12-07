@@ -62,6 +62,7 @@ pub(crate) fn wanted(resource: This) -> bool {
 /// changes invalidate only the writes that could touch the replaced memory.
 struct Ticket {
     owner: usize,
+    base: usize,
     at: usize,
     end: usize,
     valid: AtomicBool,
@@ -71,7 +72,11 @@ static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
-    let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
+    track_range(owner, at, at, end)
+}
+
+fn track_range(owner: usize, base: usize, at: usize, end: usize) -> Arc<Ticket> {
+    let ticket = Arc::new(Ticket { owner, base, at, end, valid: AtomicBool::new(true) });
     let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
@@ -103,13 +108,16 @@ pub(crate) fn released(owner: usize) {
 }
 
 pub(crate) fn replaced(at: usize) {
-    invalidate(|ticket| ticket.at == at);
+    invalidate(|ticket| ticket.base == at);
 }
 
 pub(crate) fn remapped(at: usize, len: usize) {
     let end = at.saturating_add(len);
     invalidate(|ticket| at < ticket.end && ticket.at < end);
 }
+
+mod buffer;
+pub(crate) use buffer::{BufferBack, BufferTarget};
 
 pub(crate) struct Target {
     pub(crate) copy: Arc<crate::resource::HostTexture>,

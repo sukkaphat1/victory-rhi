@@ -2869,7 +2869,7 @@ struct Deferred {
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
-    backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    backs: Vec<crate::texback::BufferBack>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
     back_wanted: Vec<crate::texback::Target>,
@@ -4276,7 +4276,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     for list in &ahead {
         let deferred = list.deferred();
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
-        written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
+        written.extend(deferred.backs.iter().map(crate::texback::BufferBack::range));
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
@@ -4881,7 +4881,7 @@ pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
 mod late_landing;
-use late_landing::{cpu_landing_blocked, cpu_readback_range, pending_cpu_landing_ranges, serial_cpu_landing};
+use late_landing::{cpu_landing_blocked, pending_cpu_landing_ranges, serial_cpu_landing};
 mod native_order;
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
@@ -5112,32 +5112,9 @@ fn read_backs(list: &HostList) {
     for back in &list.deferred().texture_backs {
         crate::texback::land(back);
     }
-    for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
-        let mut data = std::ptr::null_mut();
-        // SAFETY: a read-back buffer of ours, written by the list that has
-        // run; the title's destination holds every row (checked when the
-        // copy was recorded).
-        unsafe {
-            if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
-                let from = data.cast::<u8>().cast_const();
-                for line in 0..*rows {
-                    std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
-                }
-                // The walls trace: what the title is handed (one row of at
-                // most 24 values: its 5x1 and 1x1 float targets).
-                if walls_trace() && *rows == 1 && *row <= 96 {
-                    let mut values = [0f32; 24];
-                    std::ptr::copy_nonoverlapping(from, values.as_mut_ptr().cast::<u8>(), *row & !3);
-                    tracing::info!(
-                        frame = crate::frame::current(),
-                        to = format_args!("{:#x}", *at),
-                        bytes = *row,
-                        values = ?&values[..*row / 4],
-                        "walls trace: a read-back lands in title memory"
-                    );
-                }
-                buffer.Unmap(0, None);
-            }
+    for back in &list.deferred().backs {
+        if !back.land() {
+            fail(format_args!("deferred buffer readback lost its destination or publication proof"));
         }
     }
 }
@@ -9442,12 +9419,11 @@ impl HostList {
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
-    pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
-        let (from, to) = cpu_readback_range(dst as usize, [row, rows, pitch])
-            .unwrap_or_else(|| fail(format_args!("invalid deferred buffer readback extent")));
+    pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, target: crate::texback::BufferTarget) {
+        let (from, to) = target.range();
         let mut deferred = self.deferred();
-        if from != to { deferred.hold_native_range(from, to - from); }
-        deferred.backs.push((buffer, dst as usize, [row, rows, pitch]));
+        deferred.hold_native_range(from, to - from);
+        deferred.backs.push(crate::texback::BufferBack::new(buffer, target));
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.

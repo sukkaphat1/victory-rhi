@@ -7859,6 +7859,17 @@ pub(crate) fn test_buffer(width: u64) -> This {
 }
 
 #[cfg(all(test, windows))]
+pub(crate) fn test_address_buffer(address: usize, width: u64) -> This {
+    let template = test_buffer(width);
+    let desc = resource(template).desc;
+    assert_eq!(resource_release(template), 0);
+    let mut out = std::ptr::null();
+    assert_eq!(create_at_address(std::ptr::null(), address as u64, &desc, 0,
+        std::ptr::null(), &RESOURCE_IIDS[0], &mut out), S_OK);
+    out
+}
+
+#[cfg(all(test, windows))]
 pub(crate) fn test_native_recording_buffer() -> (usize, This, std::sync::Weak<()>) {
     let (cpu, notice, lifetime) = crate::port::native_title_cpu_fixture();
     let mut primary: This = std::ptr::null();

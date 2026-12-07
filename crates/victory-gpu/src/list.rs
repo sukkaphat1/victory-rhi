@@ -2501,9 +2501,10 @@ fn read_back(
     }
     let host = crate::host::host().ok_or("no host")?;
     let (footprint, [size, row, rows, pitch]) = dst.footprint.host_rows().ok_or("an unknown format")?;
-    // The title's buffer holds every row at its own pitch.
-    let bytes = pitch.checked_mul(rows - 1).and_then(|n| n.checked_add(row)).ok_or("read-back extent overflow")?;
-    let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
+    // Capture the explicit resource and mapping identity before emission.
+    let target = crate::texback::BufferTarget::new(dst.resource, dst.footprint.offset,
+        [row as usize, rows as usize, pitch as usize]).ok_or("unproved read-back destination")?;
+    if !target.fits_source(size) { return Err("read-back source extent overflow"); }
     let texture_copy = crate::resource::host_copy(src.resource).ok_or("no host texture")?;
     let texture = &texture_copy.texture;
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
@@ -2536,7 +2537,7 @@ fn read_back(
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
-    list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
+    list.defer_read_back(buffer, target);
     Ok(())
 }
 

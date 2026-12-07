@@ -8,7 +8,8 @@ use super::{Arc, Flight, FlightWriteEpochs, LandingReceipt};
 
 /// A conservative checked envelope of all rows actually copied by
 /// read_backs. Padding may cause an extra wait, never a missed dependency.
-pub(super) fn cpu_readback_range(at: usize, [row, rows, pitch]: [usize; 3]) -> Option<(usize, usize)> {
+#[cfg(test)]
+fn cpu_readback_range(at: usize, [row, rows, pitch]: [usize; 3]) -> Option<(usize, usize)> {
     if row == 0 || rows == 0 { return Some((at, at)); }
     let len = (rows - 1).checked_mul(pitch)?.checked_add(row)?;
     Some((at, at.checked_add(len)?))
@@ -56,8 +57,7 @@ impl Deferred {
     }
 
     pub(super) fn cpu_landing_ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.backs.iter().map(|&(_, at, shape)| cpu_readback_range(at, shape)
-            .unwrap_or_else(|| fail(format_args!("invalid deferred buffer readback extent"))))
+        self.backs.iter().map(crate::texback::BufferBack::range)
             .chain(self.writes.iter().map(|&(at, _, bytes)| (at, at.checked_add(bytes)
                 .unwrap_or_else(|| fail(format_args!("invalid deferred CPU write extent"))))))
     }
