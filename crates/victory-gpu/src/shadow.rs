@@ -7296,6 +7296,35 @@ fn native_entry_matches(entry: &Entry, owner: &Arc<crate::resource::NativeTitleB
         held.generation == owner.generation && Arc::ptr_eq(held, owner))
 }
 
+/// Legacy deferred CPU stores can retain a uniquely registered committed
+/// allocation without creating a shadow or materializing a section view.
+/// Address-backed aliases are not a proof of the allocation's ownership.
+pub(crate) fn pin_committed_buffer(address: u64, len: u64) -> Option<BufferKey> {
+    if address == 0 || len == 0 { return None; }
+    let end = address.checked_add(len)?;
+    let map = buffers_read();
+    // The existing owner cache is generation-scoped and includes the exact
+    // requested length. Repeated timestamp/value writes should not rescan
+    // every preceding registered range.
+    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let key = FOUND_OWNER.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.is_empty() { cache.resize(FOUND_MOST, None); }
+        let slot = &mut cache[found_at(address, len)];
+        if let Some((a, n, generation, key)) = *slot
+            && (a, n, generation) == (address, len, changed) {
+            return key;
+        }
+        let key = buffer_owner(&map, address, end, false);
+        *slot = Some((address, len, changed, key));
+        key
+    })?;
+    let entry = map.get(&(key.start, key.resource))?;
+    if !entry.committed || entry.native.is_some() { return None; }
+    // The registry read lock excludes unregister/free during the pin.
+    unsafe { crate::object::try_add_live_ref(key.resource as crate::object::This) }.then_some(key)
+}
+
 /// Called with the original object's live Resource pointer (not a naked
 /// address). The registry lock protects the entry through cloning its owner.
 /// A destructor can then release the Resource without losing that identity.

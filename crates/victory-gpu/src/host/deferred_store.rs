@@ -7,6 +7,16 @@ pub(crate) fn ordered() -> bool {
 }
 
 struct ResourceOwner(usize);
+impl ResourceOwner {
+    fn pin_explicit(resource: This, at: usize, end: usize) -> Option<(Self, usize)> {
+        if resource.is_null() || !unsafe { crate::object::try_add_live_ref(resource) } { return None; }
+        let owner = Self(resource as usize);
+        let (data, size) = crate::resource::buffer_bytes(resource)?;
+        let base = data as usize;
+        if at < base || end > base.checked_add(usize::try_from(size).ok()?)? { return None; }
+        Some((owner, base))
+    }
+}
 impl Drop for ResourceOwner {
     fn drop(&mut self) { crate::resource::resource_release(self.0 as This); }
 }
@@ -19,24 +29,38 @@ struct Exact {
 }
 
 /// Clone ownership into the actual late flight, not just its prediction
-/// metadata. The explicit legacy selection never acquires an exact ticket.
+/// metadata. Legacy stores retain a known Resource without acquiring an
+/// ordered mapping ticket or changing compatibility write semantics.
 #[derive(Clone)]
 pub(super) struct DeferredStore {
     at: usize,
     what: Written,
     bytes: usize,
     exact: Option<Arc<Exact>>,
+    _legacy_owner: Option<Arc<ResourceOwner>>,
 }
 
 impl DeferredStore {
     pub(super) fn legacy(at: usize, what: Written, bytes: usize) -> Self {
-        Self { at, what, bytes, exact: None }
+        Self { at, what, bytes, exact: None, _legacy_owner: None }
     }
 
     pub(super) fn record(at: usize, what: Written, bytes: usize, resource: Option<This>, ordered: bool) -> Option<Self> {
         let end = at.checked_add(bytes)?;
         if at == 0 || !matches!(bytes, 4 | 8) { return None; }
-        if !ordered { return Some(Self::legacy(at, what, bytes)); }
+        if !ordered {
+            let owner = if let Some(resource) = resource {
+                // Explicit query result: retain that actual allocation,
+                // not a lookup of whichever resource later occupies at.
+                Some(ResourceOwner::pin_explicit(resource, at, end)?.0)
+            } else {
+                // A raw value store has no explicit Resource. Keep one
+                // only when the registry can uniquely prove ownership.
+                crate::shadow::pin_committed_buffer(at as u64, bytes as u64)
+                    .map(|key| ResourceOwner(key.resource))
+            };
+            return Some(Self { _legacy_owner: owner.map(Arc::new), ..Self::legacy(at, what, bytes) });
+        }
         let native = match crate::resource::native_title_lease(at as u64, bytes as u64) {
             NativeRange::Owned(owner, _) => Some(owner),
             NativeRange::Conflict => return None,
@@ -44,11 +68,7 @@ impl DeferredStore {
         };
         let (owner, base) = if let Some(resource) = resource {
             // Explicit query destination supplied by the live recording call.
-            if resource.is_null() || !unsafe { crate::object::try_add_live_ref(resource) } { return None; }
-            let owner = ResourceOwner(resource as usize);
-            let (data, size) = crate::resource::buffer_bytes(resource)?;
-            let base = data as usize;
-            if at < base || end > base.checked_add(usize::try_from(size).ok()?)? { return None; }
+            let (owner, base) = ResourceOwner::pin_explicit(resource, at, end)?;
             (Some(owner), base)
         } else if let Some(key) = crate::shadow::pin_buffer(at as u64, Some(bytes as u64)) {
             (Some(ResourceOwner(key.resource)), usize::try_from(key.start).ok()?)
@@ -63,7 +83,7 @@ impl DeferredStore {
         if !epoch.is_multiple_of(2) || !crate::texback::native_destination(at, bytes)
             || native.as_ref().is_some_and(|owner| !owner.accessible()) { return None; }
         let ticket = crate::texback::track_range(owner.as_ref().map_or(0, |r| r.0), base, at, end);
-        Some(Self { at, what, bytes, exact: Some(Arc::new(Exact { _owner: owner, native, ticket, epoch })) })
+        Some(Self { at, what, bytes, exact: Some(Arc::new(Exact { _owner: owner, native, ticket, epoch })), _legacy_owner: None })
     }
 
     pub(super) fn range(&self) -> (usize, usize) { (self.at, self.at + self.bytes) }
@@ -212,6 +232,7 @@ fn cpu_b186_store_never_rebinds_retired_address_and_legacy_keeps_compatibility()
         assert!(DeferredStore::record(at+32, Written::Value(7), 8, Some(resource), true).is_none());
     }
     assert_eq!(unsafe { raw.cast::<u8>().add(32).cast::<u64>().read_unaligned() }, 5);
+    drop(legacy);
     let store = DeferredStore::record(at+32, Written::Value(7), 8, Some(resource), true).unwrap();
     assert!(store.preflight());
     assert_eq!(crate::resource::resource_release(resource), 1);
@@ -232,4 +253,59 @@ fn cpu_b186_store_never_rebinds_retired_address_and_legacy_keeps_compatibility()
     let free = crate::watch::title_memory_preparing_free(at, 0, MEM_RELEASE);
     assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
     drop(free);
+}
+
+#[test]
+fn cpu_b190_legacy_value_store_clones_recorded_owner_into_exact_late_item() {
+    use super::{Deferred, Late, LandingReceipt};
+    for explicit in [true, false] {
+        let resource = crate::resource::test_buffer(256);
+        let (data, _) = crate::resource::buffer_bytes(resource).unwrap();
+        let at = data as usize;
+        let mut deferred = Deferred::default();
+        let store = DeferredStore::record(at + 8, Written::Value(0x55), 8,
+            explicit.then_some(resource), false).unwrap();
+        assert!(!store.exact());
+        assert!(store._legacy_owner.is_some());
+        deferred.writes.push(store);
+        let receipt = Arc::new(LandingReceipt::new(1));
+        let items = [Late::Write(deferred.writes[0].clone()), Late::Complete(receipt.clone())];
+        assert_eq!(crate::resource::resource_release(resource), 1);
+        drop(deferred); // title may reset the original recording
+        assert!(crate::shadow::registered_buffer_extent(resource as usize).is_some());
+        unsafe { data.write_bytes(0x91, 32); }
+        for item in &items {
+            match item {
+                Late::Write(store) => { assert!(!receipt.landed()); store.land(); }
+                Late::Complete(done) => done.complete(),
+                _ => unreachable!(),
+            }
+        }
+        assert!(receipt.landed());
+        assert_eq!(unsafe { data.add(8).cast::<u64>().read_unaligned() }, 0x55);
+        drop(items);
+        assert!(crate::shadow::registered_buffer_extent(resource as usize).is_none());
+    }
+    // Abandonment is not execution and must release the pin.
+    let resource = crate::resource::test_buffer(256);
+    let (data, _) = crate::resource::buffer_bytes(resource).unwrap();
+    let at = data as usize;
+    assert!(DeferredStore::record(at+254, Written::Value(7), 8, Some(resource), false).is_none());
+    let abandoned = DeferredStore::record(at+8, Written::Value(7), 8, Some(resource), false).unwrap();
+    unsafe { data.write_bytes(0x91, 32); }
+    assert_eq!(crate::resource::resource_release(resource), 1);
+    assert_eq!(unsafe { data.add(8).cast::<u64>().read_unaligned() }, 0x9191919191919191);
+    drop(abandoned);
+    assert!(crate::shadow::registered_buffer_extent(resource as usize).is_none());
+
+    // A raw VA with overlapping owners must not acquire an arbitrary
+    // reference or introduce an allocation/mapping side effect.
+    let resource = crate::resource::test_buffer(256);
+    let (data, _) = crate::resource::buffer_bytes(resource).unwrap();
+    let alias = crate::resource::test_address_buffer(data as usize, 128);
+    let raw = DeferredStore::record(data as usize + 8, Written::Value(7), 8, None, false).unwrap();
+    assert!(raw._legacy_owner.is_none());
+    drop(raw);
+    assert_eq!(crate::resource::resource_release(alias), 0);
+    assert_eq!(crate::resource::resource_release(resource), 0);
 }

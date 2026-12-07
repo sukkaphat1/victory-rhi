@@ -5,6 +5,12 @@ use std::sync::{Arc, atomic::Ordering};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 struct ResourceOwner(usize);
+impl ResourceOwner {
+    fn pin(resource: This) -> Option<Self> {
+        if resource.is_null() || !unsafe { crate::object::try_add_live_ref(resource) } { return None; }
+        Some(Self(resource as usize))
+    }
+}
 impl Drop for ResourceOwner {
     fn drop(&mut self) { crate::resource::resource_release(self.0 as This); }
 }
@@ -49,8 +55,7 @@ impl BufferTarget {
         let rows = Rows::new(shape)?;
         // The command caller supplies a live explicit Resource, not a VA
         // binding or an unowned address from a descriptor.
-        if resource.is_null() || !unsafe { crate::object::try_add_live_ref(resource) } { return None; }
-        let owner = ResourceOwner(resource as usize);
+        let owner = ResourceOwner::pin(resource)?;
         let (data, size) = crate::resource::buffer_bytes(resource)?;
         let base = data as usize;
         let at = base.checked_add(usize::try_from(offset).ok()?)?;
@@ -135,7 +140,7 @@ pub(crate) fn native_destination(at: usize, len: usize) -> bool {
 pub(crate) struct BufferDestination(Destination);
 
 enum Destination {
-    Legacy { at: usize, rows: Rows },
+    Legacy { at: usize, rows: Rows, _owner: ResourceOwner },
     Exact(BufferTarget),
 }
 
@@ -149,21 +154,23 @@ impl BufferDestination {
         if ordered {
             return BufferTarget::new(resource, offset, shape).map(|target| Self(Destination::Exact(target)));
         }
-        // Original ordinary destination: no mapping lease, ticket, or
-        // extra resource reference. Checked extent as in the old recorder.
+        // Ordinary compatibility retains the actual explicit Resource,
+        // even if its title reference disappears before the recording
+        // executes. It still uses the original mapping/write semantics.
         let rows = Rows::legacy(shape)?;
+        let owner = ResourceOwner::pin(resource)?;
         let (data, size) = crate::resource::buffer_bytes(resource)?;
         if offset.checked_add(rows.extent as u64)? > size { return None; }
         let at = (data as usize).checked_add(usize::try_from(offset).ok()?)?;
         at.checked_add(rows.extent)?;
-        Some(Self(Destination::Legacy { at, rows }))
+        Some(Self(Destination::Legacy { at, rows, _owner: owner }))
     }
 
     fn exact(&self) -> bool { matches!(&self.0, Destination::Exact(_)) }
 
     pub(crate) fn range(&self) -> (usize, usize) {
         match &self.0 {
-            Destination::Legacy { at, rows } => (*at, *at + rows.extent),
+            Destination::Legacy { at, rows, .. } => (*at, *at + rows.extent),
             Destination::Exact(target) => target.range(),
         }
     }
@@ -185,15 +192,15 @@ impl BufferDestination {
     fn publish(&self, source: &[u8]) -> bool {
         match &self.0 {
             Destination::Exact(target) => target.publish(source, crate::watch::kernel_writing),
-            Destination::Legacy { at, rows } => {
+            Destination::Legacy { at, rows, .. } => {
                 if source.len() < rows.source_extent { return false; }
                 // Keep the compatibility address semantics, but make
                 // these actual writes visible to sparse source receipts.
                 let _producer = crate::inplace::begin_virtual_write(*at, rows.extent);
-                // SAFETY: unchanged compatibility contract: the title
-                // owns a writable buffer through execution and the original
-                // recorder checked its full pitched extent. No lease or
-                // materialization is imposed on ordinary title memory.
+                // SAFETY: the recording pins the explicit Resource and
+                // checked its full pitched extent. Non-owning external
+                // address resources still require the compatibility
+                // caller's mapping lifetime contract.
                 unsafe {
                     for line in 0..rows.rows {
                         std::ptr::copy_nonoverlapping(source.as_ptr().add(line * rows.source_pitch),
@@ -334,6 +341,7 @@ fn cpu_b185_buffer_readback_compatibility_is_selected_before_proof() {
     let legacy = BufferDestination::select(resource, 16, shape, false).unwrap();
     assert!(legacy.publish(&source));
     assert!(!before.current());
+    drop(legacy);
     let exact = BufferDestination::select(resource, 16, shape, true).unwrap();
     assert!(exact.exact());
     super::replaced(at);
@@ -345,4 +353,33 @@ fn cpu_b185_buffer_readback_compatibility_is_selected_before_proof() {
     assert_eq!(crate::resource::resource_release(resource), 1);
     drop(exact);
     assert!(crate::shadow::registered_buffer_extent(resource as usize).is_none());
+}
+
+#[test]
+fn cpu_b190_legacy_buffer_readback_owns_recorded_destination_through_landing_or_abandonment() {
+    for land in [false, true] {
+        let resource = crate::resource::test_buffer(1024);
+        let (data, _) = crate::resource::buffer_bytes(resource).unwrap();
+        let at = data as usize;
+        assert!(BufferDestination::select(resource, 1020, [4, 2, 8], false).is_none());
+        let destination = BufferDestination::select(resource, 16, [4, 2, 8], false).unwrap();
+        assert!(!destination.exact());
+        assert_eq!(crate::resource::resource_release(resource), 1);
+        assert_eq!(crate::shadow::registered_buffer_extent(resource as usize), Some((at as u64, 1024)));
+        unsafe { data.write_bytes(0x91, 32); }
+        if land {
+            let mut source = vec![0; 260];
+            source[..4].fill(0x42);
+            source[256..].fill(0x43);
+            assert!(destination.publish(&source));
+            let mut expected = [0x91; 32];
+            expected[16..20].fill(0x42);
+            expected[24..28].fill(0x43);
+            assert_eq!(unsafe { std::slice::from_raw_parts(data, 32) }, &expected);
+        } else {
+            assert_eq!(unsafe { std::slice::from_raw_parts(data, 32) }, &[0x91; 32]);
+        }
+        drop(destination);
+        assert!(crate::shadow::registered_buffer_extent(resource as usize).is_none());
+    }
 }
