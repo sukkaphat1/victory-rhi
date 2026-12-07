@@ -59,6 +59,7 @@ impl Player {
     /// Looks for what makes identical runs differ; `say` gets the findings
     /// as they are made.
     pub fn diverge(&mut self, s: &Search, say: &mut dyn FnMut(String)) -> Result<()> {
+        self.frame_ready()?;
         let mut report = Report::default();
         let clamps = if s.options.skip_clamps {
             self.clamp_results(&mut report)?
@@ -167,6 +168,7 @@ impl Player {
         step: usize,
         say: &mut dyn FnMut(String),
     ) -> Result<()> {
+        self.frame_ready()?;
         let mut report = Report::default();
         let submits = self.edited(&s.options, &mut report, &[]);
         let flat: Vec<(usize, usize, &Vec<Cmd>)> = submits
@@ -310,6 +312,7 @@ impl Player {
     /// Says which resources that are not put back before a run are changed
     /// by one all the same.
     pub fn check_written(&mut self, say: &mut dyn FnMut(String)) -> Result<()> {
+        self.frame_ready()?;
         // What is put back, is as it was.
         {
             let ids: Vec<u32> = self.masters.iter().map(|m| m.0).collect();
@@ -797,6 +800,7 @@ impl Player {
         parts: &[(u32, u64, u64)],
         say: &mut dyn FnMut(String),
     ) -> Result<()> {
+        self.frame_ready()?;
         let mut report = Report::default();
         let submits = self.edited(&s.options, &mut report, &[]);
         self.restore(true)?;
@@ -884,6 +888,7 @@ impl Player {
         text: &str,
         say: &mut dyn FnMut(String),
     ) -> Result<()> {
+        self.frame_ready()?;
         let mut report = Report::default();
         let submits = self.edited(&s.options, &mut report, &[]);
         let flat: Vec<(usize, usize, &Vec<Cmd>)> = submits

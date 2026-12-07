@@ -54,6 +54,20 @@ pub(super) struct Merger {
     pub(super) calls: std::cell::RefCell<Vec<(u32, u64, u64)>>,
 }
 
+pub(super) struct FrameKeep {
+    _root: ID3D12RootSignature,
+    _pso: ID3D12PipelineState,
+    _bases: Vec<ID3D12Resource>,
+    _counts: ID3D12Resource,
+}
+
+impl Merger {
+    pub(super) fn frame_keep(&self) -> FrameKeep {
+        FrameKeep { _root: self.root.clone(), _pso: self.pso.clone(),
+            _bases: self.bases.values().cloned().collect(), _counts: self.counts.clone() }
+    }
+}
+
 const CALLS: u64 = 1 << 16;
 
 impl Player {
@@ -145,6 +159,7 @@ impl Player {
 
     /// Switches merging on or off; makes what it needs at first.
     pub(super) fn set_merging(&mut self, on: bool) -> Result<()> {
+        self.frame_ready()?;
         self.merging = on;
         if let Some(m) = &self.merger {
             m.calls.borrow_mut().clear();
@@ -217,12 +232,14 @@ impl Player {
             total += size;
         }
         let masters: HashMap<u32, ID3D12Resource> = self.masters.iter().cloned().collect();
-        self.worker.run(|list| {
-            for (id, base) in &bases {
-                // SAFETY: an open list; live buffers of one size.
-                unsafe { list.CopyResource(base, &masters[id]) };
-            }
-        })?;
+        let open = self.plain_list()?;
+        let mut keep = self.frame_keep();
+        keep._resources.extend(bases.values().cloned());
+        for (id, base) in &bases {
+            // SAFETY: an open list; live buffers of one size.
+            unsafe { open.1.CopyResource(base, &masters[id]) };
+        }
+        self.run_owned_recording(open, keep)?;
         tracing::info!(
             buffers = bases.len(),
             mb = total >> 20,
@@ -252,7 +269,10 @@ impl Player {
             CALLS * 12,
             D3D12_RESOURCE_FLAG_NONE,
         )?;
-        self.worker.run(|list| {
+        if data.is_null() || (data as usize).checked_add(CALLS as usize * 12).is_none() {
+            anyhow::bail!("invalid replay merge readback mapping");
+        }
+        self.run_readback(&counts, None, &back, |list| {
             // SAFETY: an open list; live buffers.
             unsafe { list.CopyBufferRegion(&back, 0, &counts, 0, CALLS * 12) };
         })?;

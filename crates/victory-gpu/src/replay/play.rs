@@ -8,6 +8,7 @@ use std::fs::File;
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -30,6 +31,7 @@ use super::wire::{
 };
 
 pub mod diverge;
+mod frame_flight;
 pub mod look;
 mod merge;
 pub mod pixel;
@@ -510,6 +512,9 @@ pub struct Player {
     frame: Frame,
     device: ID3D12Device,
     worker: Worker,
+    // After uncertain native work, neither restore nor a second run may
+    // assume the captured state or overwrite the old occurrence's owners.
+    frame_failed: bool,
     info: Option<ID3D12InfoQueue>,
     frequency: f64,
     objects: HashMap<u32, Object>,
@@ -591,6 +596,7 @@ impl Player {
         let mut player = Player {
             folder,
             worker: Worker::new(&device, &queue)?,
+            frame_failed: false,
             device,
             info,
             frequency,
@@ -2006,6 +2012,7 @@ impl Player {
 
     /// Puts back what a run changed.
     fn restore(&mut self, contents: bool) -> Result<()> {
+        self.frame_ready()?;
         if self.fresh {
             return Ok(());
         }
@@ -2031,7 +2038,9 @@ impl Player {
             }
         }
         let objects = &self.objects;
-        self.worker.run(|list| {
+        let open = self.plain_list()?;
+        {
+            let list = &open.1;
             // SAFETY: an open list; live resources, each copied from one of
             // its own description.
             unsafe {
@@ -2051,7 +2060,8 @@ impl Player {
                 }
                 barriers(list, &back);
             }
-        })?;
+        }
+        self.run_owned_recording(open, self.frame_keep())?;
         self.fresh = true;
         Ok(())
     }
@@ -2280,7 +2290,8 @@ impl Player {
 
     /// Makes the lists of all submissions, and before each one's the copies
     /// of what the CPU wrote.
-    fn build(&self, submits: &[Vec<Vec<Cmd>>], o: &Options) -> Result<Sends> {
+    fn build(&self, submits: &[Vec<Vec<Cmd>>], o: &Options) -> Result<Arc<Sends>> {
+        self.frame_ready()?;
         // Room for the timestamps of every command that has one.
         let count: usize = submits
             .iter()
@@ -2393,7 +2404,7 @@ impl Player {
             }
             open
         };
-        Ok(Sends {
+        Ok(Arc::new(Sends {
             steps,
             joints,
             resolve,
@@ -2401,7 +2412,8 @@ impl Player {
             _back: back,
             data: data as usize,
             count: next,
-        })
+            _keep: self.frame_keep(),
+        }))
     }
 
     /// Records a wait for everything before, with all caches written out.
@@ -3073,8 +3085,67 @@ impl Player {
         })
     }
 
-    /// Sends the frame, waits for it, and reads the timestamps.
-    fn send(&mut self, s: &Sends, o: &Options) -> Result<Vec<u64>> {
+    /// Snapshot the actual native generation used when building a frame.
+    /// Dynamic descriptors can refer to any replay object, so retain the
+    /// whole native set (COM references only, not duplicated payloads).
+    fn frame_keep(&self) -> FrameKeep {
+        FrameKeep {
+            _resources: self.objects.values().map(|o| o.res.clone())
+                .chain(self.masters.iter().map(|(_, r)| r.clone()))
+                .chain(self.deltas.iter().cloned()).chain(self.results.iter().cloned())
+                .chain(self.extra.values().cloned()).collect(),
+            _heaps: self._heaps.values().cloned().collect(),
+            _roots: self.roots.values().cloned().collect(),
+            _pipelines: self.pipelines.values().cloned().collect(),
+            _signatures: self.signatures.values().cloned().collect(),
+            _queries: self.queries.values().cloned().collect(),
+            _descriptors: self.descriptors.values().flat_map(|(v, _)| v.iter().map(|v| v.heap.clone()))
+                .chain(self._target_heaps.iter().cloned()).collect(),
+            _merger: self.merger.as_ref().map(|m| m.frame_keep()),
+        }
+    }
+
+    fn frame_ready(&self) -> Result<()> {
+        if self.frame_failed { bail!("replay player has an unproved or failed frame occurrence; load a new player"); }
+        Ok(())
+    }
+
+    fn run_owned_recording(&mut self, open: (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
+        keep: FrameKeep) -> Result<()> {
+        self.frame_ready()?;
+        unsafe { open.1.Close()?; }
+        let command = Some(open.1.cast::<ID3D12CommandList>()?);
+        let mut flight = frame_flight::Flight::new(&self.device, &self.worker.queue,
+            frame_flight::Owner::Recording { _list: open, _keep: keep })?;
+        self.frame_failed = true;
+        unsafe { flight.execute(&[command])?; }
+        flight.wait()?;
+        self.frame_failed = false;
+        Ok(())
+    }
+
+    /// The normal run reads its presented picture after every frame and
+    /// again for the report. Those copies also need their actual owners.
+    fn run_readback(&mut self, source: &ID3D12Resource, heap: Option<ID3D12Heap>,
+        back: &ID3D12Resource, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<()> {
+        self.frame_ready()?;
+        let open = self.plain_list()?;
+        record(&open.1);
+        unsafe { open.1.Close()?; }
+        let command = Some(open.1.cast::<ID3D12CommandList>()?);
+        let mut flight = frame_flight::Flight::new(&self.device, &self.worker.queue,
+            frame_flight::Owner::Readback { _list: open, _source: source.clone(),
+                _heap: heap, _back: back.clone() })?;
+        self.frame_failed = true;
+        unsafe { flight.execute(&[command])?; }
+        flight.wait()?;
+        self.frame_failed = false;
+        Ok(())
+    }
+
+    /// Sends the frame, waits for its own accepted marker, and reads the timestamps.
+    fn send(&mut self, s: &Arc<Sends>, o: &Options) -> Result<Vec<u64>> {
+        self.frame_ready()?;
         let cast = |l: &ID3D12GraphicsCommandList| l.cast::<ID3D12CommandList>().map(Some);
         let mut submissions: Vec<Vec<Option<ID3D12CommandList>>> = Vec::new();
         for (delta, lists) in &s.steps {
@@ -3101,11 +3172,20 @@ impl Player {
             }
             submissions = vec![all];
         }
-        // SAFETY: closed lists whose last run has finished.
+        let resolve = cast(&s.resolve.1)?;
+        if s.data == 0 || (s.count as usize).checked_mul(8).and_then(|n| s.data.checked_add(n)).is_none() {
+            bail!("invalid replay timestamp mapping");
+        }
+        let mut flight = frame_flight::Flight::new(&self.device, &self.worker.queue,
+            frame_flight::Owner::Frame { _frame: s.clone() })?;
+        self.frame_failed = true;
+        self.fresh = false;
+        // SAFETY: closed lists whose last run has finished, retained by
+        // the exact immutable built frame, including the resolve list.
         unsafe {
             for all in &submissions {
                 if !o.wait_lists {
-                    self.worker.queue.ExecuteCommandLists(all);
+                    flight.execute(all)?;
                     if o.pace > 0.0 {
                         let until = Instant::now() + std::time::Duration::from_secs_f64(o.pace / 1e3);
                         while Instant::now() < until {
@@ -3115,17 +3195,15 @@ impl Player {
                     continue;
                 }
                 for l in all {
-                    self.worker.queue.ExecuteCommandLists(&[l.clone()]);
-                    self.worker.idle()?;
+                    flight.execute(&[l.clone()])?;
+                    flight.wait()?;
                 }
             }
-            self.worker
-                .queue
-                .ExecuteCommandLists(&[cast(&s.resolve.1)?]);
+            flight.execute(&[resolve])?;
         }
-        self.worker
-            .idle()
+        flight.wait()
             .context("the card was lost running the frame")?;
+        self.frame_failed = false;
         // SAFETY: the mapping of `count` resolved timestamps.
         Ok(unsafe { std::slice::from_raw_parts(s.data as *const u64, s.count as usize) }.to_vec())
     }
@@ -3142,7 +3220,8 @@ impl Player {
     }
 
     /// The lists for a run as the options say.
-    fn prepare(&mut self, o: &Options) -> Result<(Sends, Report)> {
+    fn prepare(&mut self, o: &Options) -> Result<(Arc<Sends>, Report)> {
+        self.frame_ready()?;
         let mut report = Report {
             notes: self.notes.clone(),
             ..Default::default()
@@ -3158,9 +3237,8 @@ impl Player {
     }
 
     /// One run of the frame, noted in the report; its timestamps.
-    fn once(&mut self, o: &Options, (built, report): &mut (Sends, Report)) -> Result<Vec<u64>> {
+    fn once(&mut self, o: &Options, (built, report): &mut (Arc<Sends>, Report)) -> Result<Vec<u64>> {
         self.restore(o.restore)?;
-        self.fresh = false;
         let stamps = self.send(built, o)?;
         if let Some((db, _, hash, _)) = self.picture_now()? {
             report.pictures.push((db, hash));
@@ -3196,7 +3274,7 @@ impl Player {
     }
 
     /// The report after the last run.
-    fn finish(&mut self, o: &Options, (built, mut report): (Sends, Report), stamps: &[Vec<u64>]) -> Result<Report> {
+    fn finish(&mut self, o: &Options, (built, mut report): (Arc<Sends>, Report), stamps: &[Vec<u64>]) -> Result<Report> {
         if o.detailed {
             self.detail(&built, stamps, o, &mut report);
         }
@@ -3348,10 +3426,15 @@ impl Player {
 
     /// As [`Player::contents`], of a texture's subresource `sub`.
     pub fn contents_of(&mut self, id: u32, sub: u32) -> Result<Option<Vec<u8>>> {
+        self.frame_ready()?;
         let Some(o) = self.objects.get(&id) else {
             return Ok(None);
         };
         let (res, r, subs) = (o.res.clone(), &self.frame.resources[o.index], o.subs);
+        let heap = match &r.place {
+            Place::Placed { heap, .. } => Some(self._heaps.get(heap).context("replay readback lost its placed heap")?.clone()),
+            _ => None,
+        };
         let desc = gpu::to_desc(&r.desc);
         let is_buffer = r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0;
         let states = if self.fresh { &self.start } else { &self.end };
@@ -3367,7 +3450,10 @@ impl Player {
             total,
             D3D12_RESOURCE_FLAG_NONE,
         )?;
-        self.worker.run(|list| {
+        if data.is_null() || usize::try_from(total).ok().and_then(|n| (data as usize).checked_add(n)).is_none() {
+            bail!("invalid replay readback mapping");
+        }
+        self.run_readback(&res, heap, &back, |list| {
             if is_buffer {
                 // SAFETY: an open list; live buffers.
                 unsafe { list.CopyBufferRegion(&back, 0, &res, 0, total) };
@@ -3410,6 +3496,21 @@ struct Sends {
     _back: ID3D12Resource,
     data: usize,
     count: u32,
+    _keep: FrameKeep,
+}
+
+/// Native handles only. In particular, keep the placed heaps alongside
+/// their resources and the actual descriptor versions alongside their
+/// GPU addresses. The frame's own timestamp query/backing live in Sends.
+struct FrameKeep {
+    _resources: Vec<ID3D12Resource>,
+    _heaps: Vec<ID3D12Heap>,
+    _roots: Vec<ID3D12RootSignature>,
+    _pipelines: Vec<ID3D12PipelineState>,
+    _signatures: Vec<ID3D12CommandSignature>,
+    _queries: Vec<ID3D12QueryHeap>,
+    _descriptors: Vec<ID3D12DescriptorHeap>,
+    _merger: Option<merge::FrameKeep>,
 }
 
 fn rows_equal(p: &wire::Present, a: &[u8], b: &[u8]) -> bool {

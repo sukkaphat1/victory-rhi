@@ -135,6 +135,20 @@ The `--diverge` family runs the recorded copies without the merge.
 
 ## Limits
 
+- Replay file uploads and normal frame runs retain their native recording
+  owners through an accepted, observed queue marker. The frame retains the
+  native resource, heap, descriptor, pipeline and query generations selected
+  when its lists were built; these are references, not copies of their
+  contents. Restore, merge initialization and picture/merge readback use
+  owned recordings as well. A failed or unobserved marker does not permit
+  timestamp or readback publication or reuse of the failed Player. A
+  separately accepted drain marker can retire an uncertain issued prefix,
+  but cannot turn it into a successful run. Unproved owners are retained
+  in a bounded quarantine, which can prevent a later run from starting.
+  The native waits use bounded polling (60 seconds per marker).
+  Other diagnostic sends, including capture, initial state/master
+  preparation and the independent diverge/upcopies paths, still have
+  separate queue/owner contracts and are not covered by this change.
 - Not recorded, but reported when used: reserved (tiled) resources, bundles,
   ray tracing, render passes, enhanced barriers, predication, stream output,
   `ClearUnorderedAccessView`, shading rate, newer creation methods

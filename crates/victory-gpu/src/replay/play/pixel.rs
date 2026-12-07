@@ -332,7 +332,6 @@ impl Player {
         self.extra.insert(PROBE, back);
         self.restore(o.restore)?;
         let built = self.build(submits, o)?;
-        self.fresh = false;
         self.send(&built, o)?;
         // SAFETY: the mapping; the copies into it have run.
         let bytes = unsafe { std::slice::from_raw_parts(data, len as usize) }.to_vec();
