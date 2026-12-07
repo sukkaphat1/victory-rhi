@@ -411,6 +411,8 @@
                       "host::ring_fills::cpu_b200_committed_copy_preserves_whole_range_and_overlap",
                       "host::ring_fills::cpu_b200_committed_copy_records_and_runs_both_endpoints",
                       "texture::ahead_staging_reuse_tests::cpu_b200_required_freeze_retains_distinct_payloads_and_refuses_failed_capture",
+                      "host::strict_upload::cpu_b201_strict_required_source_reuses_before_bounded_growth",
+                      "texture::cpu_b201_required_geometry_origin_preserves_mirrorless_policy",
                       "texture::ahead::cpu_sparse_initial_publication_requires_completed_exact_current_source",
                       "texture::ahead::tests::cpu_b78_predictive_array_worker_requires_opt_in_and_supported_shape",
                       "texture::ahead::tests::cpu_b196_ahead_dequeue_observes_live_promotion_and_keeps_priority_batches_separate",
