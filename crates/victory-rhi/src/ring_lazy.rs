@@ -463,6 +463,22 @@ enum RotationAttempt<T> {
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum RotationShortage { Pool, Node, Serial }
 
+/// An actual empty tagged pop occurs only after the first selected
+/// node's old serials have retired. Its remaining obligation is the
+/// class slot; it need not acquire a second node/fence proof just to
+/// observe independent pool progress. The subsequent rotation still
+/// selects and validates the node again.
+fn recover_rotation_shortage<R:FnMut()->bool>(shortage:RotationShortage,
+    mut ready:R,pool:impl FnOnce(&mut R)->bool,
+    node:impl FnOnce(&mut R)->bool)->bool {
+    if !ready() {return false;}
+    let recovered=match shortage {
+        RotationShortage::Pool=>pool(&mut ready),
+        RotationShortage::Node|RotationShortage::Serial=>node(&mut ready),
+    };
+    recovered && ready()
+}
+
 fn rotation_pools(base:usize,lifetime:&PoolLifetime)->Option<[PoolIdentity;2]> {
     Some([unsafe {live_pool(base,lifetime,PoolClass::Graphics)}?,
         unsafe {live_pool(base,lifetime,PoolClass::Compute)}?])
@@ -618,8 +634,14 @@ pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original
                 || recovery_binding.get().is_some_and(|old|old!=binding) {return false;}
             recovery_binding.set(Some(binding));
             let still_ready=||same_plan() && scheduler_grant_still_ready(base,plan,binding);
-            return crate::ring_handout::recover_for_rotation(class,still_ready)
-                && still_ready();
+            return recover_rotation_shortage(shortage,still_ready,|ready| {
+                // B202 can observe an exact active-popped receipt even
+                // before its independent landing ticket is published.
+                // It returns only a real free head, never a node or grant.
+                if !bounded_landing_progress_enabled() {return false;}
+                crate::ring_handout::recover_for_original_lazy_while(class,&mut *ready);
+                pool_head(class)==PoolHead::Available
+            },|ready|crate::ring_handout::recover_for_rotation(class,ready));
         }
         // Default/otherwise unbound contexts gain no new node/serial
         // waiting path. Preserve only the earlier pool-only assist,
@@ -1445,6 +1467,52 @@ mod tests {
             |_|false,&mut assisted),None);
         assert_eq!(probes,1);
         assert!(assisted);
+    }
+
+    #[test]
+    fn b203_rotation_pool_shortage_uses_class_recovery_and_rechecks_grant() {
+        use std::cell::Cell;
+        for class in PoolClass::ALL {
+            for withdraw in [false,true] {
+                let head=AtomicU64::new(1);
+                let grant=AtomicU32::new(0x0200_0102);
+                let probes=Cell::new(0);
+                let mut assisted=false;
+                let result=retry_rotation(|| {
+                    probes.set(probes.get()+1);
+                    match tagged_pop_with(&head,1,|index| {
+                        assert_eq!(index,0);
+                        Some((1,class))
+                    },|value,commit| {
+                        if commit() {Claim::Reserved(value)} else {Claim::Contended}
+                    }) {
+                        Pop::Empty=>RotationAttempt::Empty,
+                        Pop::Reserved(value)=>RotationAttempt::Rotated(value),
+                        _=>RotationAttempt::Refused,
+                    }
+                },|shortage| recover_rotation_shortage(shortage,
+                    ||scheduler_credit_state(grant.load(Acquire))==Some(true),
+                    |ready| {
+                        assert!(ready());
+                        assert_eq!(probes.get(),1);
+                        // Independent class recovery publishes a real
+                        // free head; only a second selection can pop it.
+                        head.store(0x100000000,Release);
+                        if withdraw {grant.store(0x0200_0101,Release);}
+                        true
+                    },|_|panic!("empty pop already proved the selected node")),&mut assisted);
+                assert!(assisted);
+                assert_eq!(result,if withdraw {None} else {Some(class)});
+                assert_eq!(probes.get(),if withdraw {1} else {2});
+                assert_eq!(head.load(Acquire),if withdraw {0x100000000} else {0x200000001});
+            }
+        }
+        for shortage in [RotationShortage::Node,RotationShortage::Serial] {
+            assert!(recover_rotation_shortage(shortage,||true,
+                |_|panic!("missing node or serial must retain its own proof"),|ready|ready()));
+        }
+        assert!(!recover_rotation_shortage(RotationShortage::Pool,||false,
+            |_|panic!("withdrawn grant"),|_|panic!("withdrawn grant")));
     }
 
     #[test]
