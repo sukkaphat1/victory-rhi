@@ -25,7 +25,7 @@ use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
 mod exact_write;
-pub(crate) use exact_write::ExactCpuWrite;
+pub(crate) use exact_write::{ConfirmedCardWrite, ExactCpuWrite};
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {

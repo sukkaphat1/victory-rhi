@@ -335,6 +335,8 @@
                       "shadow::cpu_b175_private_cpu_back_preserves_title_conflicts_and_retired_destination",
                       "shadow::exact_write::cpu_b195_exact_cpu_shader_write_preserves_conflicts_and_retires_only_on_publication",
                       "shadow::exact_write::cpu_b195_exact_cpu_shader_write_refuses_remap_during_guard_publication",
+                      "shadow::exact_write::cpu_b196_exact_card_shader_requires_native_preimage_and_preserves_card_policy",
+                      "shadow::exact_write::cpu_b196_exact_card_shader_refuses_replaced_destination_without_retiring",
                       "shadow::cpu_b175_private_cpu_back_scatter_preserves_snapshot_and_live_gap",
                       "shadow::cpu_b94_hydra_window_policy_scales_with_budget_without_extending_ram_retention",
                       "shadow::cpu_b94_hydra_window_reclamation_excludes_every_unproved_source_or_owner",

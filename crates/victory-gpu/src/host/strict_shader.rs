@@ -1,10 +1,19 @@
 //! Bounded, fence-isolated shader producer landing using the existing
 //! CPU-mapped shadow. No second native mirror or deferred shared fetch.
-use super::{CardWriteEpoch, Declared, HostList, Step, COPY_BACK, fail};
+use super::{Batch, CardPlan, Declared, Host, HostList, Step, COPY_BACK, CARD_WORK, fail};
+use crate::shadow::{ExactCpuWrite, ConfirmedCardWrite};
 use std::sync::atomic::Ordering;
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D12::{ID3D12Resource, D3D12_RESOURCE_DIMENSION_BUFFER};
 
-pub(super) fn capture(runs: &[&HostList], declared: &[Declared], picked: &crate::picked::Ranges,
-    epoch: Option<&CardWriteEpoch>, number: u64) -> Option<crate::shadow::ExactCpuWrite> {
+pub(super) enum ExactShader {
+    Cpu(ExactCpuWrite),
+    Card(ConfirmedCardWrite),
+}
+
+pub(super) fn capture(host: &Host, submitted: &mut u64, runs: &[&HostList],
+    declared: &[Declared], picked: &crate::picked::Ranges, card: Option<&CardPlan>,
+    batch: &Batch, number: u64) -> Option<ExactShader> {
     // Only one original explicit range and one isolated recording. No
     // unknown writers, mixed CPU callbacks, or native/section aliases.
     let [run] = runs else { return None; };
@@ -30,14 +39,118 @@ pub(super) fn capture(runs: &[&HostList], declared: &[Declared], picked: &crate:
         return None;
     }
     let now = crate::watch::changes();
-    let epoch = epoch?.issued(now, now)?;
-    shadow.capture_exact_cpu_write(number, *range, epoch)
+    if shadow.carded() {
+        // Require the actual native CardPlan's sole exact declaration,
+        // not a range reconstructed from the later compare flags.
+        let [r] = card?.ranges.as_slice() else { return None; };
+        if r.picked || r.declared != *range || !std::sync::Arc::ptr_eq(shadow, &r.shadow) {
+            return None;
+        }
+        #[cfg(feature = "diagnostics")]
+        if super::timing() { return None; }
+        let observation = batch.card_write_epoch.as_ref()?;
+        let epoch = observation.issued(now, now)?;
+        let candidate = shadow.capture_exact_card_write(number, *range, epoch)?;
+        // card_before has already enqueued the real upload prelude. A
+        // separate same-queue buffer copy now sees the actual preimage.
+        // Wait before admitting: a stale CPU baseline selects the
+        // unchanged isolated fallback before the producer is issued.
+        let pre = fetch_card(host, submitted, candidate.source())?;
+        let now = crate::watch::changes();
+        if observation.issued(now, now) != Some(epoch) { return None; }
+        candidate.confirm_before(&pre).map(ExactShader::Card)
+    } else {
+        let epoch = batch.cpu_write_epoch.as_ref()?.issued(now, now)?;
+        shadow.capture_exact_cpu_write(number, *range, epoch).map(ExactShader::Cpu)
+    }
+}
+
+/// Reuse the actual synchronous card fetch allocator, list and staging
+/// buffer. Both copies get their own confirmed native fence; CPU bytes
+/// are frozen before this scratch may be used again. No hash comparison
+/// decides whether an exact producer's range is copied.
+fn fetch_card(host: &Host, submitted: &mut u64,
+    (source, offset, len): (&ID3D12Resource, u64, u64)) -> Option<Vec<u8>> {
+    if len == 0 || len > 4096 { return None; }
+    let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+    let work = work.as_mut()?;
+    if work.out != 1 { return None; }
+    if work.fetched.as_ref().is_none_or(|f| f.2 < len) {
+        let (buffer, data) = host.shared_buffer(4096)?;
+        work.fetched = Some((buffer, data as usize, 4096));
+    }
+    let (fetched, data, _) = work.fetched.as_ref()?;
+    // Check the actual native resources before recording the exact copy;
+    // the declaration's logical span alone is not native extent proof.
+    let (from, to) = unsafe { (source.GetDesc(), fetched.GetDesc()) };
+    if *data == 0 || source.as_raw() == fetched.as_raw()
+        || from.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+        || to.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+        || offset.checked_add(len)? > from.Width || len > to.Width {
+        return None;
+    }
+    let target = submitted.checked_add(1).filter(|v| *v != u64::MAX)?;
+    let (allocator, list) = &work.fetch;
+    let waiting = std::time::Instant::now();
+    // Same direct-queue copy boundary as Host::card_back: the prior
+    // ExecuteCommandLists call's buffer states decay before this one.
+    // The submission lock excludes later producers and previous flights
+    // have settled. No allocator reuse before its own exact fence.
+    let ran = unsafe {
+        (|| -> windows::core::Result<()> {
+            allocator.Reset()?;
+            list.Reset(allocator, None)?;
+            list.CopyBufferRegion(fetched, 0, source, offset, len);
+            list.Close()?;
+            host.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            host.card_sent();
+            host.queue.Signal(&host.fence, target)?;
+            *submitted = target;
+            let was_working = super::working(false);
+            super::wait_for_submission(&host.fence, target, host.event);
+            super::stood(waiting);
+            super::working(was_working);
+            host.device.GetDeviceRemovedReason()?;
+            Ok(())
+        })()
+    };
+    if let Err(e) = ran {
+        // The shared fetch list may have been reset or executed. Do not
+        // fall back to a possibly poisoned allocator/list or scratch.
+        fail(format_args!("exact card shader capture failed ({e})"));
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(*data as *const u8, len as usize) }.to_vec();
+    use crate::shadow::CARD_STATS;
+    CARD_STATS[3].fetch_add(1, Ordering::Relaxed);
+    CARD_STATS[4].fetch_add(len, Ordering::Relaxed);
+    CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
+    CARD_STATS[6].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+    Some(bytes)
 }
 
 /// Called only after the original native fence has completed, while the
 /// submission mutex still excludes every later preparation and send.
-pub(super) fn land(snapshot: crate::shadow::ExactCpuWrite, issued: Option<u64>) {
-    let Some(written) = snapshot.land(issued) else {
+pub(super) fn land(host: &Host, submitted: &mut u64, snapshot: Option<ExactShader>,
+    card: Option<&CardPlan>, back: &[Declared], cpu_epoch: Option<u64>, card_epoch: Option<u64>,
+    number: u64) {
+    // The legacy CardPlan also includes unrelated uploads when the exact
+    // producer is CPU-backed. Preserve its normal accounting/merge.
+    if !matches!(snapshot, Some(ExactShader::Card(_))) && let Some(card) = card {
+        host.card_back(card, submitted, &mut std::collections::HashSet::new(), card_epoch);
+    }
+    let written = match snapshot {
+        Some(ExactShader::Cpu(snapshot)) => snapshot.land(cpu_epoch),
+        Some(ExactShader::Card(snapshot)) => {
+            let bytes = fetch_card(host, submitted, snapshot.source()).unwrap_or_else(||
+                fail(format_args!("exact card shader postimage unavailable")));
+            snapshot.land(card_epoch, bytes)
+        }
+        None => {
+            super::hand_back(back, cpu_epoch, Some(number));
+            return;
+        }
+    };
+    let Some(written) = written else {
         fail(format_args!("strict shader producer lost its immutable source, destination or publication proof"));
     };
     COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);

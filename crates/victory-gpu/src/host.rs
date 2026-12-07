@@ -7059,9 +7059,9 @@ impl Host {
             fail(format_args!("strict late flight cannot use a mutable shader shadow"));
         }
         let card = self.card_before(&declared, &picked, flown);
-        let exact_shader = sync_landing.then(|| strict_shader::capture(runs, &declared, &picked,
-            batch.cpu_write_epoch.as_ref(), this_submission)).flatten();
         if sync_landing { deferred_store::begin_sync(this_submission, runs, &declared, &picked); }
+        let exact_shader = sync_landing.then(|| strict_shader::capture(self, &mut submitted,
+            runs, &declared, &picked, card.as_ref(), &batch, this_submission)).flatten();
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
             two_queues::place(probe, this_submission, card.is_some(), own.is_some(), runs.len(), finished);
@@ -7436,15 +7436,9 @@ impl Host {
         let copying = std::time::Instant::now();
         // For copies in the card's memory the compare has run there: the
         // pieces that differ are fetched and merged.
-        if let Some(card) = &card {
-            self.card_back(card, &mut submitted, &mut std::collections::HashSet::new(), card_write_epoch);
-        }
         let back = crate::picked::with(declared, &picked.written);
-        if let Some(exact) = exact_shader {
-            strict_shader::land(exact, cpu_write_epoch);
-        } else {
-            hand_back(&back, cpu_write_epoch, Some(this_submission));
-        }
+        strict_shader::land(self, &mut submitted, exact_shader, card.as_ref(), &back,
+            cpu_write_epoch, card_write_epoch, this_submission);
         if let Some(card) = card {
             self.card_done(card);
         }
