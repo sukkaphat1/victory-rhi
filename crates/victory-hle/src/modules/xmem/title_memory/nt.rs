@@ -263,8 +263,8 @@ extern "system" fn free(process: HANDLE, base: *mut *mut c_void, size: *mut usiz
     // Take the mapping lease before the private-ledger transaction, in
     // the same lock order as the Win32 import.
     let changing = (scope == ProcessScope::Current && native_free_notification(kind))
-        .then(|| probe_range(base, size)).flatten()
-        .map(|range| victory_gpu::title_memory_preparing_free(range.base, range.size, kind));
+        .then(|| victory_gpu::title_memory_preparing_nt_free(
+            || probe_range(base, size).map(|range| (range.base, range.size)), kind));
     input.restore(api);
     let status = source_transaction(api, process, base, size, Operation::Free(kind),
         || unsafe { (api.free)(process, base, size, kind) });
@@ -513,6 +513,48 @@ fn cpu_b196_nt_partial_release_preserves_survivors_and_hole_reuse() {
         }
         assert_eq!(ledger.lock().unwrap().sample(), Some((0, 0)));
     }
+}
+
+#[test]
+fn cpu_b197_nt_partial_release_import_preserves_native_results_and_ownership() {
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualAlloc, VirtualFree};
+    let api = api().unwrap();
+    let process = unsafe { GetCurrentProcess() };
+    let initial = PRIVATE.lock().unwrap().sample().unwrap();
+    let direct = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!direct.is_null());
+    let mut hooked = std::ptr::null_mut();
+    let mut size = 4 * PAGE;
+    assert!(allocate(process, &raw mut hooked, 0, &raw mut size,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) >= 0);
+    assert_eq!(PRIVATE.lock().unwrap().sample(), Some((initial.0 + 4 * PAGE, initial.1 + 4 * PAGE)));
+    let errors = ThreadErrors { win32: 0x197, nt: 0xc000000du32 as i32 };
+    for (offset, len, succeeds) in [(3 * PAGE, 2 * PAGE, false), (PAGE + 1, PAGE, true)] {
+        let mut a = direct.wrapping_byte_add(offset);
+        let mut b = hooked.wrapping_byte_add(offset);
+        let mut alen = len;
+        let mut blen = len;
+        errors.restore(api);
+        let expected = unsafe { (api.free)(process, &raw mut a, &raw mut alen, MEM_RELEASE) };
+        let expected_errors = ThreadErrors::capture(api);
+        assert_eq!(expected >= 0, succeeds);
+        errors.restore(api);
+        let actual = free(process, &raw mut b, &raw mut blen, MEM_RELEASE);
+        assert_eq!(ThreadErrors::capture(api), expected_errors);
+        assert_eq!((actual, blen), (expected, alen));
+        assert_eq!(a as usize - direct as usize, b as usize - hooked as usize);
+        let retained = 4 * PAGE - if succeeds { alen } else { 0 };
+        assert_eq!(PRIVATE.lock().unwrap().sample(), Some((initial.0 + retained, initial.1 + retained)));
+    }
+    let tail = 2 * PAGE + 4096;
+    for offset in [0, tail] {
+        assert_ne!(unsafe { VirtualFree(direct.wrapping_byte_add(offset), 0, MEM_RELEASE) }, 0);
+        let mut base = hooked.wrapping_byte_add(offset);
+        let mut size = 0;
+        assert!(free(process, &raw mut base, &raw mut size, MEM_RELEASE) >= 0);
+    }
+    assert_eq!(PRIVATE.lock().unwrap().sample(), Some(initial));
 }
 
 #[test]

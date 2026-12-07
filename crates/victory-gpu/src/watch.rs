@@ -3659,6 +3659,10 @@ fn forget_freed_guards(at: usize, len: usize) {
 /// decommits must start at the reservation base. No invented extent on
 /// a failed query, mapped section, invalid flags, or arithmetic overflow.
 fn native_free_span(at: usize, len: usize, kind: u32) -> Option<(usize, usize)> {
+    native_free_span_for(at, len, kind, false)
+}
+
+fn native_free_span_for(at: usize, len: usize, kind: u32, nt: bool) -> Option<(usize, usize)> {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_PRESERVE_PLACEHOLDER, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE,
         MEMORY_BASIC_INFORMATION, VirtualQuery,
@@ -3668,7 +3672,7 @@ fn native_free_span(at: usize, len: usize, kind: u32) -> Option<(usize, usize)> 
     let preserve = kind == (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
     if at == 0 || (!matches!(kind, MEM_RELEASE | MEM_DECOMMIT) && !preserve)
         || (preserve && len == 0)
-        || (kind == MEM_RELEASE && len != 0) { return None; }
+        || (!nt && kind == MEM_RELEASE && len != 0) { return None; }
     let page = *PAGE_SIZE.get_or_init(|| {
         let mut info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
         unsafe { GetSystemInfo(&mut info) };
@@ -3740,13 +3744,31 @@ impl PreparedNativeFree {
 }
 
 pub fn title_memory_preparing_free(at: usize, len: usize, kind: u32) -> PreparedNativeFree {
-    use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, MEM_RELEASE};
+    prepare_native_free(title_memory_remapping(), Some((at, len)), kind, false)
+}
+
+/// NT accepts a nonzero MEM_RELEASE range within one private reservation.
+/// Probe the caller's in/out slots only after acquiring the mapping lease.
+/// The probe cannot certify successful retirement: the kernel still owns
+/// the arguments and the caller may change them independently.
+pub fn title_memory_preparing_nt_free(probe: impl FnOnce() -> Option<(usize, usize)>,
+    kind: u32) -> PreparedNativeFree {
     let changing = title_memory_remapping();
-    let span = native_free_span(at, len, kind);
+    prepare_native_free(changing, probe(), kind, true)
+}
+
+fn prepare_native_free(changing: Remapping, range: Option<(usize, usize)>,
+    kind: u32, nt: bool) -> PreparedNativeFree {
+    use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, MEM_RELEASE};
+    let Some((at, len)) = range else {
+        return PreparedNativeFree { _mapping: changing, span: None, certifiable: false };
+    };
+    let span = if nt { native_free_span_for(at, len, kind, true) }
+        else { native_free_span(at, len, kind) };
     // A logically mapped view may still be represented by a native
     // placeholder. Never classify that, or a placeholder restoration,
     // as an unrelated private-only mutation.
-    let certifiable = matches!(kind, MEM_RELEASE | MEM_DECOMMIT)
+    let certifiable = !nt && matches!(kind, MEM_RELEASE | MEM_DECOMMIT)
         && span.is_some_and(|(at, len)| crate::inplace::no_shown_views(at, len));
     if let Some((start, bytes)) = span {
         crate::shadow::write_combined_freed(start, bytes);
@@ -4737,6 +4759,72 @@ mod tests {
         drop(changing);
         assert!(no_guard_notes(at, 3 * BLOCK));
         assert!(adjacent());
+    }
+
+    #[test]
+    fn cpu_b197_nt_partial_release_invalidates_only_proven_native_span() {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        type NtFree = unsafe extern "system" fn(HANDLE, *mut *mut std::ffi::c_void, *mut usize, u32) -> i32;
+        let nt_free: NtFree = unsafe {
+            std::mem::transmute(GetProcAddress(GetModuleHandleA(c"ntdll.dll".as_ptr().cast()),
+                c"NtFreeVirtualMemory".as_ptr().cast()).unwrap())
+        };
+        let raw = unsafe { VirtualAlloc(std::ptr::null(), 4 * BLOCK,
+            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!raw.is_null());
+        let at = raw as usize;
+        let cut = at + BLOCK;
+        let end = cut + BLOCK + KERNEL_PAGE;
+        let left = crate::texback::test_ticket_validity(19701, at, cut);
+        let middle = crate::texback::test_ticket_validity(19702, cut, end);
+        let right = crate::texback::test_ticket_validity(19703, end, at + 4 * BLOCK);
+        let adjacent = crate::texback::test_ticket_validity(19704, at + 4 * BLOCK, at + 5 * BLOCK);
+        // Win32 rejects nonzero release sizes; the NT range walker does
+        // not authorize overflow, crossing owners, or unreadable slots.
+        let win32 = title_memory_preparing_free(cut + 1, BLOCK, MEM_RELEASE);
+        assert!(win32.span().is_none());
+        assert!(left() && middle() && right() && adjacent());
+        drop(win32);
+        for request in [None, Some((usize::MAX, 2)), Some((at + 3 * BLOCK, 2 * BLOCK))] {
+            let changing = title_memory_preparing_nt_free(|| request, MEM_RELEASE);
+            assert!(changing.span().is_none());
+            assert!(left() && middle() && right() && adjacent());
+            drop(changing);
+        }
+        // An actual rejected cross-allocation NT call must not retire a
+        // neighboring source ticket or publish a private-free receipt.
+        let mut base = (at + 3 * BLOCK) as *mut std::ffi::c_void;
+        let mut size = 2 * BLOCK;
+        let changing = title_memory_preparing_nt_free(|| Some((base as usize, size)), MEM_RELEASE);
+        assert!(unsafe { nt_free(GetCurrentProcess(), &raw mut base, &raw mut size, MEM_RELEASE) } < 0);
+        drop(changing);
+        assert!(left() && middle() && right() && adjacent());
+        let before = changes();
+        base = (cut + 1) as *mut _;
+        size = BLOCK;
+        let mut changing = title_memory_preparing_nt_free(|| {
+            assert!(title_memory_reading_now().is_none());
+            Some((base as usize, size))
+        }, MEM_RELEASE);
+        assert_eq!(changing.span(), Some((cut, BLOCK + KERNEL_PAGE)));
+        assert!(left() && !middle() && right() && adjacent());
+        assert!(title_memory_reading_now().is_none());
+        assert!(unsafe { nt_free(GetCurrentProcess(), &raw mut base, &raw mut size, MEM_RELEASE) } >= 0);
+        assert_eq!((base as usize, size), (cut, BLOCK + KERNEL_PAGE));
+        // NT pointer inputs never certify exact success history, even
+        // if the caller accidentally invokes the Win32-only method.
+        changing.certify_private_free();
+        drop(changing);
+        assert!(title_memory_reading_now().is_some());
+        assert!(!private_free_covers_since(before, cut, size));
+        assert!(left() && right() && adjacent());
+        assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
+        assert_ne!(unsafe { VirtualFree(end as *mut _, 0, MEM_RELEASE) }, 0);
     }
 
     #[test]
