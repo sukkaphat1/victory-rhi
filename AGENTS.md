@@ -1,0 +1,14 @@
+# Permanent progress dashboard publication rule
+
+The root README.md is the project's concise visual progress dashboard. Preserve README-ORIGINAL.md and existing project documentation.
+
+## Mandatory GitHub README Progress Dashboard
+
+- Retain the original seven metrics and the additional RAM/VRAM optimization, CPU correctness, synchronization and ownership, admission-gate completion, verified CPU regression pass rate, verified candidate validation, and physical benchmark completion bars.
+- Before every development commit intended for publication to the fork, reassess all progress percentages against actual integrated functionality, milestones, remaining dependencies, and reproducible evidence. Include the updated README and Working on, Left, and Problem/Blockers lines in the same commit whenever possible. If a percentage has not changed, keep it unchanged and update the checkpoint/status as appropriate. Internal isolated worker commits may leave the shared README untouched to avoid conflicts; the lead developer reassesses at integration before publication.
+- Increase percentages only for substantiated progress, and decrease them when regressions or newly discovered dependencies justify it. Never inflate them based on commit counts, lines, tests, or batches. Keep exact numerical labels (including decimals) and regenerate the 20 visual segments using nearest 5% increments. Do not average unrelated metrics to derive overall completion.
+- Label implementation estimates separately from objective ratios and pass rates. Formal acceptance = accepted milestones / 18. Gate completion = independently proven and safely enabled gates / 7. Regression pass rate = passed / executed for the latest fully verified checkpoint, not project completeness. Candidate validation = completed required checks / required checks (CPU suite, source policy, staged candidate integrity). Physical GPU/benchmark progress must remain unvalidated until authorized and evidenced.
+- Record the latest verified revision and CPU, source-policy, candidate, and physical-validation status. Explicitly distinguish local unverified work from published verified work. Do not claim measured gains without authorized physical tests.
+- Synchronize the same dashboard on the active feature/virtual-texture-streaming branch and the fork's default branch through documentation-only commits as needed. Never merge unfinished code into the default branch, overwrite renderer-development, force-push, publish unverified code, or relax validation to satisfy this rule. Verify exact remote refs and dashboard after publication.
+- This rule applies to all future development and integration work. Continue the development cycle after each checkpoint rather than stopping solely to update the dashboard.
+- Preserve all established source-policy, licensing, original-game-file, no-deployment, no-unauthorized-GPU-testing and no-upstream-PR requirements.
