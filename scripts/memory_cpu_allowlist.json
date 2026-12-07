@@ -401,6 +401,7 @@
                       "tiles::cpu_b182_copy_witness_capacity_is_reserved_before_issue_and_prunes_only_landed",
                       "tiles::tests::cpu_b182_copy_claim_drop_returns_exact_unissued_capacity",
                       "host::upload_ring::tests::cpu_b180_frozen_direct_fallback_pin_preserves_independent_replay_ranges",
+                      "host::upload_ring::cpu_b199_strict_upload_ring_reuse_never_initializes_or_overlaps",
                       "texture::ahead::cpu_sparse_initial_publication_requires_completed_exact_current_source",
                       "texture::ahead::tests::cpu_b78_predictive_array_worker_requires_opt_in_and_supported_shape",
                       "texture::ahead::tests::cpu_b196_ahead_dequeue_observes_live_promotion_and_keeps_priority_batches_separate",
