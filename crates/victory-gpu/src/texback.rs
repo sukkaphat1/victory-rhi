@@ -133,6 +133,7 @@ pub(crate) struct Target {
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+    exact: Option<(ExactDestination, buffer::ResourceOwner)>,
 }
 
 impl Target {
@@ -144,12 +145,20 @@ impl Target {
             return None;
         }
         // Keep the host copy independently of the title's resource lifetime.
+        let strict = crate::queue::strict_wait_evidence();
+        let owner = if strict { Some(buffer::ResourceOwner::pin(resource)?) } else { None };
         let copy = crate::resource::host_copy(resource)?;
-        let _mapping = crate::watch::title_memory_reading();
+        let mapping = if strict { crate::watch::title_memory_reading_now()? }
+            else { crate::watch::title_memory_reading() };
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
+        let destination = if strict {
+            Some(ExactDestination::capture(at, size, &mapping)?)
+        } else { None };
         let ticket = track(resource as usize, at, end);
-        Some(Self { copy, layout, ticket })
+        drop(mapping);
+        let exact = destination.zip(owner);
+        Some(Self { copy, layout, ticket, exact })
     }
 
     pub(crate) fn owner(&self) -> usize { self.ticket.owner }
@@ -163,6 +172,9 @@ pub(crate) struct Back {
     plan: ReadbackPlan,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+    exact: Option<(ExactDestination, buffer::ResourceOwner)>,
+    // The native copy source survives independently of the title's object.
+    _source: Option<Arc<crate::resource::HostTexture>>,
 }
 
 struct FootprintPlan {
@@ -459,12 +471,24 @@ impl Back {
     pub(crate) fn range(&self) -> (usize, usize) {
         (self.ticket.at, self.ticket.end)
     }
+
+    pub(crate) fn exact_preflight(&self) -> bool {
+        let Some((destination, _)) = &self.exact else { return false; };
+        let Some(mapping) = crate::watch::title_memory_reading_now() else { return false; };
+        let Ok(_tickets) = TICKETS.try_lock() else { return false; };
+        destination.current(&self.ticket, &mapping)
+    }
 }
 
 /// Records a host copy from a texture already in COPY_SOURCE.
 pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option<Back> {
     if !target.ticket.valid.load(Ordering::Acquire) {
         return None;
+    }
+    if let Some((destination, _)) = &target.exact {
+        let mapping = crate::watch::title_memory_reading_now()?;
+        let _tickets = TICKETS.try_lock().ok()?;
+        if !destination.current(&target.ticket, &mapping) { return None; }
     }
     let host = crate::host::host()?;
     let texture = &target.copy.texture;
@@ -489,11 +513,13 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, device: reuse_readbacks().then(|| host.device.clone()), width, plan, layout: target.layout, ticket: target.ticket })
+    let source = target.exact.is_some().then_some(target.copy);
+    Some(Back { buffer, device: reuse_readbacks().then(|| host.device.clone()), width, plan, layout: target.layout,
+        ticket: target.ticket, exact: target.exact, _source: source })
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
-pub(crate) fn land(back: &Back) {
+pub(crate) fn land(back: &Back) -> bool {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
     if !back.ticket.valid.load(Ordering::Acquire) {
@@ -501,7 +527,7 @@ pub(crate) fn land(back: &Back) {
         if skipped.is_power_of_two() {
             tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
         }
-        return;
+        return back.exact.is_none();
     }
     let (at, end) = back.range();
     let size = end - at;
@@ -510,7 +536,10 @@ pub(crate) fn land(back: &Back) {
     // write transaction: uncovered padding is still read from title
     // memory and must not be published from a stale allocation.
     if !crate::texture::with_readback_scratch(size, |tiled| {
-        if dense_readback_enabled() && dense_plan(&back.layout, &back.plan, size)
+        if let Some((destination, _)) = &back.exact {
+            exact_land(&back.ticket, destination, tiled, crate::watch::kernel_writing,
+                |tiled| tile_readback(back, tiled))
+        } else if dense_readback_enabled() && dense_plan(&back.layout, &back.plan, size)
             && land_dense(back, tiled) {
             DENSE_LANDED.fetch_add(1, Ordering::Relaxed);
             DENSE_READ_OMITTED.fetch_add(size as u64, Ordering::Relaxed);
@@ -519,12 +548,63 @@ pub(crate) fn land(back: &Back) {
             land_into(back, tiled)
         }
     }) {
-        return;
+        return back.exact.is_none();
     }
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
         tracing::info!(copied, bytes = size, "texture readback landed");
     }
+    true
+}
+
+struct ExactDestination {
+    epoch: u64,
+    spans: Vec<crate::inplace::SectionBytes>,
+}
+
+impl ExactDestination {
+    fn capture(at: usize, len: usize, mapping: &crate::watch::Reading) -> Option<Self> {
+        let epoch = crate::watch::changes();
+        if !epoch.is_multiple_of(2) || !native_destination(at, len) { return None; }
+        let spans = crate::inplace::capture_section_spans_now(at, len, mapping)?;
+        Some(Self { epoch, spans })
+    }
+
+    // The caller holds a mapping lease and ticket lock. Compare the exact
+    // physical section generations and offsets, not just current residency.
+    fn current(&self, ticket: &Ticket, mapping: &crate::watch::Reading) -> bool {
+        let len = ticket.end - ticket.at;
+        ticket.valid.load(Ordering::Acquire)
+            && crate::watch::private_changes_disjoint(self.epoch, ticket.at, len)
+            && native_destination(ticket.at, len)
+            && crate::inplace::capture_section_spans_now(ticket.at, len, mapping)
+                .is_some_and(|spans| spans == self.spans)
+    }
+}
+
+// One guarded read/modify/write preserves uncovered padding in the original
+// destination. The guard may change mappings, so revalidate after acquiring
+// it. Neither partial transformation nor a failed kernel write is success.
+fn exact_land<G>(ticket: &Ticket, destination: &ExactDestination, tiled: &mut [u8],
+    prepare: impl FnOnce(usize, usize) -> G, tile: impl FnOnce(&mut [u8]) -> bool) -> bool {
+    let at = ticket.at;
+    if ticket.end.checked_sub(at) != Some(tiled.len()) || tiled.is_empty() { return false; }
+    {
+        let Some(mapping) = crate::watch::title_memory_reading_now() else { return false; };
+        let Ok(_tickets) = TICKETS.try_lock() else { return false; };
+        if !destination.current(ticket, &mapping) { return false; }
+    }
+    let guard = prepare(at, tiled.len());
+    let landed = {
+        let Some(mapping) = crate::watch::title_memory_reading_now() else { return false; };
+        let Ok(_tickets) = TICKETS.try_lock() else { return false; };
+        destination.current(ticket, &mapping)
+            && crate::host::read_private_landing(&mapping, at, tiled)
+            && tile(tiled)
+            && crate::host::write_private_landing(&mapping, at, tiled)
+    };
+    drop(guard);
+    landed
 }
 
 static DENSE_LANDED: AtomicU64 = AtomicU64::new(0);
@@ -697,6 +777,90 @@ fn tile_readback(back: &Back, tiled: &mut [u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_b193_texture_exact_landing_preserves_padding_and_refuses_failed_or_replaced_output() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let len = 4096;
+        let raw = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!raw.is_null());
+        let at = raw as usize;
+        unsafe { raw.cast::<u8>().write_bytes(0x91, len); }
+        let mapping = crate::watch::title_memory_reading_now().unwrap();
+        let destination = ExactDestination::capture(at, len, &mapping).unwrap();
+        let ticket = track(193, at, at + len);
+        drop(mapping);
+        let mut scratch = vec![0; len];
+        assert!(exact_land(&ticket, &destination, &mut scratch, crate::watch::kernel_writing,
+            |bytes| { bytes[8..16].fill(0x42); true }));
+        let actual = || unsafe { std::slice::from_raw_parts(raw.cast::<u8>(), len) };
+        assert_eq!(&actual()[8..16], &[0x42; 8]);
+        assert_eq!(&actual()[..8], &[0x91; 8]);
+        assert!(actual()[16..].iter().all(|&b| b == 0x91));
+        assert!(!exact_land(&ticket, &destination, &mut scratch, crate::watch::kernel_writing,
+            |bytes| { bytes.fill(0x73); false }));
+        assert_eq!(&actual()[8..16], &[0x42; 8]);
+        assert!(actual()[16..].iter().all(|&b| b == 0x91));
+        assert!(!exact_land(&ticket, &destination, &mut scratch, |at, len| {
+            let guard = crate::watch::kernel_writing(at, len);
+            let mut free = crate::watch::title_memory_preparing_free(at, len, MEM_DECOMMIT);
+            assert_ne!(unsafe { VirtualFree(raw, len, MEM_DECOMMIT) }, 0);
+            free.certify_private_free();
+            drop(free);
+            assert_eq!(unsafe { VirtualAlloc(raw, len, MEM_COMMIT, PAGE_READWRITE) }, raw);
+            unsafe { raw.cast::<u8>().write_bytes(0x55, len); }
+            guard
+        }, |_| unreachable!()));
+        assert!(actual().iter().all(|&b| b == 0x55));
+        assert!(!exact_land(&ticket, &destination, &mut scratch, |_, _| unreachable!(),
+            |_| unreachable!()));
+        let free = crate::watch::title_memory_preparing_free(at, 0, MEM_RELEASE);
+        assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
+        drop(free);
+    }
+
+    #[test]
+    fn cpu_b193_texture_exact_landing_rejects_changed_section_generation() {
+        use crate::inplace::{title_memory_section, title_memory_section_gone, title_memory_view, views_gone};
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile,
+            PAGE_READWRITE, UnmapViewOfFile};
+        let len = 65536;
+        let section = unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE,
+            0, len as u32, std::ptr::null()) };
+        assert!(!section.is_null());
+        let view = unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len) };
+        assert!(!view.Value.is_null());
+        let at = view.Value as usize;
+        title_memory_section(section as usize, len as u64, true);
+        title_memory_view(at, len, section as usize, 0);
+        let mapping = crate::watch::title_memory_reading_now().unwrap();
+        let destination = ExactDestination::capture(at, len, &mapping).unwrap();
+        let ticket = track(194, at, at + len);
+        assert_eq!(destination.spans.len(), 1);
+        assert!(destination.current(&ticket, &mapping));
+        drop(mapping);
+        // Replace only registry generation; the address remains committed
+        // and readable, so a raw VA or protection check cannot detect this.
+        views_gone(at, len);
+        title_memory_section_gone(section as usize);
+        title_memory_section(section as usize, len as u64, true);
+        title_memory_view(at, len, section as usize, 0);
+        let mapping = crate::watch::title_memory_reading_now().unwrap();
+        assert!(ticket.valid.load(Ordering::Acquire));
+        assert!(native_destination(at, len));
+        assert!(!destination.current(&ticket, &mapping));
+        drop(mapping);
+        let mut scratch = vec![0; len];
+        assert!(!exact_land(&ticket, &destination, &mut scratch, |_, _| unreachable!(),
+            |_| unreachable!()));
+        views_gone(at, len);
+        title_memory_section_gone(section as usize);
+        assert_ne!(unsafe { UnmapViewOfFile(view) }, 0);
+        assert_ne!(unsafe { CloseHandle(section) }, 0);
+    }
 
     #[test]
     fn cpu_b172_dense_readback_proves_all_bytes_and_native_extents() {

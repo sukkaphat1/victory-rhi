@@ -4,9 +4,9 @@ use crate::object::This;
 use std::sync::{Arc, atomic::Ordering};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-struct ResourceOwner(usize);
+pub(super) struct ResourceOwner(usize);
 impl ResourceOwner {
-    fn pin(resource: This) -> Option<Self> {
+    pub(super) fn pin(resource: This) -> Option<Self> {
         if resource.is_null() || !unsafe { crate::object::try_add_live_ref(resource) } { return None; }
         Some(Self(resource as usize))
     }

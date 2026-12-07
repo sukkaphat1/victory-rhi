@@ -4991,7 +4991,9 @@ fn read_backs(list: &HostList) {
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     for back in &list.deferred().texture_backs {
-        crate::texback::land(back);
+        if !crate::texback::land(back) {
+            fail(format_args!("deferred texture readback lost its destination or publication proof"));
+        }
     }
     for back in &list.deferred().backs {
         if !back.land() {
@@ -6799,6 +6801,9 @@ impl Host {
         }
         if exact_store && runs.iter().any(|run| run.deferred().writes.iter().any(|store| !store.preflight())) {
             fail(format_args!("ordered value store destination changed before preparation"));
+        }
+        if strict_boundary && runs.iter().any(|run| run.deferred().texture_backs.iter().any(|back| !back.exact_preflight())) {
+            fail(format_args!("strict texture readback destination changed before preparation"));
         }
         ahead.part(13);
         // Descriptors the title copied into placed heaps directly, before
@@ -8847,10 +8852,12 @@ impl HostList {
             return;
         }
         let mut deferred = self.deferred();
-        if !deferred.back_wanted.iter().any(|target| target.owner() == resource as usize)
-            && let Some(target) = crate::texback::Target::new(resource)
-        {
-            deferred.back_wanted.push(target);
+        if !deferred.back_wanted.iter().any(|target| target.owner() == resource as usize) {
+            if let Some(target) = crate::texback::Target::new(resource) {
+                deferred.back_wanted.push(target);
+            } else if crate::queue::strict_wait_evidence() {
+                fail(format_args!("required strict texture readback has no exact destination"));
+            }
         }
     }
 
@@ -8863,6 +8870,8 @@ impl HostList {
             self.settle(&target.copy, COPY_SOURCE);
             if let Some(back) = crate::texback::record(&self.list, target) {
                 self.deferred().texture_backs.push(back);
+            } else if crate::queue::strict_wait_evidence() {
+                fail(format_args!("required strict texture readback could not be recorded"));
             }
         }
     }

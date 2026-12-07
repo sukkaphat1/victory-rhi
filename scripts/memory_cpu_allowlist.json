@@ -442,6 +442,8 @@
                       "texback::tests::cpu_b170_readback_footprint_cache_exact_keys_and_live_plan_retention",
                       "texback::tests::cpu_b172_dense_readback_proves_all_bytes_and_native_extents",
                       "texback::tests::cpu_b172_dense_publish_rechecks_ticket_after_guard_publication",
+                      "texback::tests::cpu_b193_texture_exact_landing_preserves_padding_and_refuses_failed_or_replaced_output",
+                      "texback::tests::cpu_b193_texture_exact_landing_rejects_changed_section_generation",
                       "texback::buffer::cpu_b185_buffer_readback_retains_owner_and_publishes_exact_rows",
                       "texback::buffer::cpu_b185_buffer_readback_refuses_recommitted_destination_after_prepare",
                       "texback::buffer::cpu_b185_buffer_readback_compatibility_is_selected_before_proof",
