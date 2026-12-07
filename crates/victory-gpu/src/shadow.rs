@@ -2114,31 +2114,33 @@ pub(crate) fn relay_fetched(number: u64) {
 /// writing: the next refresh would have put title bytes over what the
 /// second flight's shaders were writing.
 #[derive(Default)]
-struct Flights(std::collections::HashMap<(usize, usize), (u32, u64)>);
+struct Flights(std::collections::HashMap<(usize, usize), Vec<u64>>);
 
 impl Flights {
+    fn owns(&self, number: u64, ranges: &[(usize, usize)]) -> bool {
+        ranges.iter().all(|range| self.0.get(range).is_some_and(|owners| owners.contains(&number)))
+    }
+
     /// Submission `number` declares `range`: counted once for it, however
     /// often it declares it.
     fn declare(&mut self, range: (usize, usize), number: u64) {
-        let f = self.0.entry(range).or_insert((0, number));
-        if f.0 == 0 || f.1 != number {
-            *f = (f.0 + 1, number);
-        }
+        let owners = self.0.entry(range).or_default();
+        if !owners.contains(&number) { owners.push(number); }
     }
 
     /// One submission that declared `ranges` (each once) is copied back:
     /// the ranges no other submission still holds, in order.
-    fn done(&mut self, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    fn done(&mut self, number: u64, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
         let mut free = Vec::new();
         for range in ranges {
-            match self.0.get_mut(range) {
-                Some(f) if f.0 > 1 => f.0 -= 1,
-                Some(_) => {
-                    self.0.remove(range);
-                    free.push(*range);
-                }
-                // Not counted (declared before anything counted): free.
-                None => free.push(*range),
+            // A duplicate, stale or foreign completion cannot release a
+            // different occurrence's baseline or refresh exclusion.
+            let Some(owners) = self.0.get_mut(range) else { continue; };
+            let Some(at) = owners.iter().position(|&owner| owner == number) else { continue; };
+            owners.swap_remove(at);
+            if owners.is_empty() {
+                self.0.remove(range);
+                free.push(*range);
             }
         }
         free.sort_unstable();
@@ -2272,19 +2274,44 @@ mod relay_tests {
         flights.declare(b, 7);
         flights.declare(a, 8);
         // Flight 7 lands: `a` is still flight 8's, `b` was only flight 7's.
-        assert_eq!(flights.done(&[a, b]), vec![b]);
+        assert_eq!(flights.done(7, &[a, b]), vec![b]);
         // Declared again meanwhile by a third.
         flights.declare(a, 9);
-        assert_eq!(flights.done(&[a]), vec![]);
-        assert_eq!(flights.done(&[a]), vec![a]);
+        assert_eq!(flights.done(8, &[a]), vec![]);
+        assert_eq!(flights.done(9, &[a]), vec![a]);
         assert!(flights.0.is_empty());
         // The later flight first: the same.
         flights.declare(a, 1);
         flights.declare(a, 2);
-        assert_eq!(flights.done(&[a]), vec![]);
-        assert_eq!(flights.done(&[a]), vec![a]);
-        // A range never counted is free at once.
-        assert_eq!(flights.done(&[b]), vec![b]);
+        assert_eq!(flights.done(2, &[a]), vec![]);
+        assert_eq!(flights.done(1, &[a]), vec![a]);
+        // An unknown range is not a receipt.
+        assert_eq!(flights.done(1, &[b]), vec![]);
+    }
+
+    #[test]
+    fn cpu_b188_relay_range_retirement_requires_exact_occurrence() {
+        let (a, b) = ((10, 20), (15, 25));
+        let mut flights = Flights::default();
+        flights.declare(a, 41);
+        flights.declare(a, 42);
+        flights.declare(a, 41); // duplicate declaration after another owner
+        flights.declare(b, 42);
+        assert!(flights.owns(42, &[a, b]));
+        assert!(!flights.owns(41, &[a, b]));
+        assert!(!flights.owns(40, &[a]));
+        assert!(flights.done(40, &[a, b]).is_empty());
+        assert!(flights.done(41, &[a, a, b]).is_empty());
+        assert!(flights.done(41, &[a, b]).is_empty());
+        assert!(!flights.owns(41, &[a]));
+        assert!(flights.owns(42, &[a, b]));
+        assert_eq!(flights.0[&a], vec![42]);
+        assert_eq!(flights.0[&b], vec![42]);
+        assert_eq!(flights.done(42, &[b, a, a]), vec![a, b]);
+        flights.declare(a, 43);
+        assert!(flights.done(42, &[a]).is_empty());
+        assert_eq!(flights.done(43, &[a]), vec![a]);
+        assert!(flights.0.is_empty());
     }
 
     /// The merge moves exactly the bytes the card changed, into title
@@ -5137,6 +5164,10 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
+        self.writing_for(address, len, PREPARED.load(Ordering::Relaxed));
+    }
+
+    pub(crate) fn writing_for(&self, address: usize, len: usize, number: u64) {
         if self.place.is_some() || self.direct {
             return;
         }
@@ -5145,7 +5176,7 @@ impl Shadow {
         // With the copy-back on its own thread: counted for this submission
         // (once), whether or not an earlier one still holds the range.
         if relay() {
-            self.flights.lock().unwrap_or_else(|e| e.into_inner()).declare(range, PREPARED.load(Ordering::Relaxed));
+            self.flights.lock().unwrap_or_else(|e| e.into_inner()).declare(range, number);
         }
         // Dispatches declare the same ranges thousands of times.
         if pending.contains(&range) {
@@ -5468,13 +5499,13 @@ impl Shadow {
     /// With [`relay`] several submissions may hold a range: `ranges` are
     /// those of one of them (each once), and a range is done with when the
     /// last submission that declared it is ([`Flights`]).
-    pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
+    pub(crate) fn copy_back_done(&self, number: u64, ranges: &[(usize, usize)]) {
         if self.place.is_some() || self.direct {
             return;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if relay() {
-            let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
+            let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(number, ranges);
             pending.retain(|r| free.binary_search(r).is_err());
         } else {
             pending.retain(|r| !ranges.contains(r));
@@ -5504,6 +5535,13 @@ impl Shadow {
         if let Some(bytes) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() {
             give_back(bytes);
         }
+    }
+
+    /// The actual retained shadow and every exact declaration must still
+    /// belong to this occurrence before coalescing any relay source bytes.
+    pub(crate) fn owns_copy_back(&self, number: u64, ranges: &[(usize, usize)]) -> bool {
+        self.place.is_some() || self.direct || !relay()
+            || self.flights.lock().unwrap_or_else(|e| e.into_inner()).owns(number, ranges)
     }
 
     /// The 64 KiB pieces (cut at multiples of 64 KiB of title memory, as

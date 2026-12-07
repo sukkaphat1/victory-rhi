@@ -318,7 +318,7 @@
                             }
                         }
                         let done: Vec<_> = ranges.iter().map(|&(a, b)| (c.start + a, c.start + b)).collect();
-                        c.shadow.copy_back_done(&done);
+                        c.shadow.copy_back_done(u64::from(value), &done);
                         c.card.lock().unwrap().1 = after;
                         c.flying.store(false, Ordering::Release);
                     }
@@ -381,7 +381,7 @@
                         }
                     }
                     for &(from, to) in &ranges {
-                        c.shadow.writing(c.start + from, to - from);
+                        c.shadow.writing_for(c.start + from, to - from, u64::from(value));
                     }
                     {
                         let mut card = c.card.lock().unwrap();

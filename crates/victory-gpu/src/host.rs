@@ -4891,7 +4891,7 @@ mod deferred_store;
 use deferred_store::DeferredStore;
 pub(crate) use deferred_store::ordered as ordered_value_stores;
 mod late_landing;
-use late_landing::{cpu_landing_blocked, pending_cpu_landing_ranges, serial_cpu_landing};
+use late_landing::{cpu_landing_blocked, hand_back, pending_cpu_landing_ranges, serial_cpu_landing};
 mod native_order;
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
@@ -5126,75 +5126,6 @@ fn read_backs(list: &HostList) {
         if !back.land() {
             fail(format_args!("deferred buffer readback lost its destination or publication proof"));
         }
-    }
-}
-
-/// After the card ran what declared `back`: what shaders wrote there goes
-/// into title memory, and the ranges are done with.
-fn hand_back(back: &[Declared], write_epoch: Option<u64>) {
-    if crate::shadow::wide_back() {
-        // Every range first (the pieces that differ, found on several
-        // threads), then the merges, in order, as below.
-        let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-        for (shadow, declared) in back {
-            if shadow.carded() || shadow.in_place() {
-                continue;
-            }
-            let mut sorted = declared.clone();
-            sorted.sort_unstable();
-            let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (from, to) in sorted {
-                match spans.last_mut() {
-                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                    _ => spans.push((from, to)),
-                }
-            }
-            work.extend(spans.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
-        }
-        #[cfg(feature = "diagnostics")]
-        let scanning = std::time::Instant::now();
-        let found = crate::shadow::find_all(&work);
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
-        for ((shadow, from, to), found) in work.iter().zip(found) {
-            let written = shadow.copy_back_with(*from, to - from, Some(found), write_epoch);
-            COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::compared(*from, to - from, written);
-        }
-        for (shadow, declared) in back {
-            shadow.copy_back_done(declared);
-        }
-        return;
-    }
-    for (shadow, declared) in back {
-        if shadow.carded() || shadow.in_place() {
-            // Done before (`Host::card_back`).
-            shadow.copy_back_done(declared);
-            continue;
-        }
-        // Each byte compared once: the world declares dozens of views
-        // of its 174 MB heap that overlap almost entirely, and comparing
-        // every one whole was gigabytes a frame (0.3-0.5 s) for the few
-        // MB shaders wrote. Only ranges that overlap or touch are
-        // joined: what lies between two was not given to shaders (the
-        // snapshot does not hold it).
-        let mut sorted = declared.clone();
-        sorted.sort_unstable();
-        let mut spans: Vec<(usize, usize)> = Vec::new();
-        for (from, to) in sorted {
-            match spans.last_mut() {
-                Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                _ => spans.push((from, to)),
-            }
-        }
-        for (from, to) in spans {
-            let written = shadow.copy_back(from, to - from, write_epoch);
-            COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::compared(from, to - from, written);
-        }
-        shadow.copy_back_done(declared);
     }
 }
 
@@ -6134,6 +6065,9 @@ impl Host {
                 })
                 .collect();
             if !flights.is_empty() {
+                if flights.iter().any(|f| !late_landing::relay_sources_current(f)) {
+                    fail(format_args!("relay copyback lost its exact flight range owner"));
+                }
                 // SAFETY: a plain query.
                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
                     let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
@@ -6172,7 +6106,7 @@ impl Host {
                 // in the air declared too stays closed to refreshes.
                 for flight in &flights {
                     for (shadow, ranges) in &flight.back {
-                        shadow.copy_back_done(ranges);
+                        shadow.copy_back_done(flight.number, ranges);
                     }
                 }
                 crate::land::spent(crate::land::stat::DONE, finishing);
@@ -6426,6 +6360,7 @@ impl Host {
         crate::queue::before_sync();
         if serial_recording_execution(crate::resource::native_title_used(),
             runs.iter().map(|run| run.needs_serial_execution()))
+            || runs.iter().any(|run| late_landing::strict_boundary(run))
             || serial_cpu_landing(runs.iter().map(|run| run.deferred().has_cpu_landing())) {
             // Each recording's CPU preparation must follow the preceding
             // recording's confirmed GPU completion. In particular, repeated
@@ -6476,6 +6411,7 @@ impl Host {
         }
         if serial_recording_execution(crate::resource::native_title_used(),
             order.iter().map(|&i| lists[i].host().needs_serial_execution()))
+            || order.iter().any(|&i| late_landing::strict_boundary(lists[i].host()))
             || serial_cpu_landing(order.iter().map(|&i| lists[i].host().deferred().has_cpu_landing())) {
             // Do not detach/recycle between repeated uses of one recording.
             // Synchronous submission settles older flights and confirms this
@@ -6594,7 +6530,8 @@ impl Host {
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
-        if { let deferred = list.deferred(); deferred.section_access() || deferred.has_cpu_landing() } {
+        if late_landing::strict_boundary(list)
+            || { let deferred = list.deferred(); deferred.section_access() || deferred.has_cpu_landing() } {
             // Section accesses and CPU callbacks need confirmed completion.
             // Owned host flights have no detached lists for read_backs.
             self.execute_sync_internal(list);
@@ -6762,7 +6699,14 @@ impl Host {
                         }
                     }
                 }
-                hand_back(&back, epochs.cpu);
+                hand_back(&back, epochs.cpu, None);
+                for item in &items {
+                    if let Late::Run(flight) = item {
+                        for (shadow, ranges) in &flight.back {
+                            shadow.copy_back_done(flight.number, ranges);
+                        }
+                    }
+                }
                 COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
             // In the order given: what tells the title the card is done.
@@ -6868,6 +6812,10 @@ impl Host {
     fn submit_with_landing<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool, synchronous_receipt: Option<&mut Option<Landing>>, synchronous_owner: Option<&crate::list::Detached>) -> Submitted<'a> {
         let section_access = runs.iter().any(|run| run.deferred().section_access());
         let exact_store = runs.iter().any(|run| run.deferred().writes.iter().any(DeferredStore::exact));
+        let strict_boundary = runs.iter().any(|run| late_landing::strict_boundary(run));
+        if strict_boundary && (late || runs.len() != 1) {
+            fail(format_args!("strict copyback requires an isolated command occurrence"));
+        }
         if exact_store && (late || runs.len() != 1 || !crate::queue::strict_wait_evidence()) {
             fail(format_args!("ordered value stores require a single fence-confirmed strict occurrence"));
         }
@@ -7532,7 +7480,7 @@ impl Host {
                 last_notes(runs)
             ));
         }
-        if !exact_store {
+        if !exact_store && !strict_boundary {
             FINISHED.store(this_submission, Ordering::Release);
             bury(this_submission);
         }
@@ -7549,7 +7497,7 @@ impl Host {
             self.card_back(card, &mut submitted, &mut std::collections::HashSet::new(), card_write_epoch);
         }
         let back = crate::picked::with(declared, &picked.written);
-        hand_back(&back, cpu_write_epoch);
+        hand_back(&back, cpu_write_epoch, Some(this_submission));
         if let Some(card) = card {
             self.card_done(card);
         }
@@ -7582,6 +7530,8 @@ impl Host {
         }
         if exact_store {
             deferred_store::finish_sync();
+        }
+        if exact_store || strict_boundary {
             FINISHED.store(this_submission, Ordering::Release);
             bury(this_submission);
         }

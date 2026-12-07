@@ -3,8 +3,10 @@
 use super::{Deferred, HostList, Late, Line, Step, LINE, join_ranges, line, touches, wait_write_pending};
 use crate::inplace::SectionBytes;
 use crate::watch::Reading;
+use super::{CardRange, Declared, Flight, COPY_BACK};
+use std::sync::atomic::Ordering;
 #[cfg(test)]
-use super::{Arc, Flight, FlightWriteEpochs, LandingReceipt};
+use super::{Arc, FlightWriteEpochs, LandingReceipt};
 
 /// A conservative checked envelope of all rows actually copied by
 /// read_backs. Padding may cause an extra wait, never a missed dependency.
@@ -53,11 +55,12 @@ impl<'a> PhysicalLanding<'a> {
 
 impl Deferred {
     pub(super) fn has_cpu_landing(&self) -> bool {
-        !self.backs.is_empty() || !self.writes.is_empty()
+        !self.backs.is_empty() || !self.texture_backs.is_empty() || !self.writes.is_empty()
     }
 
     pub(super) fn cpu_landing_ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.backs.iter().map(crate::texback::BufferBack::range)
+            .chain(self.texture_backs.iter().map(crate::texback::Back::range))
             .chain(self.writes.iter().map(super::DeferredStore::range))
     }
 
@@ -151,6 +154,85 @@ pub(super) fn read_wait_observed(src: *const u8, dst: &mut [u8]) -> bool {
 /// recording before the preceding occurrence's callbacks have completed.
 pub(super) fn serial_cpu_landing(runs: impl ExactSizeIterator<Item = bool>) -> bool {
     runs.len() > 1 && runs.into_iter().any(|has_landing| has_landing)
+}
+
+/// A strict receipt cannot be published from a shared relay fetch: the
+/// fetch can observe a later flight and the CPU mirror itself is mutable.
+/// Use the fence-confirmed per-occurrence route until immutable GPU
+/// snapshots exist for these producer classes.
+pub(super) fn strict_boundary(run: &HostList) -> bool {
+    if !crate::queue::strict_wait_evidence() { return false; }
+    let picked = crate::picked::marked(run);
+    let deferred = run.deferred();
+    requires_exact_landing(&deferred, picked)
+}
+
+fn requires_exact_landing(deferred: &Deferred, picked: bool) -> bool {
+    deferred.has_cpu_landing() || picked || deferred.copies.iter().any(|step| matches!(step, Step::GpuWrite(..)))
+}
+
+/// A compare range may join several declarations, but must name the same
+/// retained Shadow generation, cover no holes, and have exactly its
+/// original copy offsets. A matching address in another Shadow is not
+/// evidence of the source's identity.
+fn sources_covered<'a>(ranges: impl Iterator<Item = &'a CardRange>, declarations: &[Declared]) -> bool {
+    let mut by_source = std::collections::HashMap::new();
+    for (shadow, ranges) in declarations {
+        let mut joined = Vec::new();
+        join_ranges(&mut joined, ranges.iter().copied());
+        by_source.insert(std::sync::Arc::as_ptr(shadow), joined);
+    }
+    ranges.filter(|r| !r.picked).all(|range| {
+        let (from, to) = range.declared;
+        if from >= to || range.shadow.card_span(from, to) != Some(range.span) { return false; }
+        let Some(joined) = by_source.get(&std::sync::Arc::as_ptr(&range.shadow)) else { return false; };
+        let at = joined.partition_point(|&(_, b)| b <= from);
+        joined.get(at).is_some_and(|&(a, b)| a <= from && to <= b)
+    })
+}
+
+pub(super) fn relay_sources_current(flight: &Flight) -> bool {
+    flight.back.iter().all(|(shadow, ranges)| shadow.owns_copy_back(flight.number, ranges))
+        && flight.card.as_ref().is_none_or(|plan| {
+            sources_covered(plan.ranges.iter(), &flight.back)
+        })
+}
+
+#[test]
+fn cpu_b188_relay_compare_source_uses_exact_generation_and_union() {
+    let mut data = [0u8; 128];
+    let base = data.as_mut_ptr() as usize;
+    let source = crate::shadow::Shadow::unbacked(base as u64, data.as_mut_ptr(), 128, true);
+    let replacement = crate::shadow::Shadow::unbacked(base as u64, data.as_mut_ptr(), 128, true);
+    assert_ne!(source.id(), replacement.id());
+    let mut range = CardRange {
+        shadow: source.clone(), declared: (base + 8, base + 64),
+        span: source.card_span(base + 8, base + 64).unwrap(),
+        at: 0, compared: true, picked: false,
+    };
+    let exact = vec![(base + 32, base + 64), (base + 8, base + 40)];
+    assert!(sources_covered(std::iter::once(&range), &[(source.clone(), exact.clone())]));
+    assert!(!sources_covered(std::iter::once(&range), &[(replacement, exact.clone())]));
+    assert!(!sources_covered(std::iter::once(&range), &[(source.clone(), vec![(base + 8, base + 31), (base + 32, base + 64)])]));
+    range.span.to -= 1;
+    assert!(!sources_covered(std::iter::once(&range), &[(source, exact)]));
+}
+
+#[test]
+fn cpu_b188_strict_shader_and_callback_occurrences_refuse_shared_fetch() {
+    let mut deferred = Deferred::default();
+    assert!(!requires_exact_landing(&deferred, false));
+    assert!(requires_exact_landing(&deferred, true));
+    let mut data = [0u8; 32];
+    let at = data.as_mut_ptr() as usize;
+    let shadow = crate::shadow::Shadow::unbacked(at as u64, data.as_mut_ptr(), 32, false);
+    deferred.copies.push(Step::Refresh(shadow.clone(), at, 8));
+    assert!(!requires_exact_landing(&deferred, false));
+    deferred.copies.push(Step::GpuWrite(shadow, at, 8));
+    assert!(requires_exact_landing(&deferred, false));
+    deferred.copies.pop();
+    deferred.writes.push(super::DeferredStore::legacy(at + 8, crate::queue::Written::Value(3), 4));
+    assert!(requires_exact_landing(&deferred, false));
 }
 
 #[test]
@@ -290,4 +372,73 @@ fn cpu_b184_pending_callback_alias_blocks_actual_wait_and_preparation() {
     assert_ne!(unsafe { UnmapViewOfFile(a) }, 0);
     assert_ne!(unsafe { UnmapViewOfFile(b) }, 0);
     assert_ne!(unsafe { CloseHandle(section) }, 0);
+}
+
+/// After the card ran what declared `back`: what shaders wrote there goes
+/// into title memory, and the ranges are done with.
+pub(super) fn hand_back(back: &[Declared], write_epoch: Option<u64>, number: Option<u64>) {
+    if crate::shadow::wide_back() {
+        // Every range first (the pieces that differ, found on several
+        // threads), then the merges, in order, as below.
+        let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+        for (shadow, declared) in back {
+            if shadow.carded() || shadow.in_place() {
+                continue;
+            }
+            let mut sorted = declared.clone();
+            sorted.sort_unstable();
+            let mut spans: Vec<(usize, usize)> = Vec::new();
+            for (from, to) in sorted {
+                match spans.last_mut() {
+                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                    _ => spans.push((from, to)),
+                }
+            }
+            work.extend(spans.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
+        }
+        #[cfg(feature = "diagnostics")]
+        let scanning = std::time::Instant::now();
+        let found = crate::shadow::find_all(&work);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
+        for ((shadow, from, to), found) in work.iter().zip(found) {
+            let written = shadow.copy_back_with(*from, to - from, Some(found), write_epoch);
+            COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::compared(*from, to - from, written);
+        }
+        for (shadow, declared) in back {
+            if let Some(number) = number { shadow.copy_back_done(number, declared); }
+        }
+        return;
+    }
+    for (shadow, declared) in back {
+        if shadow.carded() || shadow.in_place() {
+            // Done before (`Host::card_back`).
+            if let Some(number) = number { shadow.copy_back_done(number, declared); }
+            continue;
+        }
+        // Each byte compared once: the world declares dozens of views
+        // of its 174 MB heap that overlap almost entirely, and comparing
+        // every one whole was gigabytes a frame (0.3-0.5 s) for the few
+        // MB shaders wrote. Only ranges that overlap or touch are
+        // joined: what lies between two was not given to shaders (the
+        // snapshot does not hold it).
+        let mut sorted = declared.clone();
+        sorted.sort_unstable();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for (from, to) in sorted {
+            match spans.last_mut() {
+                Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                _ => spans.push((from, to)),
+            }
+        }
+        for (from, to) in spans {
+            let written = shadow.copy_back(from, to - from, write_epoch);
+            COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::compared(from, to - from, written);
+        }
+        if let Some(number) = number { shadow.copy_back_done(number, declared); }
+    }
 }
