@@ -68,26 +68,34 @@ impl FenceLandingWait {
         self.outcome() == Some(true)
     }
     pub fn wait(self) -> bool {
-        self.wait_inner(None)
-    }
-    pub fn wait_until(self, deadline: std::time::Instant) -> bool {
-        self.wait_inner(Some(deadline))
-    }
-    fn wait_inner(self, deadline: Option<std::time::Instant>) -> bool {
         let mut phase = self.0.phase.lock().unwrap_or_else(|e| e.into_inner());
         while *phase == SignalPhase::Pending {
-            phase = if let Some(deadline) = deadline {
-                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
-                    return false;
-                };
-                if remaining.is_zero() { return false; }
-                self.0.changed.wait_timeout(phase, remaining)
-                    .unwrap_or_else(|e| e.into_inner()).0
-            } else {
-                self.0.changed.wait(phase).unwrap_or_else(|e| e.into_inner())
-            };
+            phase = self.0.changed.wait(phase).unwrap_or_else(|e| e.into_inner());
         }
         *phase == SignalPhase::Landed
+    }
+
+    /// Optional pressure callers may still own unrelated original locks.
+    /// A timed Condvar wait would block on initial mutex acquisition and
+    /// again on reacquisition after timeout. Poll only this exact receipt;
+    /// contention, timeout or poison is not evidence of fence completion.
+    pub fn wait_until(self, deadline: std::time::Instant) -> bool {
+        loop {
+            match self.0.phase.try_lock() {
+                Ok(phase) => match *phase {
+                    SignalPhase::Landed => return true,
+                    SignalPhase::Abandoned => return false,
+                    SignalPhase::Pending => {}
+                },
+                Err(std::sync::TryLockError::Poisoned(_)) => return false,
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            // Preserve the existing completion-before-wait semantics:
+            // even an expired deadline admits an immediately observable
+            // landed receipt, but never waits for a contended one.
+            if std::time::Instant::now() >= deadline { return false; }
+            std::thread::yield_now();
+        }
     }
 }
 
@@ -158,4 +166,60 @@ pub(crate) fn test_signal_receipt(fence: &crate::fence::FenceRef, value: u64) ->
     let receipt = FenceLandingWait(producer.0.clone());
     let pin = fence.clone();
     (receipt, move || land_signal(pin, value, Some(producer)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn fence() -> crate::fence::FenceRef {
+        let mut f = std::ptr::null();
+        assert_eq!(crate::fence::create(std::ptr::null(), 1, 0,
+            &crate::fence::FENCE_IIDS[0], &mut f), crate::object::S_OK);
+        let pin = crate::fence::FenceRef::new(f);
+        crate::object::slot::<extern "system" fn(crate::object::This)->u32>(f,0x10)(f);
+        pin
+    }
+
+    #[test]
+    fn b200_bounded_fence_wait_never_blocks_on_held_phase() {
+        let fence = fence();
+        let producer = SignalProducer::new(&fence, 7);
+        let wait = FenceLandingWait(producer.0.clone());
+        let held = producer.0.phase.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            tx.send(wait.wait_until(Instant::now()+Duration::from_millis(2))).unwrap();
+        });
+        // Keep the mutex held until the result is observed. The old
+        // blocking path cannot return before release, regardless of its
+        // deadline; the generous watchdog avoids a timing-only assertion.
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        drop(held);
+        thread.join().unwrap();
+        assert_eq!(result, Ok(false));
+        assert_eq!(crate::fence::completed(fence.this()), 1);
+        let next = FenceLandingWait(producer.0.clone());
+        land_signal(fence, 7, Some(producer));
+        assert!(next.wait_until(Instant::now()));
+    }
+
+    #[test]
+    fn b200_bounded_fence_wait_requires_landed_not_abandoned_or_poisoned() {
+        let fence = fence();
+        let producer = SignalProducer::new(&fence, 7);
+        let wait = FenceLandingWait(producer.0.clone());
+        drop(producer);
+        assert!(!wait.wait_until(Instant::now()+Duration::from_secs(1)));
+        let producer = SignalProducer::new(&fence, 8);
+        let wait = FenceLandingWait(producer.0.clone());
+        let state = producer.0.clone();
+        assert!(std::thread::spawn(move || {
+            let _phase = state.phase.lock().unwrap();
+            panic!("poison synthetic receipt phase");
+        }).join().is_err());
+        assert!(!wait.wait_until(Instant::now()+Duration::from_secs(1)));
+        assert_eq!(crate::fence::completed(fence.this()), 1);
+    }
 }

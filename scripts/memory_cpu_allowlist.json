@@ -193,6 +193,8 @@
                       "host::signal52_tests::signal52_exact_fence_and_value_landing_before_sleep",
                       "host::signal52_tests::signal52_ring_token_wrap_predicate_uses_exact_signal",
                       "host::signal52_tests::signal52_wait_only_exact_signal_and_refuses_abandonment",
+                      "host::queue_signal::tests::b200_bounded_fence_wait_never_blocks_on_held_phase",
+                      "host::queue_signal::tests::b200_bounded_fence_wait_requires_landed_not_abandoned_or_poisoned",
                       "host::wait47_pending_writes_block_only_overlapping_ranges",
                       "indirect::batch::cpu_b98_batch_shared_record_is_charged_as_indivisible_job",
                       "indirect::tests::cpu_b98_budget_rejected_records_charge_only_with_rest",
