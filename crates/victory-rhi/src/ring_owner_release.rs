@@ -152,6 +152,17 @@ pub(super) fn can_release_final(t: Table, ctx: usize, node: usize, head: usize) 
     can_release_after_close(t, ctx, node, head, false)
 }
 
+/// The actual outer allocator drops exactly one previous bump reference.
+/// A nonfinal decrement has no pending-chain effect; the final branch
+/// requires the exact current class's pending-chain identity.
+pub(super) fn can_rotate_release(t:Table,ctx:usize,node:usize,head:usize)->bool {
+    match prepare(t,ctx,node) {
+        Some(Release::Nonfinal {..})=>true,
+        Some(Release::Last {..})=>can_release_final(t,ctx,node,head),
+        None=>false,
+    }
+}
+
 /// The genuine open-list close may first drop one reference to this
 /// same node. Prove both decrements and the eventual last-reference
 /// publication before allowing either one. No reference is reserved

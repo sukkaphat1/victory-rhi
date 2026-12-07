@@ -65,6 +65,22 @@ pub(super) fn ready_checked(base: usize, size: usize) -> bool {
         })==hash)
 }
 
+/// The native slow helpers' immediate-credit branch and the packet
+/// mark-list initialization are the additional rotation contract.
+pub(super) fn rotation_checked(base:usize,size:usize)->bool {
+    ready_checked(base,size) && [
+        (0x49b0,0x182,0x4039285ac342454b),
+        (0x31b90,0x192,0x9308a069017f5731),
+        (0x4d9f4f0,5,0x99badebf88fba97d),
+        (0x4da9f80,0x35,0x64152ec2fec07a34),
+        (0x4e8a5cd,0x41,0x79722bc3bf2b5dde),
+        (0x4e89e66,0x41,0xbda2af7e9bdf2fcd),
+    ].into_iter().all(|(at,n,hash)| at+n<=size
+        && crate::ring_outer::fingerprint(unsafe {
+            std::slice::from_raw_parts((base+at) as *const u8,n)
+        })==hash)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PressureBump {
     node: Node,
@@ -152,6 +168,170 @@ fn reserve_bump_ledger(bump: PressureBump) -> bool {
     let Some(chain)=held.0.get_mut(&bump.node.at) else { return false; };
     chain.node==bump.node && exact_chain(bump.node,bump.previous,chain)
         && chain.links.len()<MAX_RECORDS && chain.links.try_reserve(1).is_ok()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rotation {
+    ctx:usize,
+    old:usize,
+    credit:usize,
+    mark_tail:usize,
+}
+
+fn rotation_credit_ready(word:u32)->bool {
+    // Original immediate branch: existing reserved A exceeds consumed B.
+    // Do not enter global credit acquisition, yield, or scheduler flush.
+    (word&0xff)>((word>>8)&0xff)
+}
+
+fn rotation_bump_exhausted(backing:usize,node:Node,cursor:usize,room:u32)->bool {
+    // For the exact 24-byte, align-8 request, the original relative
+    // alignment charges 24 + the low three cursor-offset bits.
+    node.start.checked_add(room as usize)==Some(cursor)
+        && room as usize<=node.size && node.start>=backing
+        && backing&7==0 && node.start&7==0
+        && cursor.checked_sub(backing).is_some_and(|offset|
+            (room as usize)<RECORD+(offset&7))
+}
+
+/// Validate the actual context's owner-mark chain. Only the context
+/// writer can append to it. Narrowly refuse prior owner-free marks
+/// rather than guessing their relationship to the pending retire chain.
+fn rotation_mark_tail(table:crate::ring_owner_release::Table,l:usize,ctx:usize,
+    tail:usize)->bool {
+    use crate::tracker_close::{read,writable};
+    let mut field=l+0x78;
+    for _ in 0..table.count.min(MAX_RECORDS) {
+        let Some(at)=read::<usize>(field) else {return false;};
+        if at==0 {return field==tail && writable(tail,8);}
+        if table.node(at).is_none() || read::<usize>(at+0x40)!=Some(ctx)
+            || !read::<u32>(at+0x20).is_some_and(|r|r>0)
+            || read::<u64>(at+0x18)!=Some(u64::MAX-1)
+            || read::<[usize;2]>(at)!=Some([0,0]) {return false;}
+        field=at+0x30;
+    }
+    false
+}
+
+unsafe fn prepare_rotation(base:usize,l:usize,class:PoolClass)->Option<Rotation> {
+    use crate::tracker_close::{read,writable};
+    let i=class.index();
+    let ctx=l.checked_sub(CTX_OFFSET[i])?;
+    l.checked_add(0x9c)?;
+    if ctx==0 || read::<u8>(ctx+0xc)?!=1
+        || read::<usize>(l+8)?!=0 || read::<usize>(l+0x10)?!=0
+        || read::<usize>(l+0x18)?!=0 || read::<usize>(l+0x48)?!=0
+        || read::<usize>(base+CACHE[i])?==0 || !embedded_cache_ready(l)
+        || !writable(l+8,0x18) || !writable(l+0x88,20)
+        || !writable(ctx+0x121f8,8) {return None;}
+    crate::ring_context_release::packet_reservation(l,class==PoolClass::Graphics)?;
+    let credit=read::<usize>(ctx+0x12198)?;
+    if credit&3!=0 || !writable(credit,4)
+        || !rotation_credit_ready(unsafe { (&*(credit as *const AtomicU32)).load(Acquire) }) {return None;}
+    let table=crate::ring_owner_release::Table::live(base)?;
+    let old=read::<usize>(l+0x88)?;
+    let cursor=read::<usize>(l+0x90)?;
+    let room=read::<u32>(l+0x98)?;
+    if old==0 {
+        if cursor!=0 || room!=0 {return None;}
+    } else {
+        let node=unsafe {node_at(base,old)}?;
+        // Only a genuine native bump failure, not failure of one of
+        // B183's other preflight checks, is eligible for rotation.
+        if !rotation_bump_exhausted(read(base+BLOCK_BASE)?,node,cursor,room)
+            || !crate::ring_owner_release::can_rotate_release(table,ctx,old,l+0x80) {return None;}
+    }
+    let mark_tail=read::<usize>(ctx+0x121f8)?;
+    if !rotation_mark_tail(table,l,ctx,mark_tail) {return None;}
+    Some(Rotation {ctx,old,credit,mark_tail})
+}
+
+/// New block has already been unlinked by the original lock's owner.
+/// Exactly the immediate slow-helper branch: charge B, mark IN_USE,
+/// initial reference, append to the current packet owner chain.
+/// Publish the new bump and release exactly one prior bump reference.
+unsafe fn publish_rotation(l:usize,plan:Rotation,bump:PressureBump,release:impl FnOnce(usize,usize)) {
+    unsafe {
+        // The block consumer empties the retired serial chain before
+        // the slow helper charges and publishes ownership.
+        write(bump.node.at+0x48,0);
+        (&*(plan.credit as *const AtomicU32)).fetch_add(0x100,AcqRel);
+        write(bump.node.at+0x18,usize::MAX-1);
+        ((bump.node.at+0x20) as *mut u32).write_unaligned(1);
+        write(plan.mark_tail,bump.node.at);
+        write(plan.ctx+0x121f8,bump.node.at+0x30);
+        // Original block helper publishes an empty chain with no
+        // active allocator; the checked lazy tail adds its one record.
+        write(l+0x88,bump.node.at);
+        write(l+0x90,bump.record);
+        ((l+0x98) as *mut u32).write_unaligned(bump.remaining);
+        if plan.old!=0 {release(plan.ctx,plan.old);}
+    }
+}
+
+/// Rotate into the actual first eligible native block, with the exact
+/// old chain retired before the free-slot CAS. No node is unlinked on
+/// refusal. No scheduler wait or original block acquisition is replayed.
+pub(super) unsafe fn try_rotate_create(l:usize,class:PoolClass,original:Original)->Option<usize> {
+    use crate::tracker_close::{read,writable};
+    let base=BASE.load(Relaxed);
+    let plan=unsafe {prepare_rotation(base,l,class)}?;
+    let (at,(bump,pool,res,lease,producer))=crate::ring_handout::try_rotation(plan.ctx,|at|unsafe {
+        if prepare_rotation(base,l,class)!=Some(plan) || at==plan.old {return None;}
+        let node=node_at(base,at)?;
+        let token=read::<u64>(at+0x18)?;
+        if token!=u64::MAX && !selected_fence_complete(base,token) {return None;}
+        let room=u32::try_from(node.size).ok()?;
+        let (record,remaining)=pressure_bump_geometry(read(base+BLOCK_BASE)?,node,
+            node.start.checked_add(node.size)?,room)?;
+        if !writable(at,STRIDE) || !writable(record,RECORD) {return None;}
+        // Complete native serial retirement, not merely a passed
+        // node fence. No lifetime lease is held during this scan.
+        if !retire_before_rotation(at) {return None;}
+        let lease=pool_lifetime().try_read().ok()?;
+        let pool=live_pool(base,&lease,class)?;
+        let mut held=ledger().try_lock().ok()?;
+        // Retirement dropped its read lease; re-prove every old serial
+        // against the now-retained lifetime before claiming a new slot.
+        if PoolClass::ALL.into_iter().any(|c|live_pool(base,&lease,c).is_none()) {return None;}
+        let head=get(at+0x48);
+        if let Some(chain)=held.0.get(&at) {
+            if chain.node!=node || !exact_chain(node,head,chain)
+                || !chain.links.iter().all(|s|slot_for(base,&lease,s).is_some_and(|slot|
+                    serial_passed(slot.completed(),s.link.serial) && s.epoch.retired())) {return None;}
+        } else {
+            if node.generation!=0 || head!=0 || token!=u64::MAX || held.0.len()>=MAX_NODES {
+                return None;
+            }
+            // Allocate the map entry before the irrevocable slot CAS.
+            // This is a verified fresh original generation, not a
+            // promise that the new block has been selected.
+            held.empty(node);
+        }
+        let next=Node {generation:node.generation.wrapping_add(1),..node};
+        let mut links=Vec::new();
+        links.try_reserve(1).ok()?;
+        // Exact credit check at the native selection position. The
+        // original B charge occurs after the ring lock is released.
+        if !rotation_credit_ready((&*(plan.credit as *const AtomicU32)).load(Acquire)) {return None;}
+        let (res,producer)=match reserve_live_slot(pool,base+class.head()) {
+            Pop::Reserved(pair)=>pair,
+            Pop::LostPublication=>fault("rotation lost committed allocator ownership"),
+            _=>return None,
+        };
+        // Old chain is retired and no other ring user can select this
+        // node until unlink. Establish the new generation's empty ledger.
+        *held.0.get_mut(&at).expect("preallocated rotation ledger")=Chain {node:next,links,complete:true};
+        Some((PressureBump {node:next,previous:0,record,remaining},pool,res,lease,producer))
+    })?;
+    unsafe {
+        if at!=bump.node.at || node_at(base,at)!=Some(bump.node) || get(at+0x40)!=plan.ctx {
+            fault("rotation lost committed node identity");
+        }
+        let release:unsafe extern "win64" fn(usize,usize)->u8=std::mem::transmute(base+0x4d9f4f0);
+        publish_rotation(l,plan,bump,|ctx,old| {release(ctx,old);});
+        Some(finish_current_bump(base,l,original,bump,pool,res,lease,producer))
+    }
 }
 
 /// Linearize the native push+pop pair without exposing a reusable
@@ -650,6 +830,83 @@ pub(super) unsafe fn create(l: usize, compute: bool) -> usize {
 mod tests {
     use super::*;
     use std::sync::Barrier;
+
+    #[test]
+    fn b184_rotation_requires_genuine_exhaustion_and_existing_credit() {
+        let node=Node {at:1,generation:7,start:0x1000,size:0x1000};
+        for room in 0..24 {
+            assert!(rotation_bump_exhausted(0x1000,node,node.start+room as usize,room));
+        }
+        for room in 24..64 {
+            assert!(!rotation_bump_exhausted(0x1000,node,node.start+room as usize,room));
+        }
+        assert!(!rotation_bump_exhausted(0x1000,node,0x1100,2));
+        assert!(!rotation_bump_exhausted(0x1001,node,0x1000,0));
+        assert!(rotation_credit_ready(0xf2030102));
+        assert!(rotation_credit_ready(0x00feff));
+        for word in [0,0x101,0x201,0xffff,0xf2030000] {
+            assert!(!rotation_credit_ready(word));
+        }
+    }
+
+    #[test]
+    fn b184_rotated_block_publishes_credit_mark_and_old_release_in_order() {
+        use crate::ring_owner_release::{Table,can_rotate_release,release};
+        for class in PoolClass::ALL {
+            for refs in [1u32,2] {
+                let mut ctx_mem=vec![0usize;0x13000/8];
+                let ctx=ctx_mem.as_mut_ptr() as usize;
+                let l=ctx+CTX_OFFSET[class.index()];
+                let mut nodes=[[0usize;11];2];
+                let old=nodes.as_mut_ptr() as usize;
+                let new=old+STRIDE;
+                let mut backing=[0u64;64];
+                let start=backing.as_mut_ptr() as usize;
+                let block=256;
+                let table=Table::test_table(old,2,start,block);
+                let credit=AtomicU32::new(0x42030102);
+                let plan=Rotation {ctx,old,credit:&credit as *const _ as usize,mark_tail:old+0x30};
+                let node=Node {at:new,generation:9,start:start+block,size:block};
+                let (record,remaining)=pressure_bump_geometry(start,node,node.start+block,block as u32).unwrap();
+                let bump=PressureBump {node,previous:0,record,remaining};
+                unsafe {
+                    write(old+0x10,start);
+                    write(old+0x18,usize::MAX-1);
+                    ((old+0x20) as *mut u32).write(refs);
+                    write(old+0x40,ctx);
+                    write(new+0x10,node.start);
+                    write(new+0x40,ctx);
+                    write(new+0x48,0x5555);
+                    write(l+0x78,old);
+                    write(ctx+0x121f8,plan.mark_tail);
+                    write(ctx+0x12200,l+0x80);
+                    write(l+0x88,old);
+                    write(l+0x90,start);
+                    assert!(rotation_mark_tail(table,l,ctx,plan.mark_tail));
+                    assert!(can_rotate_release(table,ctx,old,l+0x80));
+                    publish_rotation(l,plan,bump,|owner,at| {
+                        assert_eq!((owner,at),(ctx,old));
+                        assert_eq!(credit.load(Acquire),0x42030202);
+                        assert_eq!(get(l+0x88),new);
+                        assert_eq!(get(l+0x90),record);
+                        assert_eq!(get32(l+0x98),remaining);
+                        assert_eq!(get(old+0x30),new);
+                        assert_eq!(get(ctx+0x121f8),new+0x30);
+                        assert_eq!(get(new+0x48),0);
+                        assert_eq!(get(new+0x18),usize::MAX-1);
+                        assert_eq!(get32(new+0x20),1);
+                        assert_eq!(release(Some(table),owner,at,||panic!("original fallback")),u8::from(refs==1));
+                    });
+                    assert_eq!(get32(old+0x20),refs-1);
+                    assert_eq!(get(l+0x80),if refs==1 {old}else{0});
+                    assert_eq!(get32(ctx+0x12208),u32::from(refs==1));
+                    assert_eq!(get(old+0x40),if refs==1 {0}else{ctx});
+                    assert_eq!(get(l+8),0);
+                    assert_eq!(get(l+0x10),0);
+                }
+            }
+        }
+    }
 
     #[test]
     fn b183_checked_pop_reclaims_after_competing_last_slot_without_reading_sentinel() {

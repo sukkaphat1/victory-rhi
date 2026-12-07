@@ -2349,3 +2349,69 @@ still uses the original unchecked loop; arbitrary open/held/foreign
 work, block rotation, an exhausted embedded cache and unproved
 current-block geometry remain outside the path. No title/GPU runtime
 or backing relocation has been validated.
+
+### B184: checked immediate new-block rotation with allocator ownership
+
+B183 requires sufficient room in an existing context-owned block.
+The native graphics and compute outer allocator slow helpers first
+test the already reserved pressure credits (A > B), otherwise enter
+global credit acquisition or scheduler wait. Their successful
+immediate route selects a block with the original ring lock, waits
+its previous serial chain, charges B by 0x100, sets the in-use token
+and one initial reference, and appends it to the current packet's
+owner-mark chain. The outer publisher replaces the bump block, retries
+the allocation and drops exactly one old bump reference. Only then
+does the original lazy allocator enter the unchecked pool pop.
+
+The new rotation continuation addresses this exact immediate route
+for both graphics and compute. Prove a genuinely exhausted current
+block (24-byte, align-8 relative bump debit exceeds remaining room)
+or an initialized empty bump; independently check packet room, empty
+list state, actual embedded-cache credit and the owner-mark tail.
+Validate the old reference release including the exact class's
+pending-retirement tail for a final reference. Refuse an owner-free
+mark chain rather than guessing its relationship to prior pending
+nodes. The relevant native slow, release and packet initialization
+bodies must match their checked fingerprints.
+
+Under the original uncontended shared ring lock, retain the original
+first eligible block and traversal-index reserve rule. Do not skip
+an inconvenient first node. Its original fence must pass (or be
+fresh), with ordinary cached fence identity checked for used nodes.
+Retire every exact old allocator chain entry through the actual
+registered epoch and serial publication; if any operation refuses,
+leave the node linked. A failed publication after a real epoch
+advance is terminal, not an original Reset replay. Independently
+successful old-slot retirements are not rolled back.
+
+Before the new native free-head CAS, revalidate the complete retired
+chain against both live pool generations under a retained lifetime
+lease, prepare the new block's exact first record geometry and
+allocate its new ledger capacity. Recheck existing pressure credit
+at selection. Only an actual checked allocator CAS permits unlink
+and generation advancement, using the original node ownership and
+link operations. A competing last-slot publisher or unknown slot
+leaves the candidate linked. No invented allocator or node credit.
+
+Release the ring and ledger locks, retaining only the existing
+pool lifetime lease. Empty the old retired chain, charge B using
+the original atomic add, publish the in-use token/reference and
+append the new mark; publish the rotated bump and perform the
+actual old-reference release once. The shared checked lazy tail
+then adds its new serial record and enters the original successful
+ResetX/sideband/finish continuation with no second pool pop.
+No global credit acquisition, scheduler flush, or waiting for an
+unretired chain occurs on this path. The original shared pressure
+word's check/add protocol is preserved; this is not a new universal
+atomic credit reservation across other native publishers.
+
+Four CPU fixtures check first eligible selection and refusal before
+unlink, original traversal reserve, exact failed-bump/credit
+predicates, and real ordered rotation publication and final/nonfinal
+old-reference release on both class layouts. They do not establish
+live scheduler reachability or physical backing reuse. The existing
+two pool-progress opt-ins are required, and the strict all-busy
+gate remains false. Unavailable existing credit, unproved or busy
+node chains, exhausted embedded caches, owner-free marks and
+arbitrary unsupported original fallback are unresolved. The
+five-region constant-ring backing itself remains unchanged.

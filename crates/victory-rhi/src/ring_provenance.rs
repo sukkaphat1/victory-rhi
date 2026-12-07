@@ -122,6 +122,7 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static POOL_PROGRESS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PRESSURE_LAZY_CHECKED: AtomicBool = AtomicBool::new(false);
 static READY_LAZY_CHECKED: AtomicBool = AtomicBool::new(false);
+static ROTATION_LAZY_CHECKED: AtomicBool = AtomicBool::new(false);
 // Separate from speculative pressure recovery: this executes only at
 // an original selected node's serial-wait call position.
 static SELECTED_RETIRE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -871,6 +872,11 @@ unsafe fn lazy(site: &Shadow, l: usize) -> usize {
         if let Some(value)=unsafe { ring_lazy::try_ready_create(l,class,original,&mut assisted) } {
             return value;
         }
+        if ROTATION_LAZY_CHECKED.load(Acquire) {
+            if let Some(value)=unsafe {ring_lazy::try_rotate_create(l,class,original)} {
+                return value;
+            }
+        }
     }
     let result = original_with_pool_progress(
         new_record,
@@ -1036,6 +1042,7 @@ pub(super) fn install(base: usize, size: usize) {
     POOL_PROGRESS_ACTIVE.store(progress, Release);
     PRESSURE_LAZY_CHECKED.store(progress && ring_lazy::pressure_checked(base, size), Release);
     READY_LAZY_CHECKED.store(progress && ring_lazy::ready_checked(base,size),Release);
+    ROTATION_LAZY_CHECKED.store(progress && ring_lazy::rotation_checked(base,size),Release);
     if progress_requested && !progress {
         eprintln!("VIctory: original allocator pool progress refused (missing checked retirement dependencies)");
     }
@@ -1949,6 +1956,24 @@ pub(super) unsafe fn retire_before_unlink(at: usize) -> bool {
         REFUSED.fetch_add(1, Relaxed);
     }
     ok
+}
+
+/// Rotation can delegate to the ordinary original publisher on a
+/// pre-commit refusal. It must not delegate after a host Reset that
+/// failed to publish its native slot: the original would reset/reuse
+/// the already advanced owner. Keep that outcome terminal.
+unsafe fn retire_before_rotation(at:usize)->bool {
+    unsafe { with_chain(at, |base,lifetime,stamps| {
+        stamps.iter().all(|s|ready(base,lifetime,s))
+            && stamps.iter().all(|s|match retire_outcome(base,lifetime,s) {
+                Retirement::Done=>true,
+                Retirement::Refused=>false,
+                Retirement::LostPublication=>{
+                    eprintln!("VIctory: rotation retirement lost native publication; refusing original replay");
+                    std::process::abort();
+                }
+            })
+    }) }
 }
 
 /// Return exact completed slots from a still-linked node. The same

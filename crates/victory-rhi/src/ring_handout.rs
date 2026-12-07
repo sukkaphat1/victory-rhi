@@ -218,26 +218,59 @@ impl Ring {
                     }
                     // The same original lock protects all list and node
                     // mutations. No extra reference or fence transition.
-                    unsafe {
-                        put(first + 0x40, ctx);
-                        let prev = get(first);
-                        let next = get(first + 8);
-                        put(prev + 8, next);
-                        put(next, prev);
-                        put(first, 0);
-                        put(first + 8, 0);
-                        let generation = (first + 0x24) as *mut u32;
-                        generation.write_unaligned(generation.read_unaligned().wrapping_add(1));
-                        put(first + 0x50, 0);
-                        put(first + 0x30, 0);
-                        put(first + 0x38, 0);
-                    }
+                    unsafe { self.unlink(first,ctx); }
                     return first;
                 }
             }
             p = unsafe { get(p + 8) };
         }
         0
+    }
+
+    /// The ordinary selector's first eligible node and traversal-index
+    /// reserve, without skipping an inconvenient first node. A refused
+    /// combined rotation must leave that node linked.
+    unsafe fn rotation_candidate(&self, mut done: impl FnMut(u64)->bool) -> Option<usize> {
+        let mut first=0;
+        let mut p=unsafe { get(self.head+8) };
+        for index in 0..self.count {
+            if p==self.head { break; }
+            let token=unsafe { get(p+0x18) } as u64;
+            if token!=IN_USE && (token==FRESH || done(token)) {
+                if first==0 { first=p; }
+                if index>=2 { return Some(first); }
+            }
+            p=unsafe { get(p+8) };
+        }
+        None
+    }
+
+    unsafe fn unlink(&self, at:usize,ctx:usize) {
+        unsafe {
+            put(at+0x40,ctx);
+            let prev=get(at);
+            let next=get(at+8);
+            put(prev+8,next);
+            put(next,prev);
+            put(at,0);
+            put(at+8,0);
+            let generation=(at+0x24) as *mut u32;
+            generation.write_unaligned(generation.read_unaligned().wrapping_add(1));
+            put(at+0x50,0);
+            put(at+0x30,0);
+            put(at+0x38,0);
+        }
+    }
+
+    /// The caller's callback must have completed every fallible proof
+    /// and its actual slot CAS before returning Some. No unlink occurs
+    /// on refusal; after success, no second selection or original replay.
+    unsafe fn rotate<T>(&self,ctx:usize,done:impl FnMut(u64)->bool,
+        claim:impl FnOnce(usize)->Option<T>) -> Option<(usize,T)> {
+        let at=unsafe { self.rotation_candidate(done) }?;
+        let claimed=claim(at)?;
+        unsafe { self.unlink(at,ctx); }
+        Some((at,claimed))
     }
 }
 
@@ -296,6 +329,22 @@ fn try_pressure_lock(base: usize) -> Option<Locked> {
     let addr = base.checked_add(LOCK)?;
     let unlock: Lock = unsafe { std::mem::transmute(base + DROP_LOCK) };
     unsafe { try_lock_uncontended(addr, owner, unlock) }
+}
+
+/// Execute only the immediate native selection under its original
+/// lock. No pool lease is held while acquiring the lock. The caller
+/// validates and retires the selected chain before committing its
+/// free-slot reservation; unlock before context publication/ResetX.
+pub(super) fn try_rotation<T>(ctx:usize,claim:impl FnOnce(usize)->Option<T>) -> Option<(usize,T)> {
+    let base=BASE.load(Relaxed);
+    if ctx==0 || !super::ring_provenance::pressure_progress_enabled() { return None; }
+    unsafe {
+        let _guard=try_pressure_lock(base)?;
+        let count=((base+COUNT) as *const u32).read_unaligned() as usize;
+        let ring=Ring::new(base+HEAD,get(base+TABLE),count).filter(|r|r.validate())?;
+        let done:Done=std::mem::transmute(base+FENCE_DONE);
+        ring.rotate(ctx,|token|done(token)!=0,claim)
+    }
 }
 
 /// Locate a real candidate from the exact range being drained. The
@@ -719,6 +768,50 @@ mod tests {
             )
             .unwrap()
         }
+    }
+    #[test]
+    fn b184_rotation_claim_precedes_unlink_and_preserves_first_eligible() {
+        let mut f=Fixture::new(&[FRESH,IN_USE,17,23]);
+        let ring=f.ring();
+        let before=f.nodes.clone();
+        let old_head=*f.head;
+        let mut claims=0;
+        let refused=unsafe {ring.rotate(0x4321,|t|t==17,|at| {
+            claims+=1;
+            assert_eq!(at,ring.table);
+            assert_eq!(get(at),ring.head);
+            None::<()>
+        })};
+        assert_eq!(refused,None);
+        assert_eq!(f.nodes,before);
+        assert_eq!(*f.head,old_head);
+        let got=unsafe {ring.rotate(0x4321,|t|t==17,|at| {
+            claims+=1;
+            assert_eq!(at,ring.table);
+            assert_eq!(get(at),ring.head);
+            Some(42)
+        })};
+        assert_eq!(got,Some((ring.table,42)));
+        assert_eq!(claims,2);
+        assert!(unsafe {ring.validate()});
+        assert_eq!(f.head[1],ring.table+STRIDE);
+        assert_eq!(f.nodes[0][0..2],[0,0]);
+        assert_eq!(f.nodes[0][3],FRESH as usize);
+        assert_eq!(f.nodes[0][4],7);
+        assert_eq!(f.nodes[0][6..8],[0,0]);
+        assert_eq!(f.nodes[0][8],0x4321);
+        assert_eq!(f.nodes[0][9],0x1234);
+        assert_eq!(f.nodes[0][10],0);
+    }
+
+    #[test]
+    fn b184_rotation_does_not_claim_without_native_traversal_reserve() {
+        let mut f=Fixture::new(&[FRESH,FRESH,IN_USE,18]);
+        let ring=f.ring();
+        let before=f.nodes.clone();
+        assert_eq!(unsafe {ring.rotate(0x4321,|_|false,|_|panic!("reserve absent"))},None::<(usize,())>);
+        assert_eq!(f.nodes,before);
+        assert!(unsafe {ring.validate()});
     }
     #[test]
     fn reserve_is_traversal_index_not_eligible_count() {
