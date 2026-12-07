@@ -21,12 +21,23 @@ failure are also released outside the allocator lock.
 Retirement reports logical ownership, not physical memory released.
 Nonlocal retirement invalidates the OS commitment sample after release;
 native growth still uses the actual commitment admission boundary.
-Concurrent callers may occupy a vacated logical slot while its old
-owner is releasing, but the old backing is detached and cannot be
-handed out. Other references may extend native backing lifetime.
+The four native buffer classes have a two-block (128 MiB) cap on their
+pool-owned heaps, including detached owners until Release returns.
+The allocation, budget/completion and old emergency retirement paths
+charge detached owners before unlocking; failed native heap creation
+or residency owners are charged before unlocking too. New growth
+checks linked plus retiring owners, but an existing never-issued tail
+remains available even at cap. The charge is released after native
+Release and nonlocal sample invalidation without reacquiring the pool
+mutex. Required OS admission deliberately has no fresh reserve check,
+and local heaps bypass that admission; neither replaces the per-class
+cap. Other COM references, committed fallback and driver retention may
+extend physical backing lifetime beyond this pool-owner bound.
 
 The exact CPU fixtures exercise reentrant release during preflight,
 age/fence exclusion, fresh-tail protection, release before replacement
-growth, ripe texture selection and a bounded sweep's continuation.
+growth, ripe texture selection, a bounded sweep's continuation, and
+cap preservation during release through ordinary allocation, sweep,
+emergency trim and failed creation.
 They do not measure actual COM release latency, physical commitment
 or GPU performance. No admission gates are changed.

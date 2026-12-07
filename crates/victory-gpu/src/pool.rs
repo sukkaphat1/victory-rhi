@@ -302,6 +302,9 @@ struct Pool<B> {
     staging: bool,
     // A bounded sweep left more whole idle owners to detach.
     trim_pending: bool,
+    // Only capped native heap classes need to count detached owners
+    // until their Release returns. The counter lives outside the mutex.
+    retiring: Option<&'static AtomicUsize>,
 }
 
 /// A policy refusal did not ask the driver for backing. It must not
@@ -325,7 +328,13 @@ impl<B: Clone> Pool<B> {
 
     const fn with_kind(most: usize, staging: bool) -> Self {
         Pool { blocks: Vec::new(), resting: VecDeque::new(), recovery_cursor: 0,
-            spare: 0, most, retry_growth_at: 0, staging, trim_pending: false }
+            spare: 0, most, retry_growth_at: 0, staging, trim_pending: false, retiring: None }
+    }
+
+    const fn new_native(retiring: &'static AtomicUsize) -> Self {
+        let mut pool = Self::new(0);
+        pool.retiring = Some(retiring);
+        pool
     }
 
     const fn new_staging() -> Self {
@@ -402,7 +411,7 @@ impl<B: Clone> Pool<B> {
         let (i, start) = match found {
             Some(found) => found,
             None => {
-                if self.blocks() >= limit { return None; }
+                if self.charged_blocks() >= limit { return None; }
                 let memory = self.grow(now, &mut make)?;
                 let i = self.add(memory, crate::host::submissions().0);
                 (i, self.blocks[i].as_mut()?.free.take(len, align)?)
@@ -418,7 +427,7 @@ impl<B: Clone> Pool<B> {
     fn fresh_room(&self, width: u64, now: u64, limit: usize) -> bool {
         if width == 0 || width > BLOCK / 2 { return false; }
         self.blocks.iter().flatten().any(|b| BLOCK.saturating_sub(b.used_to) >= width)
-            || (self.blocks() < limit && now >= self.retry_growth_at)
+            || (self.charged_blocks() < limit && now >= self.retry_growth_at)
     }
 
     #[cfg(test)]
@@ -644,6 +653,7 @@ impl<B: Clone> Pool<B> {
                 retired.len += 1;
             }
         }
+        retired.charge(self.retiring);
         retired
     }
 
@@ -703,6 +713,10 @@ impl<B: Clone> Pool<B> {
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
+
+    fn charged_blocks(&self) -> usize {
+        self.blocks() + self.retiring.map_or(0, |n| n.load(Ordering::Acquire))
+    }
 }
 
 // Only owner handles, no new backing or scratch heap allocation. The
@@ -711,17 +725,38 @@ impl<B: Clone> Pool<B> {
 struct PoolRetirement<B> {
     owners: [Option<B>; 8],
     len: usize,
+    charged: Option<&'static AtomicUsize>,
 }
 
 impl<B> PoolRetirement<B> {
     fn new() -> Self {
-        Self { owners: std::array::from_fn(|_| None), len: 0 }
+        Self { owners: std::array::from_fn(|_| None), len: 0, charged: None }
+    }
+
+    // Called while the owning pool mutex is held, before exposing the
+    // vacant logical slots. Count only the pool's own native references.
+    fn charge(&mut self, counter: Option<&'static AtomicUsize>) {
+        if self.len == 0 { return; }
+        if let Some(counter) = counter {
+            counter.fetch_add(self.len, Ordering::AcqRel);
+            self.charged = Some(counter);
+        }
+    }
+
+    fn one(owner: B, counter: Option<&'static AtomicUsize>) -> Self {
+        let mut batch = Self::new();
+        batch.owners[0] = Some(owner);
+        batch.len = 1;
+        batch.charge(counter);
+        batch
     }
 
     fn release(self, nonlocal: bool) -> usize {
         let removed = self.len;
+        let charged = self.charged;
         drop(self);
         if nonlocal && removed != 0 { crate::residency::note_host_commit_changed(); }
+        if let Some(counter) = charged { counter.fetch_sub(removed, Ordering::AcqRel); }
         removed
     }
 }
@@ -948,11 +983,18 @@ unsafe impl Send for Upload {}
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new_staging());
 // Dedicated heap class, same allocator and completed-return mechanism.
-static NATIVE_UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(0));
-static NATIVE_LOCALS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(0));
-static NATIVE_TITLE: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(0));
+static NATIVE_UPLOAD_RETIRING: AtomicUsize = AtomicUsize::new(0);
+static NATIVE_LOCAL_RETIRING: AtomicUsize = AtomicUsize::new(0);
+static NATIVE_TITLE_RETIRING: AtomicUsize = AtomicUsize::new(0);
+static NATIVE_WINDOW_RETIRING: AtomicUsize = AtomicUsize::new(0);
+static NATIVE_UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new_native(&NATIVE_UPLOAD_RETIRING));
+static NATIVE_LOCALS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new_native(&NATIVE_LOCAL_RETIRING));
+static NATIVE_TITLE: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new_native(&NATIVE_TITLE_RETIRING));
 // Unregistered windows and exact views must not starve registered buffers.
-static NATIVE_WINDOWS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(0));
+static NATIVE_WINDOWS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new_native(&NATIVE_WINDOW_RETIRING));
+// Per-class bound on pool-owned 64 MiB heaps, including detached owners
+// until their native Release returns. This is not an OS residency bound
+// on external COM references, committed fallback or driver retention.
 const NATIVE_BUFFER_BLOCKS: usize = 2;
 
 /// Detach only complete idle owners under the pool lock. Normal driver
@@ -1067,6 +1109,75 @@ fn cpu_b200_native_retirement_rechecks_capacity_and_releases_before_growth() {
 }
 
 #[test]
+fn cpu_b200_native_cap_counts_detached_owners_until_release() {
+    use std::sync::Arc;
+    static RETIRING: AtomicUsize = AtomicUsize::new(0);
+    struct Backing(usize, Option<Box<dyn Fn()>>);
+    impl Drop for Backing {
+        fn drop(&mut self) {
+            if let Some(release) = &self.1 { release(); }
+        }
+    }
+    // Exercise allocation trim, periodic/completion trim, old emergency
+    // trim, and failed native creation, against the actual two-block cap.
+    for path in 0..4 {
+        assert_eq!(RETIRING.load(Ordering::Acquire), 0);
+        let pool = Arc::new(Mutex::new(Pool::<Arc<Backing>>::new_native(&RETIRING)));
+        let weak = Arc::downgrade(&pool);
+        let observed = Arc::new(AtomicUsize::new(0));
+        let calls = observed.clone();
+        let idle = Arc::new(Backing(1, Some(Box::new(move || {
+            let p = weak.upgrade().unwrap();
+            {
+                let locked = p.try_lock().expect("native release must not hold pool mutex");
+                assert_eq!(locked.blocks(), 1);
+                assert_eq!(locked.charged_blocks(), NATIVE_BUFFER_BLOCKS);
+                assert_eq!(RETIRING.load(Ordering::Acquire), 1);
+            }
+            // A genuinely unused tail can still be allocated even at cap.
+            let (piece, owner, again) = take_fresh_from(&p, BLOCK / 2, 512, NATIVE_BUFFER_BLOCKS,
+                || (REST, 7), true, || panic!("existing tail must remain usable")).unwrap();
+            assert_eq!((piece.start, owner.0, again), (BLOCK / 2, 2, false));
+            // With no remaining tail, neither preflight nor actual take
+            // may grow while the detached owner is releasing.
+            assert!(!may_take_fresh_from(&p, 512, NATIVE_BUFFER_BLOCKS, || (REST, 7), true));
+            assert!(take_fresh_from(&p, 512, 512, NATIVE_BUFFER_BLOCKS,
+                || (REST, 7), true, || panic!("native owner cap")).is_none());
+            calls.fetch_add(1, Ordering::Relaxed);
+        }))));
+        let mut failed = None;
+        {
+            let mut p = pool.lock().unwrap();
+            let i = p.add(Arc::new(Backing(2, None)), 0);
+            let b = p.blocks[i].as_mut().unwrap();
+            assert_eq!(b.free.take(BLOCK / 2, 512), Some(0));
+            b.used_to = BLOCK / 2;
+            if path == 3 {
+                // Charge a failed, never-published heap while the
+                // allocator still holds its native creation lock.
+                failed = Some(PoolRetirement::one(idle, p.retiring));
+            } else {
+                p.add(idle, 0);
+            }
+        }
+        match path {
+            0 => drop(reclaim_for_allocation(&pool, || (REST, 7), Some(0), true, |_, _| false)),
+            1 => assert_eq!(try_sweep_pool(&pool, REST, 7, Some(0), true), 1),
+            2 => assert_eq!(try_retire_idle_backing(&pool, REST, 7), BLOCK),
+            3 => assert_eq!(failed.take().unwrap().release(true), 1),
+            _ => unreachable!(),
+        }
+        assert_eq!(observed.load(Ordering::Relaxed), 1);
+        assert_eq!(RETIRING.load(Ordering::Acquire), 0);
+        assert!(may_take_fresh_from(&pool, 512, NATIVE_BUFFER_BLOCKS, || (REST, 7), true));
+        let (_, owner, _) = take_fresh_from(&pool, 512, 512, NATIVE_BUFFER_BLOCKS,
+            || (REST, 7), true, || Growth::Made(Arc::new(Backing(3, None)))).unwrap();
+        assert_eq!(owner.0, 3);
+        assert_eq!(pool.lock().unwrap().charged_blocks(), NATIVE_BUFFER_BLOCKS);
+    }
+}
+
+#[test]
 fn cpu_b200_texture_retirement_preserves_ripe_selection_and_resumes_sweep() {
     use std::sync::Arc;
     struct Backing(usize, Option<Box<dyn Fn()>>);
@@ -1116,12 +1227,13 @@ fn cpu_b200_texture_retirement_preserves_ripe_selection_and_resumes_sweep() {
 }
 
 fn try_retire_idle_backing<B: Clone>(pool: &Mutex<Pool<B>>, tick: u64, finished: u64) -> u64 {
-    let retired = pool.try_lock().ok().and_then(|mut p| p.take_idle_for_recovery(tick, finished));
-    let bytes = u64::from(retired.is_some()) * BLOCK;
+    let retired = pool.try_lock().ok().and_then(|mut p| {
+        let owner = p.take_idle_for_recovery(tick, finished)?;
+        Some(PoolRetirement::one(owner, p.retiring))
+    });
     // Destroy the owner outside the pool lock. Report logical backing,
     // not claimed OS headroom: another native reference can still exist.
-    drop(retired);
-    bytes
+    retired.map_or(0, |batch| batch.release(true) as u64 * BLOCK)
 }
 
 /// Bounded host commitment relief; never trim a partial block or an
@@ -1135,7 +1247,6 @@ pub(crate) fn trim_idle_nonlocal_for_recovery() -> u64 {
         + try_retire_idle_backing(&NATIVE_UPLOADS, tick, finished)
         + try_retire_idle_backing(&NATIVE_TITLE, tick, finished)
         + try_retire_idle_backing(&NATIVE_WINDOWS, tick, finished);
-    if bytes != 0 { crate::residency::note_host_commit_changed(); }
     bytes
 }
 
@@ -1572,6 +1683,15 @@ impl NativeKind {
             Self::Local => &NATIVE_LOCALS,
             Self::Title => &NATIVE_TITLE,
             Self::Window => &NATIVE_WINDOWS,
+        }
+    }
+
+    fn retiring(self) -> &'static AtomicUsize {
+        match self {
+            Self::Upload => &NATIVE_UPLOAD_RETIRING,
+            Self::Local => &NATIVE_LOCAL_RETIRING,
+            Self::Title => &NATIVE_TITLE_RETIRING,
+            Self::Window => &NATIVE_WINDOW_RETIRING,
         }
     }
 
@@ -2122,21 +2242,20 @@ fn native_placed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, kind: Native
         let mut heap: Option<ID3D12Heap> = None;
         if let Err(error) = unsafe { device.CreateHeap(&heap_desc, &mut heap) } {
             crate::residency::allocation_error(&error);
-            failed_heap = heap;
+            failed_heap = heap.map(|heap| PoolRetirement::one(heap, Some(kind.retiring())));
             return Growth::Failed;
         }
         let Some(heap) = heap else { return Growth::Failed; };
         kind.count(HEAPS, 1);
         if let Err(error) = crate::host::resident(device, &heap) {
             crate::residency::allocation_error(&error);
-            failed_heap = Some(heap);
+            failed_heap = Some(PoolRetirement::one(heap, Some(kind.retiring())));
             return Growth::Failed;
         }
         Growth::Made(heap)
     });
     if let Some(heap) = failed_heap {
-        drop(heap);
-        if nonlocal { crate::residency::note_host_commit_changed(); }
+        heap.release(nonlocal);
     }
     let (piece, heap, _) = taken?;
     let mut buffer: Option<ID3D12Resource> = None;
