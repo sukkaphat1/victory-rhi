@@ -16,9 +16,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
 
 /// About 2 ms at full clocks: 500 sends a second.
@@ -104,6 +104,7 @@ impl Drop for Awake {
 
 /// Keeps the card of `device` busy while `wanted`.
 pub(crate) fn start(device: &ID3D12Device, wanted: impl Fn() -> bool + Send + 'static) -> Option<Awake> {
+    collect();
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let (device, ended) = (device.clone(), stop.clone());
     let thread = std::thread::Builder::new()
@@ -118,6 +119,159 @@ pub(crate) fn start(device: &ID3D12Device, wanted: impl Fn() -> bool + Send + 's
         stop,
         thread: Some(thread),
     })
+}
+
+// A signal failure closes this queue's issuance, even if the original
+// fence later happens to show the attempted value. Only an independent
+// same-queue drain may retire that suffix. Never use the removal sentinel.
+#[derive(Default)]
+struct Progress {
+    issued: u64,
+    accepted: u64,
+    observed: u64,
+    drain_accepted: bool,
+    drain_seen: bool,
+    invalid: bool,
+}
+
+impl Progress {
+    fn next(&mut self) -> Option<u64> {
+        if self.invalid || self.issued != self.accepted { return None; }
+        let next = self.issued.checked_add(1).filter(|&n| n != u64::MAX)?;
+        self.issued = next;
+        Some(next)
+    }
+
+    fn observe(&mut self, seen: u64, drain: u64, healthy: bool) -> bool {
+        if !healthy || seen == u64::MAX || seen < self.observed || seen > self.issued
+            || drain > 1 || (!self.drain_accepted && drain != 0)
+            || (self.drain_seen && drain != 1) {
+            self.invalid = true;
+        }
+        if self.invalid { return false; }
+        self.observed = seen;
+        self.drain_seen = drain == 1;
+        if self.issued == self.accepted { seen == self.accepted }
+        else { self.drain_accepted && self.drain_seen && seen >= self.accepted }
+    }
+}
+
+struct Owners {
+    device: ID3D12Device,
+    queue: ID3D12CommandQueue,
+    lists: Vec<Option<ID3D12CommandList>>,
+    fence: ID3D12Fence,
+    drain: ID3D12Fence,
+    event: HANDLE,
+    // The event must survive an unproved registration or pending wait.
+    armed: std::cell::Cell<Option<u64>>,
+    event_uncertain: std::cell::Cell<bool>,
+    progress: std::cell::RefCell<Progress>,
+    _keep: (ID3D12RootSignature, ID3D12PipelineState, ID3D12Resource, ID3D12CommandAllocator),
+}
+
+// SAFETY: the worker owns these free-threaded D3D12 objects exclusively
+// until they move into the serialized quarantine.
+unsafe impl Send for Owners {}
+
+impl Drop for Owners {
+    fn drop(&mut self) {
+        unsafe { let _ = CloseHandle(self.event); }
+    }
+}
+
+impl Owners {
+    fn landed(&self) -> bool {
+        // Consume an armed event first: a completion may arrive between
+        // sampling the fence and checking the event.
+        let event = self.armed.get().map(|target| (target, unsafe { WaitForSingleObject(self.event, 0) }));
+        let (seen, drain, healthy) = unsafe {
+            (self.fence.GetCompletedValue(), self.drain.GetCompletedValue(),
+                self.device.GetDeviceRemovedReason().is_ok())
+        };
+        let complete = self.progress.borrow_mut().observe(seen, drain, healthy);
+        if self.event_uncertain.get() { return false; }
+        if let Some((target, event)) = event {
+            match event {
+                WAIT_OBJECT_0 if seen != u64::MAX && seen >= target => self.armed.set(None),
+                WAIT_TIMEOUT => return false,
+                _ => { self.event_uncertain.set(true); return false; }
+            }
+        }
+        complete
+    }
+
+    fn wait(&self, target: u64, ms: u32) -> windows::core::Result<()> {
+        let error = || windows::core::Error::from_hresult(E_FAIL);
+        if self.event_uncertain.get() { return Err(error()); }
+        if self.armed.get().is_none() {
+            self.armed.set(Some(target));
+            if let Err(e) = unsafe { self.fence.SetEventOnCompletion(target, self.event) } {
+                self.event_uncertain.set(true);
+                return Err(e);
+            }
+        }
+        match unsafe { WaitForSingleObject(self.event, ms) } {
+            WAIT_OBJECT_0 => {
+                let seen = unsafe { self.fence.GetCompletedValue() };
+                if seen == u64::MAX || seen < self.armed.get().unwrap() {
+                    self.event_uncertain.set(true);
+                    return Err(error());
+                }
+                self.armed.set(None);
+                Ok(())
+            }
+            WAIT_TIMEOUT => Ok(()),
+            _ => {
+                self.event_uncertain.set(true);
+                Err(error())
+            }
+        }
+    }
+}
+
+use crate::texture::ahead::{FlightQuarantine, QuarantineSlot};
+static QUARANTINE: std::sync::Mutex<FlightQuarantine<Owners>> =
+    std::sync::Mutex::new(FlightQuarantine::new());
+
+pub(super) fn collect() {
+    let complete = {
+        let Ok(mut pending) = QUARANTINE.try_lock() else { return; };
+        pending.landed_exact::<4>(|owner| (u64::from(owner.landed()), 1))
+    };
+    drop(complete);
+}
+
+#[test]
+fn cpu_b188_awake_failed_signal_requires_independent_drain_and_exact_prefix() {
+    let mut p = Progress::default();
+    assert_eq!(p.next(), Some(1));
+    p.accepted = 1;
+    assert_eq!(p.next(), Some(2));
+    assert_eq!(p.next(), None);
+    assert!(!p.observe(1, 0, true));
+    assert!(!p.observe(2, 0, true)); // failed signal is not proof
+    p.drain_accepted = true;
+    assert!(p.observe(2, 1, true));
+    assert!(!p.observe(2, 0, true)); // regression is terminal
+    assert!(!p.observe(2, 1, true));
+    let mut p = Progress { issued: 2, accepted: 1, drain_accepted: true, ..Default::default() };
+    assert!(!p.observe(0, 1, true)); // prior accepted fence has not landed
+    assert!(p.observe(1, 1, true));
+}
+
+#[test]
+fn cpu_b188_awake_accepted_tail_retires_only_on_healthy_completion() {
+    for seen in [0, 2, u64::MAX] {
+        let mut p = Progress { issued: 1, accepted: 1, ..Default::default() };
+        assert!(!p.observe(seen, 0, true));
+    }
+    let mut p = Progress { issued: 1, accepted: 1, ..Default::default() };
+    assert!(!p.observe(1, 0, false));
+    assert!(!p.observe(1, 0, true));
+    let mut p = Progress { issued: 1, accepted: 1, ..Default::default() };
+    assert!(p.observe(1, 0, true));
+    assert!(!p.observe(0, 0, true));
 }
 
 fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> windows::core::Result<()> {
@@ -175,31 +329,63 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
             lists.push(Some(list.cast::<ID3D12CommandList>()?));
         }
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let drain: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let error = || windows::core::Error::from_hresult(E_FAIL);
+        if fence.as_raw() == drain.as_raw() { return Err(error()); }
+        let slot = QuarantineSlot::reserve_bounded(&QUARANTINE, 8).ok_or_else(error)?;
         let event = CreateEventW(None, false, false, None)?;
-        let mut value = 0u64;
+        let owners = Owners { device: device.clone(), queue, lists, fence, drain, event,
+            armed: std::cell::Cell::new(None), event_uncertain: std::cell::Cell::new(false),
+            progress: std::cell::RefCell::new(Progress::default()), _keep: (root, pso, sum, allocator) };
         let mut result = Ok(());
         while !stop.load(Ordering::Relaxed) && result.is_ok() {
             if !wanted() {
                 std::thread::sleep(Duration::from_millis(2));
                 continue;
             }
-            // Never more than two on the way.
-            if value >= 2 && fence.GetCompletedValue() + 2 <= value {
-                result = fence.SetEventOnCompletion(value - 1, event);
-                if result.is_ok() {
-                    WaitForSingleObject(event, 1000);
-                    result = device.GetDeviceRemovedReason();
-                }
+            // Observe the actual accepted prefix, including removal and
+            // regression checks, before reusing either command list.
+            owners.landed();
+            let (value, seen, invalid) = {
+                let p = owners.progress.borrow();
+                (p.accepted, p.observed, p.invalid)
+            };
+            if invalid || owners.event_uncertain.get() {
+                result = Err(error());
+                break;
+            }
+            if value.saturating_sub(seen) >= 2 {
+                result = owners.wait(value - 1, 1000);
                 continue;
             }
-            queue.ExecuteCommandLists(&lists[(value % 2) as usize..][..1]);
-            value += 1;
-            result = queue.Signal(&fence, value);
+            let Some(next) = owners.progress.borrow_mut().next() else {
+                result = Err(error());
+                break;
+            };
+            owners.queue.ExecuteCommandLists(&owners.lists[(value % 2) as usize..][..1]);
+            result = owners.queue.Signal(&owners.fence, next);
+            if result.is_ok() {
+                owners.progress.borrow_mut().accepted = next;
+            } else if device.GetDeviceRemovedReason().is_ok() {
+                // One independent marker, no replay and no waits on the
+                // possibly unsignalled original value.
+                owners.progress.borrow_mut().drain_accepted = owners.queue.Signal(&owners.drain, 1).is_ok();
+            }
         }
-        if result.is_ok() && fence.GetCompletedValue() < value && fence.SetEventOnCompletion(value, event).is_ok() {
-            WaitForSingleObject(event, INFINITE);
+        if result.is_ok() && !owners.landed() {
+            let (target, invalid) = {
+                let p = owners.progress.borrow();
+                (p.accepted, p.invalid)
+            };
+            if invalid || owners.event_uncertain.get() {
+                result = Err(error());
+            } else if target != 0 {
+                result = owners.wait(target, 1000);
+            }
         }
-        let _ = CloseHandle(event);
+        if !owners.landed() {
+            slot.park(owners);
+        }
         result
     }
 }

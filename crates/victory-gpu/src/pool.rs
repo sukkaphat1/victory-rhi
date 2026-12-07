@@ -155,13 +155,10 @@ pub(crate) fn return_after() -> u64 {
     if !fence_reclaim() {
         return 0;
     }
-    return_after_watermark(
-        true,
-        crate::host::submissions().0,
-        crate::queue::queued(),
-    )
+    crate::host::retirement_after()
 }
 
+#[cfg(test)]
 fn return_after_watermark(fenced: bool, started: u64, queued: u64) -> u64 {
     if fenced { started.saturating_add(queued) } else { 0 }
 }

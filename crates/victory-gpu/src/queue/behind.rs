@@ -45,7 +45,7 @@
 //! line.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel, Relaxed}};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -520,8 +520,8 @@ impl Work for Job {
         }
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
-        QUEUED.fetch_add(runs, Relaxed);
-        QUEUED.fetch_sub(1, Relaxed);
+        QUEUED.fetch_add(runs, AcqRel);
+        QUEUED.fetch_sub(1, AcqRel);
         STATS[RUNS].fetch_add(runs, Relaxed);
         jobs
     }
@@ -682,7 +682,7 @@ impl Work for Job {
                     },
                 });
                 queue.record_landing(receipt);
-                QUEUED.fetch_sub(1, Relaxed);
+                QUEUED.fetch_sub(1, AcqRel);
             }
             Job::Joined(queue, lists, order, parts, signals) => {
                 #[cfg(feature = "diagnostics")]
@@ -699,7 +699,7 @@ impl Work for Job {
                 });
                 queue.record_landing(receipt);
                 // (A part that had no list is one all the same.)
-                QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
+                QUEUED.fetch_sub(1 + parts.len() as u64, AcqRel);
                 for (fence, value) in signals {
                     if !crate::host::late_signal(fence.this() as usize, value) {
                         crate::fence::set(fence.this(), value);
@@ -723,7 +723,7 @@ impl Work for Job {
                     });
                     super::show_planes(&texture.texture, state, over, shown);
                 }
-                QUEUED.fetch_sub(1, Relaxed);
+                QUEUED.fetch_sub(1, AcqRel);
             }
         }
         // (The mark was this submission's alone.)
@@ -849,7 +849,9 @@ fn started() -> bool {
 /// Submissions in the line that the host has not begun
 /// (`crate::host::retire` waits for them too).
 pub(super) fn queued() -> u64 {
-    QUEUED.load(Relaxed)
+    // Retirement reads this before STARTED. Seeing a completed dequeue
+    // must also observe the host starts that preceded that decrement.
+    QUEUED.load(Acquire)
 }
 
 /// Something a queue may stand at moved.
@@ -883,7 +885,7 @@ pub(super) fn submit(this: This, lists: &[This]) {
         if recordings.is_empty() {
             return;
         }
-        let before = QUEUED.fetch_add(1, Relaxed);
+        let before = QUEUED.fetch_add(1, AcqRel);
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
         LANE.push(queue.key(), [Job::Lists(queue, recordings, tickets)]);
@@ -892,7 +894,7 @@ pub(super) fn submit(this: This, lists: &[This]) {
     }
     let jobs = jobs_of(&queue, lists);
     let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
-    let before = QUEUED.fetch_add(runs, Relaxed);
+    let before = QUEUED.fetch_add(runs, AcqRel);
     STATS[RUNS].fetch_add(runs, Relaxed);
     STATS[DEPTH].fetch_add(before, Relaxed);
     STATS[DEEPEST].fetch_max(before + runs, Relaxed);
@@ -970,7 +972,7 @@ pub(super) fn present(
     overlay: Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
     shown: super::Shown,
 ) {
-    QUEUED.fetch_add(1, Relaxed);
+    QUEUED.fetch_add(1, AcqRel);
     STATS[PRESENTS].fetch_add(1, Relaxed);
     let queue=WaitingPin::new(this);
     LANE.push(queue.key(), [Job::Present(queue,texture, overlay, shown)]);

@@ -639,6 +639,7 @@ fn sweep() {
     // Fence-proven retirement is correctness, not an optional cache sweep.
     crate::texture::ahead::collect_quarantine();
     crate::descriptor::host::collect_private_read_quarantine();
+    awake::collect();
     // Native aliases retain backing until the final COM reference and
     // successful unmap, even with optional cache sweeps disabled.
     crate::port::collect_retired_views();
@@ -682,12 +683,18 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
+mod retirement;
+
+/// Conservative boundary for ordinary deferred owners, including queued work.
+pub(crate) fn retirement_after() -> u64 {
+    retirement::boundary(crate::queue::queued, || STARTED.load(Ordering::Acquire))
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
     // (Those the title made and the host has not begun get the next numbers.)
-    let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire).saturating_add(queued);
+    let started = retirement_after();
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
@@ -702,8 +709,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
 
 /// [`retire`] for a resource.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
-    let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire).saturating_add(queued);
+    let started = retirement_after();
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
