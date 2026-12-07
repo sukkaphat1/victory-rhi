@@ -4767,6 +4767,7 @@ mod deferred_store;
 use deferred_store::DeferredStore;
 pub(crate) use deferred_store::ordered as ordered_value_stores;
 mod late_landing;
+mod strict_shader;
 use late_landing::{cpu_landing_blocked, hand_back, serial_cpu_landing, read_backs};
 mod native_order;
 pub(crate) mod indirects;
@@ -6717,7 +6718,7 @@ impl Host {
         let exact_store = runs.iter().any(|run| run.deferred().writes.iter().any(DeferredStore::exact));
         let strict_boundary = runs.iter().any(|run| late_landing::strict_boundary(run));
         let strict = crate::queue::strict_wait_evidence();
-        let sync_landing = strict && !late && runs.iter().any(|run| run.deferred().has_cpu_landing());
+        let sync_landing = strict_boundary && !late;
         let immutable_readbacks = strict && late && runs.len() == 1 && parts.is_empty()
             && synchronous_owner.is_some_and(|owner| std::ptr::eq(owner.host(), runs[0])
                 && late_landing::immutable_readback_owner(owner));
@@ -7058,7 +7059,9 @@ impl Host {
             fail(format_args!("strict late flight cannot use a mutable shader shadow"));
         }
         let card = self.card_before(&declared, &picked, flown);
-        if sync_landing { deferred_store::begin_sync(runs); }
+        let exact_shader = sync_landing.then(|| strict_shader::capture(runs, &declared, &picked,
+            batch.cpu_write_epoch.as_ref(), this_submission)).flatten();
+        if sync_landing { deferred_store::begin_sync(this_submission, runs, &declared, &picked); }
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
             two_queues::place(probe, this_submission, card.is_some(), own.is_some(), runs.len(), finished);
@@ -7437,7 +7440,11 @@ impl Host {
             self.card_back(card, &mut submitted, &mut std::collections::HashSet::new(), card_write_epoch);
         }
         let back = crate::picked::with(declared, &picked.written);
-        hand_back(&back, cpu_write_epoch, Some(this_submission));
+        if let Some(exact) = exact_shader {
+            strict_shader::land(exact, cpu_write_epoch);
+        } else {
+            hand_back(&back, cpu_write_epoch, Some(this_submission));
+        }
         if let Some(card) = card {
             self.card_done(card);
         }
@@ -7469,7 +7476,7 @@ impl Host {
             drop(preludes);
         }
         if sync_landing {
-            deferred_store::finish_sync();
+            deferred_store::finish_sync(this_submission);
         }
         if exact_store || strict_boundary {
             FINISHED.store(this_submission, Ordering::Release);

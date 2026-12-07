@@ -133,25 +133,73 @@ impl DeferredStore {
     }
 }
 
-/// For a synchronous exact occurrence, publish its CPU ranges while its
-/// GPU work is in progress too. The submission mutex excludes another
-/// issue; old flights have already settled. Clear only after callbacks.
-pub(super) fn begin_sync(runs: &[&super::HostList]) {
+/// For a synchronous exact occurrence, publish all known shader producer
+/// and CPU callback destinations before native issue. The submission
+/// mutex excludes another issue; old flights have already settled.
+pub(super) fn begin_sync(number: u64, runs: &[&super::HostList], declared: &[super::Declared],
+    picked: &crate::picked::Ranges) {
     let mut ranges = Vec::new();
     for run in runs { ranges.extend(run.deferred().cpu_landing_ranges()); }
-    begin_sync_ranges(ranges);
+    ranges.extend(declared.iter().flat_map(|(_, ranges)| ranges.iter().copied()));
+    ranges.extend(picked.written.iter().map(|(_, at, len)| (*at, at.saturating_add(*len))));
+    begin_sync_ranges(number, ranges);
 }
 
-fn begin_sync_ranges(ranges: Vec<(usize, usize)>) {
+fn begin_sync_ranges(number: u64, ranges: Vec<(usize, usize)>) {
     let mut state = super::line();
-    if !state.line.is_empty() || state.settling || !state.cpu_landing.is_empty() {
-        super::fail(format_args!("ordered store started with outstanding CPU landing"));
+    if number == 0 || !state.line.is_empty() || state.settling || !state.cpu_landing.is_empty()
+        || state.issuing_readbacks.is_some() {
+        drop(state);
+        super::fail(format_args!("strict synchronous producer started with outstanding CPU landing"));
     }
     super::join_ranges(&mut state.cpu_landing, ranges);
+    state.issuing_readbacks = Some((number, state.cpu_landing.clone()));
 }
 
-pub(super) fn finish_sync() {
-    super::line().cpu_landing.clear();
+fn finish_sync_if_owned(state: &mut super::Line, number: u64) -> bool {
+    if state.settling || !state.line.is_empty()
+        || !state.issuing_readbacks.as_ref().is_some_and(|(owner, ranges)| {
+            *owner == number && *ranges == state.cpu_landing
+        }) { return false; }
+    state.cpu_landing.clear();
+    state.issuing_readbacks = None;
+    true
+}
+
+pub(super) fn finish_sync(number: u64) {
+    let finished = finish_sync_if_owned(&mut super::line(), number);
+    if !finished {
+        super::fail(format_args!("strict synchronous producer lost its exact landing reservation"));
+    }
+}
+
+#[test]
+fn cpu_b195_sync_shader_destination_retains_exact_pending_occurrence() {
+    let mut bytes = [0u8; 32];
+    let at = bytes.as_mut_ptr() as usize;
+    // Same actual pre-issue registration used by begin_sync. Include an
+    // adjacent explicit callback and a disjoint shader declaration.
+    begin_sync_ranges(23, vec![(at, at + 4), (at + 4, at + 8), (at + 16, at + 20)]);
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            let mut state = super::line();
+            state.cpu_landing.clear();
+            state.issuing_readbacks = None;
+        }
+    }
+    let _clear = Clear;
+    let mut output = [0x55; 4];
+    assert!(!super::read_wait_observed((at + 16) as *const u8, &mut output));
+    assert_eq!(output, [0x55; 4]);
+    assert!(!finish_sync_if_owned(&mut super::line(), 24));
+    assert!(!super::read_wait_observed((at + 4) as *const u8, &mut output));
+    bytes[16..20].fill(7);
+    assert!(!super::read_wait_observed((at + 16) as *const u8, &mut output));
+    finish_sync(23);
+    assert!(super::read_wait_observed((at + 16) as *const u8, &mut output));
+    assert_eq!(output, [7; 4]);
+    assert!(!finish_sync_if_owned(&mut super::line(), 23));
 }
 
 #[test]
@@ -176,10 +224,14 @@ fn cpu_b186_store_retains_exact_owner_and_lands_before_completion() {
     items.push(Late::Complete(receipt.clone()));
     // Actual synchronous pending-range publication excludes observations
     // until the CPU callback boundary, not merely until native fence.
-    begin_sync_ranges(deferred.cpu_landing_ranges().collect());
+    begin_sync_ranges(1, deferred.cpu_landing_ranges().collect());
     struct ClearPending;
     impl Drop for ClearPending {
-        fn drop(&mut self) { finish_sync(); }
+        fn drop(&mut self) {
+            let mut state = super::line();
+            state.cpu_landing.clear();
+            state.issuing_readbacks = None;
+        }
     }
     let _clear = ClearPending;
     let mut observed = [0u8; 4];
@@ -192,7 +244,7 @@ fn cpu_b186_store_retains_exact_owner_and_lands_before_completion() {
             Late::Write(store) => { assert!(!receipt.landed()); store.land(); }
             Late::Complete(done) => {
                 assert!(!super::read_wait_observed((at+8) as *const u8, &mut observed));
-                finish_sync();
+                finish_sync(1);
                 done.complete();
             }
             _ => unreachable!(),
