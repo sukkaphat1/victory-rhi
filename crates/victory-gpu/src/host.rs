@@ -9095,7 +9095,7 @@ impl HostList {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
                 for (upload, _) in uploads.iter().filter(|(upload, _)| !upload.has_reserved_transfer()) {
-                    upload.record(list);
+                    upload.record(self, list);
                 }
                 for write in writes {
                     write.record(list);

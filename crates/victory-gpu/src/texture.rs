@@ -2232,14 +2232,25 @@ pub(crate) struct PreludeUpload {
     // replay proof. Normal ahead uploads also retain an identity pin.
     required_fallback: bool,
     strict_source: Option<(ID3D12Resource, u64)>,
-    // One shared source slot per fresh reserved occurrence. Ordinary
-    // prelude readers retain it through the list pin. A COPY-only
-    // transfer can clear it after its independent exact fence lands.
+    // One shared source slot per fresh reserved occurrence. Only an
+    // accepted native recording pins it to the list. A COPY-only transfer
+    // retains its own clone and can clear it after its exact fence lands.
     reserved_source: Option<Arc<Mutex<Option<crate::host::FrozenCopySource>>>>,
     reserved_transfer: Option<Arc<ahead::ReservedTransfer>>,
     /// Keeps the guest resource and its backing alive through strict
     /// submission-time source refresh for an ordinary sparse fallback.
     _identity: Option<Arc<crate::resource::TextureIdentityPin>>,
+}
+
+/// The direct prelude is the first native recording to name this source.
+/// Retain its exact owner before recording, not during fallible preparation.
+fn record_reserved_direct_source<T>(source: &Arc<Mutex<Option<T>>>,
+    retain: impl FnOnce(Arc<Mutex<Option<T>>>), record: impl FnOnce(&T)) -> Option<()> {
+    // Do not nest the source lock with the recording's deferred lock.
+    retain(source.clone());
+    let source = source.lock().unwrap_or_else(|e| e.into_inner());
+    record(source.as_ref()?);
+    Some(())
 }
 
 /// The exact immutable source of one strict ordinary occurrence. A
@@ -2709,9 +2720,10 @@ impl PreludeUpload {
         }
         if let ReservedFreeze::Copy { coverage, source, permit, mapping } = decision {
             let source = Arc::new(Mutex::new(Some(source)));
-            // The original recorded intent is unchanged; this owner is
-            // retained only for its newly frozen submission occurrence.
-            list.keep_descriptor_pin(source.clone());
+            // This occurrence alone owns the unissued source. If the host
+            // rolls it back before prelude assembly, its source must be
+            // returned along with its unissued mapping and refresh permit.
+            // The DIRECT recording or accepted COPY transfer pins later.
             self.reserved_source = Some(source);
             self.reserved_coverage = Some(coverage);
             self.reserved_mapped = Some(Arc::new(std::sync::atomic::AtomicU32::new(0)));
@@ -2873,7 +2885,7 @@ impl PreludeUpload {
 
     /// Records the copy of the staging buffer into the host texture on
     /// `list` (the prelude), the host texture in the copy destination state.
-    pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
+    pub(crate) fn record(&self, owner: &HostList, list: &ID3D12GraphicsCommandList) {
         let texture = &self.copy.texture;
         // A later list can refresh the same cache object before the queue
         // runs this prelude. Retain a private copy of the detiled bytes for
@@ -2881,9 +2893,9 @@ impl PreludeUpload {
         if self.is_reserved() {
             assert!(!self.has_reserved_transfer(), "COPY-only source cannot enter the ordinary prelude");
             let source = self.reserved_source.as_ref().expect("reserved occurrence source");
-            let source = source.lock().unwrap_or_else(|e| e.into_inner());
-            let source = source.as_ref().expect("reserved source must be live when recorded");
-            self.staging.record_full(list, texture, &source.buffer, source.base);
+            record_reserved_direct_source(source, |pin| owner.keep_descriptor_pin(pin), |source|
+                self.staging.record_full(list, texture, &source.buffer, source.base))
+                .expect("reserved source must be live when recorded");
             return;
         }
         let (buffer, base) = if self.strict {
@@ -6131,6 +6143,36 @@ mod ahead_staging_reuse_tests {
         assert!(!plan.reserved_may_reuse(23));
         assert_eq!(plan.planned.get(&23), Some(&None));
         assert!(!plan.reserved_sources.contains_key(&23));
+    }
+
+    #[test]
+    fn cpu_b202_reserved_source_is_pinned_only_for_accepted_recording() {
+        use std::sync::{Arc, Mutex};
+        struct Owner(Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for Owner {
+            fn drop(&mut self) { self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+        }
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = || dropped.load(std::sync::atomic::Ordering::Relaxed);
+        let prepare = || Arc::new(Mutex::new(Some(Owner(dropped.clone()))));
+        let abandoned = prepare();
+        let ready = vec![abandoned];
+        // As in rollback_reserved_occurrence, the unrecorded occurrence
+        // owns the only source. Its removal immediately returns capacity.
+        drop(ready);
+        assert_eq!(count(), 1);
+
+        let accepted = prepare();
+        let mut retained = None;
+        super::record_reserved_direct_source(&accepted, |pin| retained = Some(pin), |_| {
+            assert_eq!(count(), 1);
+            assert_eq!(Arc::strong_count(&accepted), 2);
+        }).unwrap();
+        drop(accepted);
+        assert_eq!(count(), 1);
+        // The list pin survives the prepared occurrence's destruction.
+        drop(retained);
+        assert_eq!(count(), 2);
     }
 
     #[test]
