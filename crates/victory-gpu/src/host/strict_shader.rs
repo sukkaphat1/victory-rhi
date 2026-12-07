@@ -14,11 +14,10 @@ pub(super) enum ExactShader {
 pub(super) fn capture(host: &Host, submitted: &mut u64, runs: &[&HostList],
     declared: &[Declared], picked: &crate::picked::Ranges, card: Option<&CardPlan>,
     batch: &Batch, number: u64) -> Option<ExactShader> {
-    // Only one original explicit range and one isolated recording. No
+    // One original explicit shadow and one isolated recording. No
     // unknown writers, mixed CPU callbacks, or native/section aliases.
     let [run] = runs else { return None; };
     let [(shadow, ranges)] = declared else { return None; };
-    let [range] = ranges.as_slice() else { return None; };
     if !picked.written.is_empty() || !picked.looked.is_empty() || crate::picked::marked(run)
         || super::two_queues::on() || crate::resource::native_title_used()
         || crate::watch::soft().is_some() {
@@ -35,33 +34,36 @@ pub(super) fn capture(host: &Host, submitted: &mut u64, runs: &[&HostList],
             return None;
         }
     }
-    if range.0 >= range.1 || crate::descriptor::in_shader_heap(range.0, range.1 - range.0) {
+    if ranges.is_empty() || ranges.len() > 8 || ranges.iter().any(|r|
+        r.0 >= r.1 || crate::descriptor::in_shader_heap(r.0, r.1 - r.0)) {
         return None;
     }
     let now = crate::watch::changes();
     if shadow.carded() {
-        // Require the actual native CardPlan's sole exact declaration,
-        // not a range reconstructed from the later compare flags.
-        let [r] = card?.ranges.as_slice() else { return None; };
-        if r.picked || r.declared != *range || !std::sync::Arc::ptr_eq(shadow, &r.shadow) {
+        // Require a one-to-one match with the actual native CardPlan.
+        // Coalesced/extra/missing declarations are not exact sources.
+        let plan = &card?.ranges;
+        if plan.len() != ranges.len() || plan.iter().any(|r|
+            r.picked || !std::sync::Arc::ptr_eq(shadow, &r.shadow) || !ranges.contains(&r.declared))
+            || ranges.iter().any(|range| plan.iter().filter(|r| r.declared == *range).count() != 1) {
             return None;
         }
         #[cfg(feature = "diagnostics")]
         if super::timing() { return None; }
         let observation = batch.card_write_epoch.as_ref()?;
         let epoch = observation.issued(now, now)?;
-        let candidate = shadow.capture_exact_card_write(number, *range, epoch)?;
+        let candidate = shadow.capture_exact_card_set(number, ranges, epoch)?;
         // card_before has already enqueued the real upload prelude. A
         // separate same-queue buffer copy now sees the actual preimage.
         // Wait before admitting: a stale CPU baseline selects the
         // unchanged isolated fallback before the producer is issued.
-        let pre = fetch_card(host, submitted, candidate.source())?;
+        let pre = fetch_card(host, submitted, &candidate.sources())?;
         let now = crate::watch::changes();
         if observation.issued(now, now) != Some(epoch) { return None; }
         candidate.confirm_before(&pre).map(ExactShader::Card)
     } else {
         let epoch = batch.cpu_write_epoch.as_ref()?.issued(now, now)?;
-        shadow.capture_exact_cpu_write(number, *range, epoch).map(ExactShader::Cpu)
+        shadow.capture_exact_cpu_set(number, ranges, epoch).map(ExactShader::Cpu)
     }
 }
 
@@ -70,8 +72,12 @@ pub(super) fn capture(host: &Host, submitted: &mut u64, runs: &[&HostList],
 /// are frozen before this scratch may be used again. No hash comparison
 /// decides whether an exact producer's range is copied.
 fn fetch_card(host: &Host, submitted: &mut u64,
-    (source, offset, len): (&ID3D12Resource, u64, u64)) -> Option<Vec<u8>> {
-    if len == 0 || len > 4096 { return None; }
+    sources: &[(&ID3D12Resource, u64, u64)]) -> Option<Vec<u8>> {
+    if sources.is_empty() || sources.len() > 8 { return None; }
+    let len = sources.iter().try_fold(0u64, |total, &(_, _, len)| {
+        if len == 0 { return None; }
+        total.checked_add(len).filter(|&v| v <= 4096)
+    })?;
     let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
     let work = work.as_mut()?;
     if work.out != 1 { return None; }
@@ -82,12 +88,16 @@ fn fetch_card(host: &Host, submitted: &mut u64,
     let (fetched, data, _) = work.fetched.as_ref()?;
     // Check the actual native resources before recording the exact copy;
     // the declaration's logical span alone is not native extent proof.
-    let (from, to) = unsafe { (source.GetDesc(), fetched.GetDesc()) };
-    if *data == 0 || source.as_raw() == fetched.as_raw()
-        || from.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
-        || to.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
-        || offset.checked_add(len)? > from.Width || len > to.Width {
+    let to = unsafe { fetched.GetDesc() };
+    if *data == 0 || to.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || len > to.Width {
         return None;
+    }
+    for &(source, offset, bytes) in sources {
+        let from = unsafe { source.GetDesc() };
+        if source.as_raw() == fetched.as_raw() || from.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+            || offset.checked_add(bytes)? > from.Width {
+            return None;
+        }
     }
     let target = submitted.checked_add(1).filter(|v| *v != u64::MAX)?;
     let (allocator, list) = &work.fetch;
@@ -100,7 +110,11 @@ fn fetch_card(host: &Host, submitted: &mut u64,
         (|| -> windows::core::Result<()> {
             allocator.Reset()?;
             list.Reset(allocator, None)?;
-            list.CopyBufferRegion(fetched, 0, source, offset, len);
+            let mut at = 0;
+            for &(source, offset, bytes) in sources {
+                list.CopyBufferRegion(fetched, at, source, offset, bytes);
+                at += bytes;
+            }
             list.Close()?;
             host.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
             host.card_sent();
@@ -121,7 +135,7 @@ fn fetch_card(host: &Host, submitted: &mut u64,
     }
     let bytes = unsafe { std::slice::from_raw_parts(*data as *const u8, len as usize) }.to_vec();
     use crate::shadow::CARD_STATS;
-    CARD_STATS[3].fetch_add(1, Ordering::Relaxed);
+    CARD_STATS[3].fetch_add(sources.len() as u64, Ordering::Relaxed);
     CARD_STATS[4].fetch_add(len, Ordering::Relaxed);
     CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
     CARD_STATS[6].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -141,7 +155,7 @@ pub(super) fn land(host: &Host, submitted: &mut u64, snapshot: Option<ExactShade
     let written = match snapshot {
         Some(ExactShader::Cpu(snapshot)) => snapshot.land(cpu_epoch),
         Some(ExactShader::Card(snapshot)) => {
-            let bytes = fetch_card(host, submitted, snapshot.source()).unwrap_or_else(||
+            let bytes = fetch_card(host, submitted, &snapshot.sources()).unwrap_or_else(||
                 fail(format_args!("exact card shader postimage unavailable")));
             snapshot.land(card_epoch, bytes)
         }

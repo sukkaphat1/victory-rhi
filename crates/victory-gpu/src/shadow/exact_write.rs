@@ -1,18 +1,30 @@
-//! An occurrence-owned result for one bounded, ordinary CPU-mapped UAV
-//! shadow. This uses the existing declaration snapshot and the already
-//! mapped GPU buffer, never a second native allocation.
+//! Bounded occurrence-owned shader result using the existing CPU mirror
+//! and actual native producer copies. No second blanket mirror.
 use super::{Shadow, Arc, first_difference, last_difference, merge_cpu_title, merge_card_title};
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 const MAX_BYTES: usize = 4096;
+const MAX_RANGES: usize = 8;
 
-pub(crate) struct ExactCpuWrite {
-    shadow: Arc<Shadow>,
-    number: u64,
-    range: (usize, usize),
+type Range = (usize, usize);
+
+struct Part {
+    range: Range,
     offset: usize,
-    epoch: u64,
     before: Vec<u8>,
 }
+
+struct ExactSet {
+    shadow: Arc<Shadow>,
+    number: u64,
+    ranges: Vec<Range>,
+    epoch: u64,
+    parts: Vec<Part>,
+}
+
+pub(crate) struct ExactCpuWrite(ExactSet);
+pub(crate) struct ExactCardWrite(ExactSet);
+pub(crate) struct ConfirmedCardWrite(ExactSet);
 
 fn current(epoch: u64, at: usize, len: usize, reading: &crate::watch::Reading) -> bool {
     crate::watch::soft().is_none()
@@ -22,255 +34,295 @@ fn current(epoch: u64, at: usize, len: usize, reading: &crate::watch::Reading) -
             .is_some_and(|spans| spans.is_empty())
 }
 
+/// Only exact, disjoint original declarations. The total immutable payload
+/// is bounded independently of the shadow allocation and gaps between ranges.
+fn bounded_ranges(ranges: &[Range]) -> Option<Vec<Range>> {
+    if ranges.is_empty() || ranges.len() > MAX_RANGES { return None; }
+    let mut sorted = ranges.to_vec();
+    sorted.sort_unstable();
+    let mut bytes = 0usize;
+    let mut end = 0;
+    for &(lo, hi) in &sorted {
+        let len = hi.checked_sub(lo)?;
+        if len == 0 || lo < end { return None; }
+        bytes = bytes.checked_add(len)?;
+        if bytes > MAX_BYTES { return None; }
+        end = hi;
+    }
+    Some(sorted)
+}
+
 impl Shadow {
-    /// The declaration must still be the only pending range of this
-    /// exact shadow. Relay accounting, where present, must name this
-    /// occurrence alone, not just contain a matching virtual address.
-    fn exact_cpu_owner(&self, number: u64, range: (usize, usize)) -> bool {
+    /// One access pin for the complete bounded set. Recursively taking a
+    /// read pin for every range could deadlock behind a queued reclaimer.
+    /// Commit only pages of actual declarations, never their intervening gap.
+    fn pin_exact_ranges(&self, offsets: impl Iterator<Item = (usize, usize)>)
+        -> Option<std::sync::RwLockReadGuard<'_, ()>> {
+        let Some(super::Card { staging: super::CardCpu::Private(cpu), .. }) = &self.card else {
+            return None;
+        };
+        let pin = cpu.pin();
+        for (offset, len) in offsets {
+            if !super::required_cpu_access(|| cpu.ensure(offset, len), super::sweep_cold_private_cpu) {
+                crate::host::fail(format_args!("required exact shader mirror commitment failed at {offset:#x}+{len:#x}"));
+            }
+        }
+        pin
+    }
+
+    /// A sole occurrence must own the complete declaration set, not a
+    /// subset or a coincident virtual address belonging to another flight.
+    fn exact_set_owner(&self, number: u64, ranges: &[Range]) -> bool {
         if super::PREPARED.load(super::Ordering::Acquire) != number { return false; }
         let Ok(pending) = self.pending.try_lock() else { return false; };
-        if pending.as_slice() != [range] { return false; }
+        if pending.len() != ranges.len() || !ranges.iter().all(|r| pending.contains(r)) {
+            return false;
+        }
         !super::relay() || self.flights.try_lock().is_ok_and(|flights| {
-            flights.0.len() == 1 && flights.0.get(&range).is_some_and(|owners| owners.as_slice() == [number])
+            flights.0.len() == ranges.len() && ranges.iter().all(|range|
+                flights.0.get(range).is_some_and(|owners| owners.as_slice() == [number]))
         })
     }
 
-    /// Called after all deferred preparation/snapshot jobs and before
-    /// native issue. Admission failure leaves the original path untouched.
-    pub(crate) fn capture_exact_cpu_write(self: &Arc<Self>, number: u64,
-        range: (usize, usize), epoch: u64) -> Option<ExactCpuWrite> {
-        let (at, end) = range;
-        let len = end.checked_sub(at)?;
-        let offset = at.checked_sub(usize::try_from(self.start).ok()?)?;
-        let limit = offset.checked_add(len)?;
-        if number == 0 || len == 0 || len > MAX_BYTES || limit > self.len as usize
-            || self.in_place() || self.carded() || self.window || self.mapped || self.data.is_null()
-            || self.pieces(offset, limit).len() != 1
-            || !self.exact_cpu_owner(number, range) { return None; }
+    fn capture_set(self: &Arc<Self>, number: u64, ranges: &[Range], epoch: u64,
+        card: bool) -> Option<ExactSet> {
+        let ranges = bounded_ranges(ranges)?;
+        if number == 0 || self.in_place() || self.carded() != card
+            || self.window || self.mapped || self.data.is_null()
+            || !self.exact_set_owner(number, &ranges) { return None; }
+        let start = usize::try_from(self.start).ok()?;
+        let mut offsets = Vec::with_capacity(ranges.len());
+        for &(at, end) in &ranges {
+            let len = end - at;
+            let offset = at.checked_sub(start)?;
+            let limit = offset.checked_add(len)?;
+            if limit > self.len as usize || self.pieces(offset, limit).len() != 1 {
+                return None;
+            }
+            offsets.push((offset, len));
+        }
+        // Pin private card baseline pages before taking the mapping lease.
+        // No gap or unrelated bytes are accessed or copied.
+        let _pin = self.pin_exact_ranges(offsets.iter().copied());
         let reading = crate::watch::title_memory_reading_now()?;
-        if !current(epoch, at, len, &reading) { return None; }
+        if !ranges.iter().all(|&(at, end)| current(epoch, at, end - at, &reading)) {
+            return None;
+        }
         let _merging = self.merging.try_read().ok()?;
         let before = self.before.try_lock().ok()?;
-        let snapshot = before.as_ref()?;
-        if snapshot.capacity() < limit { return None; }
-        // writing() initialized exactly the sole pending declaration;
-        // take_snapshots() has already completed its optional wide jobs.
-        // Only this range is initialized, not the rest of the allocation.
-        let historical = unsafe { std::slice::from_raw_parts(snapshot.as_ptr().add(offset), len) };
-        let actual = unsafe { std::slice::from_raw_parts(self.data.add(offset), len) };
-        if historical != actual { return None; }
-        Some(ExactCpuWrite { shadow: self.clone(), number, range, offset, epoch, before: historical.to_vec() })
+        let mut parts = Vec::with_capacity(ranges.len());
+        for (&range, &(offset, len)) in ranges.iter().zip(&offsets) {
+            let actual = unsafe { std::slice::from_raw_parts(self.data.add(offset), len) };
+            if !card {
+                let snapshot = before.as_ref()?;
+                if snapshot.capacity() < offset + len { return None; }
+                // writing_for initialized the original disjoint ranges;
+                // take_snapshots completed the optional wide jobs.
+                let historical = unsafe { std::slice::from_raw_parts(snapshot.as_ptr().add(offset), len) };
+                if historical != actual { return None; }
+            }
+            parts.push(Part { range, offset, before: actual.to_vec() });
+        }
+        Some(ExactSet { shadow: self.clone(), number, ranges, epoch, parts })
+    }
+
+    pub(crate) fn capture_exact_cpu_set(self: &Arc<Self>, number: u64,
+        ranges: &[Range], epoch: u64) -> Option<ExactCpuWrite> {
+        self.capture_set(number, ranges, epoch, false).map(ExactCpuWrite)
+    }
+
+    pub(crate) fn capture_exact_card_set(self: &Arc<Self>, number: u64,
+        ranges: &[Range], epoch: u64) -> Option<ExactCardWrite> {
+        self.capture_set(number, ranges, epoch, true).map(ExactCardWrite)
+    }
+
+    #[cfg(test)]
+    fn capture_exact_cpu_write(self: &Arc<Self>, number: u64,
+        range: Range, epoch: u64) -> Option<ExactCpuWrite> {
+        self.capture_exact_cpu_set(number, &[range], epoch)
+    }
+
+    #[cfg(test)]
+    fn capture_exact_card_write(self: &Arc<Self>, number: u64,
+        range: Range, epoch: u64) -> Option<ExactCardWrite> {
+        self.capture_exact_card_set(number, &[range], epoch)
     }
 }
 
-impl ExactCpuWrite {
-    pub(crate) fn land(self, issued: Option<u64>) -> Option<usize> {
-        self.land_with(issued, crate::watch::kernel_writing)
+impl ExactSet {
+    fn owner(&self) -> bool { self.shadow.exact_set_owner(self.number, &self.ranges) }
+
+    fn mapped(&self, reading: &crate::watch::Reading) -> bool {
+        self.ranges.iter().all(|&(at, end)| current(self.epoch, at, end - at, reading))
     }
 
-    // The submission lock and original healthy fence exclude every later
-    // GPU writer. Freeze the bounded GPU result before publishing any CPU
-    // guards. Refuse stale source/mapping or partial writes, never replay
-    // the original optional merge after a failed exact attempt.
-    fn land_with<G>(self, issued: Option<u64>, prepare: impl FnOnce(usize, usize) -> G) -> Option<usize> {
-        if issued != Some(self.epoch) || !self.shadow.exact_cpu_owner(self.number, self.range) {
-            return None;
+    fn sources(&self) -> Vec<(&ID3D12Resource, u64, u64)> {
+        self.parts.iter().map(|p| (&self.shadow.buffer, p.offset as u64, p.before.len() as u64)).collect()
+    }
+
+    fn bytes(&self) -> usize { self.parts.iter().map(|p| p.before.len()).sum() }
+
+    fn split_native(&self, native: &[u8]) -> Option<Vec<Vec<u8>>> {
+        if native.len() != self.bytes() { return None; }
+        let mut at = 0;
+        Some(self.parts.iter().map(|p| {
+            let end = at + p.before.len();
+            let bytes = native[at..end].to_vec();
+            at = end;
+            bytes
+        }).collect())
+    }
+
+    /// Freeze every postimage before publishing any CPU guard. For carded
+    /// ranges the native copy is already frozen; verify the baseline here.
+    fn freeze(&self, card: bool) -> Option<Vec<Vec<u8>>> {
+        if !self.owner() { return None; }
+        let _pin = self.shadow.pin_exact_ranges(self.parts.iter().map(|p|
+            (p.offset, p.before.len())));
+        let reading = crate::watch::title_memory_reading_now()?;
+        if !self.mapped(&reading) { return None; }
+        let _merging = self.shadow.merging.try_read().ok()?;
+        let before = self.shadow.before.try_lock().ok()?;
+        let mut result = Vec::with_capacity(self.parts.len());
+        for p in &self.parts {
+            let len = p.before.len();
+            let actual = unsafe { std::slice::from_raw_parts(self.shadow.data.add(p.offset), len) };
+            if card {
+                if actual != p.before { return None; }
+            } else {
+                let snapshot = before.as_ref()?;
+                if snapshot.capacity() < p.offset + len { return None; }
+                let historical = unsafe { std::slice::from_raw_parts(snapshot.as_ptr().add(p.offset), len) };
+                if historical != p.before { return None; }
+            }
+            result.push(actual.to_vec());
         }
-        let (at, end) = self.range;
-        let len = end - at;
-        {
-            let reading = crate::watch::title_memory_reading_now()?;
-            if !current(self.epoch, at, len, &reading) { return None; }
-        }
-        let gpu = {
-            let _merging = self.shadow.merging.try_read().ok()?;
-            let before = self.shadow.before.try_lock().ok()?;
-            let snapshot = before.as_ref()?;
-            if snapshot.capacity() < self.offset + len { return None; }
-            let historical = unsafe { std::slice::from_raw_parts(snapshot.as_ptr().add(self.offset), len) };
-            if historical != self.before { return None; }
-            unsafe { std::slice::from_raw_parts(self.shadow.data.add(self.offset), len) }.to_vec()
-        };
-        let Some(first) = first_difference(&gpu, &self.before) else {
-            // No bytes changed, but the exact owner still retires only
-            // after the confirmed native completion and destination check.
-            self.shadow.copy_back_done(self.number, &[self.range]);
-            return Some(0);
-        };
-        let last = last_difference(&gpu, &self.before)? + 1;
-        let guard = prepare(at + first, last - first);
+        Some(result)
+    }
+
+    /// Keep the entire owner set pending through publication. Every range
+    /// is preflighted after ALL guards, before the first kernel write.
+    /// A kernel failure after partial publication is terminal; no group
+    /// retirement or mirror advancement occurs on that failed attempt.
+    fn publish<G>(self, issued: Option<u64>, native: Option<&[u8]>,
+        mut prepare: impl FnMut(usize, usize) -> G) -> Option<usize> {
+        if issued != Some(self.epoch) { return None; }
+        let card = native.is_some();
+        let frozen = self.freeze(card)?;
+        let gpu = if let Some(native) = native { self.split_native(native)? } else { frozen };
+        let changed: Vec<_> = self.parts.iter().zip(&gpu).map(|(p, gpu)|
+            first_difference(gpu, &p.before).map(|first|
+                (first, last_difference(gpu, &p.before).unwrap_or(first) + 1))).collect();
+        let guards: Vec<_> = self.parts.iter().zip(&changed).filter_map(|(p, change)|
+            change.map(|(first, last)| prepare(p.range.0 + first, last - first))).collect();
+        // No shadow lock, mapping lease or mirror pin across guard creation.
+        let pin = self.shadow.pin_exact_ranges(self.parts.iter().map(|p|
+            (p.offset, p.before.len())));
         let written = {
             let reading = crate::watch::title_memory_reading_now()?;
-            if !current(self.epoch, at, len, &reading)
-                || !self.shadow.exact_cpu_owner(self.number, self.range) { return None; }
+            if !self.mapped(&reading) || !self.owner() { return None; }
             let _merging = self.shadow.merging.try_write().ok()?;
             let before = self.shadow.before.try_lock().ok()?;
-            let snapshot = before.as_ref()?;
-            if snapshot.capacity() < self.offset + len { return None; }
-            let historical = unsafe { std::slice::from_raw_parts(snapshot.as_ptr().add(self.offset), len) };
-            let host = unsafe { std::slice::from_raw_parts_mut(self.shadow.data.add(self.offset), len) };
-            if historical != self.before || &*host != gpu.as_slice() { return None; }
-            let mut title = vec![0; last - first];
-            if !crate::host::read_private_landing(&reading, at + first, &mut title) { return None; }
-            let was = title.clone();
-            merge_cpu_title(&gpu[first..last], &self.before[first..last], &mut title);
-            let mut written = 0;
-            let mut i = 0;
-            while i < title.len() {
-                if title[i] == was[i] { i += 1; continue; }
-                let lo = i;
-                while i < title.len() && title[i] != was[i] { i += 1; }
-                if !crate::host::write_private_landing(&reading, at + first + lo, &title[lo..i]) {
-                    return None;
+            let mut publications = Vec::with_capacity(self.parts.len());
+            for ((p, gpu), change) in self.parts.iter().zip(&gpu).zip(&changed) {
+                let len = p.before.len();
+                let live = unsafe { std::slice::from_raw_parts(self.shadow.data.add(p.offset), len) };
+                if card {
+                    if live != p.before { return None; }
+                } else {
+                    let snapshot = before.as_ref()?;
+                    if snapshot.capacity() < p.offset + len { return None; }
+                    let historical = unsafe { std::slice::from_raw_parts(snapshot.as_ptr().add(p.offset), len) };
+                    if historical != p.before || live != gpu { return None; }
                 }
-                written += i - lo;
+                let publication = if let Some((first, last)) = *change {
+                    let mut title = vec![0; last - first];
+                    if !crate::host::read_private_landing(&reading, p.range.0 + first, &mut title) {
+                        return None;
+                    }
+                    let was = title.clone();
+                    if card {
+                        merge_card_title(&gpu[first..last], &p.before[first..last], &mut title);
+                    } else {
+                        merge_cpu_title(&gpu[first..last], &p.before[first..last], &mut title);
+                    }
+                    Some((first, title, was))
+                } else { None };
+                publications.push(publication);
             }
-            // Preserve the existing CPU-wins conflict and trimmed mirror
-            // policy. Don't advance the mirror on a failed publication.
-            host[first..last].copy_from_slice(&title);
-            written
-        };
-        drop(guard);
-        self.shadow.changed(self.offset + first, self.offset + last);
-        self.shadow.copy_back_done(self.number, &[self.range]);
-        Some(written)
-    }
-}
-
-/// A card-side occurrence starts with an exact CPU baseline, but it is
-/// not yet admitted: only a real pre-shader native copy can establish
-/// that this baseline equals the source bytes on the card.
-pub(crate) struct ExactCardWrite {
-    shadow: Arc<Shadow>,
-    number: u64,
-    range: (usize, usize),
-    offset: usize,
-    epoch: u64,
-    before: Vec<u8>,
-}
-
-pub(crate) struct ConfirmedCardWrite(ExactCardWrite);
-
-impl Shadow {
-    pub(crate) fn capture_exact_card_write(self: &Arc<Self>, number: u64,
-        range: (usize, usize), epoch: u64) -> Option<ExactCardWrite> {
-        let (at, end) = range;
-        let len = end.checked_sub(at)?;
-        let offset = at.checked_sub(usize::try_from(self.start).ok()?)?;
-        let limit = offset.checked_add(len)?;
-        if number == 0 || len == 0 || len > MAX_BYTES || limit > self.len as usize
-            || self.in_place() || !self.carded() || self.window || self.mapped || self.data.is_null()
-            || self.pieces(offset, limit).len() != 1
-            || !self.exact_cpu_owner(number, range) { return None; }
-        // Pin any private CPU mirror before acquiring the title mapping
-        // lease. Only the declaration's historical bytes are accessed.
-        let access = self.data_range(offset, len);
-        let reading = crate::watch::title_memory_reading_now()?;
-        if !current(epoch, at, len, &reading) { return None; }
-        let _merging = self.merging.try_read().ok()?;
-        let _before = self.before.try_lock().ok()?;
-        let before = unsafe { std::slice::from_raw_parts(access.ptr(), len) }.to_vec();
-        Some(ExactCardWrite { shadow: self.clone(), number, range, offset, epoch, before })
-    }
-}
-
-impl ExactCardWrite {
-    pub(crate) fn source(&self) -> (&windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64, u64) {
-        (&self.shadow.buffer, self.offset as u64, self.before.len() as u64)
-    }
-
-    /// The pre-copy has actually completed on the native queue. An
-    /// unequal preimage means the historical CPU mirror did not prove
-    /// this producer (e.g. an earlier untracked store). Refuse before
-    /// sending the original shader commands.
-    pub(crate) fn confirm_before(self, native: &[u8]) -> Option<ConfirmedCardWrite> {
-        if native != self.before || !self.shadow.exact_cpu_owner(self.number, self.range) {
-            return None;
-        }
-        let at = self.range.0;
-        let access = self.shadow.data_range(self.offset, self.before.len());
-        let reading = crate::watch::title_memory_reading_now()?;
-        if !current(self.epoch, at, self.before.len(), &reading) { return None; }
-        let merging = self.shadow.merging.try_read().ok()?;
-        let before = self.shadow.before.try_lock().ok()?;
-        let mirror = unsafe { std::slice::from_raw_parts(access.ptr(), self.before.len()) };
-        if mirror != self.before { return None; }
-        drop(before);
-        drop(merging);
-        drop(reading);
-        drop(access);
-        Some(ConfirmedCardWrite(self))
-    }
-}
-
-impl ConfirmedCardWrite {
-    pub(crate) fn source(&self) -> (&windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64, u64) {
-        self.0.source()
-    }
-
-    pub(crate) fn land(self, issued: Option<u64>, native: Vec<u8>) -> Option<usize> {
-        self.land_with(issued, native, crate::watch::kernel_writing)
-    }
-
-    /// The post-copy is a distinct immutable result taken after the
-    /// original native occurrence, not a hash flag or a later relay
-    /// fetch. Preserve the carded policy: GPU-changed bytes win, the
-    /// CPU's other bytes survive. Fail without retiring on any lost
-    /// source/destination proof or incomplete publication.
-    fn land_with<G>(self, issued: Option<u64>, native: Vec<u8>,
-        prepare: impl FnOnce(usize, usize) -> G) -> Option<usize> {
-        let ExactCardWrite { shadow, number, range, offset, epoch, before } = self.0;
-        let len = before.len();
-        if issued != Some(epoch) || native.len() != len || !shadow.exact_cpu_owner(number, range) {
-            return None;
-        }
-        let at = range.0;
-        let changed = first_difference(&native, &before).map(|first|
-            (first, last_difference(&native, &before).unwrap_or(first) + 1));
-        // No mirror pin, shadow lock or mapping lease across arbitrary
-        // guard publication.
-        {
-            let reading = crate::watch::title_memory_reading_now()?;
-            if !current(epoch, at, len, &reading) { return None; }
-        }
-        let guard = changed.map(|(first, last)| prepare(at + first, last - first));
-        let access = shadow.data_range(offset, len);
-        let written = {
-            let reading = crate::watch::title_memory_reading_now()?;
-            if !current(epoch, at, len, &reading) || !shadow.exact_cpu_owner(number, range) { return None; }
-            let _merging = shadow.merging.try_write().ok()?;
-            let _before = shadow.before.try_lock().ok()?;
-            let mirror = unsafe { std::slice::from_raw_parts_mut(access.ptr(), len) };
-            if mirror != before { return None; }
-            if let Some((first, last)) = changed {
-                let mut title = vec![0; last - first];
-                if !crate::host::read_private_landing(&reading, at + first, &mut title) { return None; }
-                let was = title.clone();
-                merge_card_title(&native[first..last], &before[first..last], &mut title);
-                let mut written = 0;
+            let mut written = 0;
+            // No mirror changes or range retirement until every checked
+            // publication has succeeded. Unchanged ranges still proved.
+            for (p, publication) in self.parts.iter().zip(&publications) {
+                let Some((first, title, was)) = publication else { continue; };
                 let mut i = 0;
                 while i < title.len() {
                     if title[i] == was[i] { i += 1; continue; }
                     let lo = i;
                     while i < title.len() && title[i] != was[i] { i += 1; }
-                    if !crate::host::write_private_landing(&reading, at + first + lo, &title[lo..i]) {
+                    if !crate::host::write_private_landing(&reading, p.range.0 + first + lo, &title[lo..i]) {
                         return None;
                     }
                     written += i - lo;
                 }
-                mirror[first..last].copy_from_slice(&title);
-                written
-            } else { 0 }
+            }
+            for (p, publication) in self.parts.iter().zip(&publications) {
+                if let Some((first, title, _)) = publication {
+                    unsafe { std::slice::from_raw_parts_mut(self.shadow.data.add(p.offset + *first), title.len()) }
+                        .copy_from_slice(title);
+                }
+            }
+            written
         };
-        drop(guard);
-        drop(access);
-        if let Some((first, last)) = changed {
-            // Re-upload the merged interval (including surviving CPU
-            // conflicts) and rehash, just as the ordinary card merge.
-            shadow.card_changed(offset + first, offset + last);
+        drop(pin);
+        drop(guards);
+        if !self.owner() { return None; }
+        for (p, change) in self.parts.iter().zip(&changed) {
+            if let Some((first, last)) = *change {
+                if card { self.shadow.card_changed(p.offset + first, p.offset + last); }
+                else { self.shadow.changed(p.offset + first, p.offset + last); }
+            }
         }
-        shadow.copy_back_done(number, &[range]);
+        self.shadow.copy_back_done(self.number, &self.ranges);
         Some(written)
+    }
+}
+
+impl ExactCpuWrite {
+    pub(crate) fn land(self, issued: Option<u64>) -> Option<usize> {
+        self.0.publish(issued, None, crate::watch::kernel_writing)
+    }
+
+    #[cfg(test)]
+    fn land_with<G>(self, issued: Option<u64>, prepare: impl FnMut(usize, usize) -> G) -> Option<usize> {
+        self.0.publish(issued, None, prepare)
+    }
+}
+
+impl ExactCardWrite {
+    pub(crate) fn sources(&self) -> Vec<(&ID3D12Resource, u64, u64)> { self.0.sources() }
+
+    pub(crate) fn confirm_before(self, native: &[u8]) -> Option<ConfirmedCardWrite> {
+        let parts = self.0.split_native(native)?;
+        if !self.0.parts.iter().zip(&parts).all(|(p, native)| p.before == *native) {
+            return None;
+        }
+        self.0.freeze(true)?;
+        Some(ConfirmedCardWrite(self.0))
+    }
+}
+
+impl ConfirmedCardWrite {
+    pub(crate) fn sources(&self) -> Vec<(&ID3D12Resource, u64, u64)> { self.0.sources() }
+
+    pub(crate) fn land(self, issued: Option<u64>, native: Vec<u8>) -> Option<usize> {
+        self.0.publish(issued, Some(&native), crate::watch::kernel_writing)
+    }
+
+    #[cfg(test)]
+    fn land_with<G>(self, issued: Option<u64>, native: Vec<u8>,
+        prepare: impl FnMut(usize, usize) -> G) -> Option<usize> {
+        self.0.publish(issued, Some(&native), prepare)
     }
 }
 
@@ -403,4 +455,147 @@ fn cpu_b195_exact_cpu_shader_write_refuses_remap_during_guard_publication() {
     let free = crate::watch::title_memory_preparing_free(at, 0, MEM_RELEASE);
     assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
     drop(free);
+}
+
+#[test]
+fn cpu_b198_exact_set_bounds_and_complete_declarations() {
+    assert_eq!(bounded_ranges(&[(30, 38), (8, 16)]), Some(vec![(8, 16), (30, 38)]));
+    assert_eq!(bounded_ranges(&[(1, 9), (9, 17)]), Some(vec![(1, 9), (9, 17)]));
+    assert!(bounded_ranges(&[(8, 16), (8, 16)]).is_none());
+    assert!(bounded_ranges(&[(8, 16), (15, 18)]).is_none());
+    assert!(bounded_ranges(&[(8, 8)]).is_none());
+    assert!(bounded_ranges(&[(8, 7)]).is_none());
+    assert!(bounded_ranges(&[(1, 4097), (5000, 5001)]).is_none());
+    let many: Vec<_> = (0..9).map(|i| (i * 8, i * 8 + 1)).collect();
+    assert!(bounded_ranges(&many).is_none());
+    assert!(bounded_ranges(&[(1, 2049), (usize::MAX - 2048, usize::MAX)]).is_some());
+}
+
+#[test]
+fn cpu_b198_cpu_shader_set_lands_all_original_ranges_and_preserves_gaps() {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+    let raw = unsafe { VirtualAlloc(std::ptr::null(), 3 * MAX_BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+    assert!(!raw.is_null());
+    let at = raw as usize;
+    let mut host = vec![0u8; 3 * MAX_BYTES];
+    let shadow = Shadow::unbacked(at as u64, host.as_mut_ptr(), host.len() as u64, false);
+    let ranges = [(at + 2 * MAX_BYTES + 16, at + 2 * MAX_BYTES + 24), (at + 16, at + 24)];
+    super::preparing(71);
+    for (lo, hi) in ranges { shadow.writing(lo, hi - lo); }
+    super::take_snapshots();
+    let epoch = crate::watch::changes();
+    assert!(shadow.capture_exact_cpu_set(71, &ranges[..1], epoch).is_none());
+    assert!(shadow.capture_exact_cpu_set(70, &ranges, epoch).is_none());
+    assert!(shadow.capture_exact_cpu_set(71, &[ranges[0], (at + 17, at + 24)], epoch).is_none());
+    let exact = shadow.capture_exact_cpu_set(71, &ranges, epoch).unwrap();
+    host[16..19].copy_from_slice(&[7, 8, 9]);
+    host[2 * MAX_BYTES + 16..2 * MAX_BYTES + 18].copy_from_slice(&[1, 2]);
+    unsafe {
+        raw.cast::<u8>().add(17).write(77);
+        raw.cast::<u8>().add(MAX_BYTES).write(123);
+        raw.cast::<u8>().add(2 * MAX_BYTES + 17).write(55);
+    }
+    let mut guarded = 0;
+    assert_eq!(exact.land_with(Some(epoch), |_, _| {
+        guarded += 1;
+        assert!(shadow.exact_set_owner(71, &ranges));
+    }), Some(3));
+    assert_eq!(guarded, 2);
+    assert!(!shadow.writes_pending());
+    assert_eq!(&host[16..19], &[7, 77, 9]);
+    assert_eq!(&host[2 * MAX_BYTES + 16..2 * MAX_BYTES + 18], &[1, 55]);
+    assert_eq!(host[MAX_BYTES], 0);
+    assert_eq!(unsafe { raw.cast::<u8>().add(MAX_BYTES).read() }, 123);
+    assert_eq!(unsafe { std::slice::from_raw_parts(raw.cast::<u8>().add(16), 3) }, &[7,77,9]);
+    let free = crate::watch::title_memory_preparing_free(at, 0, MEM_RELEASE);
+    assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
+    drop(free);
+}
+
+#[test]
+fn cpu_b198_card_shader_set_packed_preimage_and_postimage_preserve_exact_ranges() {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+    let raw = unsafe { VirtualAlloc(std::ptr::null(), MAX_BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+    assert!(!raw.is_null());
+    let at = raw as usize;
+    let mut mirror = vec![0u8; MAX_BYTES];
+    mirror[80..84].fill(2);
+    let shadow = Shadow::unbacked(at as u64, mirror.as_mut_ptr(), MAX_BYTES as u64, true);
+    let ranges = [(at + 80, at + 84), (at + 16, at + 20), (at + 40, at + 44)];
+    super::preparing(72);
+    for (lo, hi) in ranges { shadow.writing(lo, hi - lo); }
+    let epoch = crate::watch::changes();
+    assert!(shadow.capture_exact_card_set(72, &ranges[..2], epoch).is_none());
+    let candidate = shadow.capture_exact_card_set(72, &ranges, epoch).unwrap();
+    assert!(candidate.confirm_before(&[0; 12]).is_none());
+    assert!(shadow.exact_set_owner(72, &ranges));
+    let exact = shadow.capture_exact_card_set(72, &ranges, epoch).unwrap()
+        .confirm_before(&[0,0,0,0, 0,0,0,0, 2,2,2,2]).unwrap();
+    unsafe {
+        raw.cast::<u8>().add(17).write(77);
+        raw.cast::<u8>().add(18).write(55);
+        raw.cast::<u8>().add(32).write(123);
+        raw.cast::<u8>().add(80).write_bytes(2, 4);
+        raw.cast::<u8>().add(81).write(88);
+    }
+    assert_eq!(exact.land(Some(epoch), vec![7,8,0,9, 0,0,0,0, 2,3,2,2]), Some(4));
+    assert!(!shadow.writes_pending());
+    assert_eq!(&mirror[16..20], &[7,8,55,9]);
+    assert_eq!(&mirror[80..84], &[2,3,2,2]);
+    assert_eq!(shadow.card_dirty_now(), vec![(16,20),(81,82)]);
+    assert_eq!(mirror[32], 0);
+    assert_eq!(unsafe { raw.cast::<u8>().add(32).read() }, 123);
+    let free = crate::watch::title_memory_preparing_free(at, 0, MEM_RELEASE);
+    assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
+    drop(free);
+}
+
+#[test]
+fn cpu_b198_shader_set_later_remap_refuses_before_any_publication_or_retirement() {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, MEM_DECOMMIT, MEM_RELEASE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+    for card in [false, true] {
+        let raw = unsafe { VirtualAlloc(std::ptr::null(), 2 * MAX_BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!raw.is_null());
+        let at = raw as usize;
+        let mut mirror = vec![0u8; 2 * MAX_BYTES];
+        let shadow = Shadow::unbacked(at as u64, mirror.as_mut_ptr(), mirror.len() as u64, card);
+        let ranges = [(at + 16, at + 24), (at + MAX_BYTES + 16, at + MAX_BYTES + 24)];
+        let number = if card { 74 } else { 73 };
+        super::preparing(number);
+        for (lo, hi) in ranges { shadow.writing(lo, hi - lo); }
+        super::take_snapshots();
+        let epoch = crate::watch::changes();
+        let exact = shadow.capture_set(number, &ranges, epoch, card).unwrap();
+        let mut prepare = |lo, _| {
+            assert!(shadow.exact_set_owner(number, &ranges));
+            if lo >= at + MAX_BYTES {
+                let page = at + MAX_BYTES;
+                let mut free = crate::watch::title_memory_preparing_free(page, MAX_BYTES, MEM_DECOMMIT);
+                assert_ne!(unsafe { VirtualFree(page as *mut _, MAX_BYTES, MEM_DECOMMIT) }, 0);
+                free.certify_private_free();
+                drop(free);
+                assert_eq!(unsafe { VirtualAlloc(page as *const _, MAX_BYTES, MEM_COMMIT, PAGE_READWRITE) } as usize, page);
+                unsafe { (page as *mut u8).write_bytes(99, MAX_BYTES); }
+            }
+        };
+        let native = [7u8; 16];
+        let result = if card {
+            let exact = ExactCardWrite(exact).confirm_before(&[0; 16]).unwrap();
+            exact.land_with(Some(epoch), native.to_vec(), &mut prepare)
+        } else {
+            mirror[16..24].fill(7);
+            mirror[MAX_BYTES + 16..MAX_BYTES + 24].fill(7);
+            ExactCpuWrite(exact).land_with(Some(epoch), &mut prepare)
+        };
+        assert_eq!(result, None);
+        assert!(shadow.exact_set_owner(number, &ranges));
+        assert_eq!(unsafe { raw.cast::<u8>().add(16).read() }, 0);
+        assert_eq!(unsafe { raw.cast::<u8>().add(MAX_BYTES + 16).read() }, 99);
+        assert_eq!(mirror[16], if card { 0 } else { 7 });
+        if card { assert!(shadow.card_dirty_now().is_empty()); }
+        shadow.copy_back_done(number, &ranges);
+        let free = crate::watch::title_memory_preparing_free(at, 0, MEM_RELEASE);
+        assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
+        drop(free);
+    }
 }
