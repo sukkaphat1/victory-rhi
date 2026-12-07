@@ -107,6 +107,7 @@ pub(super) trait PendingFifo: PacketOwnership {
     fn close_ring(&self, kind:u8) -> Option<CloseRing>;
     fn direct(&self) -> Direct;
     fn slot(&self, index: u32) -> Submission;
+    fn active_disjoint(&self, base:usize, args:Submission, keys:&ReturnKeys)->bool;
 }
 trait Receiver: PendingFifo {
     fn claim_ready(&mut self);
@@ -114,6 +115,8 @@ trait Receiver: PendingFifo {
     fn unlock(&mut self);
     fn pressure_active(&self) -> bool;
     fn stop_pressure(&mut self);
+    fn publish_active(&mut self, base:usize, args:Submission, keys:ReturnKeys)->bool;
+    fn finish_active(&mut self, args:Submission)->bool;
     fn credit(&mut self, address: usize, count: u32);
     fn execute(&mut self, queue: usize, lists: &[usize]);
     fn retire(&mut self, callback: usize, owner: usize, argument: usize);
@@ -224,6 +227,27 @@ fn spans(args:Submission)->Option<[(usize,usize);2]> {
     Some([(first,end),(args.packets,wrap_end)])
 }
 
+// FIFO FREE credit permits the slot to be reused while this exact
+// packet range and its callbacks are still owned by the consumer.
+// Retain the captured keys, not pointers into returned FIFO storage.
+struct ActiveRecord {
+    base:usize,
+    args:Submission,
+    keys:ReturnKeys,
+}
+impl ActiveRecord {
+    fn disjoint(&self,base:usize,args:Submission,keys:&ReturnKeys)->bool {
+        if self.base!=base {return false;}
+        let (Some(a),Some(b))=(spans(self.args),spans(args)) else {return false;};
+        if a.iter().any(|&(lo,hi)|lo<hi && b.iter().any(|&(x,y)|x<y && lo<y && x<hi)) {
+            return false;
+        }
+        !keys.lists[..keys.len].iter().any(|list|self.keys.lists[..self.keys.len].binary_search(list).is_ok())
+            && !keys.entries[..keys.len].iter().any(|entry|self.keys.entries[..self.keys.len].binary_search(entry).is_ok())
+    }
+}
+static ACTIVE:std::sync::Mutex<Option<ActiveRecord>>=std::sync::Mutex::new(None);
+
 /// The submit mutex protects the actual pending FIFO slots; their
 /// close-ring range credits have not yet been returned by the single
 /// consumer. Inspect only known producer layouts, never dereference
@@ -293,12 +317,13 @@ pub(super) fn pressure_packets(host: &impl PacketOwnership, args: Submission) ->
 /// mutex before the producer takes FREE or advances serial.
 pub(super) fn pressure_pending_disjoint(host:&impl PendingFifo, base:usize,
     args:Submission, keys:&ReturnKeys,first:u32,count:u32)->bool {
-    pending_disjoint(host,base,args,keys,first,count,false)
+    host.active_disjoint(base,args,keys) && pending_disjoint(host,base,args,keys,first,count,false)
 }
 
 struct Admitted {
     args: Submission,
     occurrences: Vec<Occurrence>,
+    active:bool,
 }
 
 fn admit_packets(host: &impl Receiver, args: Submission, base: usize) -> Option<Admitted> {
@@ -306,7 +331,7 @@ fn admit_packets(host: &impl Receiver, args: Submission, base: usize) -> Option<
     if !args.consumer_supported(base,host.close_ring(args.kind),direct) { return None; }
     let mut occurrences = Vec::new();
     occurrences.try_reserve_exact(args.count as usize).ok()?;
-    if args.queue == 0 { return Some(Admitted { args, occurrences }); }
+    if args.queue == 0 { return Some(Admitted { args, occurrences, active:false }); }
     let mut pending = 0;
     let mut list_serial = None;
     for i in 0..args.count {
@@ -355,7 +380,7 @@ fn admit_packets(host: &impl Receiver, args: Submission, base: usize) -> Option<
         }
         occurrences.push(occurrence);
     }
-    Some(Admitted { args, occurrences })
+    Some(Admitted { args, occurrences, active:false })
 }
 
 #[cfg(test)]
@@ -384,7 +409,7 @@ fn receive(host: &mut impl Receiver, base: usize) -> Receive {
     // separate range credits protect its packet bytes. The single consumer
     // can validate up to 255 packets without holding the producer lock.
     host.unlock();
-    let Some(admitted) = admit_packets(host,args,base) else {
+    let Some(mut admitted) = admit_packets(host,args,base) else {
         // Serialize the ownership withdrawal with optional early
         // publishers. The checked consumer owns no packet callback
         // or outer graphics lock at this record boundary.
@@ -433,6 +458,16 @@ fn receive(host: &mut impl Receiver, base: usize) -> Receive {
     // Withdraw optional producer admission while the same FIFO mutex
     // still protects the termination record and its unadvanced head.
     if args.queue == 0 { host.stop_pressure(); }
+    else if host.pressure_active() {
+        // Publish under the same FIFO mutex, before the record can
+        // disappear from the pending scan. No native call or callback
+        // occurs with this receipt lock held.
+        if !host.publish_active(base,args,keys) {
+            host.unlock();
+            return Receive::Invalid;
+        }
+        admitted.active=true;
+    }
     host.put_dword(base+HEAD,next);
     host.put_dword(base+COUNT,count-1);
     host.unlock();
@@ -516,6 +551,11 @@ fn consume_admitted(host: &mut impl Receiver, admitted: Admitted) -> Result<(), 
     debug_assert_eq!(batch.len,0);
     // The native signal is a queue operation, not physical completion.
     // No packet address may be touched after returning the range credit.
+    // Every callback is now finished. Withdraw exactly this active
+    // receipt before the original range credit can allow reuse.
+    if admitted.active && !host.finish_active(args) {
+        return Err("active submit occurrence lost before packet credit");
+    }
     if args.credits!=0 { host.credit(args.credits,args.count); }
     if args.fence!=0 { host.signal_fence(args.queue,args.fence,args.serial); }
     if args.fence_argument!=0 { host.publish_serial(args.fence_argument,args.serial); }
@@ -631,6 +671,12 @@ impl PendingFifo for Live {
     fn close_ring(&self,kind:u8)->Option<CloseRing>{live_close_ring(self.0,kind)}
     fn direct(&self)->Direct {live_direct(self.0)}
     fn slot(&self,index:u32)->Submission { self.get(self.0+SUBMIT+0x10+index as usize*0x48) }
+    fn active_disjoint(&self,base:usize,args:Submission,keys:&ReturnKeys)->bool {
+        // The early pressure path must not block on this receipt. It
+        // already holds the original FIFO mutex; no reverse edge exists.
+        ACTIVE.try_lock().is_ok_and(|active|
+            active.as_ref().is_none_or(|owner|owner.disjoint(base,args,keys)))
+    }
 }
 impl Receiver for Live {
     fn claim_ready(&mut self) { self.claim_credit(READY); }
@@ -638,6 +684,18 @@ impl Receiver for Live {
     fn unlock(&mut self) { Queue::unlock(self); }
     fn pressure_active(&self) -> bool { pressure_live() }
     fn stop_pressure(&mut self) { stop_pressure(); }
+    fn publish_active(&mut self,base:usize,args:Submission,keys:ReturnKeys)->bool {
+        let Ok(mut active)=ACTIVE.try_lock() else {return false;};
+        if active.is_some() || base!=self.0 {return false;}
+        *active=Some(ActiveRecord {base,args,keys});
+        true
+    }
+    fn finish_active(&mut self,args:Submission)->bool {
+        let mut active=ACTIVE.lock().unwrap_or_else(|e|e.into_inner());
+        if !active.as_ref().is_some_and(|owner|owner.base==self.0 && owner.args==args) {return false;}
+        *active=None;
+        true
+    }
     fn credit(&mut self,address:usize,count:u32) { self.return_credits(address,count); }
     fn execute(&mut self,queue:usize,lists:&[usize]) {
         let f:extern "win64" fn(usize,u32,*const usize,u64,u32)=
@@ -730,11 +788,12 @@ mod tests {
     use std::collections::BTreeMap;
     struct Fake { mem:BTreeMap<usize,u8>, record:Submission, events:Vec<(String,u64)>, locked:bool,
         retire_mutation:Option<(usize,u8)>, relock_mutation:Option<(usize,u64)>,
-        pending:BTreeMap<u32,Submission>, relock_append:Option<(u32,Submission)> }
+        pending:BTreeMap<u32,Submission>, relock_append:Option<(u32,Submission)>,
+        active:Option<ActiveRecord> }
     impl Fake {
         fn new(record:Submission)->Self {
             let mut f=Self {mem:BTreeMap::new(),record,events:Vec::new(),locked:false,retire_mutation:None,
-                relock_mutation:None,pending:BTreeMap::new(),relock_append:None};
+                relock_mutation:None,pending:BTreeMap::new(),relock_append:None,active:None};
             if record.capacity==256 {
                 let at=record.packets-0x38;
                 f.put_word(CLOSE_TABLE+usize::from(record.kind)*8,at as u64);
@@ -788,6 +847,9 @@ mod tests {
             assert!(self.locked);
             *self.pending.get(&index).unwrap_or(&self.record)
         }
+        fn active_disjoint(&self,base:usize,args:Submission,keys:&ReturnKeys)->bool {
+            self.active.as_ref().is_none_or(|owner|owner.disjoint(base,args,keys))
+        }
     }
     impl Receiver for Fake {
         fn claim_ready(&mut self){self.event("claim",1);}
@@ -806,6 +868,18 @@ mod tests {
         fn unlock(&mut self){assert!(self.locked);self.locked=false;self.event("unlock",0);}
         fn pressure_active(&self)->bool{true}
         fn stop_pressure(&mut self){self.event("pressure_stop",u64::from(self.locked));}
+        fn publish_active(&mut self,base:usize,args:Submission,keys:ReturnKeys)->bool {
+            assert!(self.locked);
+            if self.active.is_some() {return false;}
+            self.active=Some(ActiveRecord {base,args,keys});
+            true
+        }
+        fn finish_active(&mut self,args:Submission)->bool {
+            assert!(!self.locked);
+            if !self.active.as_ref().is_some_and(|owner|owner.args==args) {return false;}
+            self.active=None;
+            true
+        }
         fn credit(&mut self,a:usize,n:u32){assert!(!self.locked);self.event(&format!("credit:{a}"),n as u64);}
         fn execute(&mut self,_:usize,lists:&[usize]){assert!(!self.locked);for &l in lists {self.event("execute",l as u64);}}
         fn retire(&mut self,callback:usize,owner:usize,_:usize){
@@ -820,6 +894,29 @@ mod tests {
     }
     const SECONDARY:usize=0x100000;
     fn record(n:u32)->Submission {Submission::new(9,2,SECONDARY+0x38,256,254,n,SECONDARY+0x5040,15,SECONDARY+0x28,17)}
+    #[test]
+    fn b199_popped_packet_owner_blocks_pressure_until_callbacks_complete() {
+        let mut f=Fake::new(record(2));
+        f.packet(0,0,0);f.packet(1,0,0);
+        f.fifo(95,1);
+        let Receive::Record(admitted)=receive(&mut f,0) else {panic!("not admitted")};
+        assert_eq!(f.dword(COUNT),0);
+        let owner=f.active.as_ref().expect("receipt precedes dequeue");
+        let mut keys=ReturnKeys::new();
+        keys.push(admitted.occurrences[0]);
+        keys.sort();
+        // Physical range aliases and either return identity conflict,
+        // even though the FIFO is now empty.
+        let other=Submission::new(9,2,SECONDARY+0x38,256,3,1,SECONDARY+0x5040,15,SECONDARY+0x28,18);
+        assert!(!pressure_pending_disjoint(&f,0,other,&keys,0,0));
+        let empty=ReturnKeys::new();
+        assert!(!pressure_pending_disjoint(&f,0,owner.args,&empty,0,0));
+        assert!(pressure_pending_disjoint(&f,0,other,&empty,0,0));
+        assert!(!pressure_pending_disjoint(&f,8,other,&empty,0,0));
+        consume_admitted(&mut f,admitted).unwrap();
+        assert!(f.active.is_none());
+        assert!(pressure_pending_disjoint(&f,0,other,&keys,0,0));
+    }
     #[test]
     fn consumer_wrap_retirement_and_distinct_credits() {
         let mut f=Fake::new(record(5));

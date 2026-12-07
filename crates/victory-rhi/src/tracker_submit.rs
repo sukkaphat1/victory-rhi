@@ -776,6 +776,9 @@ mod tests {
                 self.dword(at+0x20),self.word(at+0x28) as usize,self.word(at+0x30) as usize,
                 self.word(at+0x38) as usize,self.word(at+0x40))
         }
+        fn active_disjoint(&self,_base:usize,_args:Submission,_keys:&consumer::ReturnKeys)->bool {
+            true
+        }
     }
     impl PressureQueue for Fake {
         fn try_lock(&mut self)->bool {
