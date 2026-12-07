@@ -223,6 +223,7 @@
                       "pool::cpu_b178_private_completed_slice_reuses_without_ordinary_watermark",
                       "pool::cpu_b196_staging_growth_rechecks_completed_ranges_without_pool_lock",
                       "pool::cpu_b196_staging_packs_live_block_before_empty_backing",
+                      "pool::cpu_b199_staging_trim_releases_outside_lock_and_resumes",
                       "pool::tests::native_title_class_has_independent_writeback_heap_and_bounds",
                       "port::native_title_section_obeys_guest_bounds_and_last_reference",
                       "port::owner::tests::native_title_retired_mapping_lifetime_survives_failed_unmap",

@@ -299,6 +299,8 @@ struct Pool<B> {
     most: usize,
     retry_growth_at: u64,
     staging: bool,
+    // A bounded staging sweep left more whole idle owners to detach.
+    staging_trim_pending: bool,
 }
 
 /// A policy refusal did not ask the driver for backing. It must not
@@ -322,7 +324,7 @@ impl<B: Clone> Pool<B> {
 
     const fn with_kind(most: usize, staging: bool) -> Self {
         Pool { blocks: Vec::new(), resting: VecDeque::new(), recovery_cursor: 0,
-            spare: 0, most, retry_growth_at: 0, staging }
+            spare: 0, most, retry_growth_at: 0, staging, staging_trim_pending: false }
     }
 
     const fn new_staging() -> Self {
@@ -566,7 +568,8 @@ impl<B: Clone> Pool<B> {
 
     fn completion_limit(&self, now: u64) -> Option<usize> {
         let limit = if self.staging { self.published_spares() } else { self.spare };
-        (limit < self.spare || self.resting.front().is_some_and(|&(ready, _, _)| ready <= now))
+        (limit < self.spare || self.staging_trim_pending
+            || self.resting.front().is_some_and(|&(ready, _, _)| ready <= now))
             .then_some(limit)
     }
 
@@ -609,6 +612,33 @@ impl<B: Clone> Pool<B> {
         } else {
             0
         }
+    }
+
+    // Detach only whole idle staging owners. Keep the remainder in the
+    // pool if the stack batch is full; the next allocation/completion/
+    // budget sweep observes pending even with no newly matured returns.
+    fn detach_staging_excess(&mut self, limit: usize, sweep: bool) -> StagingRetirement<B> {
+        let mut retired = StagingRetirement::new();
+        let most = limit.min(self.most);
+        let previous = std::mem::replace(&mut self.spare, most);
+        if !(sweep || most < previous || self.staging_trim_pending) {
+            return retired;
+        }
+        self.staging_trim_pending = false;
+        let mut spare = 0;
+        for slot in &mut self.blocks {
+            if !slot.as_ref().is_some_and(|b| b.free.whole(BLOCK)) { continue; }
+            if spare < most {
+                spare += 1;
+            } else if retired.len == retired.owners.len() {
+                self.staging_trim_pending = true;
+                break;
+            } else {
+                retired.owners[retired.len] = Some(slot.take().expect("whole idle block").memory);
+                retired.len += 1;
+            }
+        }
+        retired
     }
 
     fn mature_returns(&mut self, now: u64, finished: u64) -> bool {
@@ -669,6 +699,27 @@ impl<B: Clone> Pool<B> {
     }
 }
 
+// Only owner handles, no new backing or scratch heap allocation. The
+// detached buffers cannot be handed out by the allocator. OS commitment
+// admission is invalidated after native release, never credited by size.
+struct StagingRetirement<B> {
+    owners: [Option<B>; 8],
+    len: usize,
+}
+
+impl<B> StagingRetirement<B> {
+    fn new() -> Self {
+        Self { owners: std::array::from_fn(|_| None), len: 0 }
+    }
+
+    fn release(self) -> usize {
+        let removed = self.len;
+        drop(self);
+        if removed != 0 { crate::residency::note_host_commit_changed(); }
+        removed
+    }
+}
+
 /// Staging is one permanently mapped buffer per block, so its fence/age
 /// qualified slices may be reused without placed-resource alias barriers.
 /// Do not hold the pool mutex across native upload creation or mapping.
@@ -676,21 +727,23 @@ fn take_staging<B: Clone>(pool: &Mutex<Pool<B>>, len: u64,
     clock: impl Fn() -> (u64, u64), make: impl FnOnce() -> Growth<B>) -> Option<(Piece, B, bool)> {
     const ALIGN: u64 = 512;
     if len == 0 || len > BLOCK / 2 { return None; }
-    {
+    let (found, backoff, retired) = {
         let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
         let (tick, finished) = clock();
         let matured = p.mature_returns(tick, finished);
         let found = p.cut_existing(len, ALIGN);
         let limit = p.published_spares();
-        p.trim_empty(limit, matured);
-        if found.is_some() { return found; }
-        if tick < p.retry_growth_at { return None; }
-    }
+        let retired = p.detach_staging_excess(limit, matured);
+        (found, tick < p.retry_growth_at, retired)
+    };
+    retired.release();
+    if found.is_some() { return found; }
+    if backoff { return None; }
     // Actual commit reservation remains at the native allocation boundary.
     // Concurrent callers may grow independently; no capacity is promised
     // until a block or an existing completed slice is handed out.
     let mut growth = make();
-    let taken = {
+    let (taken, retired) = {
         let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
         let (tick, finished) = clock();
         if matches!(&growth, Growth::Failed) {
@@ -709,9 +762,10 @@ fn take_staging<B: Clone>(pool: &Mutex<Pool<B>>, len: u64,
             found = Some((Piece { block: i, start, len }, block.memory.clone(), false));
         }
         let limit = p.published_spares();
-        p.trim_empty(limit, matured);
-        found
+        let retired = p.detach_staging_excess(limit, matured);
+        (found, retired)
     };
+    retired.release();
     if let Growth::Made(memory) = growth {
         drop(memory);
         crate::residency::note_host_commit_changed();
@@ -772,6 +826,75 @@ fn cpu_b196_staging_packs_live_block_before_empty_backing() {
     assert_eq!(pool.lock().unwrap().blocks(), 1);
 }
 
+#[test]
+fn cpu_b199_staging_trim_releases_outside_lock_and_resumes() {
+    use std::sync::Arc;
+    // Tests are selected serially; restore the production policy on exit.
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) { STAGING_SPARES.store(self.0, Ordering::Relaxed); }
+    }
+    let _restore = Restore(STAGING_SPARES.swap(0, Ordering::Relaxed));
+    #[derive(Clone)]
+    struct Owner(usize, Option<Arc<dyn Fn()>>);
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            if let Some(release) = &self.1 { release(); }
+        }
+    }
+    let pool = Arc::new(Mutex::new(Pool::<Owner>::new_staging()));
+    let released = Arc::new(AtomicUsize::new(0));
+    let probe = |id| {
+        let weak = Arc::downgrade(&pool);
+        let released = released.clone();
+        Owner(id, Some(Arc::new(move || {
+            let Some(pool) = weak.upgrade() else { return; };
+            let locked = pool.try_lock().expect("staging release must not own the pool lock");
+            assert!(!locked.blocks.iter().flatten().any(|b| b.memory.0 == id));
+            assert_eq!(released.fetch_or(1 << id, Ordering::Relaxed) & (1 << id), 0);
+        })))
+    };
+    {
+        let mut p = pool.lock().unwrap();
+        p.spare = 8;
+        p.add(Owner(0, None), 0);
+        let live = p.blocks[0].as_mut().unwrap();
+        assert_eq!(live.free.take(BLOCK / 2, 512), Some(0));
+        live.used_to = BLOCK / 2;
+        p.add(probe(1), 0);
+        let pending = p.blocks[1].as_mut().unwrap();
+        assert_eq!(pending.free.take(512, 512), Some(0));
+        p.give_after(Piece { block: 1, start: 0, len: 512 }, 0, 7);
+        for id in 2..=10 { p.add(probe(id), 0); }
+    }
+    let (piece, owner, _) = take_staging(&pool, BLOCK / 2, || (REST, 6),
+        || panic!("live staging has room")).unwrap();
+    assert_eq!((piece.block, piece.start, owner.0), (0, BLOCK / 2, 0));
+    assert_eq!(released.load(Ordering::Relaxed), 0b11_1111_1100);
+    assert!(pool.lock().unwrap().staging_trim_pending);
+    assert_eq!(try_sweep_pool(&pool, REST, 6, None, true), 1);
+    assert_eq!(released.load(Ordering::Relaxed), 0b111_1111_1100);
+    assert!(!pool.lock().unwrap().staging_trim_pending);
+    assert_eq!(try_sweep_pool(&pool, REST, 7, None, true), 1);
+    assert_eq!(released.load(Ordering::Relaxed), 0b111_1111_1110);
+    assert_eq!(pool.lock().unwrap().blocks(), 1);
+
+    // Exercise the second allocation pass: another caller supplies
+    // completed backing during native growth. Drop both the surplus idle
+    // owner and the redundant new native owner outside the lock.
+    let (piece, owner, _) = take_staging(&pool, BLOCK / 2, || (REST, 7), || {
+        let mut p = pool.try_lock().expect("growth must not own the pool lock");
+        p.spare = 8;
+        p.add(Owner(11, None), 0);
+        p.add(probe(12), 0);
+        Growth::Made(probe(13))
+    }).unwrap();
+    assert_eq!(owner.0, 11);
+    assert_eq!(piece.start, 0);
+    assert_eq!(released.load(Ordering::Relaxed), 0b11_0111_1111_1110);
+    assert_eq!(pool.lock().unwrap().blocks(), 2);
+}
+
 /// A mapped upload buffer's memory.
 #[derive(Clone)]
 struct Upload(ID3D12Resource, *mut u8);
@@ -791,7 +914,8 @@ const NATIVE_BUFFER_BLOCKS: usize = 2;
 /// Detach only complete idle owners under the pool lock. Normal driver
 /// destruction happens after unlock, so an allocator can proceed even
 /// when heap teardown stalls. No asynchronous backlog or credit is
-/// created; if scratch reservation fails retain the old inline drop.
+/// created. Staging uses a bounded stack batch; other pool classes retain
+/// their existing inline fallback if scratch reservation fails.
 fn try_sweep_pool<B: Clone>(pool: &Mutex<Pool<B>>, now: u64, finished: u64,
     budget: Option<usize>, nonlocal: bool) -> usize {
     let mut retired = Vec::new();
@@ -799,6 +923,11 @@ fn try_sweep_pool<B: Clone>(pool: &Mutex<Pool<B>>, now: u64, finished: u64,
         let Ok(mut pool) = pool.try_lock() else { return 0; };
         let Some(limit) = budget.or_else(|| pool.completion_limit(now)) else { return 0; };
         let matured = pool.mature_returns(now, finished);
+        if pool.staging {
+            let retired = pool.detach_staging_excess(limit, budget.is_some() || matured);
+            drop(pool);
+            return retired.release();
+        }
         pool.trim_empty_with(limit, budget.is_some() || matured, |owner| {
             if retired.try_reserve(1).is_ok() {
                 retired.push(owner);
