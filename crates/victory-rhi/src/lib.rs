@@ -28,6 +28,7 @@ mod tracker_resolve;
 mod tracker_dispatch;
 mod tracker_submit;
 mod ring_provenance;
+mod ring_backing;
 mod ring_pressure;
 mod ring_owner_release;
 mod ring_context_release;

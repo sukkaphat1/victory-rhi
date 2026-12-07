@@ -265,7 +265,11 @@ unsafe fn arguments(image: usize, tail: Tail, checked: bool) -> Option<Arguments
                 } else {
                     pointer.wrapping_sub(base) as u64
                 };
-                (kind, q(image + RING_RESOURCE), offset)
+                let resource=q(image + RING_RESOURCE);
+                if checked && !super::ring_backing::indirect_ready(image,resource,offset,record_bytes(kind)?) {
+                    return None;
+                }
+                (kind, resource, offset)
             }
         }
     };

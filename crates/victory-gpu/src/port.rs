@@ -115,6 +115,66 @@ unsafe impl Send for Region {}
 
 static REGIONS: Mutex<Vec<Region>> = Mutex::new(Vec::new());
 
+// Opt-in original ring contract. A retiring registration keeps the
+// affected VA extent so a new import cannot silently bind a recycled
+// range before the next verified initialization. Existing COM owners
+// are retained by the ordinary section lifetime machinery.
+#[derive(Clone, Copy)]
+struct RingRegistration {
+    section: crate::inplace::RingSection,
+    live: bool,
+}
+
+static RING_REGISTRATION: Mutex<Option<RingRegistration>>=Mutex::new(None);
+static RING_REGISTERED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+
+/// Publish only after the complete original renderer initialization.
+/// No native allocation or guest pointer rewrite occurs here.
+pub fn register_ring_section(section:crate::inplace::RingSection)->bool {
+    if !ordering() {return false;}
+    let Some(_mapping)=crate::watch::title_memory_reading_now() else {return false;};
+    if !crate::inplace::ring_section_current(section) {return false;}
+    let Ok(mut registered)=RING_REGISTRATION.try_lock() else {return false;};
+    if registered.is_some_and(|r|r.live && r.section!=section) {return false;}
+    *registered=Some(RingRegistration {section,live:true});
+    RING_REGISTERED.store(true,Ordering::Release);
+    true
+}
+
+/// Called before the native renderer resets or tears down its ring.
+/// Never drop actual native resource owners here.
+pub fn retire_ring_section() {
+    if let Some(registration)=RING_REGISTRATION.lock().unwrap_or_else(|e|e.into_inner()).as_mut() {
+        registration.live=false;
+    }
+}
+
+fn ring_admitted(registration:Option<RingRegistration>,at:usize,end:usize,
+    first:usize,bytes:usize,identity:SectionIdentity,offset:u64,
+    current:impl FnOnce(crate::inplace::RingSection)->bool)->bool {
+    let Some(registration)=registration else {return true;};
+    let touches=registration.section.overlaps(at,end);
+    if !touches && !registration.section.owns_identity(identity) {return true;}
+    // A separate VA alias of this same section may reuse the canonical
+    // physical buffer by its checked section offset, but it cannot
+    // resurrect a retired original backing. Only the primary original
+    // range requires the exact five-view extent.
+    registration.live && (!touches || registration.section.matches_backing(first,bytes,identity,offset))
+        && current(registration.section)
+}
+
+// Called only with the mapping lease already held. Copy the registration
+// before consulting the view registry; no additional lock is retained
+// through native heap opening, list recording or any original callback.
+fn ring_import_admitted(at:usize,end:usize,first:usize,bytes:usize,
+    identity:SectionIdentity,offset:u64)->bool {
+    if !RING_REGISTERED.load(Ordering::Acquire) {return true;}
+    let Ok(registration)=RING_REGISTRATION.try_lock() else {return false;};
+    let registered=*registration;
+    drop(registration);
+    ring_admitted(registered,at,end,first,bytes,identity,offset,crate::inplace::ring_section_current)
+}
+
 /// Physical conflict metadata is independent of the address lookup
 /// cache. A descriptor-only native buffer can keep the old heap and its
 /// view alive after section closure. Never lose that exclusion merely
@@ -404,6 +464,9 @@ fn place_current(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, 
     let Some((first, bytes, section, offset)) = native_section_backing(at as usize, (end - at) as usize) else {
         return Err((3, format!("not one stretch of a section: {:?}", cover(at as usize, (end - at) as usize))));
     };
+    if ordering() && !ring_import_admitted(at as usize,end as usize,first,bytes,section,offset) {
+        return Err((3,"original ring backing changed or retired".to_owned()));
+    }
     let layout = region_layout(first as u64, bytes as u64, offset, at, end)
         .ok_or_else(|| (3, "stretch does not hold the aligned extent".to_owned()))?;
     let asked_offset = offset.checked_add(at - first as u64)
@@ -497,6 +560,7 @@ fn canonical_placement(region: &Region, bias: u64, len: u64, capacity: u64) -> R
 pub(crate) fn existing_canonical_view(at: usize, len: usize) -> Option<Placed> {
     if !ordering_used() || !wanted(at as u64, len as u64) { return None; }
     let (first, bytes, section, offset) = native_section_backing(at, len)?;
+    if !ring_import_admitted(at,at.checked_add(len)?,first,bytes,section,offset) {return None;}
     let capacity = crate::inplace::section_capacity(section)?;
     let bias = exact_section_offset(at, len, first, bytes, offset, capacity)?;
     let regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
@@ -893,6 +957,111 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_b187_five_real_views_preserve_backing_and_refuse_stale_import() {
+        const CHILD:&str="VICTORY_TEST_B187_RING_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","port::tests::cpu_b187_five_real_views_preserve_backing_and_refuse_stale_import","--nocapture"])
+                .env(CHILD,"1").env("VICTORY_PORT_CONSTANTS","1")
+                .env("VICTORY_PORT_SECTION_ORDER","1").output().unwrap();
+            assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        use windows_sys::Win32::Foundation::{CloseHandle,INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        use crate::inplace::{title_memory_section,title_memory_section_gone,title_memory_view,
+            views_gone,capture_ring_section,ring_section_live};
+        let k=K64 as usize;
+        let mut requirements=mem::MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress:0x10000 as *mut _,
+            HighestEndingAddress:(LOW-1) as *mut _,
+            Alignment:0,
+        };
+        let mut parameter=mem::MEM_EXTENDED_PARAMETER::default();
+        parameter.Anonymous1._bitfield=mem::MemExtendedParameterAddressRequirements as u64;
+        parameter.Anonymous2.Pointer=(&raw mut requirements).cast();
+        let process=unsafe {GetCurrentProcess()};
+        let start=unsafe {mem::VirtualAlloc2(process,std::ptr::null(),5*k,
+            mem::MEM_RESERVE|mem::MEM_RESERVE_PLACEHOLDER,mem::PAGE_NOACCESS,&mut parameter,1)} as usize;
+        assert!(start!=0 && start+5*k<=LOW as usize);
+        let handle=unsafe {mem::CreateFileMappingW(INVALID_HANDLE_VALUE,std::ptr::null(),
+            mem::PAGE_READWRITE|mem::SEC_COMMIT,0,(5*k) as u32,std::ptr::null())};
+        assert!(!handle.is_null());
+        title_memory_section(handle as usize,(5*k) as u64,true);
+        for i in 0..5 {
+            let at=start+i*k;
+            if i<4 {
+                assert_ne!(unsafe {mem::VirtualFree(at as *mut _,k,
+                    mem::MEM_RELEASE|mem::MEM_PRESERVE_PLACEHOLDER)},0);
+            }
+            let view=unsafe {mem::MapViewOfFile3(handle,process,at as *const _,
+                (i*k) as u64,k,mem::MEM_REPLACE_PLACEHOLDER,mem::PAGE_READWRITE,
+                std::ptr::null_mut(),0)};
+            assert_eq!(view.Value as usize,at);
+            title_memory_view(at,k,handle as usize,(i*k) as u64);
+        }
+        let ring=start+2*k;
+        let capture=||capture_ring_section(start,ring,start+3*k,start+4*k);
+        let section=capture().expect("actual five low mapped views");
+        assert_eq!(section.end(),start+5*k);
+        assert!(ring_section_live(section));
+        let resource=crate::resource::test_address_buffer(ring,(3*k) as u64);
+        let short=crate::resource::test_address_buffer(ring,(2*k) as u64);
+        assert!(unsafe {section.buffer_matches(resource as usize,ring)});
+        assert!(!unsafe {section.buffer_matches(short as usize,ring)});
+        assert!(!unsafe {section.buffer_matches(resource as usize,ring+32)});
+        assert_eq!(crate::resource::resource_release(resource),0);
+        assert_eq!(crate::resource::resource_release(short),0);
+        let (_,_,identity,_)=native_section_backing(ring,k).unwrap();
+        let admit=|at,end,identity|{
+            let _mapping=crate::watch::title_memory_reading_now().unwrap();
+            ring_import_admitted(at,end,start,5*k,identity,0)
+        };
+        assert!(register_ring_section(section));
+        assert!(admit(ring,ring+k,identity));
+        // A same-section alias may reuse the real canonical allocation.
+        assert!(admit(start+5*k,start+6*k,identity));
+        retire_ring_section();
+        assert!(!admit(ring,ring+k,identity));
+        assert!(!admit(start+5*k,start+6*k,identity));
+        assert!(register_ring_section(section));
+        // A changed physical offset is not the original five-view run.
+        views_gone(start+3*k,k);
+        title_memory_view(start+3*k,k,handle as usize,(4*k) as u64);
+        assert!(capture().is_none());
+        assert!(!admit(ring,ring+k,identity));
+        views_gone(start+3*k,k);
+        title_memory_view(start+3*k,k,handle as usize,(3*k) as u64);
+        assert_eq!(capture(),Some(section));
+        // Numeric handle/address reuse still has a different generation.
+        views_gone(start,5*k);
+        title_memory_section_gone(handle as usize);
+        title_memory_section(handle as usize,(5*k) as u64,true);
+        for i in 0..5 {title_memory_view(start+i*k,k,handle as usize,(i*k) as u64);}
+        let next=capture().unwrap();
+        assert_ne!(next,section);
+        assert!(!ring_section_live(section));
+        let (_,_,next_identity,_)=native_section_backing(ring,k).unwrap();
+        assert!(!admit(ring,ring+k,next_identity));
+        assert!(!register_ring_section(next),"must retire old publication before replacing");
+        retire_ring_section();
+        assert!(register_ring_section(next));
+        assert!(admit(ring,ring+k,next_identity));
+        // Metadata alone is insufficient when an actual native view is absent.
+        assert_ne!(unsafe {mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS {Value:(start+4*k) as *mut _})},0);
+        assert!(capture().is_none());
+        assert!(!ring_section_live(next));
+        assert!(!admit(ring,ring+k,next_identity));
+        retire_ring_section();
+        views_gone(start,5*k);
+        title_memory_section_gone(handle as usize);
+        for i in 0..4 {
+            assert_ne!(unsafe {mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS {Value:(start+i*k) as *mut _})},0);
+        }
+        assert_ne!(unsafe {CloseHandle(handle)},0);
+    }
 
     #[test]
     fn cpu_b176_canonical_conflict_retains_actual_mapping_after_cache_removal() {

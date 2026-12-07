@@ -2515,3 +2515,48 @@ The original check/add protocol is not a universal atomic reservation
 against all native publishers. Full global-grant, parked-deficit,
 all-busy and five-region backing relocation contracts remain open.
 The strict pressure gate remains false.
+
+### B187: exact five-region shared backing lifecycle
+
+The existing writable whole-section port can preserve the original A/B
+descriptor regions and C/D/E resource layout without rewriting guest
+pointers, low-32-bit descriptor handles, or the context's copied
+resource/GPU fields. Relocating just C is not safe: the original resource
+spans C/D/E, and the main descriptor heap spans A/B/C.
+
+The default-off `VICTORY_RING_SHARED_BACKING=1` candidate requires the
+existing layer-descriptor init wrapper, installed ring provenance init
+and shutdown hooks, and ordered section port (`VICTORY_PORT_CONSTANTS`
+and `VICTORY_PORT_SECTION_ORDER`). After successful original renderer
+initialization, capture the actual global geometry, block count and
+size, copied GPU base, descriptor delta, resource and object identity.
+Require exact A/B/C descriptor heap extent, the original address-backed
+C/D/E buffer, and the layer's same-address guest CPU/GPU representation.
+The physical receipt requires five adjacent registered section views,
+exact physical offsets and section capacity, allocation generation,
+64 KiB alignment, low address extent, and actual committed mapped pages.
+The canonical host GPU VA remains private to the existing port.
+
+Retire the registration before original initialization, ring-node
+initialization and shutdown. The ordered port checks live generation and
+extent on new canonical import or existing canonical lookup; retired or
+changed primary views cannot qualify, including aliases of the retired
+physical section. This does not destroy retained native owners. Checked
+lazy ring allocation and graphics/compute indirect preflight require
+the current published backing receipt when this candidate is requested;
+otherwise use the original operation. The legacy descriptor split and
+original initialization result are preserved on refusal.
+
+The receipt is an admission check, not a new lifetime pin across all
+native calls. The existing canonical resource retains its secondary
+section view. Startup before publication remains on the baseline path;
+already retained shadows are not retroactively replaced. The original
+standalone reset, arbitrary CPU writes, descriptor/bindless consumers,
+untracked mapping changes and all original caller lifetimes remain
+outside this proof. No original backing is moved, and no arbitrary
+guest delta is synthesized. This is a same-physical-backing dependency,
+not completion of relocation or all-busy pressure. Strict gates remain
+unchanged. CPU fixtures cover real five-view Win32 mapping/retirement,
+resource extent and stale generation rejection, exact descriptor split,
+low-address geometry and indirect record extent. No GPU execution or
+performance claim is made.

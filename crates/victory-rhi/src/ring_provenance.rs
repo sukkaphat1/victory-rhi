@@ -858,6 +858,13 @@ fn original_with_pool_progress<T>(
 unsafe fn lazy(site: &Shadow, l: usize) -> usize {
     let original: Original = unsafe { std::mem::transmute(site.original()) };
     let new_record = l != 0 && l.checked_add(0x50).is_some() && unsafe { get(l + 8) } == 0;
+    // The opt-in backing proof is an extra prerequisite for checked
+    // lazy rotation and recovery, never an original-path replacement.
+    if new_record && !super::ring_backing::ready(BASE.load(Relaxed)) {
+        let result=unsafe {original(l)};
+        unsafe {lazy_after(l)};
+        return result;
+    }
     if active() && new_record {
         return unsafe { ring_lazy::create(l, std::ptr::eq(site, &C)) };
     }
@@ -914,6 +921,7 @@ extern "win64" fn compute(l: usize) -> usize {
 extern "win64" fn init(cpu: usize, count: u32, size: u32) {
     let original: unsafe extern "win64" fn(usize, u32, u32) =
         unsafe { std::mem::transmute(INIT.original()) };
+    super::ring_backing::retire();
     invalidate_pool();
     // The original initializer owns the ring teardown/setup contract.
     // Do not retain provenance from the previous ring allocation.
@@ -969,10 +977,15 @@ extern "win64" fn pool_cleanup() -> usize {
     unsafe { original() }
 }
 extern "win64" fn shutdown() -> usize {
+    super::ring_backing::retire();
     invalidate_pool();
     let original: unsafe extern "win64" fn() -> usize =
         unsafe { std::mem::transmute(SHUTDOWN.original()) };
     unsafe { original() }
+}
+
+pub(super) fn backing_lifecycle_installed()->bool {
+    INIT.stats.installed.load(Relaxed) && SHUTDOWN.stats.installed.load(Relaxed)
 }
 
 pub(super) fn install(base: usize, size: usize) {

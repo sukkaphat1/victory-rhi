@@ -429,7 +429,29 @@ fn mirror_written(handle: u64, snapshot: Option<[u32; 3]>) {
 /// the consumer scans the ring if watching fails. Called when the init of the title returns.
 #[cfg(windows)]
 pub fn split_main_heap(start: u64, ab_bytes: u64) {
+    let _=split_main_heap_impl(start,ab_bytes,None);
+}
+
+/// The same descriptor handoff, but only for one exact A/B/C heap.
+/// Refuse ambiguous heap identity or a changed extent before touching
+/// the writer notification boundary.
+#[cfg(windows)]
+pub fn split_main_heap_exact(start:u64,ab_bytes:u64,ring_bytes:u64)->bool {
+    let Some(end)=start.checked_add(ab_bytes).and_then(|at|at.checked_add(ring_bytes)) else {return false;};
+    if ring_bytes==0 {return false;}
+    split_main_heap_impl(start,ab_bytes,Some(end))
+}
+
+#[cfg(windows)]
+fn split_main_heap_impl(start:u64,ab_bytes:u64,expected_end:Option<u64>)->bool {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(end)=expected_end {
+        let mut matching=heaps.iter().filter(|&&(from,_,_)|from==start);
+        if !matching.next().is_some_and(|&(_,to,_)|to==end) || matching.next().is_some() {
+            return false;
+        }
+    }
+    let mut matched=false;
     for &(from, end, at) in heaps.iter() {
         if from != start {
             continue;
@@ -451,6 +473,8 @@ pub fn split_main_heap(start: u64, ab_bytes: u64) {
         if notes.hook.limit() != heap.desc.count as usize {
             if notes.hook.limit() != records {
                 tracing::warn!("layer 1: ignoring a changed ring boundary after initialization");
+            } else {
+                matched=true;
             }
             continue;
         }
@@ -467,9 +491,11 @@ pub fn split_main_heap(start: u64, ab_bytes: u64) {
         // In replacement mode the consumer now has either a watch or a
         // full-scan path for the entire tail.
         notes.split(records);
+        matched=true;
         eprintln!("VIctory: layer 1: the main heap has {records} descriptor records ({ab:#x} bytes); the ring after it uses {}",
             if heap.written.get().is_some() { "write watch" } else if notify::on() { "full scans" } else { "no available write watch" });
     }
+    matched
 }
 
 /// Whether [`sync_heaps`] is done (`VICTORY_HEAP_SYNC=0`: not).
@@ -3134,6 +3160,41 @@ mod tests {
         }
         release(h);
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cpu_b187_exact_main_heap_handoff_rejects_wrong_extent() {
+        // Isolate the actual global notify mode, as in the ring handoff
+        // test above. Only this exact CPU test is launched.
+        const CHILD:&str="VICTORY_TEST_B187_HEAP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","descriptor::tests::cpu_b187_exact_main_heap_handoff_rejects_wrong_extent","--nocapture"])
+                .env(CHILD,"1").output().unwrap();
+            assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        use windows_sys::Win32::System::Memory::{VirtualAlloc,VirtualFree,MEM_COMMIT,MEM_RESERVE,MEM_RELEASE,PAGE_READWRITE};
+        notify::enable(false);
+        let size=crate::watch::PAGE;
+        let memory=unsafe {VirtualAlloc(std::ptr::null(),size,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE)};
+        assert!(!memory.is_null());
+        let start=memory as u64;
+        let mut h=std::ptr::null();
+        assert_eq!(create(HeapDesc {kind:VIEWS_KIND,count:(size/32) as u32,flags:SHADER_VISIBLE,nodes:1},
+            Placement {address:start,size:size as u64},&mut h),S_OK);
+        let notes=heap(h).notes.unwrap();
+        let half=(size/2) as u64;
+        assert!(!split_main_heap_exact(start,half,half-32));
+        assert_eq!(notes.hook.limit(),size/32);
+        assert!(split_main_heap_exact(start,half,half));
+        assert_eq!(notes.hook.limit(),size/64);
+        assert!(!split_main_heap_exact(start,half-32,half+32));
+        assert_eq!(notes.hook.limit(),size/64);
+        assert!(split_main_heap_exact(start,half,half));
+        release(h);
+        assert_ne!(unsafe {VirtualFree(memory,0,MEM_RELEASE)},0);
     }
 
     #[test]

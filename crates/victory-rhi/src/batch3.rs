@@ -1622,7 +1622,9 @@ fn indirect_arguments(image: usize, kind: usize, arg: usize, offset: u32) -> Opt
             let relative = arg.checked_sub(cpu)?;
             let at = relative.checked_add(offset as usize)?;
             if at.checked_add(12)? > size { return None; }
-            (g(RING_RESOURCE), at as u64)
+            let resource=g(RING_RESOURCE);
+            if !super::ring_backing::indirect_ready(image,resource,at as u64,12) {return None;}
+            (resource, at as u64)
         };
         (signature != 0 && resource != 0 && at & 3 == 0).then_some((signature, resource, at))
     }

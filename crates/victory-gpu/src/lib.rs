@@ -144,10 +144,14 @@ pub fn frames_begun() -> u64 {
 #[cfg(windows)]
 pub use inplace::{capture_section_matches, title_memory_freeing, title_memory_section, title_memory_section_owned, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
+pub use inplace::{capture_ring_section, ring_section_live, RingSection};
+#[cfg(windows)]
 pub use inplace::{begin_physical_section_write, begin_source_protection_change,
     begin_unknown_source_protection_change, source_protection_tracking, PhysicalSectionWrite};
 #[cfg(windows)]
 pub use port::retire_section_view;
+#[cfg(windows)]
+pub use port::{register_ring_section, retire_ring_section};
 #[cfg(windows)]
 pub use shadow::title_memory_write_combined;
 #[cfg(windows)]

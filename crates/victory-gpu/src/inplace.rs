@@ -424,6 +424,128 @@ fn registered_generation(v: &Views, section: usize) -> Option<u64> {
     (known && generation != 0).then_some(generation)
 }
 
+/// The exact five original views of the title's graphics section.
+/// The resource is a logical C/D/E buffer, not a separate upload ring.
+/// This is mapping identity metadata; it does not keep a native buffer
+/// alive or authorize a raw CPU/GPU access after the mapping changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RingSection {
+    starts: [usize; 5],
+    end: usize,
+    identity: SectionIdentity,
+}
+
+impl RingSection {
+    pub fn end(self) -> usize { self.end }
+    pub fn start(self) -> usize { self.starts[0] }
+    /// Caller owns the live title resource, just as for its indirect
+    /// methods. Do not create or map a new resource to establish proof.
+    pub unsafe fn buffer_matches(self, resource:usize, gpu:usize)->bool {
+        let resource=resource as crate::object::This;
+        // The layer's CreatePlacedResourceX address-backed resource and
+        // descriptor heap return the same guest CPU/GPU addresses.
+        // The host canonical buffer's GPU VA is private to the layer.
+        if gpu!=self.starts[2] {return false;}
+        crate::resource::is_resource(resource) && crate::resource::at_title_address(resource)
+            && crate::resource::buffer_bytes(resource).is_some_and(|(at,len)|
+                at as usize==self.starts[2] && len==(self.end-self.starts[2]) as u64)
+    }
+    pub(crate) fn overlaps(self, start: usize, end: usize) -> bool {
+        start < self.end && self.start() < end
+    }
+
+    pub(crate) fn owns_identity(self,identity:SectionIdentity)->bool {
+        self.identity==identity
+    }
+
+    pub(crate) fn matches_backing(self, first: usize, bytes: usize,
+        identity: SectionIdentity, offset: u64) -> bool {
+        first == self.start() && first.checked_add(bytes) == Some(self.end)
+            && identity == self.identity && offset == 0
+    }
+}
+
+/// The original allocation is one section, five adjacent views and
+/// monotonically increasing physical offsets. The A/B boundary is
+/// recovered from the actual registered first view, not guessed from
+/// descriptor counts. C, D and E must match their published bases.
+fn ring_section_in(v: &Views, start: usize, ring: usize, d: usize, e: usize)
+    -> Option<RingSection> {
+    if start == 0 || !(start < ring && ring < d && d < e)
+        || [start,ring,d,e].iter().any(|at| at % K64 != 0) {
+        return None;
+    }
+    let &(a_bytes, handle, offset, generation) = v.views.get(&start)?;
+    if offset != 0 || registered_generation(v, handle) != Some(generation) {
+        return None;
+    }
+    let b = start.checked_add(a_bytes)?;
+    if !(start < b && b < ring) || b % K64 != 0 { return None; }
+    let capacity = usize::try_from(v.sections.iter().find(|s|s.0==handle)?.1).ok()?;
+    let end = start.checked_add(capacity)?;
+    if end <= e || end as u64 > 1u64 << 32 || end % K64 != 0 {
+        return None;
+    }
+    let starts = [start,b,ring,d,e];
+    let ends = [b,ring,d,e,end];
+    if v.views.range(..start).next_back().is_some_and(|(&at,view)|
+        at.checked_add(view.0).is_none_or(|stop| stop > start)) {
+        return None;
+    }
+    // Exactly five nonoverlapping views. No extra overlapping or
+    // partial view may be silently skipped by a stretch calculation.
+    let mut entries = v.views.range(start..end);
+    for (at,stop) in starts.into_iter().zip(ends) {
+        let (&actual,&view) = entries.next()?;
+        if actual != at || view != (stop-at,handle,(at-start) as u64,generation) {
+            return None;
+        }
+    }
+    if entries.next().is_some() { return None; }
+    Some(RingSection {starts,end,identity:SectionIdentity {handle,generation}})
+}
+
+// Check actual native committed mapped storage too: soft placeholders
+// or registry-only assertions cannot admit the original backing.
+fn ring_native_mapped(section: RingSection) -> bool {
+    let mut at=section.start();
+    for _ in 0..256 {
+        if at==section.end {return true;}
+        let mut info: mem::MEMORY_BASIC_INFORMATION=unsafe {std::mem::zeroed()};
+        if unsafe {mem::VirtualQuery(at as *const _,&mut info,size_of_val(&info))}
+            != size_of_val(&info) || info.State!=mem::MEM_COMMIT
+            || info.Type!=mem::MEM_MAPPED || info.BaseAddress as usize>at {
+            return false;
+        }
+        let Some(stop)=(info.BaseAddress as usize).checked_add(info.RegionSize)
+            .filter(|&stop|stop>at) else {return false;};
+        at=stop.min(section.end);
+    }
+    at==section.end
+}
+
+/// Capture only existing mapped pages and exact section generation.
+/// Caller must own the original renderer's initialization lifetime.
+pub fn capture_ring_section(start:usize,ring:usize,d:usize,e:usize)->Option<RingSection> {
+    let _mapping=crate::watch::title_memory_reading_now()?;
+    let v=VIEWS.try_read().ok()?;
+    let section=ring_section_in(&v,start,ring,d,e)?;
+    ring_native_mapped(section).then_some(section)
+}
+
+/// The port already holds the title mapping read lease. Recheck the
+/// physical identity without acquiring it recursively.
+pub(crate) fn ring_section_current(section:RingSection)->bool {
+    let Ok(v)=VIEWS.try_read() else {return false;};
+    ring_section_in(&v,section.starts[0],section.starts[2],section.starts[3],section.starts[4])
+        ==Some(section) && ring_native_mapped(section)
+}
+
+pub fn ring_section_live(section:RingSection)->bool {
+    let Some(_mapping)=crate::watch::title_memory_reading_now() else {return false;};
+    ring_section_current(section)
+}
+
 /// Exact physical intersections of a capture's virtual extent. Private
 /// gaps are legal on the ordinary path. Unknown section identities,
 /// invalid ranges and excessive fragmentation are not proof of safety.
