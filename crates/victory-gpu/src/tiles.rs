@@ -240,10 +240,16 @@ struct TilePool<B> {
     // until its retry has reserved or refused real physical tiles.
     recovery_active: bool,
     quiescent_recovery_active: bool,
+    // Native creation may block in the driver. Only one growth operation
+    // may be outstanding; existing free ranges remain accessible.
+    growth_in_flight: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RecoveryLane { Settled, Quiescent }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeapGrant { Existing(usize, u32), Fresh(u32) }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TileLease {
@@ -262,7 +268,7 @@ impl<B> TilePool<B> {
     fn new() -> Self {
         Self { heaps: Vec::new(), pending: Vec::new(), next_lease: 1,
             live: std::collections::HashMap::new(), live_bytes: 0, pending_bytes: 0,
-            recovery_active: false, quiescent_recovery_active: false }
+            recovery_active: false, quiescent_recovery_active: false, growth_in_flight: false }
     }
 
     fn begin_recovery(&mut self) -> bool {
@@ -335,6 +341,19 @@ impl<B> TilePool<B> {
             recovery_allocation_count(self.free_tiles(), count, partial, true)?
         } else { count };
         self.space_with_policy(count, partial, pack)
+    }
+
+    fn growth_grant(&self, count: u32, partial: bool, pack: bool, preserve: bool,
+        required: bool, lane: Option<RecoveryLane>) -> Option<HeapGrant> {
+        if !self.admits_recovery_lane(required, lane) { return None; }
+        if let Some((index, grant)) = self.space_for(count, partial, pack, preserve) {
+            return Some(HeapGrant::Existing(index, grant));
+        }
+        let grant = if preserve {
+            recovery_allocation_count(self.free_tiles().saturating_add(u64::from(HEAP_TILES)),
+                count, partial, true)?
+        } else { count };
+        Some(HeapGrant::Fresh(grant))
     }
 
     // Include pending fence returns and in-progress reservations. The
@@ -656,6 +675,44 @@ fn cpu_b95_optional_pool_capacity_preserves_landed_recovery_tiles() {
     assert!(pool.ledger_matches());
 }
 
+#[test]
+fn cpu_b196_heap_growth_revalidates_landed_runs_and_recovery_lane() {
+    let mut pool = TilePool::new();
+    pool.heaps.push(Some(Heap { heap: 1u8, free: FreeTiles::full() }));
+    let prior = pool.take_runs(0, HEAP_TILES).unwrap();
+    let prior_id = prior.id;
+    assert_eq!(pool.return_lease(prior, 9, 8), (0, 0));
+    // Before native growth, the unfinished return cannot fund this request.
+    assert_eq!(pool.growth_grant(HEAP_TILES, true, true, true, false, None),
+        Some(HeapGrant::Fresh(HEAP_TILES - RECOVERY_TILES)));
+    assert_eq!(pool.growth_grant(HEAP_TILES, false, true, true, false, None), None);
+
+    // While CreateHeap is outside POOL, recovery can acquire its lane
+    // and the actual fence can return the exact physical runs.
+    assert!(pool.begin_quiescent_recovery());
+    assert!(pool.begin_recovery());
+    assert_eq!(pool.reclaim(8), (0, 0));
+    assert_eq!(pool.reclaim(9), (u64::from(HEAP_TILES) * TILE, 0));
+    assert_eq!(pool.growth_grant(HEAP_TILES, true, true, true, false, None), None);
+    assert_eq!(pool.growth_grant(HEAP_TILES, false, true, false, false,
+        Some(RecoveryLane::Quiescent)), None);
+    assert_eq!(pool.growth_grant(HEAP_TILES, false, true, false, false,
+        Some(RecoveryLane::Settled)), Some(HeapGrant::Existing(0, HEAP_TILES)));
+    assert_eq!(pool.growth_grant(HEAP_TILES, false, true, false, true, None),
+        Some(HeapGrant::Existing(0, HEAP_TILES)));
+
+    pool.end_recovery();
+    pool.end_quiescent_recovery();
+    let Some(HeapGrant::Existing(index, count)) =
+        pool.growth_grant(HEAP_TILES, true, true, true, false, None) else {
+        panic!("landed range should replace unnecessary heap creation");
+    };
+    let lease = pool.take_runs(index, count).unwrap();
+    assert!(lease.id > prior_id);
+    assert_eq!(pool.free_tiles(), u64::from(RECOVERY_TILES));
+    assert!(pool.ledger_matches());
+}
+
 /// Exclusive optional-allocation priority, not a budget bypass or a
 /// promise of available memory. No pool lock survives acquisition.
 /// Settled recovery outranks recording-time quiescent recovery. Neither
@@ -909,6 +966,8 @@ static ACTIVE_EVICT_BUDGET: Mutex<u64> = Mutex::new(0);
 // Cumulative successful heap creations, never reduced by heap destruction.
 // This is separate from the current live heap count used for diagnostics.
 static HEAP_GROWTH: AtomicU64 = AtomicU64::new(0);
+// Serialize native growth without holding the pool's ownership ledger.
+static HEAP_CREATE: Mutex<()> = Mutex::new(());
 static GROWTH_REFUSED: AtomicU64 = AtomicU64::new(0);
 static GROUP_REFUSED: AtomicU64 = AtomicU64::new(0);
 static MULTI_HEAP_GROUPS: AtomicU64 = AtomicU64::new(0);
@@ -1729,6 +1788,7 @@ pub(crate) fn private_candidate_limit() -> u64 {
 fn private_candidate_budget() -> u64 {
     if !sparse_policy_enabled() || active_pressure()
         || !crate::residency::allow_staging_growth(false) { return 0; }
+    let before = HEAP_GROWTH.load(Ordering::Relaxed);
     let memory = crate::host::host_made().and_then(|host| host.video_memory());
     let (line, reserve) = memory.map_or((0, 0), |[budget, ..]| {
         (crate::resource::room_line(budget), crate::shadow::card_room_kept()
@@ -1739,6 +1799,7 @@ fn private_candidate_budget() -> u64 {
     // reserve queries or active-pressure checks.
     let charged = {
         let Ok(pool) = POOL.try_lock() else { return 0; };
+        if pool.growth_in_flight || HEAP_GROWTH.load(Ordering::Relaxed) != before { return 0; }
         private_texture_charge(&pool, crate::resource::KINDS[1].load(Ordering::Relaxed))
     };
     private_budget_headroom(memory, line, reserve, charged,
@@ -1946,101 +2007,159 @@ fn take(device: &ID3D12Device, count: u32, required: bool, partial: bool,
     // Required private restoration is still budget checked. Only its
     // allocation priority differs from speculative work.
     let preserve = !required && !mandatory_restore && sparse_policy_enabled();
+    let pack = virtual_streaming();
+    let lane = recovery.map(|owner| owner.lane);
     // Fast path: reuse already committed tiles without another DXGI query.
     let mut held = POOL.lock().unwrap_or_else(|e| e.into_inner());
     account_return(held.reclaim(crate::host::submissions().1));
-    if !held.admits_recovery_lane(required, recovery.map(|owner| owner.lane)) || !cap_allows(&held, count, required, preserve) {
+    if !held.admits_recovery_lane(required, lane) || !cap_allows(&held, count, required, preserve) {
         GROWTH_REFUSED.fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    if let Some((index, count)) = held.space_for(count, partial, virtual_streaming(), preserve) {
+    if let Some((index, count)) = held.space_for(count, partial, pack, preserve) {
         let heap = held.heaps[index].as_ref()?.heap.clone();
         let lease = held.take_runs(index, count)?;
         return Some((heap, lease));
     }
-    // Query outside POOL: the renderer's budget and reserve queries may use
-    // other subsystem locks. Recheck the free list after reacquiring POOL.
-    let budget = if virtual_streaming() && !required {
+    // Query outside POOL and HEAP_CREATE: budget/reserve queries can
+    // acquire other renderer locks. Recheck after growth serialization.
+    drop(held);
+    let budget = if pack && !required {
         let before = HEAP_GROWTH.load(Ordering::Relaxed);
-        drop(held);
         let memory = host().and_then(|h| h.video_memory());
         let terms = memory.map(|[budget, used, ..]| {
             let reserve = crate::shadow::card_room_kept().saturating_add(crate::resource::targets_room_kept(budget));
             (crate::resource::room_line(budget), used, reserve, before)
         });
-        held = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        account_return(held.reclaim(crate::host::submissions().1));
-        if !held.admits_recovery_lane(required, recovery.map(|owner| owner.lane)) || !cap_allows(&held, count, required, preserve) {
-            GROWTH_REFUSED.fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
         Some(terms)
     } else {
         None
     };
-    let current = HEAP_GROWTH.load(Ordering::Relaxed);
-    let found = held.space_for(count, partial, virtual_streaming(), preserve);
-    // Check the actual grant before committing another heap. Do not
-    // create a reserve-only heap or split an indivisible request.
-    let fresh_count = if preserve && found.is_none() {
-        recovery_allocation_count(held.free_tiles().saturating_add(u64::from(HEAP_TILES)),
-            count, partial, true)
-    } else { Some(count) };
-    let pool = &mut held.heaps;
-    let (index, count) = match found {
-        Some(found) => found,
-        None => {
-            let count = fresh_count?;
-            if let Some(terms) = budget {
-                if !terms.is_some_and(|(line, used, reserve, before)|
-                    growth_room(line, used, reserve, current.saturating_sub(before))) {
-                    GROWTH_REFUSED.fetch_add(1, Ordering::Relaxed);
-                    return None;
+    // Legacy required writes keep their blocking growth behavior.
+    // Budget-checked restoration/speculation can refuse and retry.
+    // Neither waits for native creation while holding POOL.
+    let _growth = if required {
+        HEAP_CREATE.lock().unwrap_or_else(|e| e.into_inner())
+    } else {
+        match HEAP_CREATE.try_lock() {
+            Ok(owner) => owner,
+            Err(_) => {
+                // A previous growth or retirement may already have
+                // supplied usable ranges while the budget was sampled.
+                let mut held = POOL.lock().unwrap_or_else(|e| e.into_inner());
+                account_return(held.reclaim(crate::host::submissions().1));
+                if held.admits_recovery_lane(required, lane) && cap_allows(&held, count, required, preserve) {
+                    if let Some((index, grant)) = held.space_for(count, partial, pack, preserve) {
+                        let heap = held.heaps[index].as_ref()?.heap.clone();
+                        let lease = held.take_runs(index, grant)?;
+                        return Some((heap, lease));
+                    }
                 }
-            }
-            let desc = D3D12_HEAP_DESC {
-                SizeInBytes: u64::from(HEAP_TILES) * TILE,
-                Properties: D3D12_HEAP_PROPERTIES {
-                    Type: D3D12_HEAP_TYPE_DEFAULT,
-                    ..Default::default()
-                },
-                Alignment: 0,
-                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
-            };
-            // Do not create a native heap that cannot be recorded.
-            if pool.iter().all(Option::is_some) {
-                pool.try_reserve(1).ok()?;
-            }
-            let mut made: Option<ID3D12Heap> = None;
-            // SAFETY: plain creation; the out pointer is ours.
-            if let Err(e) = unsafe { device.CreateHeap::<ID3D12Heap>(&raw const desc, &raw mut made) } {
-                if virtual_streaming() {
-                    crate::residency::allocation_error(&e);
-                }
-                tracing::warn!(error = %e, "no heap for texture levels given on demand: those levels stay empty");
+                GROWTH_REFUSED.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
-            let fresh = Heap {
-                heap: made?,
-                free: FreeTiles::full(),
-            };
-            STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
-            HEAP_GROWTH.fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
-            let index = match pool.iter().position(Option::is_none) {
+        }
+    };
+    let mut held = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    account_return(held.reclaim(crate::host::submissions().1));
+    if !cap_allows(&held, count, required, preserve) {
+        GROWTH_REFUSED.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let Some(grant) = held.growth_grant(count, partial, pack, preserve, required, lane) else {
+        GROWTH_REFUSED.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    if let HeapGrant::Existing(index, grant) = grant {
+        let heap = held.heaps[index].as_ref()?.heap.clone();
+        let lease = held.take_runs(index, grant)?;
+        return Some((heap, lease));
+    }
+    let current = HEAP_GROWTH.load(Ordering::Relaxed);
+    if let Some(terms) = budget {
+        if !terms.is_some_and(|(line, used, reserve, before)|
+            growth_room(line, used, reserve, current.saturating_sub(before))) {
+            GROWTH_REFUSED.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+    }
+    // Only this growth owner can add heap slots. Existing return/trim
+    // paths may remove slots but cannot consume this reserved capacity.
+    if held.heaps.iter().all(Option::is_some) {
+        held.heaps.try_reserve(1).ok()?;
+    }
+    held.growth_in_flight = true;
+    drop(held);
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: u64::from(HEAP_TILES) * TILE,
+        Properties: D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+    };
+    let mut made: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation; the out pointer is ours. Physical returns
+    // and recovery lane admission remain available throughout this call.
+    let result = unsafe { device.CreateHeap::<ID3D12Heap>(&raw const desc, &raw mut made) };
+    let mut held = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    held.growth_in_flight = false;
+    if let Err(e) = result {
+        drop(held);
+        if pack { crate::residency::allocation_error(&e); }
+        tracing::warn!(error = %e, "no heap for texture levels given on demand: those levels stay empty");
+        return None;
+    }
+    let Some(native) = made.take() else { return None; };
+    // Record even a successful allocation which cannot be published
+    // after a concurrent recovery or cap change.
+    HEAP_GROWTH.fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
+    account_return(held.reclaim(crate::host::submissions().1));
+    if !cap_allows(&held, count, required, preserve) {
+        GROWTH_REFUSED.fetch_add(1, Ordering::Relaxed);
+        drop(held);
+        return None;
+    }
+    let Some(grant) = held.growth_grant(count, partial, pack, preserve, required, lane) else {
+        GROWTH_REFUSED.fetch_add(1, Ordering::Relaxed);
+        drop(held);
+        return None;
+    };
+    let (index, grant) = match grant {
+        HeapGrant::Existing(index, grant) => {
+            // A completed unmap may have supplied sufficient free runs.
+            // Reuse them and discard the unnecessary native heap.
+            let result = held.take_runs(index, grant)
+                .map(|lease| (held.heaps[index].as_ref().unwrap().heap.clone(), lease));
+            drop(held);
+            return result;
+        }
+        HeapGrant::Fresh(grant) => {
+            let fresh = Heap { heap: native, free: FreeTiles::full() };
+            let index = match held.heaps.iter().position(Option::is_none) {
                 Some(index) => {
-                    pool[index] = Some(fresh);
+                    held.heaps[index] = Some(fresh);
                     index
                 }
                 None => {
-                    pool.push(Some(fresh));
-                    pool.len() - 1
+                    held.heaps.push(Some(fresh));
+                    held.heaps.len() - 1
                 }
             };
-            (index, count)
+            (index, grant)
         }
     };
-    let heap = pool[index].as_ref()?.heap.clone();
-    let lease = held.take_runs(index, count)?;
+    let Some(lease) = held.take_runs(index, grant) else {
+        // No free bits or lease identity changed on refusal. Remove
+        // the unpublished heap and destroy it outside the ledger.
+        let unused = held.heaps[index].take();
+        drop(held);
+        drop(unused);
+        return None;
+    };
+    STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
+    let heap = held.heaps[index].as_ref()?.heap.clone();
     Some((heap, lease))
 }
 

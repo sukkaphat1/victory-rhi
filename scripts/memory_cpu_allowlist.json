@@ -499,6 +499,7 @@
                       "tiles::cpu_b92_recovery_preserves_landed_empty_heaps_until_retry_or_cancellation",
                       "tiles::cpu_b92_required_recovery_excludes_optional_allocators_without_bypassing_required",
                       "tiles::cpu_b95_optional_pool_capacity_preserves_landed_recovery_tiles",
+                      "tiles::cpu_b196_heap_growth_revalidates_landed_runs_and_recovery_lane",
                       "tiles::cpu_b96_committed_recovery_trims_only_whole_landed_heaps_and_respects_lane",
                       "tiles::tests::cpu_b73_active21_eviction_retains_survivor_proof_and_forces_new_upload",
                       "tiles::tests::cpu_b73_active21_groups_respect_pins_arrays_packed_and_recovery",
