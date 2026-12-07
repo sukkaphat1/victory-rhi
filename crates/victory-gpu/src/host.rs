@@ -3890,16 +3890,7 @@ fn wait47_pending_writes_block_only_overlapping_ranges() {
 }
 
 pub(crate) fn read_wait_observed(src: *const u8, dst: &mut [u8]) -> bool {
-    let from=src as usize;
-    let Some(to)=from.checked_add(dst.len()) else {return false;};
-    let Ok(state)=LINE.try_lock() else {return false;};
-    let writes=state.in_hand.iter().map(|&(at,_,n)|(at,n))
-        .chain(state.line.iter().filter_map(|item|match item {
-            Late::Write(at,_,n)=>Some((*at,*n)),_=>None
-        }));
-    if touches(&state.cpu_landing, from, to)
-        || wait_write_pending(from,to,&state.written,writes){return false;}
-    read_into(src,dst)
+    late_landing::read_wait_observed(src, dst)
 }
 
 /// `ranges` with `more`, in order, joined where they overlap or touch.

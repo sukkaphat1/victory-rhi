@@ -462,6 +462,14 @@ fn capture_section_spans(v: &Views, at: usize, len: usize) -> Option<Vec<Section
     Some(spans)
 }
 
+/// Nonblocking generation-qualified physical intersections. The caller
+/// owns the title mapping read lease; private gaps are allowed.
+pub(crate) fn capture_section_spans_now(at: usize, len: usize, _mapping: &crate::watch::Reading)
+    -> Option<Vec<SectionBytes>> {
+    let v = VIEWS.try_read().ok()?;
+    capture_section_spans(&v, at, len)
+}
+
 /// A real mapped run must be entirely accounted for by current
 /// generation-qualified physical view metadata. Unknown native views
 /// cannot be assumed disjoint from the retained import ledger.
