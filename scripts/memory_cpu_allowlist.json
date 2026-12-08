@@ -376,6 +376,7 @@
                       "shadow::cpu_b94_hydra_window_policy_scales_with_budget_without_extending_ram_retention",
                       "shadow::cpu_b94_hydra_window_reclamation_excludes_every_unproved_source_or_owner",
                       "shadow::cpu_b99_private_card_backing_requires_immutable_send_and_no_gpu_checker",
+                      "shadow::cpu_b213_card_budget_refusal_does_not_publish_unadmitted_bytes",
                       "shadow::cpu_b99_private_card_cpu_exact_commit_and_lifetime",
                       "shadow::remap_tests::thin_address22_bound_lookup_does_not_switch_to_later_alias",
                       "texture::ahead::cpu_b104_required_restore_reuses_committed_source_before_growth",
