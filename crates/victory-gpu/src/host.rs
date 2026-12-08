@@ -6238,7 +6238,7 @@ impl Host {
             // Do not detach/recycle between repeated uses of one recording.
             // Synchronous submission settles older flights and confirms this
             // list's fence before preparing the next list's CPU reads.
-            let mut receipt = None;
+            let mut receipts = Vec::with_capacity(order.len());
             // All tracked occurrences have distinct tickets. Complete each
             // after its own synchronous fence and CPU effects, not at the
             // start of a later occurrence or at group destruction.
@@ -6250,11 +6250,12 @@ impl Host {
                     fail(format_args!("serialized detached submission returned without completion"));
                 }
                 lists[i].allocator_done();
-                if strict && landed.as_ref().is_none_or(|r| !r.landed()) {
-                    fail(format_args!("serialized occurrence lost its completed landing receipt"));
-                }
-                receipt = landed;
+                let landed = landed.filter(|r| r.landed())
+                    .unwrap_or_else(|| fail(format_args!("serialized occurrence lost its completed landing receipt")));
+                receipts.push(landed);
             }
+            let receipt = landing_receipt::serial_landing(&receipts)
+                .unwrap_or_else(|_| fail(format_args!("serialized occurrences lost exact ordered completion")));
             crate::list::recycle(lists, &order);
             return receipt;
         }
@@ -6269,8 +6270,8 @@ impl Host {
                     let [first, second] = landing_receipt::split_parts(parts, cut);
                     let prefix = self.execute_parts(lists, order, &first);
                     let suffix = self.execute_parts(more, behind, &second);
-                    landing_receipt::split_landing(strict, prefix, suffix)
-                        .unwrap_or_else(|_| fail(format_args!("strict split lost an exact ordered landing receipt")))
+                    landing_receipt::split_landing(prefix, suffix)
+                        .unwrap_or_else(|_| fail(format_args!("split lost an exact ordered landing receipt")))
                 }
                 Err(_) if strict => fail(format_args!("strict split shares a recording owner across its boundary")),
                 Err((lists, order)) => self.send_late(lists, order, parts),
@@ -6292,7 +6293,7 @@ impl Host {
         let after = std::time::Instant::now();
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
-        let receipt=crate::queue::strict_wait_evidence().then(||std::sync::Arc::new(LandingReceipt::new(sent.number)));
+        let receipt = std::sync::Arc::new(LandingReceipt::new(sent.number));
         let most = {
             let mut line = line();
             if crate::queue::strict_wait_evidence()
@@ -6323,7 +6324,7 @@ impl Host {
             items.push(Late::Run(Flight {
                 number: sent.number,
                 fence: *target,
-                receipt: receipt.clone(), writes_count: sent.writes.len(),
+                receipt: Some(receipt.clone()), writes_count: sent.writes.len(),
                 lists,
                 order,
                 card: sent.card,
@@ -6335,7 +6336,7 @@ impl Host {
                 private_reads: sent.private_reads,
             }));
             items.extend(sent.writes.into_iter().map(Late::Write));
-            if let Some(receipt)=&receipt {items.push(Late::Complete(receipt.clone()));}
+            items.push(Late::Complete(receipt.clone()));
             *flying >= late_most()
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -6356,7 +6357,7 @@ impl Host {
         let _landing = crate::timeline::span("landed lists reset and given back");
         land();
         AFTER_SEND.fetch_add(after.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        receipt
+        Some(receipt)
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -7434,9 +7435,7 @@ impl Host {
         working(was_working);
         // The synchronous route has confirmed its own fence and performed
         // all CPU readbacks and bottom-of-pipe writes.
-        if let Some(out) = synchronous_receipt
-            && crate::queue::strict_wait_evidence()
-        {
+        if let Some(out) = synchronous_receipt {
             let receipt = std::sync::Arc::new(LandingReceipt::new(this_submission));
             receipt.complete();
             *out = Some(receipt);

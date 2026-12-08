@@ -51,12 +51,27 @@ impl LandingReceipt {
     }
 }
 
-/// Both halves are nonempty actual submissions. Strict consumers must
-/// receive both ordered receipts, even when the suffix is already done.
-pub(super) fn split_landing(strict: bool, prefix: Option<Landing>, suffix: Option<Landing>) -> Result<Option<Landing>, ()> {
-    if !strict { return Ok(suffix.or(prefix)); }
+/// Both halves are nonempty actual submissions, regardless of wait
+/// policy. Never replace a pending prefix with the suffix's receipt.
+pub(super) fn split_landing(prefix: Option<Landing>, suffix: Option<Landing>) -> Result<Option<Landing>, ()> {
     let (Some(prefix), Some(suffix)) = (prefix, suffix) else { return Err(()); };
     LandingReceipt::combine(prefix, suffix).map(Some).ok_or(())
+}
+
+/// Every serialized occurrence must have its own already landed leaf.
+/// Build a balanced receipt rather than losing earlier occurrences or
+/// nesting linearly with the size of the submitted list array.
+pub(super) fn serial_landing(receipts: &[Landing]) -> Result<Option<Landing>, ()> {
+    if receipts.iter().any(|r| r.leaf_number().is_none() || !r.landed()) {
+        return Err(());
+    }
+    fn compose(receipts: &[Landing]) -> Option<Landing> {
+        if receipts.len() == 1 { return Some(receipts[0].clone()); }
+        let (prefix, suffix) = receipts.split_at(receipts.len() / 2);
+        LandingReceipt::combine(compose(prefix)?, compose(suffix)?)
+    }
+    if receipts.is_empty() { return Err(()); }
+    compose(receipts).map(Some).ok_or(())
 }
 
 /// Empty joined parts carry no native work. Every retained owner must be
@@ -90,20 +105,48 @@ fn cpu_b189_split_landing_retains_every_exact_native_receipt() {
     let b = Arc::new(LandingReceipt::new(13));
     let c = Arc::new(LandingReceipt::new(17));
     let foreign = Arc::new(LandingReceipt::new(17));
-    let ab = split_landing(true, Some(a.clone()), Some(b.clone())).unwrap().unwrap();
-    let abc = split_landing(true, Some(ab.clone()), Some(c.clone())).unwrap().unwrap();
+    let ab = split_landing(Some(a.clone()), Some(b.clone())).unwrap().unwrap();
+    let abc = split_landing(Some(ab.clone()), Some(c.clone())).unwrap().unwrap();
     assert_eq!(a.leaf_number(), Some(11));
     assert_eq!(abc.leaf_number(), None);
-    assert!(split_landing(true, None, Some(c.clone())).is_err());
-    assert!(split_landing(true, Some(c.clone()), None).is_err());
-    assert!(split_landing(true, Some(c.clone()), Some(a.clone())).is_err());
-    assert!(split_landing(true, Some(c.clone()), Some(foreign.clone())).is_err());
+    assert!(split_landing(None, Some(c.clone())).is_err());
+    assert!(split_landing(Some(c.clone()), None).is_err());
+    assert!(split_landing(Some(c.clone()), Some(a.clone())).is_err());
+    assert!(split_landing(Some(c.clone()), Some(foreign.clone())).is_err());
     foreign.complete();
     c.complete();
     b.complete();
     assert!(!abc.landed() && !ab.landed());
     a.complete();
     assert!(ab.landed() && abc.landed());
+}
+
+#[test]
+fn cpu_b211_serial_landing_keeps_each_completed_occurrence() {
+    let receipts: Vec<_> = (1..=128).map(|n| Arc::new(LandingReceipt::new(n * 2))).collect();
+    for r in &receipts[1..] { r.complete(); }
+    assert!(serial_landing(&receipts).is_err());
+    receipts[0].complete();
+    assert!(serial_landing(&[]).is_err());
+    assert!(serial_landing(&[receipts[0].clone(), receipts[0].clone()]).is_err());
+    assert!(serial_landing(&[receipts[1].clone(), receipts[0].clone()]).is_err());
+    let combined = serial_landing(&receipts).unwrap().unwrap();
+    assert!(combined.landed());
+    assert_eq!(combined.leaf_number(), None);
+    let mut stack = vec![(&combined, 0)];
+    let mut leaves = Vec::new();
+    while let Some((receipt, depth)) = stack.pop() {
+        assert!(depth <= 7);
+        if let Some([a, b]) = &receipt.children {
+            stack.push((b, depth + 1));
+            stack.push((a, depth + 1));
+        } else {
+            leaves.push(receipt);
+        }
+    }
+    assert_eq!(leaves.len(), receipts.len());
+    assert!(leaves.iter().zip(&receipts).all(|(a, b)| Arc::ptr_eq(a, b)));
+    assert!(serial_landing(&[combined]).is_err());
 }
 
 #[test]

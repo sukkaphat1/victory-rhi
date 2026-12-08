@@ -34,6 +34,7 @@
                       "host::late_landing::cpu_b189_strict_preparation_and_publication_callbacks_preserve_occurrence_boundary",
                       "host::landing_receipt::cpu_b189_split_landing_retains_every_exact_native_receipt",
                       "host::landing_receipt::cpu_b189_split_order_requires_every_retained_owner_and_valid_parts",
+                      "host::landing_receipt::cpu_b211_serial_landing_keeps_each_completed_occurrence",
                       "shadow::relay_tests::cpu_b188_relay_range_retirement_requires_exact_occurrence",
                       "shadow::relay_tests::a_range_stays_closed_until_every_flight_that_declared_it_is_done",
                       "host::deferred_store::cpu_b186_store_retains_exact_owner_and_lands_before_completion",
