@@ -13,19 +13,19 @@
 | **CPU correctness**<br>🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩⬜⬜⬜<br><sub>estimate</sub> | **87%** |
 | **Synchronization and ownership**<br>🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩⬜⬜⬜<br><sub>estimate</sub> | **84%** |
 | **Admission-gate completion**<br>⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜<br><sub>0 / 7 safely enabled</sub> | **0%** |
-| **Verified CPU regression pass rate**<br>🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩<br><sub>927 / 927 — B210</sub> | **100%** |
-| **Verified candidate validation**<br>🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩<br><sub>3 / 3 checks — B210</sub> | **100%** |
+| **Verified CPU regression pass rate**<br>🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩<br><sub>929 / 929 — B211</sub> | **100%** |
+| **Verified candidate validation**<br>🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩<br><sub>3 / 3 checks — B211</sub> | **100%** |
 | **Physical benchmark completion**<br>⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜<br><sub>no authorized runs</sub> | **0%** |
 
-**Working on:** Fix-up continuation ownership, ordinary submission receipt composition, and post-dequeue packet ownership.
+**Working on:** Fix-up default-context ownership, accepted queue-job identity and descriptor source unions.
 
 **Left:** Eleven original renderer milestones and seven admission gates.
 
 **Problem:** Original native allocator lifetime and alias-reuse contracts remain unproven. One agent failed to initialize; its work was reassigned to the lead developer. Physical rendering equivalence is not validated.
 
-**Latest verified checkpoint:** B210 — [`3b51033`](https://github.com/sukkaphat1/victory-rhi/commit/3b51033cf3f106e9323076701089c86f9d0b4355). 906 Rust CPU + 21 parser tests passed; 449 source files passed policy; optimized and diagnostic candidate integrity verified.
+**Latest verified checkpoint:** B211 — [`9b6b2ae`](https://github.com/sukkaphat1/victory-rhi/commit/9b6b2aea138b715482200a046eded2d6237791f7). 908 Rust CPU + 21 parser tests passed; 451 source files passed policy; optimized and diagnostic candidate integrity verified.
 
-**Current local work:** B211 — allocation-free post-dequeue batching and exact ordinary detached submission receipts integrated locally. Focused checks passed; full candidate validation pending.
+**Current local work:** B212 — grouped descriptor promotion source validation and exact strict uncut accepted-call receipts passed isolated checks; combined validation pending.
 
 **GitHub:** [Active renderer development](https://github.com/sukkaphat1/victory-rhi/tree/feature/virtual-texture-streaming).
 
