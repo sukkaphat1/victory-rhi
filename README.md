@@ -13,8 +13,8 @@
 | **CPU correctness**<br>🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩⬜⬜⬜<br><sub>estimate</sub> | **87%** |
 | **Synchronization and ownership**<br>🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩⬜⬜⬜<br><sub>estimate</sub> | **84%** |
 | **Admission-gate completion**<br>⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜<br><sub>0 / 7 safely enabled</sub> | **0%** |
-| **Verified CPU regression pass rate**<br>🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩<br><sub>932 / 932 — B212</sub> | **100%** |
-| **Verified candidate validation**<br>🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩<br><sub>3 / 3 checks — B212</sub> | **100%** |
+| **Verified CPU regression pass rate**<br>🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩<br><sub>936 / 936 — B213</sub> | **100%** |
+| **Verified candidate validation**<br>🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩<br><sub>3 / 3 checks — B213</sub> | **100%** |
 | **Physical benchmark completion**<br>⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜<br><sub>no authorized runs</sub> | **0%** |
 
 **Working on:** Legacy queue ownership, split recording lifetime, and exact native retirement.
@@ -23,9 +23,9 @@
 
 **Problem:** Native allocator lifetime and alias reuse remain unproven. Legacy split recording abandonment and exhaustive accepted-call retirement remain open; no physical rendering validation.
 
-**Latest verified checkpoint:** B212 — [`2489077`](https://github.com/sukkaphat1/victory-rhi/commit/2489077e2bf59bb73339d8fdb266d9b16e6e8d9b). 911 Rust CPU + 21 parser tests passed; 453 source files passed policy; optimized and diagnostic candidate integrity verified.
+**Latest verified checkpoint:** B213 — [`99676e7`](https://github.com/sukkaphat1/victory-rhi/commit/99676e7a83b014f32aa09b5639034af5c123881a). 915 Rust CPU + 21 parser tests passed on the code-identical combined tree; 456 source files passed policy; optimized and diagnostic candidate integrity verified.
 
-**Current local work:** B213 — enclosing fix-up context, atomic card reservations, and exact strict cut receipts integrated locally; combined validation pending. B214 addresses legacy split recording lifetime and joined submission identity.
+**Current local work:** B214 — legacy joined-call identity and shared split recording ownership passed isolated tests; integration and combined validation pending.
 
 **GitHub:** [Active renderer development](https://github.com/sukkaphat1/victory-rhi/tree/feature/virtual-texture-streaming).
 
