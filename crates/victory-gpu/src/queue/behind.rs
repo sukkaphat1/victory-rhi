@@ -501,7 +501,7 @@ impl<W: Work> Lane<W> {
 
 type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>;
 
-/// The exact strict uncut call accepted before detaching its recordings.
+/// The exact strict call accepted before detaching its recordings.
 /// The unique capture token transfers through the reservation/translation
 /// to the consumer. An absent outcome is not a successful empty call.
 pub(super) struct AcceptedSubmission {
@@ -521,7 +521,58 @@ impl AcceptedSubmission {
 }
 
 struct AcceptedCapture(Arc<AcceptedSubmission>);
-struct AcceptedRun(Arc<AcceptedSubmission>);
+struct AcceptedRun(Arc<AcceptedSubmission>, Option<CutPart>);
+
+/// Owned only by the validated run tokens of one cut call. No waits,
+/// queue positions or unrelated submissions can fill this accumulator.
+struct CutProgress {
+    total: usize,
+    receipts: Mutex<Vec<crate::host::Landing>>,
+}
+struct CutPart {
+    index: usize,
+    progress: Arc<CutProgress>,
+}
+
+fn all_owners_named(owners: usize, order: &[usize]) -> bool {
+    let mut named = vec![false; owners];
+    for &i in order {
+        let Some(owner) = named.get_mut(i) else { return false; };
+        *owner = true;
+    }
+    named.into_iter().all(|named| named)
+}
+
+/// The prefix has one occurrence per nonnull input. The suffix counts
+/// come from the actual per-input append in detach_parts, not from the
+/// number of waits or the number of resulting queue jobs.
+fn exact_cut_capture(expected: usize, lists: &[This], first: usize,
+    counts: &[usize], runs: &[(usize, &[usize])]) -> bool {
+    if expected == 0 || first >= lists.len()
+        || lists.iter().filter(|l| !l.is_null()).count() != expected
+        || counts.len() != lists.len() - first {
+        return false;
+    }
+    let suffix = if first > 0 {
+        let Some(((owners, order), suffix)) = runs.split_first() else { return false; };
+        let prefix_count = lists[..first].iter().filter(|l| !l.is_null()).count();
+        if order.len() != prefix_count || !all_owners_named(*owners, order) {
+            return false;
+        }
+        suffix
+    } else { runs };
+    if counts.iter().zip(&lists[first..]).any(|(&count, list)| (count == 0) != list.is_null())
+        || suffix.is_empty()
+        || suffix.iter().any(|(owners, order)| order.is_empty() || !all_owners_named(*owners, order)) {
+        return false;
+    }
+    let pieces = counts.iter().try_fold(0usize, |sum, count| sum.checked_add(*count));
+    let orders = suffix.iter().try_fold(0usize, |sum, (_, order)| sum.checked_add(order.len()));
+    match (pieces, orders) {
+        (Some(pieces), Some(orders)) => pieces != 0 && pieces == orders,
+        _ => false,
+    }
+}
 
 impl AcceptedCapture {
     fn new(queue: usize, expected: usize) -> Self {
@@ -532,25 +583,56 @@ impl AcceptedCapture {
         if nonnull != self.0.expected || order.len() != nonnull || owners > nonnull {
             return false;
         }
-        let mut named = vec![false; owners];
-        for &i in order {
-            let Some(owner) = named.get_mut(i) else { return false; };
-            *owner = true;
-        }
-        named.into_iter().all(|named| named)
+        all_owners_named(owners, order)
     }
 
     fn captured(self, nonnull: usize, owners: usize, order: &[usize]) -> Result<AcceptedRun, &'static str> {
         if !self.validates(nonnull, owners, order) {
             return Err("accepted uncut submission lost captured occurrences");
         }
-        Ok(AcceptedRun(self.0))
+        Ok(AcceptedRun(self.0, None))
+    }
+
+    fn captured_cut(self, lists: &[This], first: usize, counts: &[usize],
+        runs: &[(usize, &[usize])]) -> Result<Vec<AcceptedRun>, &'static str> {
+        if !exact_cut_capture(self.0.expected, lists, first, counts, runs) {
+            return Err("accepted cut submission lost original occurrences");
+        }
+        let total = runs.iter().filter(|(_, order)| !order.is_empty()).count();
+        let progress = Arc::new(CutProgress { total, receipts: Mutex::new(Vec::with_capacity(total)) });
+        Ok((0..total).map(|index| AcceptedRun(self.0.clone(),
+            Some(CutPart { index, progress: progress.clone() }))).collect())
     }
 }
 
 impl AcceptedRun {
     fn finish(self, queue: &WaitingPin, receipt: Option<crate::host::Landing>) -> Result<(), &'static str> {
         if self.0.queue != queue.key() { return Err("accepted submission changed queue identity"); }
+        if let Some(part) = self.1 {
+            let receipt = receipt.ok_or("accepted cut part lost its native receipt")?;
+            let all = {
+                let mut receipts = part.progress.receipts.lock().unwrap_or_else(|e| e.into_inner());
+                if part.index != receipts.len() || part.index >= part.progress.total {
+                    return Err("accepted cut parts completed out of order");
+                }
+                receipts.push(receipt.clone());
+                if receipts.len() == part.progress.total {
+                    Some(crate::host::LandingReceipt::ordered(&receipts)
+                        .ok_or("accepted cut parts lost ordered native occurrence identity")?)
+                } else { None }
+            };
+            if let Some(all) = all {
+                self.0.outcome.set(AcceptedOutcome::Native(all))
+                    .map_err(|_| "accepted submission completed twice")?;
+                queue.record_accepted_landing(self.0);
+            } else {
+                // Strict successors still wait on this exact issued
+                // receipt. The whole call is not yet a pending predecessor
+                // because its remaining runs must be allowed to issue.
+                queue.record_landing(Some(receipt));
+            }
+            return Ok(());
+        }
         let outcome = match (self.0.expected, receipt) {
             (0, None) => AcceptedOutcome::NoWork,
             (0, Some(_)) => return Err("empty accepted submission unexpectedly issued native work"),
@@ -560,6 +642,21 @@ impl AcceptedRun {
         self.0.outcome.set(outcome).map_err(|_| "accepted submission completed twice")?;
         queue.record_accepted_landing(self.0);
         Ok(())
+    }
+}
+
+/// Validate the complete transfer at the existing reservation boundary.
+/// A cut call transfers one token per nonempty run, in original order.
+fn valid_run_transfer(identity: Option<&Arc<AcceptedSubmission>>, runs: &[&AcceptedRun]) -> bool {
+    if runs.is_empty() { return true; }
+    if runs.iter().any(|run| identity.is_none_or(|call| !Arc::ptr_eq(call, &run.0))) {
+        return false;
+    }
+    match &runs[0].1 {
+        None => runs.len() == 1,
+        Some(first) => first.progress.total == runs.len()
+            && runs.iter().enumerate().all(|(index, run)| run.1.as_ref().is_some_and(|part|
+                part.index == index && Arc::ptr_eq(&part.progress, &first.progress))),
     }
 }
 
@@ -1008,6 +1105,16 @@ impl<'a> Admission<'a> {
     }
 
     fn publish_with_empty(mut self, jobs: Vec<Job>, empty: Option<AcceptedRun>) {
+        // Borrow the immutable payload before taking either lock. Only
+        // the exact reservation identity check needs the admission lock.
+        let captures: Vec<_> = jobs.iter().filter_map(|job| match job {
+            Job::Lists(_, _, _, Some(capture)) => Some(&capture.0),
+            _ => None,
+        }).collect();
+        let runs: Vec<_> = jobs.iter().filter_map(|job| match job {
+            Job::Run(_, _, _, Some(run)) => Some(run),
+            _ => None,
+        }).chain(empty.iter()).collect();
         // Publish the payload and release the exact mutable capture claim
         // under the same admission lock. A successor cannot observe a
         // ready slot while the prior caller still owns the capture.
@@ -1018,13 +1125,13 @@ impl<'a> Admission<'a> {
             drop(state);
             crate::host::fail(format_args!("strict queue reservation published twice"));
         };
-        let transferred = jobs.iter().filter_map(|job| match job {
-            Job::Run(_, _, _, Some(run)) => Some(&run.0),
-            Job::Lists(_, _, _, Some(capture)) => Some(&capture.0),
-            _ => None,
-        }).chain(empty.iter().map(|run| &run.0));
-        if transferred.clone().count() > 1 || transferred.into_iter()
-            .any(|call| identity.as_ref().is_none_or(|original| !Arc::ptr_eq(original, call))) {
+        let valid = if captures.is_empty() {
+            valid_run_transfer(identity.as_ref(), &runs)
+        } else {
+            captures.len() == 1 && runs.is_empty()
+                && identity.as_ref().is_some_and(|original| Arc::ptr_eq(original, captures[0]))
+        };
+        if !valid {
             drop(slot);
             drop(state);
             crate::host::fail(format_args!("accepted identity lost its exact reservation"));
@@ -1373,9 +1480,7 @@ fn jobs_of(queue: &WaitingPin, lists: &[This], accepted: Option<AcceptedCapture>
     // In one piece up to the first list that waits for a memory value, as
     // `super::submit_cut` runs them; the rest part by part.
     let first = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
-    // Cut recordings still lack exhaustive original-occurrence evidence:
-    // never publish a partial prefix as completion of the admitted call.
-    let accepted = if first == lists.len() { accepted } else { None };
+    let (uncut, cut) = if first == lists.len() { (accepted, None) } else { (None, accepted) };
     #[cfg(feature = "diagnostics")]
     crate::capture::op(queue.at(), || {
         let named: Vec<String> = lists
@@ -1396,15 +1501,35 @@ fn jobs_of(queue: &WaitingPin, lists: &[This], accepted: Option<AcceptedCapture>
         if super::strict_wait_evidence() && order.len() != lists[..first].iter().filter(|l| !l.is_null()).count() {
             crate::host::fail(format_args!("strict detached prefix lost a submitted recording"));
         }
-        let accepted = accepted.map(|call| call.captured(
+        let accepted = uncut.map(|call| call.captured(
             lists.iter().filter(|l| !l.is_null()).count(), taken.len(), &order)
             .unwrap_or_else(|reason| crate::host::fail(format_args!("{reason}"))));
         jobs.push(Job::Run(queue.clone(), taken, order, accepted));
     }
     if first < lists.len() {
-        for (waits, taken, order) in crate::list::detach_parts(&lists[first..]) {
+        let (parts, counts) = if cut.is_some() {
+            crate::list::detach_parts_counted(&lists[first..], &lists[..first])
+        } else {
+            (crate::list::detach_parts(&lists[first..]), Vec::new())
+        };
+        for (waits, taken, order) in parts {
             jobs.extend(waits.into_iter().map(|wait| Job::Value(queue.clone(), wait)));
             jobs.push(Job::Run(queue.clone(), taken, order, None));
+        }
+        if let Some(call) = cut {
+            let runs: Vec<_> = jobs.iter().filter_map(|job| match job {
+                Job::Run(_, taken, order, _) => Some((taken.len(), order.as_slice())),
+                _ => None,
+            }).collect();
+            let tokens = call.captured_cut(lists, first, &counts, &runs)
+                .unwrap_or_else(|reason| crate::host::fail(format_args!("{reason}")));
+            let mut tokens = tokens.into_iter();
+            for job in &mut jobs {
+                if let Job::Run(_, _, order, accepted) = job && !order.is_empty() {
+                    *accepted = Some(tokens.next().expect("validated cut run token"));
+                }
+            }
+            assert!(tokens.next().is_none());
         }
     }
     jobs
@@ -1631,6 +1756,101 @@ mod tests {
         assert!(!super::super::queue(q).prior_landed_for(true));
         crate::host::test_complete_landing(&landing);
         assert!(super::super::queue(q).prior_landed_for(true));
+        drop(foreign_pin);
+        drop(pin);
+        assert_eq!(super::super::release(other), 0);
+        assert_eq!(super::super::release(q), 0);
+    }
+
+    #[test]
+    fn cpu_b213_cut_capture_requires_every_original_occurrence_and_order() {
+        // Opaque CPU-only list identities; the validator never reads them.
+        let a = 0x1000usize as This;
+        let b = 0x2000usize as This;
+        let c = 0x3000usize as This;
+        let lists = [a, b, std::ptr::null(), b, c];
+        // One ordinary prefix, two pieces of a retained recording, its
+        // second occurrence and a following list. Counts are input order.
+        let runs: [(usize, &[usize]); 4] = [(1, &[0]), (1, &[0]), (3, &[0, 1, 2]), (1, &[0])];
+        assert!(exact_cut_capture(4, &lists, 1, &[2, 0, 2, 1], &runs));
+        // Matching flattened totals do not excuse an omitted nonnull
+        // occurrence or a fabricated occurrence for null input.
+        assert!(!exact_cut_capture(4, &lists, 1, &[0, 0, 4, 1], &runs));
+        assert!(!exact_cut_capture(4, &lists, 1, &[1, 1, 2, 1], &runs));
+        assert!(!exact_cut_capture(4, &lists, 1, &[2, 0, 1, 1], &runs));
+        assert!(!exact_cut_capture(5, &lists, 1, &[2, 0, 2, 1], &runs));
+        assert!(!exact_cut_capture(4, &lists, 1, &[2, 0, 2, 1], &runs[1..]));
+        let omitted: [(usize, &[usize]); 4] = [(1, &[0]), (1, &[0]), (3, &[0, 0, 2]), (1, &[0])];
+        assert!(!exact_cut_capture(4, &lists, 1, &[2, 0, 2, 1], &omitted));
+        // A null-only prefix is not a native occurrence. The suffix
+        // still must have all of its actual pieces.
+        let null_prefix: [(usize, &[usize]); 3] = [(0, &[]), (1, &[0]), (1, &[0])];
+        assert!(exact_cut_capture(1, &[std::ptr::null(), b], 1, &[2], &null_prefix));
+        assert!(!exact_cut_capture(0, &[std::ptr::null()], 0, &[0], &[]));
+        assert!(!exact_cut_capture(1, &[b], 0, &[0], &[]));
+    }
+
+    #[test]
+    fn cpu_b213_cut_call_transfers_all_runs_and_requires_each_native_receipt() {
+        let q = test_queue();
+        let other = test_queue();
+        let pin = WaitingPin::new(q);
+        let foreign_pin = WaitingPin::new(other);
+        let a = 0x1000usize as This;
+        let b = 0x2000usize as This;
+        let lists = [a, b];
+        let runs: [(usize, &[usize]); 3] = [(1, &[0]), (1, &[0]), (1, &[0])];
+        let new_cut = || {
+            let capture = AcceptedCapture::new(pin.key(), 2);
+            let identity = capture.0.clone();
+            (identity, capture.captured_cut(&lists, 1, &[2], &runs).unwrap())
+        };
+        let (identity, mut tokens) = new_cut();
+        let refs: Vec<_> = tokens.iter().collect();
+        assert!(valid_run_transfer(Some(&identity), &refs));
+        assert!(!valid_run_transfer(Some(&identity), &refs[..2]));
+        assert!(!valid_run_transfer(Some(&identity), &[refs[1], refs[0], refs[2]]));
+        let (foreign, others) = new_cut();
+        assert!(!valid_run_transfer(Some(&foreign), &refs));
+        assert!(!valid_run_transfer(Some(&identity), &[refs[0], &others[1], refs[2]]));
+        drop(refs);
+        let first = crate::host::test_landing(21);
+        let second = crate::host::test_landing(24);
+        let third = crate::host::test_landing(30);
+        let same_number = crate::host::test_landing(30);
+        tokens.remove(0).finish(&pin, Some(first.clone())).unwrap();
+        assert!(identity.outcome().is_none());
+        assert!(!super::super::queue(q).prior_landed_for(true));
+        crate::host::test_complete_landing(&first);
+        assert!(super::super::queue(q).prior_landed_for(true));
+        tokens.remove(0).finish(&pin, Some(second.clone())).unwrap();
+        assert!(identity.outcome().is_none());
+        assert!(!super::super::queue(q).prior_landed_for(true));
+        // Even if a later receipt returns, the aggregate is not
+        // completed by the receipt's number or another receipt.
+        tokens.remove(0).finish(&pin, Some(third.clone())).unwrap();
+        let Some(AcceptedOutcome::Native(whole)) = identity.outcome() else { panic!("missing cut outcome"); };
+        assert!(!Arc::ptr_eq(whole, &third));
+        crate::host::test_complete_landing(&same_number);
+        crate::host::test_complete_landing(&third);
+        assert!(!whole.landed());
+        assert!(!super::super::queue(q).prior_landed_for(true));
+        crate::host::test_complete_landing(&second);
+        assert!(whole.landed());
+        assert!(super::super::queue(q).prior_landed_for(true));
+
+        let (missing, mut tokens) = new_cut();
+        assert!(tokens.remove(0).finish(&pin, None).is_err());
+        assert!(tokens.remove(0).finish(&pin, Some(crate::host::test_landing(41))).is_err());
+        assert!(missing.outcome().is_none());
+        let (wrong, mut tokens) = new_cut();
+        assert!(tokens.remove(0).finish(&foreign_pin, Some(crate::host::test_landing(41))).is_err());
+        assert!(wrong.outcome().is_none());
+        let (reversed, mut tokens) = new_cut();
+        assert!(tokens.remove(2).finish(&pin, Some(crate::host::test_landing(41))).is_err());
+        assert!(reversed.outcome().is_none());
+        assert!(crate::host::LandingReceipt::ordered(&[third.clone(), first.clone()]).is_none());
+        assert!(crate::host::LandingReceipt::ordered(&[third, same_number]).is_none());
         drop(foreign_pin);
         drop(pin);
         assert_eq!(super::super::release(other), 0);

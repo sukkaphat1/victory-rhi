@@ -49,6 +49,20 @@ impl LandingReceipt {
             children: Some([prefix, suffix]),
         }))
     }
+
+    /// The actual ordered occurrences of one accepted call. Unlike the
+    /// synchronous-only consumer, the final native leaf may still fly.
+    /// Each child keeps its own completion evidence.
+    pub(crate) fn ordered(receipts: &[Landing]) -> Option<Landing> {
+        match receipts.len() {
+            0 => None,
+            1 => Some(receipts[0].clone()),
+            _ => {
+                let (prefix, suffix) = receipts.split_at(receipts.len() / 2);
+                Self::combine(Self::ordered(prefix)?, Self::ordered(suffix)?)
+            }
+        }
+    }
 }
 
 /// Both halves are nonempty actual submissions, regardless of wait
@@ -65,13 +79,7 @@ pub(super) fn serial_landing(receipts: &[Landing]) -> Result<Option<Landing>, ()
     if receipts.iter().any(|r| r.leaf_number().is_none() || !r.landed()) {
         return Err(());
     }
-    fn compose(receipts: &[Landing]) -> Option<Landing> {
-        if receipts.len() == 1 { return Some(receipts[0].clone()); }
-        let (prefix, suffix) = receipts.split_at(receipts.len() / 2);
-        LandingReceipt::combine(compose(prefix)?, compose(suffix)?)
-    }
-    if receipts.is_empty() { return Err(()); }
-    compose(receipts).map(Some).ok_or(())
+    LandingReceipt::ordered(receipts).map(Some).ok_or(())
 }
 
 /// Empty joined parts carry no native work. Every retained owner must be
