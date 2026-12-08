@@ -25,7 +25,7 @@
 
 **Latest verified checkpoint:** B212 — [`2489077`](https://github.com/sukkaphat1/victory-rhi/commit/2489077e2bf59bb73339d8fdb266d9b16e6e8d9b). 911 Rust CPU + 21 parser tests passed; 453 source files passed policy; optimized and diagnostic candidate integrity verified.
 
-**Current local work:** B213 — enclosing fix-up context, atomic card reservations, and exact strict cut receipts integrated in isolation; combined CPU validation pending. B214 addresses legacy split recording lifetime and joined submission identity.
+**Current local work:** B213 — enclosing fix-up context, atomic card reservations, and exact strict cut receipts integrated locally; combined validation pending. B214 addresses legacy split recording lifetime and joined submission identity.
 
 **GitHub:** [Active renderer development](https://github.com/sukkaphat1/victory-rhi/tree/feature/virtual-texture-streaming).
 
