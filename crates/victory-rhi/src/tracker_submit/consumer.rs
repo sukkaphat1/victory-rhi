@@ -547,27 +547,37 @@ fn receive(host: &mut impl Receiver, base: usize) -> Receive {
 
 struct Batch {
     lists: [usize; MAX_LISTS],
-    owners: Vec<Occurrence>,
+    // The admitted record already owns all occurrence identities.
+    // Index it rather than allocating another vector after dequeue.
+    owners: [u16; MAX_LISTS],
     len: usize,
 }
 impl Batch {
     fn new() -> Self {
-        Self { lists:[0;MAX_LISTS], owners:Vec::with_capacity(MAX_LISTS), len:0 }
+        Self { lists:[0;MAX_LISTS], owners:[0;MAX_LISTS], len:0 }
     }
-    fn push(&mut self, occurrence: Occurrence) {
+    fn push(&mut self, ordinal: usize, occurrence: Occurrence) -> Result<(), &'static str> {
+        if ordinal>=MAX_LISTS || self.len>=MAX_LISTS {
+            return Err("batch exceeds admitted packet range");
+        }
         self.lists[self.len]=occurrence.list;
-        self.owners.push(occurrence);
+        self.owners[self.len]=ordinal as u16;
         self.len+=1;
+        Ok(())
     }
-    fn flush(&mut self, host: &mut impl Receiver, queue: usize) -> Result<(), &'static str> {
+    fn flush(&mut self, host: &mut impl Receiver, queue: usize,
+        occurrences: &[Occurrence]) -> Result<(), &'static str> {
         if self.len==0 { return Ok(()); }
-        for &occurrence in &self.owners { occurrence.require_current(host)?; }
+        let owner=|i:usize| occurrences.get(self.owners[i] as usize)
+            .copied().filter(|o|o.list==self.lists[i])
+            .ok_or("batch lost its admitted occurrence");
+        for i in 0..self.len { owner(i)?.require_current(host)?; }
         host.execute(queue,&self.lists[..self.len]);
-        for &occurrence in &self.owners {
+        for i in 0..self.len {
+            let occurrence=owner(i)?;
             occurrence.require_current(host)?;
             host.retire(occurrence.callback,occurrence.owner,occurrence.argument);
         }
-        self.owners.clear();
         self.len=0;
         Ok(())
     }
@@ -592,15 +602,15 @@ fn consume_admitted(host: &mut impl Receiver, admitted: Admitted) -> Result<(), 
                 if kind==1 && occurrence.list!=0 {
                     return Err("non-null callback retry changed after admission");
                 }
-                batch.flush(host,args.queue)?;
+                batch.flush(host,args.queue,&admitted.occurrences)?;
                 occurrence.require_current(host)?;
                 continue;
             }
             if kind==0 {
-                batch.push(occurrence);
+                batch.push(i as usize,occurrence)?;
             }
             if stamp!=0 { host.marker(args.queue,args.kind); }
-            if last || batch.len==MAX_LISTS { batch.flush(host,args.queue)?; }
+            if last || batch.len==MAX_LISTS { batch.flush(host,args.queue,&admitted.occurrences)?; }
             if kind==1 {
                 occurrence.require_current(host)?;
                 if occurrence.list!=0 {
@@ -609,7 +619,7 @@ fn consume_admitted(host: &mut impl Receiver, admitted: Admitted) -> Result<(), 
             }
         } else {
             if kind>3 { return Err("packet kind changed after admission"); }
-            batch.flush(host,args.queue)?;
+            batch.flush(host,args.queue,&admitted.occurrences)?;
             occurrence.require_current(host)?;
             if host.byte(at)!=kind || (kind==2 && host.dword(at+0x38)>2) {
                 return Err("special packet changed during batch retirement");
@@ -1047,6 +1057,37 @@ mod tests {
             (name,*value)
         }).collect();
         assert_eq!(got,expected);
+    }
+    #[test]
+    fn b211_batch_indexes_maximum_wrapped_owned_range_without_reallocation() {
+        for split in [false,true] {
+            let mut f=Fake::new(record(255));
+            let mut lists=Vec::new();
+            for i in 0..255 {
+                let marker=split && i%17==8;
+                f.packet(i,if marker {1} else {0},if split && i%31==19 {1} else {0});
+                if marker {
+                    let at=f.record.packet(i).unwrap();
+                    f.put_word(at+8,0);
+                    f.put_word(at+0x10,0);
+                    f.put_word(at+0x18,0);
+                } else {
+                    lists.push(10+i as u64);
+                }
+            }
+            f.fifo(95,1);
+            let Receive::Record(admitted)=receive(&mut f,0) else {panic!("not admitted")};
+            consume_admitted(&mut f,admitted).unwrap();
+            let executed:Vec<_>=f.events.iter().filter(|(name,_)|name=="execute").map(|(_,v)|*v).collect();
+            let retired:Vec<_>=f.events.iter().filter(|(name,_)|name=="retire").map(|(_,v)|*v).collect();
+            assert_eq!(executed,lists);
+            assert_eq!(retired,lists.iter().map(|v|v+10).collect::<Vec<_>>());
+            assert_eq!(f.events.iter().filter(|(name,_)|name==&format!("credit:{}",SECONDARY+0x5040)).count(),1);
+            assert_eq!(f.events.last(),Some(&("serial".into(),17)));
+            assert!(f.active.is_none());
+        }
+        assert!(std::mem::size_of::<Batch>()<=3*1024);
+        assert!(Batch::new().push(MAX_LISTS,Occurrence::default()).is_err());
     }
     #[test]
     fn consumer_handoff_restores_ready_without_popping_or_replaying() {

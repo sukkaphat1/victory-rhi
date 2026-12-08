@@ -863,6 +863,7 @@
                       "tracker_submit::tests::b180_wake_admission_rejects_rebound_import_uninitialized_pool_and_parked_sentinel",
                       "tracker_submit::tests::b180_direct_kernel_release_preserves_wake_without_waiting_for_outer_owner",
                       "tracker_submit::consumer::tests::consumer_wrap_retirement_and_distinct_credits",
+                      "tracker_submit::consumer::tests::b211_batch_indexes_maximum_wrapped_owned_range_without_reallocation",
                       "tracker_submit::consumer::tests::b199_popped_packet_owner_blocks_pressure_until_callbacks_complete",
                       "tracker_submit::consumer::tests::b202_active_target_capture_is_predequeue_optional_and_only_ordinary_fenced",
                       "tracker_submit::consumer::tests::secondary_ring_admission_rejects_stale_identity_before_dequeue",
