@@ -236,6 +236,7 @@
                       "pool::cpu_b207_native_recovery_preserves_completed_sweep",
                       "pool::cpu_b208_texture_budget_counts_only_reusable_ranges",
                       "pool::cpu_b209_texture_budget_sample_rejects_new_and_replaced_backing",
+                      "pool::cpu_b210_private_native_notice_requires_exact_proof_and_last_reference",
                       "pool::cpu_b200_texture_retirement_preserves_ripe_selection_and_resumes_sweep",
                       "pool::cpu_b202_large_staging_reuse_requires_exact_completed_capacity",
                       "pool::cpu_b202_private_and_reuse_only_returns_preserve_idle_sweep",

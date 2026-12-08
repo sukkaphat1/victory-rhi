@@ -46,7 +46,7 @@ impl HostList {
                 // allocation can bypass it.
                 Growth::Settled => settled?.allocate_required_upload(host, size)?,
                 Growth::Mirrorless => host.upload_buffer_impl(size, false, UploadGrowth::BoundedRecovery,
-                    &mut false, &mut false)?,
+                    &mut false, &mut false, None)?,
                 Growth::Legacy => {
                     if stage <= 1 && let Some(lease) = upload_ring::take_aligned(size, 512) {
                         return Some(ring_source(lease));

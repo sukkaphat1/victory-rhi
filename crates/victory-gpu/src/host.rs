@@ -7805,7 +7805,7 @@ impl RequiredUploadBudget {
         -> Option<(ID3D12Resource, *mut u8)> {
         self.allocate_with(bytes, admitted, crate::residency::required_staging_room,
             recover_required_host_memory, |oom| host.upload_buffer_impl(bytes, false,
-                crate::residency::UploadGrowth::BoundedRecovery, oom, &mut false))
+                crate::residency::UploadGrowth::BoundedRecovery, oom, &mut false, None))
     }
 
     fn claim(&self, bytes: u64, admitted: &impl Fn() -> bool,
@@ -12139,13 +12139,13 @@ impl Host {
     }
 
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        self.upload_buffer_impl(size, true, crate::residency::upload_growth_policy(), &mut false, &mut false)
+        self.upload_buffer_impl(size, true, crate::residency::upload_growth_policy(), &mut false, &mut false, None)
     }
 
     pub(crate) fn upload_buffer_for_staging(&self, size: u64) -> crate::pool::Growth<(ID3D12Resource, *mut u8)> {
         use crate::pool::Growth;
         let mut deferred = false;
-        match self.upload_buffer_impl(size, true, crate::residency::upload_growth_policy(), &mut false, &mut deferred) {
+        match self.upload_buffer_impl(size, true, crate::residency::upload_growth_policy(), &mut false, &mut deferred, None) {
             Some(buffer) => Growth::Made(buffer),
             None if deferred => Growth::Deferred,
             None => Growth::Failed,
@@ -12155,16 +12155,21 @@ impl Host {
     /// Private ahead/restore workers do not inherit the title's PICKING
     /// TLS. Their optional allocation must stay speculative all the way
     /// to the actual new heap or committed resource.
-    pub(crate) fn upload_buffer_speculative(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        self.upload_buffer_impl(size, true, crate::residency::UploadGrowth::Speculative, &mut false, &mut false)
+    pub(crate) fn upload_buffer_speculative(&self, size: u64)
+        -> Option<(ID3D12Resource, *mut u8, Option<crate::pool::PrivateNativeUpload>)> {
+        let mut token = None;
+        let (buffer, data) = self.upload_buffer_impl(size, true, crate::residency::UploadGrowth::Speculative,
+            &mut false, &mut false, Some(&mut token))?;
+        Some((buffer, data, token))
     }
 
     fn upload_buffer_protected_send(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        self.upload_buffer_impl(size, false, crate::residency::UploadGrowth::ReserveProtected, &mut false, &mut false)
+        self.upload_buffer_impl(size, false, crate::residency::UploadGrowth::ReserveProtected, &mut false, &mut false, None)
     }
 
     fn upload_buffer_impl(&self, size: u64, pooled: bool, policy: crate::residency::UploadGrowth,
-        oom: &mut bool, deferred: &mut bool) -> Option<(ID3D12Resource, *mut u8)> {
+        oom: &mut bool, deferred: &mut bool,
+        private: Option<&mut Option<crate::pool::PrivateNativeUpload>>) -> Option<(ID3D12Resource, *mut u8)> {
         *oom = false;
         *deferred = false;
         MADE[0].fetch_add(1, Ordering::Relaxed);
@@ -12186,8 +12191,15 @@ impl Host {
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             ..Default::default()
         };
-        if pooled && let Some(buffer) = crate::pool::native_upload(&self.device, &desc, policy) {
-            return Some(buffer);
+        if pooled {
+            if let Some(token) = private {
+                if let Some((buffer, data, owner)) = crate::pool::native_upload_private(&self.device, &desc) {
+                    *token = Some(owner);
+                    return Some((buffer, data));
+                }
+            } else if let Some(buffer) = crate::pool::native_upload(&self.device, &desc, policy) {
+                return Some(buffer);
+            }
         }
         // The placed path charges only its actual new heap. Committed
         // fallback gets a separate exact request at its native boundary.

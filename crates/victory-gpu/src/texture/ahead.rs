@@ -187,11 +187,12 @@ impl<T> Drop for QuarantineSlot<T> {
 // Reuse already committed pool storage for private work as well as
 // mandatory restoration. No speculative growth of the shared pool.
 fn private_upload_source(host: &crate::host::Host, bytes: u64)
-    -> Option<(Option<crate::pool::StagingPiece>, ID3D12Resource, u64, *mut u8)> {
+    -> Option<(Option<PrivateUploadReturn>, ID3D12Resource, u64, *mut u8)> {
     required_upload_source(
         || crate::pool::staging_reuse_only(host, bytes)
-            .map(|(piece, buffer, base, data)| (Some(piece), buffer, base, data)),
-        || host.upload_buffer_speculative(bytes).map(|(buffer, data)| (None, buffer, 0, data)),
+            .map(|(piece, buffer, base, data)| (Some(PrivateUploadReturn::Staging(piece)), buffer, base, data)),
+        || host.upload_buffer_speculative(bytes).map(|(buffer, data, token)|
+            (token.map(PrivateUploadReturn::Native), buffer, 0, data)),
     )
 }
 pub(super) fn private_source_bounds(base: u64, bytes: u64, width: u64) -> bool {
@@ -2522,14 +2523,20 @@ struct RestoreFlight {
     began: std::time::Instant,
 }
 
+enum PrivateUploadReturn {
+    Staging(crate::pool::StagingPiece),
+    Native(crate::pool::PrivateNativeUpload),
+}
+
 struct PrivateUploadSource {
     _resource: ID3D12Resource,
-    _piece: Option<crate::pool::StagingPiece>,
+    _piece: Option<PrivateUploadReturn>,
     _charge: InitialCharge,
 }
 
-// SAFETY: the allocation and its unique pool slice move together; native
-// resources are free-threaded and the bytes are immutable until COPY lands.
+// SAFETY: the allocation and its unique return token move together; the
+// native resource and our atomic COM notice are free-threaded, and the
+// bytes are immutable until COPY lands.
 unsafe impl Send for PrivateUploadSource {}
 
 impl PrivateUploadSource {
@@ -2539,7 +2546,10 @@ impl PrivateUploadSource {
         // No ordinary list owns this slice.
         let Self { _resource, _piece, _charge } = self;
         release_private_upload_parts(_resource, _piece, _charge,
-            |piece| unsafe { piece.return_private_completed() });
+            |piece| unsafe { match piece {
+                PrivateUploadReturn::Staging(piece) => piece.return_private_completed(),
+                PrivateUploadReturn::Native(token) => token.release_landed(),
+            } });
     }
 }
 
@@ -2601,7 +2611,7 @@ fn restore_retry_charge<T>(retry: &mut Option<T>, required: bool,
 }
 
 impl UnissuedRestoreUpload {
-    fn new(resource: ID3D12Resource, piece: Option<crate::pool::StagingPiece>,
+    fn new(resource: ID3D12Resource, piece: Option<PrivateUploadReturn>,
         charge: InitialCharge, bytes: u64, base: u64, data: *mut u8) -> Self {
         Self { source: Some(PrivateUploadSource { _resource: resource, _piece: piece,
             _charge: charge }), bytes, base, data: data as usize }
@@ -3463,7 +3473,7 @@ impl InPlaceRestore {
                 let (piece, buffer, base, data) = if required {
                     required_upload_source(
                         || crate::pool::staging_reuse_only(host, plan.bytes)
-                            .map(|(piece, buffer, base, data)| (Some(piece), buffer, base, data)),
+                            .map(|(piece, buffer, base, data)| (Some(PrivateUploadReturn::Staging(piece)), buffer, base, data)),
                         || {
                             let upload = if let Some(proof) = settled {
                                 proof.allocate_required_upload(host, plan.bytes)

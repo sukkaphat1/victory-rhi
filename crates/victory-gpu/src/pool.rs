@@ -2538,6 +2538,32 @@ struct Reclaim {
     references: AtomicU32,
     piece: Piece,
     native: Option<NativeKind>,
+    private_landed: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    test_return: Option<Box<dyn FnOnce(Piece, bool) + Send>>,
+}
+
+/// A private-only return token for the exact placed upload notice. Its
+/// own COM reference keeps the notice alive through local resource
+/// teardown, even if the driver's private-data reference goes first.
+/// Dropping the token without proof leaves ordinary retirement intact.
+pub(crate) struct PrivateNativeUpload(IUnknown);
+
+impl PrivateNativeUpload {
+    /// SAFETY: the source has never been issued, or its exact last native
+    /// reader has completed. No ordinary recording or future reader owns
+    /// the source. The caller's resource reference must already be dropped.
+    pub(crate) unsafe fn release_landed(self) {
+        // Only native_placed constructs this token, from its own exact
+        // Reclaim interface. Our COM reference prevents destruction here.
+        let notice = unsafe { &*self.0.as_raw().cast::<Reclaim>() };
+        notice.private_landed.store(true, Ordering::Release);
+        drop(self);
+    }
+}
+
+fn reclaim_boundary(private_landed: bool, ordinary: impl FnOnce() -> u64) -> u64 {
+    if private_landed { 0 } else { ordinary() }
 }
 
 struct Methods([*const (); 3]);
@@ -2573,8 +2599,18 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     unsafe {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
-            let gone = Box::from_raw(this.cast::<Reclaim>());
-            let after = return_after();
+            #[allow(unused_mut)]
+            let mut gone = Box::from_raw(this.cast::<Reclaim>());
+            let proved = gone.private_landed.load(Ordering::Acquire);
+            #[cfg(test)]
+            if let Some(test_return) = gone.test_return.take() {
+                test_return(gone.piece, proved);
+                return left;
+            }
+            // Exact private completion removes only the unrelated
+            // ordinary watermark. Keep the normal rest/teardown delay
+            // and fresh-tail restriction; this is not alias permission.
+            let after = reclaim_boundary(proved, return_after);
             if let Some(kind) = gone.native {
                 lock(kind.pool()).give_after(gone.piece, now(), after);
             } else {
@@ -2778,7 +2814,11 @@ fn finish_placement<B, R, N>(heap: B, created: bool, buffer: Option<R>,
 }
 
 fn placed_reclaim_notice(piece: Piece, native: Option<NativeKind>) -> IUnknown {
-    let raw = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, native }));
+    let raw = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, native,
+        private_landed: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(test)]
+        test_return: None,
+    }));
     // SAFETY: our COM notice starts with exactly one owned reference.
     unsafe { IUnknown::from_raw(raw.cast()) }
 }
@@ -2789,6 +2829,67 @@ fn return_failed_placement(piece: Piece, native: Option<NativeKind>) {
     let after = return_after();
     let pool = native.map_or(&TEXTURES, NativeKind::pool);
     lock(pool).give_after(piece, now(), after);
+}
+
+#[test]
+fn cpu_b210_private_native_notice_requires_exact_proof_and_last_reference() {
+    use std::sync::Arc;
+    let pool = Arc::new(Mutex::new(Pool::new(0)));
+    let (proved, uncertain, ordinary) = {
+        let mut p = pool.lock().unwrap();
+        p.add(1u8, 0);
+        (p.cut_fresh(BLOCK / 4, 512).unwrap().0,
+         p.cut_fresh(BLOCK / 4, 512).unwrap().0,
+         p.cut_fresh(BLOCK / 2, 512).unwrap().0)
+    };
+    // Exercise the real COM notice's AddRef/Release and proof bit, but
+    // route its final return to a local CPU-only allocator. A fake
+    // ordinary boundary of 8 never lands when the last host start is 7.
+    let make = |piece| {
+        let pool = pool.clone();
+        let notice = placed_reclaim_notice(piece, Some(NativeKind::Upload));
+        // SAFETY: this is our exact notice with its sole initial reference.
+        unsafe { (*notice.as_raw().cast::<Reclaim>()).test_return = Some(Box::new(move |piece, proof| {
+            let after = reclaim_boundary(proof, || 8);
+            pool.lock().unwrap().give_after(piece, 0, after);
+        })); }
+        notice
+    };
+    let notice = make(proved);
+    let resource_ref = notice.clone();
+    let retained = notice.clone();
+    let token = PrivateNativeUpload(notice);
+    drop(resource_ref);
+    assert!(pool.lock().unwrap().resting.is_empty());
+    // The owner's exact private fence (or never-issued ownership)
+    // licenses this token only, not another notice or a surviving ref.
+    unsafe { token.release_landed(); }
+    assert!(pool.lock().unwrap().resting.is_empty());
+    drop(retained);
+    assert_eq!(pool.lock().unwrap().resting.front(), Some(&(REST, 0, proved)));
+
+    let notice = make(uncertain);
+    let resource_ref = notice.clone();
+    let token = PrivateNativeUpload(notice);
+    drop(resource_ref);
+    drop(token); // no receipt: no special retirement
+    drop(make(ordinary));
+    {
+        let p = pool.lock().unwrap();
+        assert_eq!(p.resting.iter().copied().collect::<Vec<_>>(),
+            [(REST, 0, proved), (REST, 8, uncertain), (REST, 8, ordinary)]);
+        assert_eq!(p.reusable_bytes(), 0);
+    }
+    assert_eq!(try_sweep_pool(&pool, REST - 1, 7, Some(0), true), 0);
+    assert_eq!(try_sweep_pool(&pool, REST, 7, Some(0), true), 0);
+    {
+        let mut p = pool.lock().unwrap();
+        assert_eq!(p.reusable_bytes(), proved.len);
+        assert!(p.cut_fresh(512, 512).is_none(), "proof is not placed-resource alias permission");
+        assert_eq!(p.resting.len(), 2);
+    }
+    assert_eq!(try_sweep_pool(&pool, REST, 8, Some(0), true), 1);
+    assert_eq!(pool.lock().unwrap().blocks(), 0);
 }
 
 #[test]
@@ -2901,10 +3002,23 @@ fn cpu_b205_placement_failure_retains_piece_until_native_teardown() {
 /// return None so Host::upload_buffer retains its committed fallback.
 pub(crate) fn native_upload(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC,
     policy: crate::residency::UploadGrowth) -> Option<(ID3D12Resource, *mut u8)> {
+    native_upload_inner(device, desc, policy, false).map(|(buffer, data, _)| (buffer, data))
+}
+
+pub(crate) fn native_upload_private(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC)
+    -> Option<(ID3D12Resource, *mut u8, PrivateNativeUpload)> {
+    let (buffer, data, token) = native_upload_inner(device, desc,
+        crate::residency::UploadGrowth::Speculative, true)?;
+    Some((buffer, data, token.expect("private native upload must own its notice")))
+}
+
+fn native_upload_inner(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC,
+    policy: crate::residency::UploadGrowth, private: bool)
+    -> Option<(ID3D12Resource, *mut u8, Option<PrivateNativeUpload>)> {
     if !native_uploads_on() || desc.Width > BLOCK / 2 || crate::residency::critical_commit() {
         return None;
     }
-    let buffer = native_placed(device, desc, NativeKind::Upload, policy)?;
+    let (buffer, token) = native_placed(device, desc, NativeKind::Upload, policy, private)?;
     let mut data = std::ptr::null_mut();
     unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
     if data.is_null() {
@@ -2917,7 +3031,7 @@ pub(crate) fn native_upload(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC,
     #[cfg(feature = "diagnostics")]
     crate::book::made(&buffer, || "a native upload buffer in a block".into());
     NativeKind::Upload.placed(desc.Width);
-    Some((buffer, data.cast()))
+    Some((buffer, data.cast(), token))
 }
 
 /// Only callers with list-owned, written-before-read scratch resources opt
@@ -2929,7 +3043,7 @@ pub(crate) fn native_local(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, li
     {
         return None;
     }
-    let buffer = native_placed(device, desc, NativeKind::Local, crate::residency::UploadGrowth::ExistingRequired)?;
+    let (buffer, _) = native_placed(device, desc, NativeKind::Local, crate::residency::UploadGrowth::ExistingRequired, false)?;
     // Preserve the committed UAV path's wait for the GPU mapping.
     NativeKind::Local.count(MAP_WAITS, 1);
     crate::host::mapped(device).ok()?;
@@ -2952,7 +3066,7 @@ pub(crate) fn native_title_shared(device: &ID3D12Device, desc: &D3D12_RESOURCE_D
         return None;
     }
     let kind = backing.kind();
-    let buffer = native_placed(device, desc, kind, crate::residency::upload_growth_policy())?;
+    let (buffer, _) = native_placed(device, desc, kind, crate::residency::upload_growth_policy(), false)?;
     kind.count(MAP_WAITS, 1);
     crate::host::mapped(device).ok()?;
     let mut data = std::ptr::null_mut();
@@ -2996,7 +3110,7 @@ fn native_allocation_info(desc: &D3D12_RESOURCE_DESC, on: bool, query: impl FnOn
 /// Common allocation and native final-release path for all heap classes.
 /// Fresh, disjoint physical ranges never alias earlier resources in a heap.
 fn native_placed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, kind: NativeKind,
-    policy: crate::residency::UploadGrowth) -> Option<ID3D12Resource> {
+    policy: crate::residency::UploadGrowth, private: bool) -> Option<(ID3D12Resource, Option<PrivateNativeUpload>)> {
     // Do not hold the pool lock across the driver query. The actual take
     // rechecks capacity and exact size/alignment after a racing allocation.
     let clock = || (now(), crate::host::submissions().1);
@@ -3058,12 +3172,20 @@ fn native_placed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, kind: Native
         crate::residency::allocation_error(error);
     }
     const KEY: GUID = GUID::from_u128(0x4ad534bf_99c0_4f5b_8e77_77b2100976ae);
+    let mut token = None;
     let (heap, buffer) = finish_placement(heap, made.is_ok(), buffer,
         || placed_reclaim_notice(piece, Some(kind)),
-        |buffer, notice| unsafe { buffer.SetPrivateDataInterface(&KEY, notice) }.is_ok(),
+        |buffer, notice| {
+            let attached = unsafe { buffer.SetPrivateDataInterface(&KEY, notice) }.is_ok();
+            if attached && private {
+                // Only the private upload API requests this exact notice.
+                token = Some(PrivateNativeUpload(notice.clone()));
+            }
+            attached
+        },
         || return_failed_placement(piece, Some(kind)))?;
     drop(heap);
-    Some(buffer)
+    Some((buffer, token))
 }
 
 /// A texture of `desc` (no target, depth or unordered access) in a block;
