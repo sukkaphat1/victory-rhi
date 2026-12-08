@@ -139,13 +139,51 @@ fn stop_rebound_chain() -> ! {
     std::process::abort()
 }
 
-unsafe fn with_tls_context(slot: *mut usize, context: usize, f: impl FnOnce()) {
+unsafe fn with_tls_context<T>(slot: *mut usize, context: usize, f: impl FnOnce()->T) -> T {
     // The original helpers access this same thread-local cell, so an
     // exclusive Rust reference must not remain alive across their calls.
     let old = unsafe { slot.read_unaligned() };
     unsafe { slot.write_unaligned(context) };
-    f();
+    let result=f();
     unsafe { slot.write_unaligned(old) };
+    result
+}
+
+// The enclosing A resolver binds TLS once and closes that same
+// default context. A node-local reread of the global default alone
+// cannot establish that it still belongs to this traversal.
+#[derive(Clone,Copy)]
+struct ContextBinding { default_at:usize, slot:usize, context:usize }
+impl ContextBinding {
+    fn current(self)->bool {
+        read::<usize>(self.default_at)==Some(self.context)
+            && read::<usize>(self.slot)==Some(self.context)
+    }
+}
+
+fn binding_current(binding:Option<ContextBinding>)->bool {
+    binding.is_none_or(ContextBinding::current)
+}
+
+fn resolve_bound_node(binding:Option<ContextBinding>,visit:impl FnOnce())->bool {
+    if !binding_current(binding) {return false;}
+    visit();
+    binding_current(binding)
+}
+
+/// Preserve the original TLS restoration even on a refused traversal.
+/// The last use of the bound context is the finish helper itself.
+/// Native close may recurse and establish another pending occurrence;
+/// do not freeze its live mode/epoch or inspect that context afterward.
+unsafe fn resolve_in_context(slot:usize,context:usize,binding:Option<ContextBinding>,
+    walk:impl FnOnce(),finish:impl FnOnce())->bool {
+    unsafe {with_tls_context(slot as *mut usize,context,|| {
+        if !binding_current(binding) {return false;}
+        walk();
+        if !binding_current(binding) {return false;}
+        finish();
+        true
+    })}
 }
 
 fn tls_slot() -> Option<usize> {
@@ -264,10 +302,13 @@ struct NodePlan {
 fn geometry_fields([lo,hi,dim,format,_,_,levels]:[u8;7])->[u8;5] {
     [lo,hi,dim,format,levels]
 }
-fn plan_node(base: usize, node: usize) -> Option<NodePlan> {
+fn plan_node(base: usize, node: usize, binding:Option<ContextBinding>) -> Option<NodePlan> {
     let count = read::<usize>(base.checked_add(RECORD_COUNT)?)?;
     let table = read::<usize>(base.checked_add(model::RECORD_TABLE)?)?;
-    let context = read::<usize>(base.checked_add(DEFAULT_CONTEXT)?)?;
+    let context = match binding {
+        Some(binding)=>binding.context,
+        None=>read::<usize>(base.checked_add(DEFAULT_CONTEXT)?)?,
+    };
     if read::<u8>(base.checked_add(FIXUP_PENDING)?).is_none() { return None; }
     plan_layout(node, table, count, context)
 }
@@ -399,7 +440,7 @@ fn state_step_layout(base: usize, default: usize, count: usize, table: usize,
         column:idx,index,epoch}, old, new, normalized, range, need })
 }
 
-struct NativeStateEffects { base: usize, context: usize, texture: usize, node:usize }
+struct NativeStateEffects { base: usize, context: usize, texture: usize, node:usize, binding:Option<ContextBinding> }
 impl StateEffects for NativeStateEffects {
     fn emit(&mut self, old: u32, new: u32, range: Range) {
         if EMIT_SUPPORTED.load(Relaxed)
@@ -416,7 +457,7 @@ impl StateEffects for NativeStateEffects {
         unsafe { (cell as *mut u32).write_unaligned(new); }
     }
     fn current(&self, step:&StateStep)->bool {
-        if !super::tracker_dispatch::resolver_after(self.base,
+        if !binding_current(self.binding) || !super::tracker_dispatch::resolver_after(self.base,
             super::tracker_dispatch::Phase::Resolve,self.node) {return false;}
         let Some(default)=read::<usize>(self.base+DEFAULT_CONTEXT) else {return false;};
         let Some(count)=read::<usize>(self.base+RECORD_COUNT) else {return false;};
@@ -441,7 +482,8 @@ impl StateEffects for NativeStateEffects {
     }
 }
 
-struct LiveFixup { base: usize, context: usize, texture: usize, node:usize, geometry:Option<[u8;5]> }
+struct LiveFixup { base: usize, context: usize, texture: usize, node:usize, geometry:Option<[u8;5]>,
+    binding:Option<ContextBinding> }
 impl Fixup for LiveFixup {
     fn pending(&mut self) -> bool {
         // Re-read after each callback. Begin or recursive fix-up activity
@@ -453,6 +495,7 @@ impl Fixup for LiveFixup {
             if let Some(step) = state_step(self.base, self.context, self.texture, range, usage, flag) {
                 let mut effects = NativeStateEffects {
                     base: self.base, context: self.context, texture: self.texture, node:self.node,
+                    binding:self.binding,
                 };
                 STATES_REPLACED.fetch_add(1, Relaxed);
                 return step.run(probe, &mut effects).unwrap_or_else(||stop_rebound_chain());
@@ -469,20 +512,21 @@ impl Fixup for LiveFixup {
         // assumptions. A sealed dispatch must not keep using its old
         // packed range shape after any recursive child returns.
         if !super::tracker_dispatch::resolver_scoped() {return true;}
-        super::tracker_dispatch::resolver_after(self.base,super::tracker_dispatch::Phase::Resolve,self.node)
+        binding_current(self.binding)
+            && super::tracker_dispatch::resolver_after(self.base,super::tracker_dispatch::Phase::Resolve,self.node)
             && read::<usize>(self.base+DEFAULT_CONTEXT)==Some(self.context)
             && self.geometry.is_none_or(|geometry|
                 self.texture.checked_add(0x3c).and_then(read::<[u8;7]>).map(geometry_fields)==Some(geometry))
     }
 }
-fn resolve_node(base: usize, node: usize) {
-    let plan = NODE_SUPPORTED.load(Relaxed).then(|| plan_node(base, node)).flatten();
+fn resolve_node(base: usize, node: usize, binding:Option<ContextBinding>) {
+    let plan = NODE_SUPPORTED.load(Relaxed).then(|| plan_node(base, node,binding)).flatten();
     let Some(plan) = plan else {
         NODES_FALLBACK.fetch_add(1, Relaxed);
         child(base, RESOLVE_NODE)(node);
         return;
     };
-    let mut host = LiveFixup { base, context: plan.context, texture: plan.texture, node, geometry:plan.geometry };
+    let mut host = LiveFixup { base, context: plan.context, texture: plan.texture, node, geometry:plan.geometry,binding };
     if !resolve_entries(plan.shape, |i| {
         // Keep the original live read order under the caller's arena
         // ownership, without retaining a Rust reference across callbacks.
@@ -560,12 +604,20 @@ extern "win64" fn resolve_a(head: usize) {
     }
     // No fallback after mutation: fix-up close can recursively enqueue
     // packets. Retain its original callback and caller-owned ordering.
-    unsafe {
-        with_tls_context(slot as *mut usize, context, || {
-            walk_live(base, head, super::tracker_dispatch::Phase::Resolve, |node| resolve_node(base, node));
-            finish_fixup(base, context);
-        });
-    }
+    let binding=super::tracker_dispatch::resolver_scoped().then_some(ContextBinding {
+        default_at:base+DEFAULT_CONTEXT,slot,context,
+    });
+    if !unsafe {
+        resolve_in_context(slot,context,binding,|| {
+            walk_live(base,head,super::tracker_dispatch::Phase::Resolve,|node| {
+                // Also covers the original-node fallback, which has no
+                // checked per-entry continuation of its own.
+                if !resolve_bound_node(binding,||resolve_node(base,node,binding)) {
+                    stop_rebound_chain();
+                }
+            });
+        },||finish_fixup(base,context))
+    } {stop_rebound_chain();}
     stats.matches.fetch_add(1, Relaxed);
 }
 
@@ -992,6 +1044,53 @@ mod tests {
             assert_eq!(slot.get(), 42);
         }); }
         assert_eq!(slot.get(), 19);
+    }
+    #[test]
+    fn b208_resolver_binds_default_and_tls_through_pending_and_final_finish() {
+        let default=Cell::new(42usize);
+        let tls=Cell::new(19usize);
+        let pending=Cell::new(1u8);
+        let binding=Some(ContextBinding {default_at:default.as_ptr() as usize,
+            slot:tls.as_ptr() as usize,context:42});
+        let closes=Cell::new(0);
+        // The pending-only route has no A nodes to establish identity.
+        // Its actual close runs with the bound TLS; a nested resolver
+        // restores it and may publish another pending occurrence.
+        assert!(unsafe {resolve_in_context(tls.as_ptr() as usize,42,binding,||{},|| {
+            finish_pending(pending.as_ptr(),|| {
+                assert!(binding_current(binding));
+                assert_eq!(pending.get(),0);
+                with_tls_context(tls.as_ptr(),73,||assert_eq!(tls.get(),73));
+                assert!(binding_current(binding));
+                closes.set(closes.get()+1);
+                pending.set(1);
+            });
+        })});
+        assert_eq!((tls.get(),pending.get(),closes.get()),(19,1,1));
+        // A stale default at entry, or a rebound context/TLS after A,
+        // cannot clear pending or close the captured old context.
+        for case in 0..3 {
+            default.set(if case==0 {73} else {42});
+            let walks=Cell::new(0);
+            assert!(!unsafe {resolve_in_context(tls.as_ptr() as usize,42,binding,|| {
+                walks.set(walks.get()+1);
+                if case==1 {default.set(73);}
+                if case==2 {tls.set(73);}
+            },||panic!("stale binding closed"))});
+            assert_eq!(walks.get(),usize::from(case!=0));
+            assert_eq!((tls.get(),pending.get(),closes.get()),(19,1,1));
+        }
+        // A native node fallback may return with a different binding.
+        // Reject before another native node receives a mixed context.
+        default.set(42);tls.set(42);
+        assert!(resolve_bound_node(binding,||unsafe {
+            with_tls_context(tls.as_ptr(),73,||assert_eq!(tls.get(),73));
+        }));
+        assert!(!resolve_bound_node(binding,||default.set(73)));
+        assert!(!resolve_bound_node(binding,||panic!("rebound node visited")));
+        // Unscoped original compatibility is unchanged.
+        assert!(resolve_bound_node(None,||{}));
+        assert!(unsafe {resolve_in_context(tls.as_ptr() as usize,42,None,||{},||{})});
     }
     #[test]
     fn resolver_normalizes_only_exact_loader_thunk() {

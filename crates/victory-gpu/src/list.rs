@@ -625,9 +625,9 @@ mod cut_owner42_tests {
         // The first and second executions of the same two-piece recording
         // are separated by the actual second-piece wait on each occurrence.
         // An intervening uncut command must not be lost or moved ahead.
-        super::append_retained_pieces(&mut parts, vec![(vec![], 10), (vec![7], 20)]);
-        super::append_retained_pieces(&mut parts, vec![(vec![], 30)]);
-        super::append_retained_pieces(&mut parts, vec![(vec![], 10), (vec![7], 20)]);
+        assert_eq!(super::append_retained_pieces(&mut parts, vec![(vec![], 10), (vec![7], 20)]), 2);
+        assert_eq!(super::append_retained_pieces(&mut parts, vec![(vec![], 30)]), 1);
+        assert_eq!(super::append_retained_pieces(&mut parts, vec![(vec![], 10), (vec![7], 20)]), 2);
         assert_eq!(parts, [
             (vec![], vec![10], vec![0]),
             (vec![7], vec![20, 30, 10], vec![0, 1, 2]),
@@ -635,8 +635,15 @@ mod cut_owner42_tests {
         ]);
         // A wait before the first piece is also reapplied, even when the
         // preceding submission's final piece has the same wait.
-        super::append_retained_pieces(&mut parts, vec![(vec![7], 40)]);
+        assert_eq!(super::append_retained_pieces(&mut parts, vec![(vec![7], 40)]), 1);
         assert_eq!(parts.last(), Some(&(vec![7], vec![40], vec![0])));
+        let (empty, counts) = super::detach_parts_counted(&[], &[]);
+        assert!(empty.is_empty() && counts.is_empty());
+        let a = 0x1000usize as crate::object::This;
+        let b = 0x2000usize as crate::object::This;
+        assert!(!super::exact_suffix_source(&[a], a, false));
+        assert!(super::exact_suffix_source(&[a], a, true));
+        assert!(super::exact_suffix_source(&[a], b, false));
     }
 
     #[test]
@@ -1113,18 +1120,56 @@ fn private_detach_problem(private: bool, degraded_cut: bool, cut_path: bool,
 /// the second naming is dropped (logged once).
 #[cfg(windows)]
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+    detach_parts_inner(lists, None, &[])
+}
+
+/// One count per original occurrence, in input order. Zero for a null
+/// input or for a nonnull occurrence that was not actually captured.
+/// The accepted-call consumer distinguishes these before publishing.
+#[cfg(windows)]
+pub(crate) fn detach_parts_counted(lists: &[This], prefix: &[This]) -> (Parts, Vec<usize>) {
+    let mut counts = vec![0; lists.len()];
+    let parts = detach_parts_inner(lists, Some(&mut counts), prefix);
+    (parts, counts)
+}
+
+/// Prefix detachment replaces ordinary host lists with fresh placeholders.
+/// Only an actual retained original can prove another occurrence after
+/// that separate detachment. Same-entry replay within the suffix is
+/// handled by the existing seen/order path.
+#[cfg(windows)]
+fn exact_suffix_source(prefix: &[This], this: This, retained: bool) -> bool {
+    !prefix.contains(&this) || retained
+}
+
+#[cfg(windows)]
+fn detach_parts_inner(lists: &[This], mut counts: Option<&mut [usize]>, prefix: &[This]) -> Parts {
     require_distinct_lists(lists);
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
     // The lists taken: where its one host list is (entry, place), or none
     // for a list of several parts.
     let mut seen: Vec<(This, Option<(usize, usize)>)> = Vec::new();
-    for &this in lists {
+    for (occurrence, &this) in lists.iter().enumerate() {
+        // Report only after the actual ordered append succeeds. Legacy
+        // callers retain their existing behavior without this allocation.
+        let mut captured = |n| {
+            if let Some(counts) = counts.as_deref_mut() { counts[occurrence] = n; }
+        };
         if this.is_null() {
             continue;
         }
+        if !prefix.is_empty() {
+            // SAFETY: same live submitted list contract as below. A
+            // fresh placeholder cannot prove the original repeated use.
+            let retained = unsafe { &*this.cast::<List>() }.retained.is_some();
+            if !exact_suffix_source(prefix, this, retained) { continue; }
+        }
         if let Some(&(_, at)) = seen.iter().find(|(t, _)| *t == this) {
             match at {
-                Some((entry, place)) if entry + 1 == parts.len() => parts[entry].2.push(place),
+                Some((entry, place)) if entry + 1 == parts.len() => {
+                    parts[entry].2.push(place);
+                    captured(1);
+                }
                 _ => {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| {
@@ -1141,7 +1186,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             // A tracked move-only private recording cannot be replayed by
             // borrowing a completed ticket from its earlier occurrence.
             let Ok(ticket) = submission_ticket(list) else { continue };
-            append_retained_pieces(&mut parts, retained.pieces(ticket));
+            captured(append_retained_pieces(&mut parts, retained.pieces(ticket)));
             continue;
         }
         if let Some(detached) = detached_replay(list) {
@@ -1151,6 +1196,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             order.push(place);
             taken.push(detached);
             seen.push((this, Some((entry, place))));
+            captured(1);
             continue;
         }
         let private = has_private_recording(list);
@@ -1187,7 +1233,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             waits.push(gate);
             hosts.push(host);
             let retained = RetainedRecording::new(hosts, uploads, state, waits);
-            append_retained_pieces(&mut parts, retained.pieces(ticket));
+            captured(append_retained_pieces(&mut parts, retained.pieces(ticket)));
             list.retained = Some(retained);
             continue;
         }
@@ -1211,6 +1257,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                 pieces
             };
         let mut last = None;
+        let mut count = 0;
         for (waits, detached) in pieces {
             if !waits.is_empty() {
                 parts.push((waits, Vec::new(), Vec::new()));
@@ -1220,9 +1267,11 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             let place = taken.len();
             order.push(place);
             taken.push(detached);
+            count += 1;
             last = Some((entry, place));
         }
         seen.push((this, if single { last } else { None }));
+        captured(count);
     }
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
@@ -1233,7 +1282,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 fn append_retained_pieces<W, D>(
     parts: &mut Vec<(Vec<W>, Vec<D>, Vec<usize>)>,
     pieces: Vec<(Vec<W>, D)>,
-) {
+) -> usize {
+    let mut count = 0;
     for (waits, detached) in pieces {
         if !waits.is_empty() {
             parts.push((waits, Vec::new(), Vec::new()));
@@ -1241,7 +1291,9 @@ fn append_retained_pieces<W, D>(
         let (_, taken, order) = parts.last_mut().expect("initial queue part");
         order.push(taken.len());
         taken.push(detached);
+        count += 1;
     }
+    count
 }
 
 /// Takes the host sides of submitted lists (each once, however often the

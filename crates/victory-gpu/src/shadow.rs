@@ -706,6 +706,10 @@ fn private_card_shadow(start: u64, len: u64, size: u64, window: bool) -> Option<
         || !crate::residency::private_mirror_room(if demand { KERNEL_PAGE as u64 } else { size }) { return None; }
     let buffer = if window { window_room_for(size)? } else { card_room_for(size)? };
     let Some(cpu) = PrivateCardCpu::allocate(size, demand) else {
+        // This candidate was never published or issued. Release our
+        // native owner before refunding the logical card reservation.
+        // The backing pool still tracks any deferred physical release.
+        drop(buffer);
         if window { WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed); }
         else { CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed); }
         return None;
@@ -1155,6 +1159,46 @@ fn card_limits() -> (u64, u64) {
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Reserve only an admitted logical card allocation. A refused candidate
+/// must not temporarily publish bytes that another allocator or texture
+/// budget query could mistake for an accepted reservation.
+fn reserve_card_bytes(counter: &AtomicU64, size: u64, most: u64) -> bool {
+    counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+        |used| used.checked_add(size).filter(|&next| next <= most)).is_ok()
+}
+
+#[test]
+fn cpu_b213_card_budget_refusal_does_not_publish_unadmitted_bytes() {
+    let counter = AtomicU64::new(60);
+    assert!(!reserve_card_bytes(&counter, 41, 100));
+    assert_eq!(counter.load(Ordering::Relaxed), 60);
+    assert!(reserve_card_bytes(&counter, 40, 100));
+    assert!(!reserve_card_bytes(&counter, 1, 100));
+    assert_eq!(counter.fetch_sub(40, Ordering::Relaxed), 100);
+    assert!(reserve_card_bytes(&counter, 40, 100));
+    counter.store(u64::MAX - 1, Ordering::Relaxed);
+    assert!(!reserve_card_bytes(&counter, 2, u64::MAX));
+    assert_eq!(counter.load(Ordering::Relaxed), u64::MAX - 1);
+    let counter = AtomicU64::new(0);
+    let accepted = AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            let counter = &counter;
+            let accepted = &accepted;
+            scope.spawn(move || {
+                for _ in 0..64 {
+                    if reserve_card_bytes(counter, 3, 100) {
+                        accepted.fetch_add(1, Ordering::Relaxed);
+                    }
+                    assert!(counter.load(Ordering::Relaxed) <= 100);
+                }
+            });
+        }
+    });
+    assert_eq!(accepted.load(Ordering::Relaxed), 33);
+    assert_eq!(counter.load(Ordering::Relaxed), 99);
+}
+
 /// Whether the texture queue leaves room on the card for the card copies
 /// of title buffers that are not made yet
 /// (`VICTORY_CARD_ROOM_FOR_BUFFERS=1`; off by default).
@@ -1515,8 +1559,7 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         }
         return None;
     }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    if !reserve_card_bytes(&CARD_BYTES[0], size, most) {
         return None;
     }
     // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
@@ -1662,8 +1705,7 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     {
         return None;
     }
-    if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
-        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+    if !reserve_card_bytes(&WINDOW_CARD_BYTES, size, most) {
         return None;
     }
     let buffer = host.uav_buffer(size);
@@ -3421,8 +3463,7 @@ fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     {
         return None;
     }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    if !reserve_card_bytes(&CARD_BYTES[0], size, most) {
         return None;
     }
     let made = host.mapped_card_buffer(size, true);
