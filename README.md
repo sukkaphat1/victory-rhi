@@ -13,19 +13,19 @@
 | **CPU correctness**<br>🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩⬜⬜⬜<br><sub>estimate</sub> | **87%** |
 | **Synchronization and ownership**<br>🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩⬜⬜⬜<br><sub>estimate</sub> | **84%** |
 | **Admission-gate completion**<br>⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜<br><sub>0 / 7 safely enabled</sub> | **0%** |
-| **Verified CPU regression pass rate**<br>🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩<br><sub>929 / 929 — B211</sub> | **100%** |
-| **Verified candidate validation**<br>🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩<br><sub>3 / 3 checks — B211</sub> | **100%** |
+| **Verified CPU regression pass rate**<br>🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩<br><sub>932 / 932 — B212</sub> | **100%** |
+| **Verified candidate validation**<br>🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩<br><sub>3 / 3 checks — B212</sub> | **100%** |
 | **Physical benchmark completion**<br>⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜<br><sub>no authorized runs</sub> | **0%** |
 
-**Working on:** Fix-up default-context ownership, accepted queue-job identity and descriptor source unions.
+**Working on:** Legacy queue ownership, split recording lifetime, and exact native retirement.
 
 **Left:** Eleven original renderer milestones and seven admission gates.
 
-**Problem:** Original native allocator lifetime and alias-reuse contracts remain unproven. One agent failed to initialize; its work was reassigned to the lead developer. Physical rendering equivalence is not validated.
+**Problem:** Native allocator lifetime and alias reuse remain unproven. Legacy split recording abandonment and exhaustive accepted-call retirement remain open; no physical rendering validation.
 
-**Latest verified checkpoint:** B211 — [`9b6b2ae`](https://github.com/sukkaphat1/victory-rhi/commit/9b6b2aea138b715482200a046eded2d6237791f7). 908 Rust CPU + 21 parser tests passed; 451 source files passed policy; optimized and diagnostic candidate integrity verified.
+**Latest verified checkpoint:** B212 — [`2489077`](https://github.com/sukkaphat1/victory-rhi/commit/2489077e2bf59bb73339d8fdb266d9b16e6e8d9b). 911 Rust CPU + 21 parser tests passed; 453 source files passed policy; optimized and diagnostic candidate integrity verified.
 
-**Current local work:** B212 — grouped descriptor promotion source validation and exact strict uncut accepted-call receipts integrated locally. Focused checks passed; full candidate validation pending.
+**Current local work:** B213 — enclosing fix-up context, atomic card reservations, and exact strict cut receipts integrated in isolation; combined CPU validation pending. B214 addresses legacy split recording lifetime and joined submission identity.
 
 **GitHub:** [Active renderer development](https://github.com/sukkaphat1/victory-rhi/tree/feature/virtual-texture-streaming).
 
