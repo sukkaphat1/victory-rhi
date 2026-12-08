@@ -25,7 +25,7 @@
 
 **Latest verified checkpoint:** B211 — [`9b6b2ae`](https://github.com/sukkaphat1/victory-rhi/commit/9b6b2aea138b715482200a046eded2d6237791f7). 908 Rust CPU + 21 parser tests passed; 451 source files passed policy; optimized and diagnostic candidate integrity verified.
 
-**Current local work:** B212 — grouped descriptor promotion source validation and exact strict uncut accepted-call receipts passed isolated checks; combined validation pending.
+**Current local work:** B212 — grouped descriptor promotion source validation and exact strict uncut accepted-call receipts integrated locally. Focused checks passed; full candidate validation pending.
 
 **GitHub:** [Active renderer development](https://github.com/sukkaphat1/victory-rhi/tree/feature/virtual-texture-streaming).
 
