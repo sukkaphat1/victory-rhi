@@ -17,7 +17,7 @@
 | **Verified candidate validation**<br>🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩<br><sub>3 / 3 checks — B208</sub> | **100%** |
 | **Physical benchmark completion**<br>⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜<br><sub>no authorized runs</sub> | **0%** |
 
-**Working on:** Callback ordering, memory-budget accuracy, texture residency and retirement.
+**Working on:** Fix-up continuation ownership, native backing retirement, and B209 candidate build recovery.
 
 **Left:** Eleven original renderer milestones and seven admission gates.
 
@@ -25,8 +25,8 @@
 
 **Latest verified checkpoint:** B208 — [`0aec351`](https://github.com/sukkaphat1/victory-rhi/commit/0aec351661ca13bb612af13baddd85c8e3e38743). 902 Rust CPU + 21 parser tests passed; 444 source files passed policy; candidate integrity verified.
 
-**Current local work:** B209 — 904 Rust CPU + 21 parser tests passed and 445 source files passed policy; candidate compilation failed and the code is not published. No percentage increase is claimed.
+**Current local work:** B209 — 904 Rust CPU + 21 parser tests passed and 445 source files passed policy; the optimized compiler exited with STATUS_ACCESS_VIOLATION in unchanged victory-shader; retrying with serial compilation. Code is not published. No percentage increase is claimed.
 
 **GitHub:** [Active renderer development](https://github.com/sukkaphat1/victory-rhi/tree/feature/virtual-texture-streaming).
 
-<sub>Implementation estimates are not formal milestone acceptance or measured performance. Green segments approximate the exact displayed percentages in 5% increments. The default branch is a dashboard mirror, not the latest renderer code. [Original README](README-ORIGINAL.md) · [Development dashboard rules](AGENTS.md) · [Asset policy](docs/asset-policy.md).</sub>
+<sub>Implementation estimates are not formal milestone acceptance or measured performance. Green segments approximate the exact displayed percentages in 5% increments. The active renderer development branch is the default branch. [Original README](README-ORIGINAL.md) · [Development dashboard rules](AGENTS.md) · [Asset policy](docs/asset-policy.md).</sub>
