@@ -850,18 +850,63 @@ pub(super) fn capture_private_range(staging: &Staging, requested: u32)
         largest = largest.max(range.len());
         Some(())
     })?;
-    // Reserve/account only the largest selected block, once. No repeated
-    // residency admission or scratch trim under the mapping lease.
-    super::with_reserved_read(largest, |scratch| {
+    // These consumers require only a digest, not an upload snapshot.
+    // Bound newly requested scratch even for a large canonical block.
+    // The original whole-block qualification and final producer receipt
+    // remain mandatory under the same mapping lease.
+    const DIGEST_SCRATCH: usize = 1 << 20;
+    super::with_reserved_read(largest.min(DIGEST_SCRATCH), |scratch| {
         staging.private_capture(judgement, |source| {
             private_level_blocks(&staging.layout, requested, judgement, |start, end| {
                 let bytes = end.checked_sub(start)?;
-                let out = scratch.get_mut(..bytes)?;
                 let address = (staging.memory as usize).checked_add(start)?;
-                source.read(address, out).then(|| super::digest(out))
+                if bytes > scratch.len() && !source.committed(address, bytes) { return None; }
+                super::digest_read(bytes, scratch, |offset, out| {
+                    source.read(address.checked_add(offset)?, out).then_some(())
+                })
             })
         })
     })
+}
+
+#[test]
+fn cpu_b210_selected_digest_uses_bounded_scratch_and_refuses_partial_read() {
+    let bytes: Vec<u8> = (0..(2 * (1 << 20) + 73)).map(|i| (i % 251) as u8).collect();
+    // Golden outputs calculated from the unchanged pre-B210 algorithm.
+    for (len, expected) in [
+        (0, 0xc5a718dea03f8951e234e420255d53edu128),
+        (1, 0xaa6b384f31548f92501cb442254eb018),
+        (63, 0x411cb745536b18730d002559d106963d),
+        (64, 0x907ae06d11c77074b3c055e5a8c58d2b),
+        (65, 0xc18911b9273c6f4dd9d9ae5ed9b12264),
+        (129, 0x284b23556fd2ce1531f2065ab76259ba),
+        (4097, 0x1008158e6c42ab1a62ae8891a75910b2),
+    ] {
+        assert_eq!(super::digest(&bytes[..len]), super::Digest(expected));
+    }
+    let mut scratch = vec![0; 1 << 20];
+    let mut seen = Vec::new();
+    let digest = super::digest_read(bytes.len(), &mut scratch, |at, out| {
+        seen.push((at, out.len()));
+        out.copy_from_slice(bytes.get(at..at + out.len())?);
+        Some(())
+    });
+    assert_eq!(digest, Some(super::digest(&bytes)));
+    assert_eq!(seen, [(0, 1 << 20), (1 << 20, 1 << 20), (2 << 20, 73)]);
+    for len in [0, 1, 63, 64, 65, 127, 128, 129, 4096, 4097, bytes.len()] {
+        let mut odd = [0u8; 1031];
+        assert_eq!(super::digest_read(len, &mut odd, |at, out| {
+            out.copy_from_slice(bytes.get(at..at + out.len())?);
+            Some(())
+        }), Some(super::digest(&bytes[..len])));
+    }
+    for fail_at in [0, 1 << 20, 2 << 20] {
+        assert!(super::digest_read(bytes.len(), &mut scratch, |at, out| {
+            if at == fail_at { return None; }
+            out.copy_from_slice(bytes.get(at..at + out.len())?);
+            Some(())
+        }).is_none());
+    }
 }
 
 #[test]
