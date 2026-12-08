@@ -25,7 +25,7 @@
 
 **Latest verified checkpoint:** B209 — [`1fc396d`](https://github.com/sukkaphat1/victory-rhi/commit/1fc396d8de57f3694728588d20c30b4a1dc40445). 904 Rust CPU + 21 parser tests passed; 447 source files passed policy; optimized and diagnostic candidate integrity verified.
 
-**Current local work:** B210 — bounded selected-source digest scratch and exact private native upload retirement under review. Isolated CPU checks passed; combined candidate not yet validated.
+**Current local work:** B210 — bounded selected-source digest scratch and exact private native upload retirement integrated locally. Isolated checks passed; combined validation pending.
 
 **GitHub:** [Active renderer development](https://github.com/sukkaphat1/victory-rhi/tree/feature/virtual-texture-streaming).
 
