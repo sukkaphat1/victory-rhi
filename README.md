@@ -25,7 +25,7 @@
 
 **Latest verified checkpoint:** B210 — [`3b51033`](https://github.com/sukkaphat1/victory-rhi/commit/3b51033cf3f106e9323076701089c86f9d0b4355). 906 Rust CPU + 21 parser tests passed; 449 source files passed policy; optimized and diagnostic candidate integrity verified.
 
-**Current local work:** B211 — allocation-free post-dequeue batching and exact ordinary detached submission receipts passed isolated checks; combined validation pending.
+**Current local work:** B211 — allocation-free post-dequeue batching and exact ordinary detached submission receipts integrated locally. Focused checks passed; full candidate validation pending.
 
 **GitHub:** [Active renderer development](https://github.com/sukkaphat1/victory-rhi/tree/feature/virtual-texture-streaming).
 
