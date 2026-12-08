@@ -120,6 +120,32 @@ pub(crate) struct TextureDescriptorPin {
     single_native: bool,
 }
 
+fn grouped_promotion_sources<T>(pins: &mut [T], serial: impl Fn(&T) -> u64,
+    mut current: impl FnMut(&[T]) -> bool) -> bool {
+    pins.sort_unstable_by_key(|pin| serial(pin));
+    pins.chunk_by(|a, b| serial(a) == serial(b)).all(|group| current(group))
+}
+
+#[test]
+fn cpu_b212_promotion_checks_all_source_groups_once_before_rewrite() {
+    // Model distinct physical slots sharing an exact source owner.
+    // The actual validator also checks resource, Arc and range identity.
+    let mut pins = [(9u64, 4u32), (4, 1), (9, 2), (4, 8), (9, 4)];
+    let mut seen = Vec::new();
+    assert!(grouped_promotion_sources(&mut pins, |pin| pin.0, |group| {
+        seen.push((group[0].0, group.iter().fold(0, |mask, pin| mask | pin.1)));
+        true
+    }));
+    assert_eq!(seen, [(4, 9), (9, 6)]);
+    let mut seen = Vec::new();
+    assert!(!grouped_promotion_sources(&mut pins, |pin| pin.0, |group| {
+        seen.push(group[0].0);
+        group[0].0 != 9
+    }));
+    assert_eq!(seen, [4, 9]);
+    assert!(grouped_promotion_sources::<(u64, u32)>(&mut [], |pin| pin.0, |_| unreachable!()));
+}
+
 impl TextureDescriptorPin {
     pub(crate) fn serial(&self) -> u64 { self.copy.serial }
 
@@ -223,6 +249,14 @@ impl TextureDescriptorPin {
     /// submissions or across separate validation boundaries.
     pub(crate) fn source_group_current(pins: &[std::sync::Arc<Self>]) -> bool {
         Self::source_group_union(pins).is_some()
+    }
+
+    /// The settled promotion plan has already acquired each new exact
+    /// sampleable lease. Check source bytes once per native identity,
+    /// across all planned spans, before any descriptor is rewritten.
+    pub(crate) fn promotion_sources_current(pins: &mut [std::sync::Arc<Self>]) -> bool {
+        !pins.iter().any(|pin| pin.pending() || !pin.single_native())
+            && grouped_promotion_sources(pins, |pin| pin.serial(), Self::source_group_current)
     }
 
     fn source_group_union(pins: &[std::sync::Arc<Self>]) -> Option<crate::tiles::PrivateReadUnion> {
@@ -5402,7 +5436,10 @@ impl HostHeap {
                 }
                 pin.clone()
             };
-            if !old.source_current() { return None; }
+            // Source validation happens on the complete plan's new
+            // sampleable groups. The old demand still has to name this
+            // exact native owner and view before acquiring a new lease.
+            if !old.exact_read_lease() { return None; }
             let copy = old.copy();
             let tiled = copy.tiled.as_ref()?;
             let range = tiled.pin_sampleable(old.requested)?;
@@ -5418,7 +5455,7 @@ impl HostHeap {
                 copy, resource: old.resource, _identity: Some(identity), desc: old.desc,
                 range: Some(range), pending: None, requested: old.requested, single_native: true,
             });
-            if !new.source_current() { return None; }
+            if !new.exact_read_lease() { return None; }
             slots.try_reserve(1).ok()?;
             slots.push(PendingSpanSlot { index, old, new, desc });
         }

@@ -45,6 +45,7 @@
                       "descriptor::host::ahead_descriptor_admission_tests::list_local_cache_hit_rejects_replaced_copy_then_dynamic_fallback_can_recover",
                       "descriptor::host::changed_records_tests::changed_records_are_those_that_differ_one_by_one",
                       "descriptor::host::cpu_b89_private_srv_lease_is_exact_demand",
+                      "descriptor::host::cpu_b212_promotion_checks_all_source_groups_once_before_rewrite",
                       "descriptor::host::cpu_b168_static_reader_retirement_requires_exact_native_issue_and_signal",
                       "descriptor::host::cpu_b193_static_reader_retains_owner_on_regressed_or_removed_fence",
                       "descriptor::host::cpu_b171_sparse_source_receipt_requires_exact_completed_mapping_epoch",

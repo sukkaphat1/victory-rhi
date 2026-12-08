@@ -10290,11 +10290,17 @@ impl HostList {
         let Some(count) = planned.iter().try_fold(0usize, |n, (_, slots)| n.checked_add(slots.len()))
             else { return false; };
         let mut seen = std::collections::HashSet::new();
-        if seen.try_reserve(count).is_err() { return false; }
-        if planned.iter().any(|(span, slots)| slots.iter().any(|slot|
-            !seen.insert((span.heap_id, slot.index))
-            || !self.can_release_sparse_descriptor_pins(slot.old.serial())
-            || !slot.new.source_current())) { return false; }
+        let mut new_pins = Vec::new();
+        if seen.try_reserve(count).is_err() || new_pins.try_reserve_exact(count).is_err() { return false; }
+        for (span, slots) in &planned {
+            for slot in slots {
+                if !seen.insert((span.heap_id, slot.index))
+                    || !self.can_release_sparse_descriptor_pins(slot.old.serial()) { return false; }
+                new_pins.push(slot.new.clone());
+            }
+        }
+        if !crate::descriptor::host::TextureDescriptorPin::promotion_sources_current(&mut new_pins) { return false; }
+        drop(new_pins);
         {
             let mut deferred = self.deferred();
             // All new owners may be distinct even when the old demand
