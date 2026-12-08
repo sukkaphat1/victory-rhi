@@ -44,11 +44,30 @@ struct Queue {
     #[cfg(windows)]
     identity: usize,
     #[cfg(windows)]
-    pending_landings: std::sync::Mutex<Vec<crate::host::Landing>>,
+    pending_landings: std::sync::Mutex<Vec<QueueLanding>>,
     #[cfg(windows)]
     pending_signals: std::sync::Mutex<Vec<crate::host::FenceLandingWait>>,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
+
+#[cfg(windows)]
+enum QueueLanding {
+    Native(crate::host::Landing),
+    Accepted(std::sync::Arc<behind::AcceptedSubmission>),
+}
+
+#[cfg(windows)]
+impl QueueLanding {
+    fn receipt(&self) -> &crate::host::Landing {
+        match self {
+            Self::Native(receipt) => receipt,
+            Self::Accepted(call) => match call.outcome() {
+                Some(behind::AcceptedOutcome::Native(receipt)) => receipt,
+                _ => crate::host::fail(format_args!("pending accepted call has no native receipt")),
+            },
+        }
+    }
+}
 
 /// One thing a waiting queue holds back.
 #[cfg(windows)]
@@ -95,6 +114,9 @@ impl WaitingPin {
     pub(super) fn record_landing(&self,receipt:Option<crate::host::Landing>){
         queue(self.0).record_landing(receipt);
     }
+    pub(super) fn record_accepted_landing(&self, call: std::sync::Arc<behind::AcceptedSubmission>) {
+        queue(self.0).record_accepted_landing(call);
+    }
     pub(super) fn prior_signals_landed(&self) -> bool { queue(self.0).prior_signals_landed() }
     pub(super) fn record_signal(&self, receipt: crate::host::FenceLandingWait) {
         queue(self.0).record_signal(receipt);
@@ -114,7 +136,7 @@ impl Queue {
     fn prior_landed_for(&self,strict:bool)->bool{
         if !strict { return true; }
         let mut pending = lock(&self.pending_landings);
-        pending.retain(|receipt| !receipt.landed());
+        pending.retain(|receipt| !receipt.receipt().landed());
         let native_done = pending.is_empty();
         drop(pending);
         native_done && self.prior_signals_landed()
@@ -134,13 +156,27 @@ impl Queue {
     }
     fn record_landing(&self,receipt:Option<crate::host::Landing>){
         if let Some(receipt)=receipt{
-            let mut pending = lock(&self.pending_landings);
-            pending.retain(|prior| !prior.landed());
-            // Independent receipts are not a numeric watermark. A later
-            // receipt may return first; keep every unfinished exact owner.
-            if !receipt.landed() && !pending.iter().any(|prior| std::sync::Arc::ptr_eq(prior, &receipt)) {
-                pending.push(receipt);
-            }
+            self.record_pending_landing(QueueLanding::Native(receipt));
+        }
+    }
+    fn record_accepted_landing(&self, call: std::sync::Arc<behind::AcceptedSubmission>) {
+        if call.queue() != self.identity {
+            crate::host::fail(format_args!("accepted call belongs to another queue generation"));
+        }
+        match call.outcome() {
+            Some(behind::AcceptedOutcome::NoWork) => {}
+            Some(behind::AcceptedOutcome::Native(_)) => self.record_pending_landing(QueueLanding::Accepted(call)),
+            None => crate::host::fail(format_args!("accepted call transferred without completion evidence")),
+        }
+    }
+    fn record_pending_landing(&self, entry: QueueLanding) {
+        let mut pending = lock(&self.pending_landings);
+        pending.retain(|prior| !prior.receipt().landed());
+        // Independent receipts are not a numeric watermark. A later
+        // receipt may return first; keep every unfinished exact owner.
+        let receipt = entry.receipt();
+        if !receipt.landed() && !pending.iter().any(|prior| std::sync::Arc::ptr_eq(prior.receipt(), receipt)) {
+            pending.push(entry);
         }
     }
 }

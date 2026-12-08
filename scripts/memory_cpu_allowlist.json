@@ -258,6 +258,8 @@
                       "queue::behind::tests::cpu_b191_idle_manual_driver_wakes_on_exact_landing_without_title_call",
                       "queue::behind::tests::cpu_b191_abandoned_reservation_is_terminal_not_an_empty_submission",
                       "queue::behind::tests::cpu_b191_publication_consumes_once_and_releases_capture_before_ready",
+                      "queue::behind::tests::cpu_b212_accepted_uncut_capture_requires_exact_occurrences_and_landing",
+                      "queue::behind::tests::cpu_b212_all_null_reservation_finishes_only_at_its_own_consumption",
                       "queue::behind::tests::cpu_b191_actual_run_translation_and_present_require_exact_predecessor",
                       "queue::behind::tests::cpu_b191_host_scope_and_abandoned_signal_refuse_inline_and_false_progress",
                       "queue::tests::landing49_exact_queue_generation_and_predecessor",

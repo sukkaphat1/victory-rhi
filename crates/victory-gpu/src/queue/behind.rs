@@ -500,9 +500,72 @@ impl<W: Work> Lane<W> {
 }
 
 type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>;
+
+/// The exact strict uncut call accepted before detaching its recordings.
+/// The unique capture token transfers through the reservation/translation
+/// to the consumer. An absent outcome is not a successful empty call.
+pub(super) struct AcceptedSubmission {
+    queue: usize,
+    expected: usize,
+    outcome: OnceLock<AcceptedOutcome>,
+}
+
+pub(super) enum AcceptedOutcome {
+    NoWork,
+    Native(crate::host::Landing),
+}
+
+impl AcceptedSubmission {
+    pub(super) fn queue(&self) -> usize { self.queue }
+    pub(super) fn outcome(&self) -> Option<&AcceptedOutcome> { self.outcome.get() }
+}
+
+struct AcceptedCapture(Arc<AcceptedSubmission>);
+struct AcceptedRun(Arc<AcceptedSubmission>);
+
+impl AcceptedCapture {
+    fn new(queue: usize, expected: usize) -> Self {
+        Self(Arc::new(AcceptedSubmission { queue, expected, outcome: OnceLock::new() }))
+    }
+
+    fn validates(&self, nonnull: usize, owners: usize, order: &[usize]) -> bool {
+        if nonnull != self.0.expected || order.len() != nonnull || owners > nonnull {
+            return false;
+        }
+        let mut named = vec![false; owners];
+        for &i in order {
+            let Some(owner) = named.get_mut(i) else { return false; };
+            *owner = true;
+        }
+        named.into_iter().all(|named| named)
+    }
+
+    fn captured(self, nonnull: usize, owners: usize, order: &[usize]) -> Result<AcceptedRun, &'static str> {
+        if !self.validates(nonnull, owners, order) {
+            return Err("accepted uncut submission lost captured occurrences");
+        }
+        Ok(AcceptedRun(self.0))
+    }
+}
+
+impl AcceptedRun {
+    fn finish(self, queue: &WaitingPin, receipt: Option<crate::host::Landing>) -> Result<(), &'static str> {
+        if self.0.queue != queue.key() { return Err("accepted submission changed queue identity"); }
+        let outcome = match (self.0.expected, receipt) {
+            (0, None) => AcceptedOutcome::NoWork,
+            (0, Some(_)) => return Err("empty accepted submission unexpectedly issued native work"),
+            (_, Some(receipt)) => AcceptedOutcome::Native(receipt),
+            (_, None) => return Err("nonempty accepted submission lost its native receipt"),
+        };
+        self.0.outcome.set(outcome).map_err(|_| "accepted submission completed twice")?;
+        queue.record_accepted_landing(self.0);
+        Ok(())
+    }
+}
+
 enum Reservation {
-    Capturing,
-    Ready(Vec<Job>),
+    Capturing(Option<Arc<AcceptedSubmission>>),
+    Ready(Vec<Job>, Option<AcceptedRun>),
     Consumed,
     Abandoned,
 }
@@ -512,18 +575,18 @@ impl Reservation {
     fn ready_to_consume(&self) -> bool {
         // Abandonment is a terminal failure at this exact queue position,
         // not an empty successful submission. Do not silently hang.
-        matches!(self, Self::Ready(_) | Self::Abandoned)
+        matches!(self, Self::Ready(..) | Self::Abandoned)
     }
 
-    fn take(&mut self) -> Result<Vec<Job>, &'static str> {
+    fn take(&mut self) -> Result<(Vec<Job>, Option<AcceptedRun>), &'static str> {
         match std::mem::replace(self, Self::Consumed) {
-            Self::Ready(jobs) => Ok(jobs),
+            Self::Ready(jobs, empty) => Ok((jobs, empty)),
             other => {
                 let reason = match other {
-                    Self::Capturing => "strict queue reservation still capturing",
+                    Self::Capturing(_) => "strict queue reservation still capturing",
                     Self::Abandoned => "strict queue reservation abandoned before publication",
                     Self::Consumed => "strict queue reservation consumed twice",
-                    Self::Ready(_) => unreachable!(),
+                    Self::Ready(..) => unreachable!(),
                 };
                 *self = other;
                 Err(reason)
@@ -544,10 +607,10 @@ enum Job {
     Value(WaitingPin, crate::list::ValueWait),
     /// A submission, or a part of one: the lists' host sides and the order
     /// they run in.
-    Run(WaitingPin, Vec<crate::list::Detached>, Vec<usize>),
+    Run(WaitingPin, Vec<crate::list::Detached>, Vec<usize>, Option<AcceptedRun>),
     /// A submission whose lists are being translated ([`crate::list::thin`]):
     /// the parts of it are known when they are.
-    Lists(WaitingPin, Recordings, Vec<Option<crate::list::AllocatorTicket>>),
+    Lists(WaitingPin, Recordings, Vec<Option<crate::list::AllocatorTicket>>, Option<AcceptedCapture>),
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
     /// begin in the order, and the signals given behind them.
     Joined(WaitingPin, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(crate::fence::FenceRef, u64)>),
@@ -586,7 +649,7 @@ impl Job {
             Job::Reserved(_, slot, _) => Some(Ask::Reserved(slot.clone())),
             Job::Wait(queue, fence, value) => Some(Ask::Wait(queue.clone(),fence.clone(), *value)),
             Job::Value(queue, wait) => Some(Ask::Value(queue.clone(),*wait)),
-            Job::Lists(queue, lists, _) => Some(Ask::Lists(queue.clone(), lists.clone(), strict)),
+            Job::Lists(queue, lists, ..) => Some(Ask::Lists(queue.clone(), lists.clone(), strict)),
             Job::Present(queue,..) if strict => Some(Ask::Landing(queue.clone())),
             Job::StrictSignal(queue,..) => Some(Ask::SignalAdmission(queue.clone())),
             Job::Run(queue,..) | Job::Joined(queue,..) if strict =>
@@ -606,22 +669,28 @@ impl Work for Job {
     }
 
     fn unfold(self) -> Vec<Self> {
-        if let Job::Reserved(_queue, slot, _) = self {
+        if let Job::Reserved(queue, slot, _) = self {
             let jobs = { slot.lock().unwrap_or_else(|e| e.into_inner()).take() };
-            let jobs = jobs.unwrap_or_else(|reason| crate::host::fail(format_args!("{reason}")));
+            let (jobs, empty) = jobs.unwrap_or_else(|reason| crate::host::fail(format_args!("{reason}")));
+            if let Some(empty) = empty {
+                if !jobs.is_empty() || empty.0.expected != 0 {
+                    crate::host::fail(format_args!("invalid empty accepted reservation"));
+                }
+                empty.finish(&queue, None).unwrap_or_else(|reason| crate::host::fail(format_args!("{reason}")));
+            }
             let count = jobs.iter().filter(|job| job.runs() || job.shows()).count() as u64;
             QUEUED.fetch_add(count, AcqRel);
             QUEUED.fetch_sub(1, AcqRel);
             return jobs;
         }
-        let Job::Lists(queue, recordings, tickets) = self else {
+        let Job::Lists(queue, recordings, tickets, accepted) = self else {
             return vec![self];
         };
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
         for (&list, ticket) in lists.iter().zip(tickets) {
             crate::list::transfer_allocator_ticket(list, ticket);
         }
-        let mut jobs = jobs_of(&queue, &lists);
+        let mut jobs = jobs_of(&queue, &lists, accepted);
         for &list in &lists {
             crate::list::clear_allocator_transfer(list);
         }
@@ -629,7 +698,7 @@ impl Work for Job {
         // resource owners in each detached part, not in the reusable wrapper.
         let resources = crate::list::thin::submission_resources(&recordings);
         for job in &mut jobs {
-            if let Job::Run(_, lists, _) = job {
+            if let Job::Run(_, lists, ..) = job {
                 for list in lists {
                     list.keep_thin_resources(resources.clone());
                 }
@@ -714,7 +783,7 @@ impl Work for Job {
         }
         // Nothing but waits and signals that a submission may follow.
         let (queue, count, lists, signals) = match self {
-            Job::Run(queue, lists, order) => (queue.clone(), 1, (&*lists, &*order), &[][..]),
+            Job::Run(queue, lists, order, None) => (queue.clone(), 1, (&*lists, &*order), &[][..]),
             Job::Joined(queue, lists, order, parts, signals) => (queue.clone(), 1 + parts.len(), (&*lists, &*order), &signals[..]),
             _ => return Err(next),
         };
@@ -738,17 +807,17 @@ impl Work for Job {
                 }
             }
             Job::Signal(..) => {}
-            Job::Run(_, more, order) => {
+            Job::Run(_, more, order, None) => {
                 let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
                 if count >= most || lists.1.len() + runs.len() > most_lists || !crate::host::joinable(hosts(), &runs) {
                     return Err(next);
                 }
             }
-            Job::Joined(..) | Job::Present(..) | Job::Lists(..) | Job::Reserved(..) | Job::StrictSignal(..) => return Err(next),
+            Job::Run(..) | Job::Joined(..) | Job::Present(..) | Job::Lists(..) | Job::Reserved(..) | Job::StrictSignal(..) => return Err(next),
         }
-        let taken = std::mem::replace(self, Job::Run(queue, Vec::new(), Vec::new()));
+        let taken = std::mem::replace(self, Job::Run(queue, Vec::new(), Vec::new(), None));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
-            Job::Run(queue, lists, order) => (queue, lists, order, Vec::new(), Vec::new()),
+            Job::Run(queue, lists, order, None) => (queue, lists, order, Vec::new(), Vec::new()),
             Job::Joined(queue, lists, order, parts, signals) => (queue, lists, order, parts, signals),
             other => {
                 *self = other;
@@ -757,7 +826,7 @@ impl Work for Job {
         };
         let run = matches!(next, Job::Run(..));
         match next {
-            Job::Run(_, more, then) => {
+            Job::Run(_, more, then, None) => {
                 parts.push(order.len());
                 order.extend(then.into_iter().map(|i| i + lists.len()));
                 lists.extend(more);
@@ -798,7 +867,7 @@ impl Work for Job {
                     crate::host::two_queues::value_passed(queue.key(), &wait);
                 }
             }
-            Job::Run(queue, lists, order) => {
+            Job::Run(queue, lists, order, accepted) => {
                 let nonempty = !order.is_empty();
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue.at(), || format!("RUN submission of {} lists (its thread's)", order.len()));
@@ -813,7 +882,12 @@ impl Work for Job {
                 if nonempty && super::strict_wait_evidence() && receipt.is_none() {
                     crate::host::fail(format_args!("strict nonempty queue run returned no exact landing"));
                 }
-                queue.record_landing(receipt);
+                if let Some(accepted) = accepted {
+                    accepted.finish(&queue, receipt)
+                        .unwrap_or_else(|reason| crate::host::fail(format_args!("{reason}")));
+                } else {
+                    queue.record_landing(receipt);
+                }
                 QUEUED.fetch_sub(1, AcqRel);
             }
             Job::Joined(queue, lists, order, parts, signals) => {
@@ -890,6 +964,7 @@ pub(super) struct Admission<'a> {
     slot: ReservedJobs,
     lane: &'a Lane<Job>,
     captures: Vec<usize>,
+    accepted: Option<AcceptedCapture>,
     finished: bool,
     _local: std::marker::PhantomData<std::rc::Rc<()>>,
 }
@@ -905,7 +980,6 @@ impl Admission<'static> {
 impl<'a> Admission<'a> {
     fn reserve(lane: &'a Lane<Job>, this: This, present: bool, lists: &[This]) -> Result<Self, ()> {
         let queue = WaitingPin::new(this);
-        let slot = Arc::new(Mutex::new(Reservation::Capturing));
         // The title owns live list references for the duration of this
         // call. Reject simultaneous mutation of any of those exact objects
         // rather than aliasing their raw mutable recording storage.
@@ -913,6 +987,9 @@ impl<'a> Admission<'a> {
         captures.sort_unstable();
         captures.dedup();
         let mark = if present { 0 } else { Job::mark_now() };
+        let accepted = (!present).then(|| AcceptedCapture::new(queue.key(),
+            lists.iter().filter(|l| !l.is_null()).count()));
+        let slot = Arc::new(Mutex::new(Reservation::Capturing(accepted.as_ref().map(|call| call.0.clone()))));
         let mut state = lane.lock();
         if captures.iter().any(|at| state.captures.contains(at)) { return Err(()); }
         state.captures.extend(captures.iter().copied());
@@ -923,22 +1000,37 @@ impl<'a> Admission<'a> {
         drop(state);
         lane.work.notify_one();
         ADMISSION_DEPTH.set(ADMISSION_DEPTH.get() + 1);
-        Ok(Self { queue, slot, lane, captures, finished: false, _local: std::marker::PhantomData })
+        Ok(Self { queue, slot, lane, captures, accepted, finished: false, _local: std::marker::PhantomData })
     }
 
-    fn publish(mut self, jobs: Vec<Job>) {
+    fn publish(self, jobs: Vec<Job>) {
+        self.publish_with_empty(jobs, None);
+    }
+
+    fn publish_with_empty(mut self, jobs: Vec<Job>, empty: Option<AcceptedRun>) {
         // Publish the payload and release the exact mutable capture claim
         // under the same admission lock. A successor cannot observe a
         // ready slot while the prior caller still owns the capture.
         let mut state = self.lane.lock();
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        if !matches!(*slot, Reservation::Capturing) {
+        let Reservation::Capturing(identity) = &*slot else {
             drop(slot);
             drop(state);
             crate::host::fail(format_args!("strict queue reservation published twice"));
+        };
+        let transferred = jobs.iter().filter_map(|job| match job {
+            Job::Run(_, _, _, Some(run)) => Some(&run.0),
+            Job::Lists(_, _, _, Some(capture)) => Some(&capture.0),
+            _ => None,
+        }).chain(empty.iter().map(|run| &run.0));
+        if transferred.clone().count() > 1 || transferred.into_iter()
+            .any(|call| identity.as_ref().is_none_or(|original| !Arc::ptr_eq(original, call))) {
+            drop(slot);
+            drop(state);
+            crate::host::fail(format_args!("accepted identity lost its exact reservation"));
         }
         state.captures.retain(|at| !self.captures.contains(at));
-        *slot = Reservation::Ready(jobs);
+        *slot = Reservation::Ready(jobs, empty);
         self.finished = true;
         drop(slot);
         drop(state);
@@ -952,7 +1044,7 @@ impl Drop for Admission<'_> {
             let mut state = self.lane.lock();
             let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
             state.captures.retain(|at| !self.captures.contains(at));
-            if matches!(*slot, Reservation::Capturing) {
+            if matches!(*slot, Reservation::Capturing(_)) {
                 *slot = Reservation::Abandoned;
                 state.terminal = Some("strict queue reservation abandoned before publication");
             }
@@ -1210,28 +1302,35 @@ pub(super) fn drain() {
 /// A submission of `lists` to queue `this`.
 pub(super) fn submit(this: This, lists: &[This]) {
     if super::strict_wait_evidence() {
-        let admission = Admission::new(this, false, lists);
+        let mut admission = Admission::new(this, false, lists);
         crate::list::require_distinct_lists(lists);
         if crate::host::host().is_none() {
             crate::host::fail(format_args!("strict admitted submission has no host"));
         }
+        let accepted = admission.accepted.take().expect("accepted strict submission");
         let queue = &admission.queue;
-        let jobs = if crate::list::thin::on() {
+        let (jobs, empty) = if crate::list::thin::on() {
             let (recordings, tickets) = crate::list::thin::submitted(lists);
             if recordings.len() != lists.iter().filter(|l| !l.is_null()).count() {
                 crate::host::fail(format_args!("strict thin capture lost a submitted recording"));
             }
-            if recordings.is_empty() { Vec::new() }
-            else { vec![Job::Lists(queue.clone(), recordings, tickets)] }
+            if recordings.is_empty() {
+                (Vec::new(), Some(accepted.captured(0, 0, &[])
+                    .unwrap_or_else(|reason| crate::host::fail(format_args!("{reason}")))))
+            }
+            else { (vec![Job::Lists(queue.clone(), recordings, tickets, Some(accepted))], None) }
+        } else if lists.is_empty() {
+            (Vec::new(), Some(accepted.captured(0, 0, &[])
+                .unwrap_or_else(|reason| crate::host::fail(format_args!("{reason}")))))
         } else {
-            jobs_of(queue, lists)
+            (jobs_of(queue, lists, Some(accepted)), None)
         };
         if jobs.is_empty() && lists.iter().any(|l| !l.is_null()) {
             crate::host::fail(format_args!("strict nonempty admission captured no jobs"));
         }
         let runs = jobs.iter().filter(|job| job.runs()).count() as u64;
         STATS[RUNS].fetch_add(runs, Relaxed);
-        admission.publish(jobs);
+        admission.publish_with_empty(jobs, empty);
         strict_progress();
         if on() && may_inline() { room(queued()); }
         return;
@@ -1245,11 +1344,11 @@ pub(super) fn submit(this: This, lists: &[This]) {
         let before = QUEUED.fetch_add(1, AcqRel);
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
-        LANE.push(queue.key(), [Job::Lists(queue, recordings, tickets)]);
+        LANE.push(queue.key(), [Job::Lists(queue, recordings, tickets, None)]);
         room(before + 1);
         return;
     }
-    let jobs = jobs_of(&queue, lists);
+    let jobs = jobs_of(&queue, lists, None);
     let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
     let before = QUEUED.fetch_add(runs, AcqRel);
     STATS[RUNS].fetch_add(runs, Relaxed);
@@ -1270,10 +1369,13 @@ fn room(queued: u64) {
 }
 
 /// What a submission of `lists` is in the line.
-fn jobs_of(queue: &WaitingPin, lists: &[This]) -> Vec<Job> {
+fn jobs_of(queue: &WaitingPin, lists: &[This], accepted: Option<AcceptedCapture>) -> Vec<Job> {
     // In one piece up to the first list that waits for a memory value, as
     // `super::submit_cut` runs them; the rest part by part.
     let first = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
+    // Cut recordings still lack exhaustive original-occurrence evidence:
+    // never publish a partial prefix as completion of the admitted call.
+    let accepted = if first == lists.len() { accepted } else { None };
     #[cfg(feature = "diagnostics")]
     crate::capture::op(queue.at(), || {
         let named: Vec<String> = lists
@@ -1294,12 +1396,15 @@ fn jobs_of(queue: &WaitingPin, lists: &[This]) -> Vec<Job> {
         if super::strict_wait_evidence() && order.len() != lists[..first].iter().filter(|l| !l.is_null()).count() {
             crate::host::fail(format_args!("strict detached prefix lost a submitted recording"));
         }
-        jobs.push(Job::Run(queue.clone(), taken, order));
+        let accepted = accepted.map(|call| call.captured(
+            lists.iter().filter(|l| !l.is_null()).count(), taken.len(), &order)
+            .unwrap_or_else(|reason| crate::host::fail(format_args!("{reason}"))));
+        jobs.push(Job::Run(queue.clone(), taken, order, accepted));
     }
     if first < lists.len() {
         for (waits, taken, order) in crate::list::detach_parts(&lists[first..]) {
             jobs.extend(waits.into_iter().map(|wait| Job::Value(queue.clone(), wait)));
-            jobs.push(Job::Run(queue.clone(), taken, order));
+            jobs.push(Job::Run(queue.clone(), taken, order, None));
         }
     }
     jobs
@@ -1454,6 +1559,7 @@ mod tests {
         let pin = WaitingPin::new(q);
         let f = fence();
         let admission = Admission::reserve(&lane, q, false, &[q]).unwrap();
+        let accepted = admission.accepted.as_ref().unwrap().0.clone();
         let slot = admission.slot.clone();
         lane.push(pin.key(), [Job::StrictSignal(pin.clone(),
             crate::fence::FenceRef::new(f as This), 9)]);
@@ -1466,6 +1572,7 @@ mod tests {
         assert!(Job::met(&Ask::Reserved(slot.clone())));
         let mut state = slot.lock().unwrap();
         assert!(matches!(&*state, Reservation::Abandoned));
+        assert!(accepted.outcome().is_none());
         assert!(matches!(state.take(), Err("strict queue reservation abandoned before publication")));
         assert!(matches!(&*state, Reservation::Abandoned));
         drop(state);
@@ -1478,6 +1585,91 @@ mod tests {
         drop(pin);
         assert_eq!(super::super::release(q), 0);
         release_fence(f);
+    }
+
+    #[test]
+    fn cpu_b212_accepted_uncut_capture_requires_exact_occurrences_and_landing() {
+        let q = test_queue();
+        let other = test_queue();
+        let pin = WaitingPin::new(q);
+        let foreign_pin = WaitingPin::new(other);
+        // CPU-only capture shapes; use the same consuming validator as
+        // jobs_of before publishing a detached uncut run.
+        for (nonnull, owners, order) in [
+            (2, 0, vec![]), (2, 1, vec![0]), (1, 1, vec![0]),
+            (2, 2, vec![0, 0]), (2, 2, vec![0, 2]),
+        ] {
+            let capture = AcceptedCapture::new(pin.key(), 2);
+            let identity = capture.0.clone();
+            assert!(capture.captured(nonnull, owners, &order).is_err());
+            assert!(identity.outcome().is_none());
+        }
+        let capture = AcceptedCapture::new(pin.key(), 1);
+        let missing = capture.0.clone();
+        let run = capture.captured(1, 1, &[0]).unwrap();
+        assert!(run.finish(&pin, None).is_err());
+        assert!(missing.outcome().is_none());
+
+        let capture = AcceptedCapture::new(pin.key(), 1);
+        let wrong = capture.0.clone();
+        let run = capture.captured(1, 1, &[0]).unwrap();
+        assert!(run.finish(&foreign_pin, Some(crate::host::test_landing(21))).is_err());
+        assert!(wrong.outcome().is_none());
+
+        let capture = AcceptedCapture::new(pin.key(), 2);
+        let identity = capture.0.clone();
+        let run = capture.captured(2, 2, &[0, 1]).unwrap();
+        let landing = crate::host::test_landing(21);
+        let foreign = crate::host::test_landing(21);
+        run.finish(&pin, Some(landing.clone())).unwrap();
+        assert!(matches!(identity.outcome(), Some(AcceptedOutcome::Native(r)) if Arc::ptr_eq(r, &landing)));
+        {
+            let pending = super::super::lock(&super::super::queue(q).pending_landings);
+            assert!(matches!(pending.as_slice(), [super::super::QueueLanding::Accepted(call)] if Arc::ptr_eq(call, &identity)));
+        }
+        crate::host::test_complete_landing(&foreign);
+        assert!(!super::super::queue(q).prior_landed_for(true));
+        crate::host::test_complete_landing(&landing);
+        assert!(super::super::queue(q).prior_landed_for(true));
+        drop(foreign_pin);
+        drop(pin);
+        assert_eq!(super::super::release(other), 0);
+        assert_eq!(super::super::release(q), 0);
+    }
+
+    #[test]
+    fn cpu_b212_all_null_reservation_finishes_only_at_its_own_consumption() {
+        let lane = Lane::<Job>::new();
+        let q = test_queue();
+        let pin = WaitingPin::new(q);
+        let mut first = Admission::reserve(&lane, q, false, &[std::ptr::null()]).unwrap();
+        let second = Admission::reserve(&lane, q, false, &[]).unwrap();
+        let capture = first.accepted.take().unwrap();
+        let identity = capture.0.clone();
+        {
+            let state = first.slot.lock().unwrap();
+            assert!(matches!(&*state, Reservation::Capturing(Some(call)) if Arc::ptr_eq(call, &identity)));
+        }
+        let empty = capture.captured(0, 0, &[]).unwrap();
+        assert!(identity.outcome().is_none());
+        // Even an already published following reservation cannot
+        // complete this identity while it is still capturing.
+        second.publish(Vec::new());
+        lane.look_manual();
+        assert!(identity.outcome().is_none());
+        first.publish_with_empty(Vec::new(), Some(empty));
+        assert!(identity.outcome().is_none());
+        lane.look_manual();
+        assert!(matches!(identity.outcome(), Some(AcceptedOutcome::NoWork)));
+        assert!(lane.lock().items.is_empty());
+        assert!(super::super::lock(&super::super::queue(q).pending_landings).is_empty());
+        let capture = AcceptedCapture::new(pin.key(), 0);
+        let invalid = capture.0.clone();
+        assert!(capture.captured(0, 0, &[]).unwrap()
+            .finish(&pin, Some(crate::host::test_landing(1))).is_err());
+        assert!(invalid.outcome().is_none());
+        drop(pin);
+        assert_eq!(super::super::release(q), 0);
     }
 
     #[test]
@@ -1508,8 +1700,8 @@ mod tests {
         let foreign = crate::host::test_landing(21);
         pin.record_landing(Some(landing.clone()));
         let jobs = [
-            Job::Run(pin.clone(), Vec::new(), Vec::new()),
-            Job::Lists(pin.clone(), Vec::new().into(), Vec::new()),
+            Job::Run(pin.clone(), Vec::new(), Vec::new(), None),
+            Job::Lists(pin.clone(), Vec::new().into(), Vec::new(), None),
             Job::Present(pin.clone(), None, None, super::super::Shown { frame: 1, resource: 0 }),
         ];
         let asks: Vec<_> = jobs.iter().map(|j| j.ask_for(true).unwrap()).collect();
