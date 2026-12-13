@@ -33,10 +33,10 @@
 
 | Progress | Completion |
 |:--|--:|
-| **Independent CPU correctness review**<br>🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩<br><sub>182 / 182 tests, debug and release — V9</sub> | **100%** |
+| **Independent CPU correctness review**<br>🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩<br><sub>182 / 182 retained V9; 185 / 185 isolated V10, debug and release</sub> | **100%** |
 | **Independent joint performance acceptance**<br>⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜<br><sub>0 / 6 representative runs met every target</sub> | **0%** |
 
-The separate CPU review candidate includes caller-declared allocation segregation, generation-exact binding resolution, ordered completion and retry-safe shutdown, required-group protection, and failed source-registration cleanup. V9 passed six comparable workload executions. Short/prolonged rejection medians were 6/24; fragmentation medians were 530,422/546,782 bytes. One short run rejected 13 allocations. Fragmentation, overhead and consistent asynchronous performance remain unresolved. No independent candidate met every joint requirement; this documentation update does not integrate experimental code or increase renderer, Ubertexture, Hydra or production-readiness percentages.
+The separate CPU review candidate includes caller-declared allocation segregation, generation-exact binding resolution, ordered completion and retry-safe shutdown, required-group protection, and failed source-registration cleanup. V9 passed six comparable workload executions. Short/prolonged rejection medians were 6/24; fragmentation medians were 530,422/546,782 bytes. One short run rejected 13 allocations. Isolated V10 added a non-consuming queue-close API and dense pressure-directory experiment; all 185 CPU tests passed, but rejection runs of 19/4/9 and 25/25/41 prevent performance acceptance. V9 remains the local review selection; V10 is retained separately. Fragmentation, overhead and consistent asynchronous performance remain unresolved. No independent candidate met every joint requirement; this documentation update does not integrate experimental code or increase renderer, Ubertexture, Hydra or production-readiness percentages.
 
 **GitHub:** [Active renderer development](https://github.com/sukkaphat1/victory-rhi/tree/feature/virtual-texture-streaming).
 
