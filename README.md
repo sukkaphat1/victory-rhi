@@ -17,7 +17,9 @@
 | **Verified candidate validation**<br>🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩<br><sub>3 / 3 checks — B213</sub> | **100%** |
 | **Physical benchmark completion**<br>⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜<br><sub>no authorized runs</sub> | **0%** |
 
-**Working on:** Legacy queue ownership, split recording lifetime, and exact native retirement.
+**Dashboard reviewed:** December 13, 2026. All existing renderer implementation estimates and acceptance percentages are unchanged; independent CPU research is not renderer integration evidence.
+
+**Working on:** Ownership, retirement, allocation fragmentation, and recovery coordination. Independent CPU research is tracked separately below.
 
 **Left:** Eleven original renderer milestones and seven admission gates.
 
@@ -25,7 +27,16 @@
 
 **Latest verified checkpoint:** B213 — [`99676e7`](https://github.com/sukkaphat1/victory-rhi/commit/99676e7a83b014f32aa09b5639034af5c123881a). 915 Rust CPU + 21 parser tests passed on the code-identical combined tree; 456 source files passed policy; optimized and diagnostic candidate integrity verified.
 
-**Current local work:** B214 — legacy joined-call identity and shared split recording ownership passed isolated tests; integration and combined validation pending.
+**Current local work:** Further renderer integration remains pending acceptance. No new renderer milestone or admission gate is claimed.
+
+## Independent CPU research (not integrated into this branch)
+
+| Progress | Completion |
+|:--|--:|
+| **Independent CPU correctness review**<br>🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩<br><sub>169 / 169 tests, debug and release</sub> | **100%** |
+| **Independent joint performance acceptance**<br>⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜<br><sub>0 / 6 representative runs met every target</sub> | **0%** |
+
+The separate CPU review candidate includes generic ownership, synchronization, binding replacement and recovery coordination improvements. It passed six comparable workload executions, but fragmentation, overhead and consistent short-workload admission remain unresolved. Experimental 171-test candidates are not accepted or included in this branch. These results do not increase the renderer, Ubertexture, Hydra or production-readiness percentages above.
 
 **GitHub:** [Active renderer development](https://github.com/sukkaphat1/victory-rhi/tree/feature/virtual-texture-streaming).
 
